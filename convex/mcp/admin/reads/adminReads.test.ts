@@ -557,6 +557,10 @@ describe("admin read projections", () => {
 
 describe("queue variants and setup", () => {
   it("preserves shadow visibility and sanitizes every remaining queue", async () => {
+    vi.stubEnv("FATHOM_CLIENT_ID", "test-client");
+    vi.stubEnv("FATHOM_CLIENT_SECRET", "never-return-client-secret");
+    vi.stubEnv("FATHOM_TOKEN_KEY", "never-return-token-key");
+    vi.stubEnv("APP_URL", "https://magnus.example");
     const f = await fixture();
     const seeded = await f.t.run(async (ctx) => {
       await ctx.db.patch("tenants", f.tenantId, {
@@ -567,19 +571,30 @@ describe("queue variants and setup", () => {
           changedByUserId: f.ownerId,
         },
       });
-      const connectionId = await ctx.db.insert("tenantFathomConnections", {
+      await ctx.db.patch("users", f.closerId, { fullName: INJECTION });
+      const connectionId = await ctx.db.insert("fathomCloserConnections", {
         tenantId: f.tenantId,
-        apiKey: "never-return-fathom-key",
-        keyLast4: "1234",
-        triggeredFor: [],
-        connectionStatus: "connected",
-        connectedByUserId: f.ownerId,
+        userId: f.closerId,
+        status: "active",
+        revision: 1,
         connectedAt: f.now,
-        lastError: `raw-error ${EMAIL}`,
+        lastErrorCode: `raw-error ${EMAIL}`,
       });
+      const grantId = await ctx.db.insert("fathomGrants", {
+        tenantId: f.tenantId,
+        userId: f.closerId,
+        connectionId,
+        state: "active",
+        grantKey: "never-return-grant-key",
+        accessTokenEnc: "never-return-access-token",
+        tokenVersion: 1,
+        liveWatermark: f.now,
+        historyEpoch: 1,
+        candidate: { email: EMAIL, name: INJECTION, seenAt: f.now, matchedOwnMeeting: false },
+      });
+      await ctx.db.patch("fathomCloserConnections", connectionId, { currentGrantId: grantId });
       const recordingId = await ctx.db.insert("callRecordings", {
         tenantId: f.tenantId,
-        connectionId,
         recordedByUserId: f.closerId,
         recordedByEmail: EMAIL,
         fathomRecordingId: 1,
@@ -591,13 +606,6 @@ describe("queue variants and setup", () => {
         inviteeEmails: [EMAIL],
         matchStatus: "unmatched",
         createdAt: f.now - 3600000,
-      });
-      await ctx.db.insert("fathomOrgMembers", {
-        tenantId: f.tenantId,
-        email: EMAIL,
-        name: INJECTION,
-        ignored: false,
-        lastSyncedAt: f.now,
       });
       const opinionId = await ctx.db.insert("secondOpinions", {
         tenantId: f.tenantId,
@@ -669,7 +677,7 @@ describe("queue variants and setup", () => {
         displayName: INJECTION,
         createdAt: f.now,
       });
-      return { recordingId, opinionId, missedId, reviewId, deliveryId };
+      return { recordingId, opinionId, missedId, reviewId, deliveryId, connectionId, grantId };
     });
     // Admins work the queue during the shadow run, as on the web.
     const adminView = await f.t.query(reads.queue.run, {
@@ -772,14 +780,33 @@ describe("queue variants and setup", () => {
       caller: f.caller,
       area: "fathom_recorders",
     });
-    expect(recorders.items[0].state).toBe("unlinked");
+    expect(recorders.items).toMatchObject([{
+      id: f.closerId,
+      title: { text: INJECTION, by: "admin" },
+      state: "waiting_for_approval",
+      values: { configured: true },
+      allowedActions: ["magnus_setup"],
+    }]);
     const h = await f.t.query(reads.health.run, { caller: f.caller });
     privateAbsent(h);
     expect(JSON.stringify(h)).not.toContain("raw-error");
-    expect(h.rows.find((r) => r.area === "fathom")?.status).toBe("warning");
+    expect(h.rows.find((r) => r.area === "fathom")).toMatchObject({
+      status: "warning",
+      reasonCodes: ["waiting_for_approval"],
+    });
     expect(h.rows.find((r) => r.area === "booking_deliveries")?.status).toBe(
       "warning",
     );
+    const fathomHealth = async () => (await f.t.query(reads.health.run, {
+      caller: f.caller,
+      area: "fathom",
+    })).rows[0];
+    await f.t.run((ctx) => ctx.db.patch("fathomGrants", seeded.grantId, { candidate: undefined }));
+    expect(await fathomHealth()).toMatchObject({ status: "ok", reasonCodes: [] });
+    await f.t.run((ctx) => ctx.db.patch("fathomCloserConnections", seeded.connectionId, { status: "needs_reconnect" }));
+    expect(await fathomHealth()).toMatchObject({ status: "warning", reasonCodes: ["reconnect_required"] });
+    await f.t.run((ctx) => ctx.db.patch("fathomCloserConnections", seeded.connectionId, { status: "disconnected" }));
+    expect(await fathomHealth()).toMatchObject({ status: "warning", reasonCodes: ["closers_not_connected"] });
   });
   it("keeps payment risk flags and refuses foreign payment IDs", async () => {
     const f = await fixture(),

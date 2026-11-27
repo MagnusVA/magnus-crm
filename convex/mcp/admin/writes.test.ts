@@ -9,6 +9,7 @@ import { insertCloserMeeting } from "../../../tests/closerPipelineFixtures";
 import { insertCloserPayment, insertProgram } from "../../../tests/closerPipelineDeskFixtures";
 import { insertBillingPaymentAggregates } from "../../billing/aggregates";
 import { insertMeetingAggregate } from "../../reporting/writeHooks";
+import { sha256Hex } from "../confirm";
 import type { WriteFamily } from "../families";
 
 /** Prepare, commit and approve (docs/plans/admin-assistant.md §4). */
@@ -71,6 +72,39 @@ describe("prepare and commit", () => {
     await h.t.run((ctx) => ctx.db.patch("tenants", h.tenantId, { slackQualificationDailyTeamQuota: 9 }));
     expect(await h.commit(prepared.commit)).toMatchObject({ status: "stale" });
     expect(await h.goal()).toBe(9);
+  });
+
+  it("refuses a prepared legacy Fathom recorder link before reading its pins", async () => {
+    const h = await fixture();
+    const confirmToken = "legacy-fathom-repair";
+    const echo = {
+      action: "link_fathom_recorder",
+      target: { kind: "fathom_member", id: "legacy-member", label: "Recorder" },
+      summary: "Link Fathom recorder to closer",
+    };
+    const rowId = await h.t.run(async (ctx) => ctx.db.insert("mcpConfirmations", {
+      tenantId: h.tenantId,
+      userId: h.adminId,
+      tool: "magnus_repair",
+      tokenHash: await sha256Hex(confirmToken),
+      argsHash: "legacy-args",
+      expiresAt: Date.now() + 60_000,
+      createdAt: Date.now(),
+      kind: "single",
+      family: "repairs",
+      status: "waiting",
+      preview: "{}",
+      echoJson: JSON.stringify(echo),
+      argsJson: JSON.stringify({ action: { kind: echo.action, memberId: echo.target.id, ignored: true } }),
+      pinsJson: "invalid JSON",
+    }));
+    const result = { status: "refused", written: 0, code: "fathom.recorder_link_removed" };
+    expect(await h.commit({ confirmToken, ...echo })).toMatchObject({
+      ...result,
+      message: expect.stringContaining("Each closer connects Fathom"),
+    });
+    expect(await h.t.run((ctx) => ctx.db.get("mcpConfirmations", rowId))).toMatchObject({ status: "refused" });
+    expect(await h.commit({ confirmToken, ...echo })).toMatchObject({ ...result, replay: true });
   });
 
   it("refuses a commit after the owner switches the family off, and after access changed", async () => {

@@ -1,7 +1,6 @@
 import { v } from "convex/values";
 import type { Id } from "../../../_generated/dataModel";
 import { internalMutation, type MutationCtx } from "../../../_generated/server";
-import { checkLinkMemberAllowed, linkMemberCore } from "../../../fathom/connection";
 import { attachRecordingCore } from "../../../fathom/recordings";
 import { retryDeliveryCore } from "../../../pipeline/recovery";
 import { retryProjectionCore } from "../../../operations/workStatus";
@@ -21,7 +20,6 @@ import { actorOf, asAgentError, ok } from "./common";
 type RepairAction =
   | { kind: "retry_delivery"; deliveryId: Id<"webhookDeliveries">; generation: number }
   | { kind: "retry_projection"; projection: "meeting" | "opportunity"; id: string; generation: number }
-  | { kind: "link_fathom_recorder"; memberId: Id<"fathomOrgMembers">; userId?: Id<"users">; ignored?: boolean }
   | { kind: "attach_recording"; recordingId: Id<"callRecordings">; meetingId?: Id<"meetings">; notASalesCall?: boolean };
 
 type RepairArgs = { action: RepairAction };
@@ -41,11 +39,6 @@ async function pins(ctx: MutationCtx, actor: AdminActor, { action: a }: RepairAr
       const r = row as { status: string; generation: number };
       return { "projection.status": r.status, "projection.generation": r.generation };
     }
-    case "link_fathom_recorder": {
-      const m = await ctx.db.get("fathomOrgMembers", a.memberId);
-      if (!m || m.tenantId !== actor.tenantId) return { member: "missing" };
-      return { "member.matchedUserId": m.matchedUserId ?? null, "member.ignored": m.ignored };
-    }
     case "attach_recording": {
       const r = await ctx.db.get("callRecordings", a.recordingId);
       if (!r || r.tenantId !== actor.tenantId) return { recording: "missing" };
@@ -62,14 +55,12 @@ async function pins(ctx: MutationCtx, actor: AdminActor, { action: a }: RepairAr
   }
 }
 
-async function check(ctx: MutationCtx, actor: AdminActor, { action: a }: RepairArgs): Promise<CheckResult<object>> {
+async function check({ action: a }: RepairArgs): Promise<CheckResult<object>> {
   switch (a.kind) {
     case "retry_delivery":
     case "retry_projection":
       // Pins cover status and generation; the core re-checks both on apply.
       return ok;
-    case "link_fathom_recorder":
-      return (await checkLinkMemberAllowed(ctx, actor, a)) as CheckResult<object>;
     case "attach_recording":
       if (Boolean(a.meetingId) === Boolean(a.notASalesCall))
         return { ok: false, code: "fathom.invalid_assignment", message: "Choose a meeting or Not a sales call." };
@@ -83,7 +74,7 @@ export const repairCommitter: Committer<RepairArgs> = {
   kind: "single",
   permission: "settings:manage",
   pins: (ctx, actor, args) => pins(ctx as MutationCtx, actor, args),
-  check: (ctx, actor, args) => check(ctx as MutationCtx, actor, args),
+  check: (_ctx, _actor, args) => check(args),
   apply: async (ctx, actor, { action: a }, provenance) => {
     const mctx = ctx as MutationCtx;
     switch (a.kind) {
@@ -93,11 +84,6 @@ export const repairCommitter: Committer<RepairArgs> = {
       case "retry_projection":
         await asAgentError(() => retryProjectionCore(mctx, actor, { kind: a.projection, id: a.id, generation: a.generation }, provenance));
         return { projection: "queued", note: "The rebuild is queued. Ask magnus_health later for its outcome." };
-      case "link_fathom_recorder":
-        await asAgentError(() =>
-          linkMemberCore(mctx, actor, { memberId: a.memberId, ...(a.userId ? { userId: a.userId } : {}), ...(a.ignored ? { ignored: true } : {}) }, provenance),
-        );
-        return { member: a.ignored ? "ignored" : "linked", note: "Held recordings from this person are matched again." };
       case "attach_recording":
         await asAgentError(() =>
           attachRecordingCore(mctx, actor, {
@@ -118,12 +104,6 @@ const actionArg = v.union(
     projection: v.union(v.literal("meeting"), v.literal("opportunity")),
     id: v.string(),
     generation: v.number(),
-  }),
-  v.object({
-    kind: v.literal("link_fathom_recorder"),
-    memberId: v.id("fathomOrgMembers"),
-    userId: v.optional(v.id("users")),
-    ignored: v.optional(v.boolean()),
   }),
   v.object({
     kind: v.literal("attach_recording"),
@@ -168,22 +148,6 @@ export const prepareRepair = internalMutation({
           `Rebuild the failed ${action.projection} projection`,
           { kind: "projection", id: action.id, label: `${action.projection} projection` },
           { projection: { kind: action.projection, status: row.status }, effect: "Magnus rebuilds the report rows for this record.", openInMagnus: appLink("/workspace/operations") },
-        );
-      }
-      case "link_fathom_recorder": {
-        const m = await loadInTenant(ctx, me, "fathomOrgMembers", action.memberId, "that Fathom recorder");
-        if (Boolean(action.userId) === Boolean(action.ignored))
-          throw rejectRequest("fathom.invalid_link", "Choose a teammate or ignore this recorder.");
-        const user = action.userId ? await loadInTenant(ctx, me, "users", action.userId, "that teammate") : null;
-        const recorder = { text: m.name ?? "Unnamed recorder", by: "integration" as const };
-        return await go(
-          action.ignored ? `Ignore Fathom recorder ${recorder.text}` : `Link Fathom recorder ${recorder.text} to ${user?.fullName ?? user?.email}`,
-          { kind: "fathom_member", id: m._id, label: recorder.text },
-          {
-            recorder,
-            ...(user ? { teammate: user.fullName ?? user.email } : { result: "Ignored. Their recordings stop matching." }),
-            openInMagnus: appLink("/workspace/settings/fathom"),
-          },
         );
       }
       case "attach_recording": {

@@ -15,36 +15,30 @@ import {
   Facts,
   NoteLine,
   StatusWord,
+  type Tone,
 } from "@/app/workspace/settings/_components/settings-ui";
-import {
-  FATHOM_SETTINGS_HREF,
-  FathomKeyForm,
-  dayTimeFormat,
-  fathomState,
-  memberCounts,
-} from "./fathom-settings-parts";
+import { FATHOM_SETTINGS_HREF } from "./closer-fathom";
 
 /**
- * Fathom on the Integrations tab (docs/plans/closer-assistant.md §6.5): one
- * status word and the connection as dense facts, then a link to its own page,
- * where members are linked and recordings assigned. Before it's connected the
- * card holds the key field; Connect is lime only once Calendly and Slack have
- * theirs (`quiet` while they don't).
+ * Fathom on the Integrations tab: each closer connects their own Fathom from
+ * Profile, so the card counts who has, says what waits on an admin, and links
+ * to Settings → Fathom. Nothing here is lime: the connecting happens on Profile.
  */
-export function FathomIntegrationCard({ quiet = false }: { quiet?: boolean }) {
+export function FathomIntegrationCard() {
   const { role } = useRole();
-  return role === "tenant_admin" || role === "tenant_master" ? <FathomSummary quiet={quiet} /> : null;
+  return role === "tenant_admin" || role === "tenant_master" ? <FathomSummary /> : null;
 }
 
-function FathomSummary({ quiet }: { quiet: boolean }) {
-  const settings = useQuery(api.fathom.connection.settings, {});
+function FathomSummary() {
+  const settings = useQuery(api.fathom.closerConnections.settings, {});
 
-  if (!settings) return <IntegrationCardSkeleton label="Loading Fathom connection" groups={[3]} />;
+  if (!settings) return <IntegrationCardSkeleton label="Loading Fathom" groups={[2]} />;
 
-  const connection = settings.connection;
-  const connected = connection?.status === "connected";
-  const state = fathomState(connection);
-  const { linked, toLink } = memberCounts(settings.members);
+  const state: { word: string; tone: Tone } = !settings.configured
+    ? { word: "Not set up", tone: "muted" }
+    : settings.connectedCount > 0
+      ? { word: "Connected", tone: "ok" }
+      : { word: "No closers connected", tone: "muted" };
   const unmatched = settings.unmatched.length;
 
   return (
@@ -53,84 +47,56 @@ function FathomSummary({ quiet }: { quiet: boolean }) {
         <StatusWord tone={state.tone}>{state.word}</StatusWord>
       </CardHead>
 
-      {connected ? (
-        <Facts>
-          <Fact label="API key" tip="Magnus keeps the key server-side and shows only its last four characters.">
-            <span translate="no" className="font-mono text-[12.5px]">
-              •••• {connection.keyLast4}
+      <div className="border-b border-border px-4 py-2.5">
+        <NoteLine>
+          {settings.configured
+            ? "Each closer connects their own Fathom from Profile, so Magnus reads the calls they record."
+            : "Fathom isn't set up on this deployment yet. Once it is, each closer connects their own Fathom from Profile."}
+        </NoteLine>
+      </div>
+
+      <Facts>
+        <Fact label="Closers" tip="Active closers whose own Fathom is connected.">
+          <span className={FACT_FIGURE}>{settings.connectedCount}</span> of{" "}
+          <span className={FACT_FIGURE}>
+            {settings.closerCount}
+            {settings.capped ? "+" : ""}
+          </span>{" "}
+          closers connected
+        </Fact>
+        {settings.waitingApprovalCount > 0 ? (
+          <Fact label="To approve" tip="Fathom logins that aren't the closer's Magnus email. Approve or reject them on the Fathom page.">
+            <span className="text-warning-ink">
+              <span className={FACT_FIGURE}>{settings.waitingApprovalCount}</span>{" "}
+              {settings.waitingApprovalCount === 1 ? "login waiting" : "logins waiting"}
             </span>
           </Fact>
-          <Fact label="Last webhook" tip="When Fathom last sent Magnus a recording. Magnus also checks Fathom for missed ones.">
-            {connection.lastWebhookAt ? (
-              <span className={FACT_FIGURE}>{dayTimeFormat.format(connection.lastWebhookAt)}</span>
-            ) : (
-              <span className="text-muted-foreground">None yet</span>
-            )}
+        ) : null}
+        {settings.needsReconnectCount > 0 ? (
+          <Fact label="Reconnect" tip="Closers whose Fathom stopped accepting Magnus's access. They reconnect from Profile.">
+            <span className="text-warning-ink">
+              <span className={FACT_FIGURE}>{settings.needsReconnectCount}</span>{" "}
+              {settings.needsReconnectCount === 1 ? "closer needs to reconnect" : "closers need to reconnect"}
+            </span>
           </Fact>
-          <Fact label="Members" tip="People in your Fathom account. Each person who records sales calls needs a Magnus user.">
-            <span className={FACT_FIGURE}>{linked}</span> linked
-            {toLink > 0 ? (
-              <span className="text-warning-ink">
-                {" · "}
-                <span className={FACT_FIGURE}>{toLink}</span> to link
-              </span>
-            ) : null}
+        ) : null}
+        {unmatched > 0 ? (
+          <Fact label="No meeting" tip="Recordings Magnus couldn't tie to a meeting. Assign them on the Fathom page.">
+            <span className="text-warning-ink">
+              <span className={FACT_FIGURE}>{unmatched}</span> {unmatched === 1 ? "recording" : "recordings"}
+            </span>
           </Fact>
-          {unmatched > 0 ? (
-            <Fact label="No meeting" tip="Recordings Magnus couldn't tie to a meeting. Assign them on the Fathom page.">
-              <span className="text-warning-ink">
-                <span className={FACT_FIGURE}>{unmatched}</span> {unmatched === 1 ? "recording" : "recordings"}
-              </span>
-            </Fact>
-          ) : null}
-        </Facts>
-      ) : (
-        <div className="flex flex-col gap-2 border-b border-border px-4 py-3">
-          <NoteLine>
-            Ties each sales call&apos;s Fathom recording to its meeting. Transcripts stay 90 days; summaries stay with
-            the call.
-          </NoteLine>
-          {connection?.status === "invalid_key" ? (
-            <NoteLine tone="danger" role="alert">
-              Fathom refused the saved key. Paste a new one.
-            </NoteLine>
-          ) : null}
-        </div>
-      )}
+        ) : null}
+      </Facts>
 
-      {connection?.lastError ? (
-        <div className="border-b border-border px-4 py-2.5">
-          <NoteLine tone="danger" role="alert">
-            {connection.lastError}
-          </NoteLine>
-        </div>
-      ) : null}
-
-      {connected ? (
-        <ActionRow>
-          <Button asChild variant="outline" size="sm">
-            <Link href={FATHOM_SETTINGS_HREF}>
-              {toLink > 0 ? "Link members" : "Manage Fathom"}
-              <ChevronRightIcon data-icon="inline-end" aria-hidden="true" />
-            </Link>
-          </Button>
-        </ActionRow>
-      ) : (
-        <>
-          <FathomKeyForm replacing={false} quiet={quiet} onDone={() => {}} />
-          {/* After a disconnect, leftover recordings and the second opinion still live on the page. */}
-          {connection ? (
-            <ActionRow>
-              <Button asChild variant="ghost" size="sm">
-                <Link href={FATHOM_SETTINGS_HREF}>
-                  Manage Fathom
-                  <ChevronRightIcon data-icon="inline-end" aria-hidden="true" />
-                </Link>
-              </Button>
-            </ActionRow>
-          ) : null}
-        </>
-      )}
+      <ActionRow>
+        <Button asChild variant="outline" size="sm">
+          <Link href={FATHOM_SETTINGS_HREF}>
+            {settings.waitingApprovalCount > 0 ? "Review logins" : "Manage Fathom"}
+            <ChevronRightIcon data-icon="inline-end" aria-hidden="true" />
+          </Link>
+        </Button>
+      </ActionRow>
     </section>
   );
 }

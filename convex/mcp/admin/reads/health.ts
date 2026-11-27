@@ -2,7 +2,8 @@ import { v } from "convex/values";
 import { internalQuery, type QueryCtx } from "../../../_generated/server";
 import { buildCalendlyConnectionStatus } from "../../../calendly/oauthQueriesCore";
 import { buildSlackInstallationStatus } from "../../../slack/channelsCore";
-import { buildFathomSettings } from "../../../fathom/connectionCore";
+import { closerConnectionRows } from "../../../fathom/closerConnections";
+import { fathomConfigured } from "../../../fathom/config";
 import { buildBookingHealthIssues } from "../../../operations/bookingHealthCore";
 import { buildWorkHealth } from "../../../operations/workStatusCore";
 import { getTenantCalendlyConnectionState } from "../../../lib/tenantCalendlyConnection";
@@ -130,29 +131,31 @@ export async function buildHealth(ctx: QueryCtx, me: Admin, area?: Area) {
     );
   }
   if (wants("fathom")) {
-    const f = await buildFathomSettings(ctx, me.tenantId),
-      c = f.connection;
-    const unlinked = f.members.some((m) => !m.ignored && !m.userId);
+    const configured = fathomConfigured();
+    const { rows: closers, capped } = await closerConnectionRows(ctx, me.tenantId);
+    const reasons = [];
+    if (!configured) reasons.push("not_configured");
+    if (closers.some(({ connection }) => !connection || connection.status === "disconnected" || connection.status === "disconnecting"))
+      reasons.push("closers_not_connected");
+    if (closers.some(({ connection }) => connection?.status === "needs_reconnect"))
+      reasons.push("reconnect_required");
+    if (closers.some(({ connection }) => connection?.status === "active" && connection.candidate && !connection.candidateBlockedReason))
+      reasons.push("waiting_for_approval");
+    if (closers.some(({ connection }) => connection?.status === "active" && connection.candidateBlockedReason))
+      reasons.push("approval_blocked");
+    if (capped) reasons.push("partial_settings");
+    const observedAt = closers.reduce<number | null>((latest, { connection }) => {
+      const dates = [connection?.lastWebhookAt, connection?.lastSyncedAt, connection?.statusChangedAt, connection?.connectedAt];
+      for (const at of dates) {
+        if (at !== undefined && (latest === null || at > latest)) latest = at;
+      }
+      return latest;
+    }, null);
     push(
       "fathom",
-      !c
-        ? "unknown"
-        : c.status !== "connected"
-          ? "error"
-          : c.lastError || unlinked || f.capped || c.droppedCount > 0
-            ? "warning"
-            : "ok",
-      !c
-        ? ["not_connected"]
-        : c.status !== "connected"
-          ? ["reconnect_required"]
-          : [
-              ...(c.lastError ? ["sync_error"] : []),
-              ...(unlinked ? ["unlinked_recorders"] : []),
-              ...(f.capped ? ["partial_settings"] : []),
-              ...(c.droppedCount ? ["dropped_recordings"] : []),
-            ],
-      c?.lastWebhookAt ?? c?.lastReconciledAt ?? null,
+      !configured ? "unknown" : reasons.length ? "warning" : "ok",
+      reasons,
+      observedAt,
       "/workspace/settings/fathom",
     );
   }

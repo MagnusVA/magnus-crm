@@ -3,7 +3,8 @@ import { internalQuery } from "../../../_generated/server";
 import { listProgramsForTenant } from "../../../tenantPrograms/shared";
 import { buildCoverage } from "../../../bookingSetup/queriesCore";
 import { buildSlackInstallationStatus } from "../../../slack/channelsCore";
-import { buildFathomSettings } from "../../../fathom/connectionCore";
+import { closerConnectionRows } from "../../../fathom/closerConnections";
+import { fathomConfigured } from "../../../fathom/config";
 import { getTenantBusinessDay } from "../../../lib/tenantBusinessDay";
 import {
   resolveSharedCell,
@@ -318,31 +319,25 @@ export const run = internalQuery({
       );
     } else {
       editor = "/workspace/settings/fathom";
-      const f = await buildFathomSettings(ctx, me.tenantId);
-      isPartial = f.capped;
-      items = f.members
-        .sort(
-          (a, b) =>
-            Number(!b.userId && !b.ignored) - Number(!a.userId && !a.ignored),
-        )
-        .map((m) =>
-          entry(
-            m.memberId,
-            m.name ?? "Unnamed recorder",
-            m.ignored ? "ignored" : m.userId ? "linked" : "unlinked",
-            { userId: m.userId ?? null, ignored: m.ignored },
+      const { rows, capped } = await closerConnectionRows(ctx, me.tenantId);
+      const configured = fathomConfigured();
+      isPartial = capped;
+      items = rows
+        .map(({ user, connection }) => {
+          let state: string = connection?.status ?? "not_connected";
+          if (connection?.status === "active") {
+            state = connection.candidateBlockedReason ? "approval_blocked"
+              : connection.candidate ? "waiting_for_approval" : "connected";
+          }
+          return entry(
+            user._id,
+            user.fullName ?? "Unnamed closer",
+            state,
+            { configured, userId: user._id },
             editor,
-            "integration",
-            [
-              "magnus_setup",
-              ...(!m.ignored &&
-              !m.userId &&
-              me.writeFamilies.includes("repairs")
-                ? ["magnus_repair"]
-                : []),
-            ],
-          ),
-        );
+          );
+        })
+        .sort((a, b) => Number(a.state === "connected") - Number(b.state === "connected"));
     }
     isPartial ||= items.length > 25;
     const fitted = fitRows(items.slice(0, 25));

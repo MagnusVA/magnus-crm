@@ -252,6 +252,26 @@ async function cleanupCalendlyTokens(
   };
 }
 
+async function cleanupFathomGrants(ctx: ActionCtx, tenantId: Id<"tenants">) {
+  await ctx.runMutation(internal.admin.tenantsMutations.suspendTenantForTeardown, { tenantId });
+  let cursor: string | null = null;
+  while (true) {
+    const batch: { grantIds: Id<"fathomGrants">[]; continueCursor: string; isDone: boolean } =
+      await ctx.runMutation(internal.admin.tenantsMutations.retireFathomGrantsBatch, {
+        tenantId,
+        paginationOpts: { numItems: 16, cursor },
+      });
+    await Promise.all(batch.grantIds.map((grantId) =>
+      ctx.runAction(internal.fathom.closerSync.cleanupGrant, { grantId }),
+    ));
+    await ctx.runQuery(internal.admin.tenantsMutations.assertFathomGrantsCleaned, {
+      grantIds: batch.grantIds,
+    });
+    if (batch.isDone) return;
+    cursor = batch.continueCursor;
+  }
+}
+
 async function cleanupWorkOSOrganization(
   tenant: Doc<"tenants">,
 ): Promise<WorkOSCleanupResult> {
@@ -630,6 +650,7 @@ export const resetTenantForReonboarding = action({
       throw new Error("Tenant not found after Calendly webhook cleanup");
     }
 
+    await cleanupFathomGrants(ctx, tenantId);
     const tokenCleanup = await cleanupCalendlyTokens(refreshedTenant);
     const workosCleanup = await cleanupWorkOSOrganization(refreshedTenant);
 
