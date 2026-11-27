@@ -23,6 +23,17 @@ const app = defineApp({
     // Convex HTTP action origin used to register the Fathom webhook.
     CONVEX_SITE_URL: v.optional(v.string()),
 
+    // The Magnus app registered in Fathom (Settings → API Access → Public
+    // App). Optional: without all three, closers can't connect and Profile
+    // says Fathom isn't set up. FATHOM_TOKEN_KEY is 32 random bytes in
+    // base64; it encrypts each closer's tokens and webhook secret.
+    FATHOM_CLIENT_ID: v.optional(v.string()),
+    FATHOM_CLIENT_SECRET: v.optional(v.string()),
+    FATHOM_TOKEN_KEY: v.optional(v.string()),
+    // "on" adds PKCE (S256) to the sign-in. Off by default until it's been
+    // seen to work against Fathom.
+    FATHOM_OAUTH_PKCE: v.optional(v.string()),
+
     // Public app URL for links in Slack messages.
     APP_URL: v.optional(v.string()),
     // Public app URL for invite links and the Calendly OAuth redirect.
