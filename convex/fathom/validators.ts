@@ -18,15 +18,10 @@ export type TranscriptLine = {
   timestamp: string;
   text: string;
 };
-export const member = v.object({
-  email: v.string(),
-  name: v.optional(v.string()),
-  viewAccessLevel: v.optional(v.string()),
-  settingsAccessLevel: v.optional(v.string()),
-});
 export const recordingInput = v.object({
   fathomRecordingId: v.number(),
   recordedByEmail: v.string(),
+  recorderDisplayName: v.optional(v.string()),
   url: v.string(),
   shareUrl: v.string(),
   title: v.string(),
@@ -58,7 +53,7 @@ export const summarySchema = z.object({
 });
 export const meetingSchema = z.object({
   recording_id: z.number().int().nonnegative(),
-  recorded_by: z.object({ email: z.string() }),
+  recorded_by: z.object({ email: z.string(), name: z.string().nullish() }),
   url: z.string().url(),
   share_url: z.string().url(),
   title: z.string(),
@@ -103,6 +98,7 @@ export function recordingFields(data: FathomMeeting) {
   return {
     fathomRecordingId: data.recording_id,
     recordedByEmail: data.recorded_by.email.trim().toLowerCase(),
+    recorderDisplayName: data.recorded_by.name?.trim() || undefined,
     url: data.url,
     shareUrl: data.share_url,
     title: data.title,

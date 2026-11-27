@@ -1,8 +1,3 @@
-import { httpAction } from "../_generated/server";
-import { internal } from "../_generated/api";
-import { log, logRequestContext } from "../lib/observability/log";
-import type { Id } from "../_generated/dataModel";
-
 // Standard Webhooks scheme and five-minute tolerance: https://developers.fathom.ai/webhooks
 export async function verifyFathomSignature(
   secret: string,
@@ -51,43 +46,3 @@ export async function verifyFathomSignature(
   }
   return false;
 }
-export const handleFathomWebhook = httpAction(async (ctx, request) => {
-  const id = new URL(request.url).searchParams.get("c");
-  if (!id) return new Response("Missing connection", { status: 400 });
-  let connection;
-  try {
-    connection = await ctx.runQuery(internal.fathom.state.connection, {
-      connectionId: id as Id<"tenantFathomConnections">,
-    });
-  } catch {
-    return new Response("Unknown connection", { status: 404 });
-  }
-  if (!connection?.webhookSecret || connection.connectionStatus !== "connected")
-    return new Response("Unknown connection", { status: 404 });
-  logRequestContext({ tenantId: connection.tenantId });
-  const body = await request.text();
-  if (
-    !(await verifyFathomSignature(
-      connection.webhookSecret,
-      request.headers,
-      body,
-    ))
-  ) {
-    log.warn("fathom.webhook.rejected", {
-      tenantId: connection.tenantId,
-      reason: "invalid_signature",
-    });
-    return new Response("Invalid signature", { status: 401 });
-  }
-  // Store raw content outside the 1 MiB document limit, including large transcripts.
-  const storageId = await ctx.storage.store(
-    new Blob([body], { type: "application/json" }),
-  );
-  const accepted = await ctx.runMutation(internal.fathom.processor.ingest, {
-    connectionId: connection._id,
-    webhookMessageId: request.headers.get("webhook-id")!,
-    payloadStorageId: storageId,
-  });
-  if (!accepted) await ctx.storage.delete(storageId);
-  return new Response("OK", { status: 200 });
-});

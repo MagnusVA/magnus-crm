@@ -397,19 +397,23 @@ export const load = internalQuery({
     const recorderUser = recording.recordedByUserId
       ? await ctx.db.get("users", recording.recordedByUserId)
       : null;
-    const roster = await ctx.db
-      .query("fathomOrgMembers")
-      .withIndex("by_tenantId_and_email", (q) =>
-        q
-          .eq("tenantId", row.tenantId)
-          .eq("email", recording.recordedByEmail.toLowerCase()),
-      )
-      .first();
+    const rosterName = recording.recorderDisplayName
+      ? undefined
+      : (
+          await ctx.db
+            .query("fathomOrgMembers")
+            .withIndex("by_tenantId_and_email", (q) =>
+              q
+                .eq("tenantId", row.tenantId)
+                .eq("email", recording.recordedByEmail.toLowerCase()),
+            )
+            .first()
+        )?.name;
     const names = [
       recorderUser?.tenantId === row.tenantId
         ? recorderUser.fullName
         : undefined,
-      roster?.name,
+      recording.recorderDisplayName ?? rosterName,
     ].filter((n): n is string => Boolean(n));
     return {
       row,

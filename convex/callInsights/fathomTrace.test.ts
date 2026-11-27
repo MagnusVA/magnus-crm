@@ -22,37 +22,41 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function droppedEvent(ignored: boolean) {
+async function internalCall(recorderEmail: string) {
   const f = await callInsightsHarness({ settings: null });
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(() => {
-      throw new Error("Unexpected network request");
-    }),
-  );
-  const recording = await f.t.run((ctx) =>
-    ctx.db.get("callRecordings", f.recordingId),
-  );
-  if (!recording) throw new Error("Missing recording");
-  await f.t.run((ctx) =>
-    ctx.db.insert("fathomOrgMembers", {
+  const fetch = vi.fn(() => {
+    throw new Error("Unexpected network request");
+  });
+  vi.stubGlobal("fetch", fetch);
+  const grantId = await f.t.run(async (ctx) => {
+    const connectionId = await ctx.db.insert("fathomCloserConnections", {
       tenantId: f.tenantId,
-      email: "kim@example.com",
-      matchedUserId: f.closerId,
-      ignored,
-      lastSyncedAt: Date.now(),
-    }),
-  );
+      userId: f.closerId,
+      revision: 1,
+      status: "active",
+    });
+    const grantId = await ctx.db.insert("fathomGrants", {
+      tenantId: f.tenantId,
+      userId: f.closerId,
+      connectionId,
+      grantKey: "trace-test",
+      state: "active",
+      tokenVersion: 1,
+      liveWatermark: Date.now(),
+      historyEpoch: 0,
+    });
+    await ctx.db.patch("fathomCloserConnections", connectionId, { currentGrantId: grantId });
+    return grantId;
+  });
   const start = Date.now() - 60 * 60_000;
   const end = Date.now();
-  // Both cases are internal-only. An ignored recorder must still keep no trace.
   const data = {
     recording_id: 42,
     title: "Internal call",
     meeting_title: "Internal",
     url: "https://fathom.video/calls/42",
     share_url: "https://fathom.video/share/42",
-    recorded_by: { email: " Kim@Example.com " },
+    recorded_by: { email: recorderEmail },
     recording_start_time: new Date(start).toISOString(),
     recording_end_time: new Date(end).toISOString(),
     scheduled_start_time: new Date(start).toISOString(),
@@ -63,83 +67,58 @@ async function droppedEvent(ignored: boolean) {
     default_summary: null,
     action_items: [],
   };
-  const eventId = await f.t.run(async (ctx) => {
-    const payloadStorageId = await ctx.storage.store(
-      new Blob([JSON.stringify(data)]),
-    );
-    return await ctx.db.insert("fathomWebhookEvents", {
-      tenantId: f.tenantId,
-      connectionId: recording.connectionId,
-      webhookMessageId: "trace-event",
-      receivedAt: Date.now(),
-      status: "pending",
-      payload: "",
-      payloadStorageId,
-    });
-  });
-  await f.t.action(internal.fathom.processor.process, { eventId });
-  return { ...f, eventId, start, end };
+  const payloadStorageId = await f.t.run((ctx) => ctx.storage.store(
+    new Blob([JSON.stringify(data)], { type: "application/json" }),
+  ));
+  expect(await f.t.mutation(internal.fathom.ingest.receive, {
+    grantId,
+    webhookMessageId: `oauth:${grantId}:trace-event`,
+    payloadStorageId,
+  })).toBe(true);
+  const [receipt] = await f.t.run((ctx) => ctx.db.query("fathomWebhookEvents").take(2));
+  await f.t.action(internal.fathom.ingest.process, { eventId: receipt._id });
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await f.t.run((ctx) => ctx.db.system.get("_storage", payloadStorageId))).toBeNull();
+  expect(
+    (await f.t.run((ctx) => ctx.db.query("callRecordings").take(2))).map((recording) => recording._id),
+  ).toEqual([f.recordingId]);
+  return { ...f, grantId, receipt, start, end };
 }
 
 describe("dropped recording traces", () => {
-  it("passes recording times from process and keeps them only for internal-only drops", async () => {
-    const f = await droppedEvent(false);
-    const event = await f.t.run((ctx) =>
-      ctx.db.get("fathomWebhookEvents", f.eventId),
-    );
-    expect(event).toMatchObject({
+  it("keeps the closer's internal-only recording trace until the seven-day purge", async () => {
+    const f = await internalCall(" Kim@Example.com ");
+    const readReceipt = () => f.t.run((ctx) => ctx.db.get("fathomWebhookEvents", f.receipt._id));
+    const trace = await readReceipt();
+    expect(trace).toMatchObject({
       status: "dropped",
       payload: "",
       droppedRecordedByEmail: "kim@example.com",
       droppedRecordingStartAt: f.start,
       droppedRecordingEndAt: f.end,
     });
-    expect(event?.payloadStorageId).toBeUndefined();
-    expect(
-      await f.t.run((ctx) => ctx.db.query("callRecordings").take(10)),
-    ).toHaveLength(1);
-    vi.setSystemTime(f.end + 7 * 86_400_000 + 1);
+    expect(trace?.payloadStorageId).toBeUndefined();
+    expect(trace?.nextAttemptAt).toBeUndefined();
+
+    const sevenDays = 7 * 86_400_000;
+    vi.setSystemTime(f.receipt.receivedAt + sevenDays - 1);
     await f.t.mutation(internal.fathom.maintenance.purge, {});
-    expect(
-      await f.t.run((ctx) => ctx.db.get("fathomWebhookEvents", f.eventId)),
-    ).toBeNull();
+    expect(await readReceipt()).toEqual(trace);
+
+    vi.setSystemTime(f.receipt.receivedAt + sevenDays + 1);
+    await f.t.mutation(internal.fathom.maintenance.purge, {});
+    expect(await readReceipt()).toBeNull();
   });
 
-  it("keeps no trace for an ignored member, even on an internal-only recording", async () => {
-    const f = await droppedEvent(true);
-    const event = await f.t.run((ctx) =>
-      ctx.db.get("fathomWebhookEvents", f.eventId),
-    );
-    expect(event).toMatchObject({ status: "dropped", payload: "" });
-    for (const key of [
-      "droppedRecordedByEmail",
-      "droppedRecordingStartAt",
-      "droppedRecordingEndAt",
-    ] as const)
-      expect(event?.[key]).toBeUndefined();
-  });
-
-  it("accepts older classify calls without recording times", async () => {
-    const f = await droppedEvent(false);
-    await f.t.run((ctx) =>
-      ctx.db.patch("fathomWebhookEvents", f.eventId, {
-        status: "pending",
-        droppedRecordedByEmail: undefined,
-        droppedRecordingStartAt: undefined,
-        droppedRecordingEndAt: undefined,
-      }),
-    );
-    await f.t.mutation(internal.fathom.processor.classify, {
-      eventId: f.eventId,
-      email: "kim@example.com",
-      hasExternalInvitee: false,
-    });
-    expect(
-      await f.t.run((ctx) => ctx.db.get("fathomWebhookEvents", f.eventId)),
-    ).toMatchObject({
-      status: "dropped",
-      droppedRecordedByEmail: "kim@example.com",
-    });
+  it.each([
+    { description: "a candidate", email: "unknown@example.net", candidate: true },
+    { description: "another recorder", email: "other@example.com", candidate: false },
+  ])("keeps no internal-call trace for $description", async ({ email, candidate }) => {
+    const f = await internalCall(email);
+    const grant = await f.t.run((ctx) => ctx.db.get("fathomGrants", f.grantId));
+    if (candidate) expect(grant?.candidate?.email).toBe(email);
+    else expect(grant?.otherRecorderDrops).toBe(1);
+    expect(await f.t.run((ctx) => ctx.db.query("fathomWebhookEvents").take(5))).toEqual([]);
   });
 });
 
