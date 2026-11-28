@@ -768,6 +768,36 @@ describe("Fathom closer webhook registration", () => {
       }
     },
   );
+
+  it("deletes a late webhook at once when the connection turned to Reconnect during registration", async () => {
+    const f = await fixture({ webhookId: undefined, webhookSecretEnc: undefined });
+    const posting = deferred<void>();
+    const reply = deferred<Response>();
+    const fetch = mockFathom((request) => {
+      if (request.method === "POST") {
+        posting.resolve();
+        return reply.promise;
+      }
+      return new Response(null, { status: 204 });
+    });
+    const registration = f.t.action(SYNC.ensureWebhook, { grantId: f.grantId });
+    try {
+      await posting.promise;
+      await f.t.run((ctx) =>
+        ctx.db.patch("fathomCloserConnections", f.connectionId, { status: "needs_reconnect" }),
+      );
+    } finally {
+      reply.resolve(Response.json({ id: "late-webhook", secret: SECRET }, { status: 201 }));
+      await registration;
+    }
+    // Not parked: the grant can come back, and a webhook id without a secret would answer 503.
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expectApi(requests(fetch)[1], "/webhooks/late-webhook", "DELETE");
+    const grant = await f.grant();
+    expect(grant.state).toBe("active");
+    expect(grant.webhookId).toBeUndefined();
+    expect(grant.routeKeyHash).toBeUndefined();
+  });
 });
 
 function cleanupArgs(f: Fixture, revision = 2) {

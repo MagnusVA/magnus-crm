@@ -288,13 +288,15 @@ async function pace(ctx: ActionCtx, connectionId: Id<"fathomCloserConnections">,
   }
   if (heavy) await waitForSlot(ctx, "fathomHeavy", key);
   await waitForSlot(ctx, "fathomGeneral", key);
+  let now = await ctx.runQuery(internal.fathom.grants.pacingState, { connectionId });
+  if (heavy && !slowed && (now.heavySlowUntil ?? 0) > Date.now()) {
+    await waitForSlot(ctx, "fathomHeavySlow", key);
+    now = await ctx.runQuery(internal.fathom.grants.pacingState, { connectionId });
+  }
   // Callers that waited on the same cooldown would all leave at once:
   // when one started meanwhile, try again later with fresh slots.
-  const now = await ctx.runQuery(internal.fathom.grants.pacingState, { connectionId });
   const cooldown = (now.cooldownUntil ?? 0) - Date.now();
   if (cooldown > 0) throw new FathomRetry(cooldown + Math.random() * 15_000);
-  if (heavy && !slowed && (now.heavySlowUntil ?? 0) > Date.now())
-    await waitForSlot(ctx, "fathomHeavySlow", key);
 }
 
 /**

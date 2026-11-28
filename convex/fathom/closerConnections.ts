@@ -73,30 +73,21 @@ export type ConnectionView = typeof connectionView.type;
  * the rate isn't settled until they are, even after the last page was listed.
  */
 async function historyInFlight(ctx: QueryCtx | MutationCtx, grantId: Id<"fathomGrants">) {
-  const scan = async (query: AsyncIterable<Doc<"fathomWebhookEvents">>) => {
-    let seen = 0;
-    for await (const receipt of query) {
-      if (receipt.webhookMessageId.startsWith("hist:")) return true;
-      if (++seen >= 200) break;
-    }
-    return false;
-  };
-  return (
-    (await scan(
-      ctx.db
-        .query("fathomWebhookEvents")
-        .withIndex("by_grantId_and_status_and_nextAttemptAt", (q) =>
-          q.eq("grantId", grantId).eq("status", "pending"),
-        ),
-    )) ||
-    (await scan(
-      ctx.db
-        .query("fathomWebhookEvents")
-        .withIndex("by_grantId_and_status_and_nextAttemptAt", (q) =>
-          q.eq("grantId", grantId).eq("status", "failed").gt("nextAttemptAt", 0),
-        ),
-    ))
-  );
+  // `hist:` ids sort together; ";" is the character after ":".
+  const history = (status: "pending" | "failed") =>
+    ctx.db
+      .query("fathomWebhookEvents")
+      .withIndex("by_grantId_and_status_and_webhookMessageId", (q) =>
+        q
+          .eq("grantId", grantId)
+          .eq("status", status)
+          .gte("webhookMessageId", "hist:")
+          .lt("webhookMessageId", "hist;"),
+      );
+  if (await history("pending").first()) return true;
+  // Failed ones count only while a retry is scheduled.
+  const failed = await history("failed").take(25);
+  return failed.some((e) => (e.nextAttemptAt ?? 0) > 0);
 }
 
 /** The safe view of one connection and its current grant. */

@@ -341,17 +341,23 @@ export const saveWebhook = internalMutation({
 });
 
 /**
- * Hands a webhook registered for a grant that stopped counting to that
- * grant's cleanup, which deletes it with retries. False for a current grant.
+ * Hands a webhook registered for a grant that was retired meanwhile to that
+ * grant's cleanup, which deletes it with retries. False for any other grant.
  */
 export const parkWebhook = internalMutation({
   args: { grantId: v.id("fathomGrants"), routeKeyHash: v.string(), webhookId: v.string() },
   returns: v.boolean(),
   handler: async (ctx, a) => {
     const grant = await ctx.db.get("fathomGrants", a.grantId);
-    if (!grant || grant.webhookId || grant.routeKeyHash !== a.routeKeyHash) return false;
-    const { current } = await isCurrentGrant(ctx, grant);
-    if (current || grant.cleanupDoneAt !== undefined) return false;
+    // Only a retired grant: one waiting for Reconnect can still come back.
+    if (
+      !grant ||
+      grant.state !== "retired" ||
+      grant.cleanupDoneAt !== undefined ||
+      grant.webhookId ||
+      grant.routeKeyHash !== a.routeKeyHash
+    )
+      return false;
     await ctx.db.patch("fathomGrants", grant._id, { webhookId: a.webhookId });
     return true;
   },

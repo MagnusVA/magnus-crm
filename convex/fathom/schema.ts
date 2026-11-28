@@ -240,6 +240,12 @@ export const fathomTables = {
       "status",
       "nextAttemptAt",
     ])
+    // Finds a grant's history-import receipts (`hist:` ids) by status.
+    .index("by_grantId_and_status_and_webhookMessageId", [
+      "grantId",
+      "status",
+      "webhookMessageId",
+    ])
     .index("by_status_and_holdUntil", ["status", "holdUntil"])
     .index("by_status_and_receivedAt", ["status", "receivedAt"])
     .index("by_tenantId_and_status_and_receivedAt", [
