@@ -323,6 +323,34 @@ describe("Fathom closer sync pages", () => {
     expect((await f.storage()).map((blob) => blob._id)).toEqual([event.payloadStorageId]);
   });
 
+  it("reopens 30 days of history when a refresh recovers a grant from Reconnect", async () => {
+    const f = await fixture({ historyEpoch: 4, historyDoneAt: NOW - DAY });
+    await f.t.mutation(GRANTS.refreshFailed, {
+      grantId: f.grantId, holder: "refresh", expectedVersion: 1, reason: "unclear",
+    });
+    expect((await f.connection()).status).toBe("needs_reconnect");
+    const paused = await f.grant();
+    expect(paused.authLostAtVersion).toBe(paused.tokenVersion);
+    const { accessTokenEnc, refreshTokenEnc, accessExpiresAt } =
+      await credentials(f.tenantId, paused.grantKey, "recovered-access");
+
+    expect(await f.t.mutation(GRANTS.completeRefresh, {
+      grantId: f.grantId, expectedVersion: paused.tokenVersion,
+      accessTokenEnc, refreshTokenEnc, accessExpiresAt,
+    })).toBe(true);
+
+    expect((await f.connection()).status).toBe("active");
+    const recovered = await f.grant();
+    expect(recovered).toMatchObject({
+      historyEpoch: 5,
+      history: { fromMs: NOW - 30 * DAY, toMs: NOW, emails: [EMAIL], epoch: 5 },
+    });
+    expect(recovered.historyDoneAt).toBeUndefined();
+    expect(await f.jobs(getFunctionName(SYNC.kickGrant))).toMatchObject([
+      { args: [{ grantId: f.grantId }], state: { kind: "pending" } },
+    ]);
+  });
+
   it.each(["holder", "cursor", "epoch", "inactive"] as const)(
     "rejects a page after the %s changes during listing and deletes the unclaimed blob",
     async (race) => {
@@ -478,6 +506,28 @@ async function activate(f: Fixture, expectedRevision: number, key: string) {
 }
 
 describe("Fathom stranded receipts", () => {
+  it("reschedules a failed receipt over the attempt cap and finalizes a pending one over it", async () => {
+    const f = await fixture();
+    const due = { receivedAt: NOW - DAY, nextAttemptAt: NOW - MINUTE, attempts: MAX_ATTEMPTS + 1 };
+    const failedId = await newReceipt(f, { ...due, webhookMessageId: "failed", status: "failed" });
+    const pendingId = await newReceipt(f, { ...due, webhookMessageId: "pending" });
+
+    await f.sweep();
+
+    const receipts = await f.receipts();
+    const failed = receipts.find((receipt) => receipt._id === failedId);
+    expect(failed?.status).toBe("failed");
+    expect(failed?.nextAttemptAt).toBeGreaterThan(NOW);
+    const [job] = await f.jobs(getFunctionName(INGEST.process));
+    expect(job).toMatchObject({
+      _id: failed?.processJobId, args: [{ eventId: failedId }], state: { kind: "pending" },
+    });
+    const pending = receipts.find((receipt) => receipt._id === pendingId);
+    expect(pending?.status).toBe("failed");
+    expect(pending?.nextAttemptAt).toBeUndefined();
+    expect(pending?.processJobId).toBeUndefined();
+  });
+
   it("requeues due receipts with missing or failed jobs once and leaves pending or running jobs alone", async () => {
     const f = await fixture();
     const rolledBack = new Error("Roll back the scheduled job");
@@ -728,6 +778,27 @@ describe("Fathom closer webhook registration", () => {
     expect((await f.connection()).cooldownUntil).toBe(NOW + 90_000);
   });
 
+  it("registers an own-recordings webhook without transcript or summary after two refusals", async () => {
+    const f = await fixture({ webhookId: undefined, webhookSecretEnc: undefined });
+    const fetch = mockFathom(() => fetch.mock.calls.length <= 2
+      ? new Response(null, { status: 400 })
+      : Response.json({ id: "without-content", secret: SECRET }, { status: 201 }));
+
+    await f.t.action(SYNC.ensureWebhook, { grantId: f.grantId });
+
+    const posts = requests(fetch);
+    expect(posts).toHaveLength(3);
+    for (const post of posts) expectApi(post, "/webhooks", "POST");
+    expect(await Promise.all(posts.map((post) => post.json()))).toMatchObject([
+      { triggered_for: TEAM_TRIGGERS, include_transcript: true, include_summary: true },
+      { triggered_for: ["my_recordings"], include_transcript: true, include_summary: true },
+      { triggered_for: ["my_recordings"], include_transcript: false, include_summary: false },
+    ]);
+    expect(await f.grant()).toMatchObject({
+      webhookId: "without-content", webhookTriggers: ["my_recordings"], webhookSecretEnc: expect.any(String),
+    });
+  });
+
   it.each(["route", "grant"] as const)(
     "deletes the webhook created after the %s changed during registration",
     async (race) => {
@@ -837,6 +908,58 @@ async function expectDisconnected(f: Fixture, now = Date.now()) {
 }
 
 describe("Fathom retired grant cleanup", () => {
+  it("erases a retired grant immediately when Fathom refuses webhook deletion with 403", async () => {
+    const f = await fixture();
+    await f.closer.mutation(CONNECTIONS.disconnectMine, {});
+    const fetch = mockFathom(() => new Response(null, { status: 403 }));
+
+    await f.t.action(SYNC.cleanupGrant, cleanupArgs(f));
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expectApi(requests(fetch)[0], "/webhooks/closer%2Fhook", "DELETE");
+    await expectErased(f);
+    await expectDisconnected(f);
+    expect((await f.grant()).cleanupAttempts).toBe(0);
+    expect(await f.jobs(getFunctionName(SYNC.cleanupGrant))).toHaveLength(1);
+  });
+
+  it("waits at least 600 seconds to retry a rate-limited DELETE", async () => {
+    const f = await fixture();
+    await f.closer.mutation(CONNECTIONS.disconnectMine, {});
+    const fetch = mockFathom(() => new Response(null, { status: 429, headers: { "Retry-After": "600" } }));
+
+    await f.t.action(SYNC.cleanupGrant, cleanupArgs(f));
+
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expectApi(requests(fetch)[0], "/webhooks/closer%2Fhook", "DELETE");
+    const grant = await f.grant();
+    expect(grant.cleanupAttempts).toBe(1);
+    expect(grant.cleanupDueAt).toBeGreaterThanOrEqual(NOW + 600_000);
+    const jobs = await f.jobs(getFunctionName(SYNC.cleanupGrant));
+    expect(jobs).toHaveLength(2);
+    expect(jobs[1]).toMatchObject({
+      scheduledTime: grant.cleanupDueAt, args: [cleanupArgs(f)], state: { kind: "pending" },
+    });
+  });
+
+  it("keeps tokens and the attempt count when cleanup waits for app settings", async () => {
+    const f = await fixture();
+    await f.closer.mutation(CONNECTIONS.disconnectMine, {});
+    const before = await f.grant();
+    const fetch = mockFathom(() => new Response(null, { status: 204 }));
+    vi.stubEnv("FATHOM_CLIENT_ID", undefined);
+
+    await f.t.action(SYNC.cleanupGrant, cleanupArgs(f));
+
+    expect(fetch).not.toHaveBeenCalled();
+    const grant = await f.grant();
+    expect(grant).toMatchObject({
+      accessTokenEnc: before.accessTokenEnc, refreshTokenEnc: before.refreshTokenEnc, cleanupAttempts: 0,
+    });
+    expect(grant.cleanupDoneAt).toBeUndefined();
+    expect(grant.cleanupDueAt).toBeGreaterThan(NOW);
+  });
+
   it("keeps a retired grant's tokens until its in-flight registration deletes the webhook", async () => {
     const f = await fixture({ webhookId: undefined, webhookSecretEnc: undefined });
     const posting = deferred<void>();

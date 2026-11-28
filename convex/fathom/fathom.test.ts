@@ -405,6 +405,24 @@ describe("Fathom webhook", () => {
     expect((await connection(f))?.lastWebhookAt).toBeUndefined();
   });
 
+  it.each(["missing", "stale"])("rejects a %s webhook timestamp before reading the body", async (kind) => {
+    const f = await fixture();
+    await reserveRoute(f, true);
+    const stamp = Math.floor(Date.now() / 1000) - (kind === "stale" ? 301 : 0);
+    const headers = await signedHeaders(JSON.stringify(payload()), "bad-timestamp", String(stamp));
+    if (kind === "missing") headers.delete("webhook-timestamp");
+    const body = new ReadableStream({
+      start(controller) {
+        controller.error(new Error("Webhook body could not be read"));
+      },
+    });
+    const request = { method: "POST", headers, body, duplex: "half" };
+
+    expect((await f.t.fetch(`/webhooks/fathom/g/${routeKey}`, request)).status).toBe(401);
+    expect(await storageIds(f)).toEqual([]);
+    expect(await f.t.run((ctx) => ctx.db.query("fathomWebhookEvents").take(5))).toEqual([]);
+  });
+
   it("stores one pending receipt and deletes the duplicate webhook payload", async () => {
     const f = await fixture();
     await reserveRoute(f, true);
@@ -712,11 +730,18 @@ describe("Per-closer Fathom ingestion", () => {
     expect(f.fetch).not.toHaveBeenCalled();
   });
 
-  it("proves a grant under the closer's Magnus email and clears the waiting candidate", async () => {
+  it("ingests a sync recording but waits for a webhook to prove the Magnus email", async () => {
     const f = await fixture();
     await f.t.run((ctx) => ctx.db.patch("users", f.closerId, { email: "Closer@Example.COM" }));
     await ingest(f, payload({ recorded_by: { email: alternateEmail } }), "candidate");
-    expect((await grant(f))?.candidate?.email).toBe(alternateEmail);
+    const candidate = (await grant(f))?.candidate;
+    expect(candidate?.email).toBe(alternateEmail);
+
+    const { event } = await receive(f, payload({ recording_id: 43 }), "43", "sync");
+    await f.t.action(internal.fathom.ingest.process, { eventId: event._id });
+    expect(await recordings(f)).toMatchObject([{ fathomRecordingId: 43, recordedByUserId: f.closerId }]);
+    expect((await grant(f))?.provenEmail).toBeUndefined();
+    expect((await grant(f))?.candidate).toEqual(candidate);
 
     await ingest(f, payload({ recorded_by: { email: " closer@example.com " } }));
     expect(await grant(f)).toMatchObject({
@@ -726,7 +751,8 @@ describe("Per-closer Fathom ingestion", () => {
     });
     expect((await grant(f))?.candidate).toBeUndefined();
     expect((await connection(f))?.accountEmail).toBe("closer@example.com");
-    expect(await recordings(f)).toMatchObject([{ recordedByUserId: f.closerId }]);
+    expect((await recordings(f)).find((row) => row.fathomRecordingId === 42))
+      .toMatchObject({ recordedByUserId: f.closerId });
   });
 
   it("rejects approval of a leftover candidate on a proven grant", async () => {
@@ -824,6 +850,31 @@ describe("Per-closer Fathom ingestion", () => {
     expect((await grant(f))?.provenEmail).toBeUndefined();
     expect(await recordings(f)).toEqual([]);
     expect(f.fetch).not.toHaveBeenCalled();
+  });
+
+  it("discards and counts a webhook recorder approved for another closer's current grant", async () => {
+    const f = await fixture();
+    const other = await f.t.run(async (ctx) => {
+      const connectionId = await ctx.db.insert("fathomCloserConnections", {
+        tenantId: f.tenantId, userId: f.otherId, revision: 1, status: "active",
+      });
+      const grantId = await ctx.db.insert("fathomGrants", {
+        tenantId: f.tenantId, userId: f.otherId, connectionId, grantKey: "other-grant",
+        state: "active", tokenVersion: 1, liveWatermark: Date.now(), historyEpoch: 0,
+      });
+      await ctx.db.patch("fathomCloserConnections", connectionId, { currentGrantId: grantId });
+      return { connectionId, grantId };
+    });
+    await approveAlternateEmail({ ...f, ...other });
+
+    const receipt = await ingest(f, payload({ recorded_by: { email: alternateEmail } }));
+
+    await expectDiscarded(f, receipt);
+    const unproven = await grant(f);
+    expect(unproven?.otherRecorderDrops).toBe(1);
+    expect(unproven?.candidate).toBeUndefined();
+    expect(unproven?.provenEmail).toBeUndefined();
+    expect(await recordings(f)).toEqual([]);
   });
 
   it("accepts an admin-approved alternate email until another active user claims it in Magnus", async () => {
@@ -1023,6 +1074,20 @@ function fetchedRequests(fetch: ReturnType<typeof mockFathom>) {
 }
 
 describe("Fathom recording fetches", () => {
+  it("keeps a receipt retryable when a transcript fetch needs missing app settings", async () => {
+    const f = await fixture();
+    vi.stubEnv("FATHOM_CLIENT_ID", undefined);
+
+    const { event } = await ingest(f, payload({ transcript: undefined }));
+
+    expect(f.fetch).not.toHaveBeenCalled();
+    const receipt = await f.t.run((ctx) => ctx.db.get("fathomWebhookEvents", event._id));
+    expect(receipt).toMatchObject({ status: "failed", attempts: 1 });
+    expect(receipt?.nextAttemptAt).toBeGreaterThan(Date.now());
+    expect(receipt?.processJobId).not.toBe(event.processJobId);
+    expect(await recordings(f)).toEqual([]);
+  });
+
   it.each([
     { description: "summary and transcript", missingSummary: true, missingTranscript: true, urls: [summaryUrl, transcriptUrl] },
     { description: "summary", missingSummary: true, missingTranscript: false, urls: [summaryUrl] },

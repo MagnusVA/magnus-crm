@@ -177,6 +177,27 @@ describe("Fathom team-key shutdown", () => {
     },
   );
 
+  it("erases only the named key by hand and still tries to delete the other webhook", async () => {
+    const f = await fixture();
+    const [eraseId, keepId] = await f.t.run(async (ctx) => [
+      await teamConnection(ctx, f, "erase"),
+      await teamConnection(ctx, await teamOwner(ctx, "keep"), "keep"),
+    ]);
+    const fetch = mockDelete(() => new Response(null, { status: 403 }));
+
+    expect(await f.t.action(shutdown.run, { eraseKeyFor: eraseId })).toEqual([
+      { connectionId: eraseId, outcome: "erased" },
+      { connectionId: keepId, outcome: "delete_in_fathom" },
+    ]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expectDelete(fetch, "team/hook-keep", "team-key-keep");
+    const erased = await f.t.run((ctx) => ctx.db.get("tenantFathomConnections", eraseId));
+    const kept = await f.t.run((ctx) => ctx.db.get("tenantFathomConnections", keepId));
+    expect(erased).toMatchObject({ apiKey: "", keyLast4: "" });
+    expect(erased?.webhookSecret).toBeUndefined();
+    expect(kept).toMatchObject({ apiKey: "team-key-keep", webhookId: "team/hook-keep" });
+  });
+
   it("finds and shuts down a key beyond the first 50 connection rows", async () => {
     const f = await fixture();
     const liveId = await f.t.run(async (ctx) => {

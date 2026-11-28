@@ -492,6 +492,22 @@ describe("admin read projections", () => {
     });
     privateAbsent(h);
   });
+
+  it("reports sync_error in Fathom health for an active closer with a sync failure", async () => {
+    const f = await fixture();
+    await f.t.run((ctx) => ctx.db.insert("fathomCloserConnections", {
+      tenantId: f.tenantId,
+      userId: f.closerId,
+      status: "active",
+      revision: 1,
+      lastSyncedAt: f.now,
+      lastErrorCode: "sync_failed",
+    }));
+
+    const health = await f.t.query(reads.health.run, { caller: f.caller, area: "fathom" });
+    expect(health.rows.find((row) => row.area === "fathom")?.reasonCodes).toContain("sync_error");
+  });
+
   it("lists a waiting plan and then its applied outcome without secrets", async () => {
     const f = await fixture();
     const first = await f.t.query(reads.assistantActivity.run, {

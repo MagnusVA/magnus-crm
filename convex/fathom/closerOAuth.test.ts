@@ -220,6 +220,17 @@ describe("closerOAuth.start", () => {
     expect(await attempts(f)).toHaveLength(0);
   });
 
+  it("allows five quick starts per closer before throttling", async () => {
+    const f = await fixture();
+    for (let i = 0; i < 5; i++) await startFlow(f.closer);
+
+    expect(await codeOf(f.closer.action(api.fathom.closerOAuth.start, {}))).toBe(
+      "fathom.too_many_attempts",
+    );
+    expect(await attempts(f)).toHaveLength(5);
+    await expect(startFlow(f.other)).resolves.toHaveProperty("nonce");
+  });
+
   it("stores only hashes with a 10-minute expiry and builds the authorize URL without PKCE", async () => {
     // Off by default: don't inherit a PKCE setting from the shell.
     vi.stubEnv("FATHOM_OAUTH_PKCE", "");
@@ -503,6 +514,23 @@ describe("closerOAuth.complete", () => {
 // ------------------------------------------------- activation compare-and-set
 
 describe("closerOAuth activation compare-and-set", () => {
+  it("refuses a first sign-in callback after an admin disconnects its pending connection", async () => {
+    const f = await fixture();
+    mockFathom();
+    const { state, nonce } = await startFlow(f.closer);
+    const [connection] = await connections(f);
+    expect(connection).toMatchObject({ status: "disconnected", revision: 0 });
+    await f.admin.mutation(api.fathom.closerConnections.disconnectCloser, {
+      connectionId: connection._id,
+    });
+
+    expect(await codeOf(complete(f.closer, { code: "first_code", state, nonce }))).toBe(
+      "fathom.oauth_expired",
+    );
+    expect(await grants(f)).toEqual([]);
+    expect((await connections(f))[0]).toMatchObject({ status: "disconnected", revision: 1 });
+  });
+
   it("refuses when an admin disconnected after the sign-in started, and writes nothing", async () => {
     const f = await fixture();
     mockFathom();
@@ -716,6 +744,39 @@ function fetchStatus(f: Fixture, grantId: Id<"fathomGrants">) {
 }
 
 describe("Fathom tokens", () => {
+  it.each([
+    { status: 429, error: "rate_limited", delayMs: 120_000 },
+    { status: 400, error: "invalid_client", delayMs: 30 * MINUTE },
+    { status: 401, error: "invalid_client", delayMs: 30 * MINUTE },
+  ])("keeps the refresh token usable after HTTP $status $error", async ({ status, error, delayMs }) => {
+    const f = await fixture();
+    const { grantId, connectionId } = await seedGrant(f);
+    const fathom = mockFathom({
+      token: (_call, n) => {
+        if (n > 1) return json({ access_token: "at_new", refresh_token: "rt_new", expires_in: 3600 });
+        const response = json({ error }, status);
+        if (status === 429) response.headers.set("Retry-After", "120");
+        return response;
+      },
+    });
+
+    const result = tokenFor(f, grantId);
+    await expect(result).rejects.toBeInstanceOf(FathomRetry);
+    await expect(result).rejects.toHaveProperty("delayMs", delayMs);
+    const connection = await connectionDoc(f, connectionId);
+    expect(connection).toMatchObject({ status: "active" });
+    expect(connection?.lastErrorCode).toBeUndefined();
+    const grant = await grantDoc(f, grantId);
+    expect(grant).toMatchObject({ tokenVersion: 1 });
+    expect(grant?.refreshLease).toBeUndefined();
+    expect(grant?.authLostAtVersion).toBeUndefined();
+
+    vi.setSystemTime(NOW + delayMs);
+    await expect(tokenFor(f, grantId)).resolves.toMatchObject({ token: "at_new", version: 2 });
+    expect(fathom.tokenCalls().map(({ body }) => new URLSearchParams(body).get("refresh_token")))
+      .toEqual(["rt_old", "rt_old"]);
+  });
+
   it("releases the unsent refresh lease when token endpoint pacing refuses a slot", async () => {
     const f = await fixture();
     const { grantId, connectionId } = await seedGrant(f);
@@ -880,6 +941,54 @@ describe("Fathom tokens", () => {
     expect(await connectionDoc(f, connectionId)).toMatchObject({
       status: "needs_reconnect",
       lastErrorCode: "auth_unauthorized",
+    });
+  });
+
+  it("retries a second 401 when a peer has already saved a newer token", async () => {
+    const f = await fixture();
+    const { grantId, connectionId, grantKey } = await seedGrant(f, { accessExpiresAt: NOW + 3600_000 });
+    const peerTokens = {
+      grantId,
+      expectedVersion: 2,
+      accessTokenEnc: await sealSecret(KEY, "at_peer", grantAad(f.tenantId, grantKey, "access")),
+      refreshTokenEnc: await sealSecret(KEY, "rt_peer", grantAad(f.tenantId, grantKey, "refresh")),
+      accessExpiresAt: NOW + 3600_000,
+    };
+    const fathom = mockFathom({
+      api: async (_call, n) => {
+        if (n === 2) await f.t.mutation(internal.fathom.grants.completeRefresh, peerTokens);
+        return json({}, 401);
+      },
+    });
+
+    const result = fetchStatus(f, grantId);
+    await expect(result).rejects.toBeInstanceOf(FathomRetry);
+    await expect(result).rejects.toHaveProperty("delayMs", 5_000);
+    expect(fathom.apiCalls().map((call) => call.headers.authorization))
+      .toEqual(["Bearer at_old", "Bearer at_1"]);
+    const grant = await grantDoc(f, grantId);
+    expect(grant).toMatchObject({ tokenVersion: 3, accessTokenEnc: peerTokens.accessTokenEnc });
+    expect(grant?.authLostAtVersion).toBeUndefined();
+    expect(await connectionDoc(f, connectionId)).toMatchObject({ status: "active" });
+  });
+
+  it("acknowledges a repeated refresh save and advances the token version once", async () => {
+    const f = await fixture();
+    const { grantId, grantKey } = await seedGrant(f);
+    const args = {
+      grantId,
+      expectedVersion: 1,
+      accessTokenEnc: await sealSecret(KEY, "at_new", grantAad(f.tenantId, grantKey, "access")),
+      refreshTokenEnc: await sealSecret(KEY, "rt_new", grantAad(f.tenantId, grantKey, "refresh")),
+      accessExpiresAt: NOW + 3600_000,
+    };
+
+    expect(await f.t.mutation(internal.fathom.grants.completeRefresh, args)).toBe(true);
+    expect(await f.t.mutation(internal.fathom.grants.completeRefresh, args)).toBe(true);
+    expect(await grantDoc(f, grantId)).toMatchObject({
+      tokenVersion: 2,
+      accessTokenEnc: args.accessTokenEnc,
+      refreshTokenEnc: args.refreshTokenEnc,
     });
   });
 

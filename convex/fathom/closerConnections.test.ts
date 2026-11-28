@@ -215,6 +215,33 @@ describe("closerConnections.mine", () => {
       expect(text).not.toContain(field);
   });
 
+  it("shows only admins whose Magnus email blocks a candidate", async () => {
+    const f = await fixture();
+    await seedConnection(f, f.closerId, { candidate: "other@example.com" });
+
+    const mine = await f.closer.query(api.fathom.closerConnections.mine, {});
+    expect(mine.connection?.candidateBlockedReason).toBe("This login belongs to someone else in Magnus.");
+    expect(JSON.stringify(mine)).not.toContain("Other Closer");
+
+    const { rows } = await f.admin.query(api.fathom.coverage.closers, { now: NOW });
+    expect(rows.find((row) => row.userId === f.closerId)?.connection?.candidateBlockedReason)
+      .toBe("This is Other Closer's Magnus email.");
+  });
+
+  it("shows history as paused during Reconnect even when its slot is open", async () => {
+    const f = await fixture();
+    const { grantId } = await seedConnection(f, f.closerId, { status: "needs_reconnect" });
+    await f.t.run((ctx) => ctx.db.patch("fathomGrants", grantId, {
+      historyDoneAt: undefined,
+      history: {
+        fromMs: NOW - 30 * DAY, toMs: NOW, emails: ["closer@example.com"], epoch: 1, startedAt: NOW,
+      },
+    }));
+
+    const mine = await f.closer.query(api.fathom.closerConnections.mine, {});
+    expect(mine.connection).toMatchObject({ status: "needs_reconnect", historyImporting: false });
+  });
+
   it("is for closers only", async () => {
     const f = await fixture();
     expect(await codeOf(f.admin.query(api.fathom.closerConnections.mine, {}))).toBe(
