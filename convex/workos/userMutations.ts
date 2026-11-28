@@ -15,6 +15,7 @@ import { getIdentityOrgId } from "../lib/identity";
 import { emitDomainEvent } from "../lib/domainEvents";
 import { log } from "../lib/observability/log";
 import { ensureUserTeamMember } from "../lib/teamMembers";
+import { disconnectFathomIfNotCloser } from "../fathom/grantLifecycle";
 
 const crmRoleValidator = v.union(
   v.literal("tenant_master"),
@@ -589,6 +590,7 @@ export const updateRole = internalMutation({
       });
     }
     await syncLeadGenWorkerProfile(ctx, userId);
+    await disconnectFathomIfNotCloser(ctx, userId);
     return { unlinkedCalendlyMemberId };
   },
 });
@@ -633,6 +635,7 @@ export const updateRoleAndInvitation = internalMutation({
       });
     }
     await syncLeadGenWorkerProfile(ctx, userId);
+    await disconnectFathomIfNotCloser(ctx, userId);
     return { unlinkedCalendlyMemberId };
   },
 });
@@ -697,5 +700,6 @@ export const removeUser = internalMutation({
       occurredAt: now,
     });
     await syncLeadGenWorkerProfile(ctx, userId);
+    await disconnectFathomIfNotCloser(ctx, userId);
   },
 });

@@ -23,12 +23,15 @@ import type { TokenState } from "./grants";
  * 60 a minute per app on the token endpoint. Each closer gets their own
  * buckets, shared by all of their grants.
  */
+// maxReserved bounds how far ahead a caller may book a slot (about 36 seconds
+// at each rate); a caller past it is refused without using any capacity and
+// tries again later.
 export const fathomLimiter = new RateLimiter(components.rateLimiter, {
-  fathomGeneral: { kind: "token bucket", rate: 40, period: MINUTE, capacity: 5 },
-  fathomHeavy: { kind: "token bucket", rate: 20, period: MINUTE, capacity: 3 },
+  fathomGeneral: { kind: "token bucket", rate: 40, period: MINUTE, capacity: 5, maxReserved: 24 },
+  fathomHeavy: { kind: "token bucket", rate: 20, period: MINUTE, capacity: 3, maxReserved: 12 },
   // After a 429 heavy calls slow to one every 12 seconds, with no burst.
-  fathomHeavySlow: { kind: "token bucket", rate: 5, period: MINUTE, capacity: 1 },
-  fathomToken: { kind: "token bucket", rate: 40, period: MINUTE, capacity: 5 },
+  fathomHeavySlow: { kind: "token bucket", rate: 5, period: MINUTE, capacity: 1, maxReserved: 3 },
+  fathomToken: { kind: "token bucket", rate: 40, period: MINUTE, capacity: 5, maxReserved: 24 },
 });
 
 /** Fathom no longer accepts this grant: the closer has to reconnect. */
@@ -58,16 +61,19 @@ async function sleep(ms: number) {
   if (ms > 0) await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Waits for a reserved rate-limit slot, or hands the wait to the scheduler. */
+/**
+ * Books a rate-limit slot and waits for it. When the booking is refused
+ * (too many callers ahead), nothing is used and the scheduler retries later,
+ * spread out so the callers don't all come back at once.
+ */
 async function waitForSlot(
   ctx: ActionCtx,
   name: "fathomGeneral" | "fathomHeavy" | "fathomHeavySlow" | "fathomToken",
   key: string,
 ) {
   const result = await fathomLimiter.limit(ctx, name, { key, reserve: true });
-  const wait = result.retryAfter ?? 0;
-  if (wait > MAX_WAIT_MS) throw new FathomRetry(wait);
-  await sleep(wait);
+  if (!result.ok) throw new FathomRetry((result.retryAfter ?? 0) + 5_000 + Math.random() * 25_000);
+  await sleep(result.retryAfter ?? 0);
 }
 
 const tokenResponse = z.object({
@@ -90,9 +96,9 @@ async function postToken(
   ctx: ActionCtx,
   config: FathomOAuthConfig,
   body: Record<string, string>,
-  fallbackRefreshToken?: string,
+  opts: { fallbackRefreshToken?: string; paced?: boolean } = {},
 ): Promise<TokenOutcome> {
-  await waitForSlot(ctx, "fathomToken", "app");
+  if (!opts.paced) await waitForSlot(ctx, "fathomToken", "app");
   let response: Response;
   try {
     response = await fetch(FATHOM_TOKEN_URL, {
@@ -119,7 +125,7 @@ async function postToken(
   }
   try {
     const data = tokenResponse.parse(await response.json());
-    const refreshToken = data.refresh_token ?? fallbackRefreshToken;
+    const refreshToken = data.refresh_token ?? opts.fallbackRefreshToken;
     if (!refreshToken) return { kind: "unclear" };
     return {
       kind: "ok",
@@ -199,13 +205,20 @@ export async function grantAccessToken(
       lease.refreshTokenEnc,
       grantAad(state.tenantId, state.grantKey, "refresh"),
     );
+    // Pace first: a refresh is marked as sent only right before it leaves.
+    try {
+      await waitForSlot(ctx, "fathomToken", "app");
+    } catch (error) {
+      await ctx.runMutation(internal.fathom.grants.releaseRefreshLease, { grantId, holder });
+      throw error;
+    }
     if (!(await ctx.runMutation(internal.fathom.grants.markRefreshDispatched, { grantId, holder })))
       continue;
     const outcome = await postToken(
       ctx,
       config,
       { grant_type: "refresh_token", refresh_token: refreshToken },
-      refreshToken,
+      { fallbackRefreshToken: refreshToken, paced: true },
     );
     if (outcome.kind === "ok") {
       const [accessTokenEnc, refreshTokenEnc] = await Promise.all([
@@ -251,17 +264,33 @@ export async function grantAccessToken(
   throw new FathomRetry(60_000);
 }
 
-/** Waits out a 429 cooldown and the closer's rate-limit buckets. */
-async function pace(ctx: ActionCtx, state: TokenState, heavy: boolean) {
-  const cooldown = (state.cooldownUntil ?? 0) - Date.now();
+/** Waits out the closer's current 429 cooldown, or hands a long one to the scheduler. */
+async function waitOutCooldown(ctx: ActionCtx, connectionId: Id<"fathomCloserConnections">) {
+  const pacing = await ctx.runQuery(internal.fathom.grants.pacingState, { connectionId });
+  const cooldown = (pacing.cooldownUntil ?? 0) - Date.now();
   if (cooldown > MAX_WAIT_MS) throw new FathomRetry(cooldown);
   await sleep(cooldown);
-  const key = state.connectionId;
-  await waitForSlot(ctx, "fathomGeneral", key);
-  if (heavy) {
-    await waitForSlot(ctx, "fathomHeavy", key);
-    if ((state.heavySlowUntil ?? 0) > Date.now()) await waitForSlot(ctx, "fathomHeavySlow", key);
+  return pacing;
+}
+
+/**
+ * Waits out a 429 cooldown and the closer's rate-limit buckets, scarcest
+ * first so a refused booking wastes nothing. Rechecks the cooldown and the
+ * heavy slowdown at dispatch: another worker may have hit a 429 meanwhile.
+ */
+async function pace(ctx: ActionCtx, connectionId: Id<"fathomCloserConnections">, heavy: boolean) {
+  const key = connectionId;
+  let slowed = false;
+  const pacing = await waitOutCooldown(ctx, connectionId);
+  if (heavy && (pacing.heavySlowUntil ?? 0) > Date.now()) {
+    await waitForSlot(ctx, "fathomHeavySlow", key);
+    slowed = true;
   }
+  if (heavy) await waitForSlot(ctx, "fathomHeavy", key);
+  await waitForSlot(ctx, "fathomGeneral", key);
+  const now = await waitOutCooldown(ctx, connectionId);
+  if (heavy && !slowed && (now.heavySlowUntil ?? 0) > Date.now())
+    await waitForSlot(ctx, "fathomHeavySlow", key);
 }
 
 /**
@@ -279,7 +308,7 @@ export async function grantFetch(
 ): Promise<Response> {
   let auth = await grantAccessToken(ctx, grantId, { allowRetired: opts.allowRetired });
   const send = async (token: string) => {
-    await pace(ctx, auth.state, opts.heavy ?? false);
+    await pace(ctx, auth.state.connectionId, opts.heavy ?? false);
     try {
       return await fetch(`${FATHOM_BASE}${path}`, {
         ...init,
@@ -359,51 +388,57 @@ export async function registerGrantWebhook(
   const routeKeyHash = await sha256Hex(routeKey);
   if (!(await ctx.runMutation(internal.fathom.grants.reserveRoute, { grantId, routeKeyHash })))
     return false;
-  const body = (triggered_for: string[]) =>
-    JSON.stringify({
-      destination_url: `${base}${routeKey}`,
-      triggered_for,
-      include_transcript: true,
-      include_summary: true,
-      include_action_items: true,
-    });
-  let triggers = ["my_recordings", "my_shared_with_team_recordings"];
-  let response = await grantFetch(
-    ctx,
-    grantId,
-    "/webhooks",
-    { method: "POST", body: body(triggers) },
-    { allowed: [400, 422] },
-  );
-  if (response.status === 400 || response.status === 422) {
-    // Accounts without a Team plan may reject the team trigger.
-    await response.body?.cancel();
-    triggers = ["my_recordings"];
-    response = await grantFetch(ctx, grantId, "/webhooks", { method: "POST", body: body(triggers) });
-  }
-  const created = createdWebhook.parse(await response.json());
-  const state = await ctx.runQuery(internal.fathom.grants.tokenState, { grantId });
-  const saved =
-    state !== null &&
-    (await ctx.runMutation(internal.fathom.grants.saveWebhook, {
+  let saved = false;
+  try {
+    const body = (triggered_for: string[]) =>
+      JSON.stringify({
+        destination_url: `${base}${routeKey}`,
+        triggered_for,
+        include_transcript: true,
+        include_summary: true,
+        include_action_items: true,
+      });
+    let triggers = ["my_recordings", "my_shared_with_team_recordings"];
+    let response = await grantFetch(
+      ctx,
       grantId,
-      routeKeyHash,
-      webhookId: created.id,
-      webhookSecretEnc: await sealSecret(
-        config.tokenKey,
-        created.secret,
-        grantAad(state.tenantId, state.grantKey, "webhookSecret"),
-      ),
-      triggers,
-    }));
-  if (!saved) {
-    await deleteGrantWebhook(ctx, grantId, created.id).catch(() =>
-      log.warn("fathom.webhook.race_cleanup_failed", { grantId }),
+      "/webhooks",
+      { method: "POST", body: body(triggers) },
+      { allowed: [400, 422] },
     );
-    return false;
+    if (response.status === 400 || response.status === 422) {
+      // Accounts without a Team plan may reject the team trigger.
+      await response.body?.cancel();
+      triggers = ["my_recordings"];
+      response = await grantFetch(ctx, grantId, "/webhooks", { method: "POST", body: body(triggers) });
+    }
+    const created = createdWebhook.parse(await response.json());
+    const state = await ctx.runQuery(internal.fathom.grants.tokenState, { grantId });
+    saved =
+      state !== null &&
+      (await ctx.runMutation(internal.fathom.grants.saveWebhook, {
+        grantId,
+        routeKeyHash,
+        webhookId: created.id,
+        webhookSecretEnc: await sealSecret(
+          config.tokenKey,
+          created.secret,
+          grantAad(state.tenantId, state.grantKey, "webhookSecret"),
+        ),
+        triggers,
+      }));
+    if (!saved) {
+      // Cleanup waits for this reservation, so the grant's token still works here.
+      await deleteGrantWebhook(ctx, grantId, created.id).catch(() =>
+        log.warn("fathom.webhook.race_cleanup_failed", { grantId }),
+      );
+      return false;
+    }
+    log.info("fathom.webhook.registered", { grantId, triggers: triggers.length });
+    return true;
+  } finally {
+    if (!saved) await ctx.runMutation(internal.fathom.grants.releaseRoute, { grantId, routeKeyHash });
   }
-  log.info("fathom.webhook.registered", { grantId, triggers: triggers.length });
-  return true;
 }
 
 /** Deletes one webhook with the grant's own token; 404 means already gone. */

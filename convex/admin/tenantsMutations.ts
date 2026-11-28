@@ -46,7 +46,7 @@ const TENANT_INDEX_BY_TABLE = {
   fathomOrgMembers: "by_tenantId_and_email",
   fathomWebhookEvents: "by_tenantId_and_webhookMessageId",
   fathomOAuthStates: "by_tenantId",
-  fathomGrants: "by_tenantId_and_provenEmail",
+  fathomGrants: "by_tenantId_and_provenEmail_and_state",
   fathomCloserConnections: "by_tenantId_and_userId",
   callRecordings: "by_tenantId_and_fathomRecordingId",
   secondOpinions: "by_tenantId_and_createdAt",
@@ -100,7 +100,7 @@ export const retireFathomGrantsBatch = internalMutation({
     }
     const { page, continueCursor, isDone } = await ctx.db
       .query("fathomGrants")
-      .withIndex("by_tenantId_and_provenEmail", (q) => q.eq("tenantId", tenantId))
+      .withIndex("by_tenantId_and_provenEmail_and_state", (q) => q.eq("tenantId", tenantId))
       .paginate(paginationOpts);
     const now = Date.now();
     const grantIds: Id<"fathomGrants">[] = [];

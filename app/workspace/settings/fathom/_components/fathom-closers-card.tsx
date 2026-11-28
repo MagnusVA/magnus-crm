@@ -43,7 +43,13 @@ const COLUMNS =
 function attention(row: CloserRow) {
   const connection = row.connection;
   if (waitingCandidate(connection)) return 0;
-  if (connection?.status !== "active" || connection.candidateBlockedReason || rateIsLow(row.rate)) return 1;
+  if (
+    connection?.status !== "active" ||
+    connection.candidateBlockedReason ||
+    connection.approvalInvalid ||
+    rateIsLow(row.rate)
+  )
+    return 1;
   const { markedInternal7d, unmatched, failedReceipts, noResultLogged } = row.signals;
   if (markedInternal7d + unmatched + failedReceipts + noResultLogged > 0) return 2;
   return 3;
@@ -76,7 +82,8 @@ function signalsFor(row: CloserRow): { tone: ChipTone; label: string }[] {
   if (markedInternal7d > 0) chips.push({ tone: "warn", label: `Marked internal · ${markedInternal7d}` });
   if (unmatched > 0) chips.push({ tone: "warn", label: `Unmatched · ${unmatched}` });
   if (noResultLogged > 0) chips.push({ tone: "warn", label: `No result logged · ${noResultLogged}` });
-  if (connection?.provenBy === "admin") chips.push({ tone: "info", label: "Approved other login" });
+  if (connection?.approvalInvalid) chips.push({ tone: "bad", label: "Approval no longer valid" });
+  else if (connection?.provenBy === "admin") chips.push({ tone: "info", label: "Approved other login" });
   if (otherRecorderDrops > 0) chips.push({ tone: "info", label: `Others' calls skipped · ${otherRecorderDrops}` });
   return chips;
 }
@@ -323,8 +330,8 @@ function ApprovalPanel({ row, connection, now }: { row: CloserRow; connection: C
           </DetailFact>
           <DetailFact label="Check">
             {candidate.matchedOwnMeeting
-              ? `Matched one of ${first}'s meetings at that time.`
-              : `Didn't match any of ${first}'s meetings at that time.`}
+              ? `Started within 30 minutes of one of ${first}'s meetings.`
+              : `None of ${first}'s meetings were within 30 minutes of it.`}
             {blocked ? null : " Not anyone's Magnus email, not another closer's login."}
           </DetailFact>
         </dl>

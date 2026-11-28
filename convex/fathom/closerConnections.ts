@@ -14,7 +14,12 @@ import { log } from "../lib/observability/log";
 import { readLiveQueryRows, type LiveReadState } from "../lib/liveQueryBounds";
 import { recordingView, toRecordingView } from "./recordings";
 import { fathomConfigured } from "./config";
-import { approvalBlocker, listingEmails, normalizeRecorderEmail } from "./ownership";
+import {
+  approvalBlocker,
+  listingEmails,
+  normalizeRecorderEmail,
+  recorderVerdict,
+} from "./ownership";
 import { reopenedHistory, startDisconnect, withPreviousEmail } from "./grantLifecycle";
 
 /**
@@ -50,6 +55,8 @@ export const connectionView = v.object({
   candidate: v.optional(candidateView),
   // Set when the candidate can't be approved any more, with the reason.
   candidateBlockedReason: v.optional(v.string()),
+  // An approved login that stopped counting: it's now someone's Magnus email.
+  approvalInvalid: v.optional(v.boolean()),
   connectedAt: v.optional(v.number()),
   statusChangedAt: v.optional(v.number()),
   lastWebhookAt: v.optional(v.number()),
@@ -60,6 +67,27 @@ export const connectionView = v.object({
   otherRecorderDrops: v.number(),
 });
 export type ConnectionView = typeof connectionView.type;
+
+/**
+ * The history import's receipts still being processed or waiting to retry:
+ * the rate isn't settled until they are, even after the last page was listed.
+ */
+async function historyInFlight(ctx: QueryCtx | MutationCtx, grantId: Id<"fathomGrants">) {
+  const pending = await ctx.db
+    .query("fathomWebhookEvents")
+    .withIndex("by_grantId_and_status_and_nextAttemptAt", (q) =>
+      q.eq("grantId", grantId).eq("status", "pending"),
+    )
+    .take(25);
+  if (pending.some((e) => e.webhookMessageId.startsWith("hist:"))) return true;
+  const retrying = await ctx.db
+    .query("fathomWebhookEvents")
+    .withIndex("by_grantId_and_status_and_nextAttemptAt", (q) =>
+      q.eq("grantId", grantId).eq("status", "failed").gt("nextAttemptAt", 0),
+    )
+    .take(25);
+  return retrying.some((e) => e.webhookMessageId.startsWith("hist:"));
+}
 
 /** The safe view of one connection and its current grant. */
 export async function toConnectionView(
@@ -77,6 +105,10 @@ export async function toConnectionView(
         email: live.candidate.email,
       })
     : null;
+  const approvalInvalid =
+    live?.provenBy === "admin" &&
+    live.provenEmail !== undefined &&
+    (await recorderVerdict(ctx, live, live.provenEmail)) !== "own";
   return {
     connectionId: connection._id,
     ...(live ? { grantId: live._id } : {}),
@@ -85,12 +117,13 @@ export async function toConnectionView(
     ...(live?.provenBy ? { provenBy: live.provenBy } : {}),
     ...(live?.candidate ? { candidate: live.candidate } : {}),
     ...(candidateBlockedReason ? { candidateBlockedReason } : {}),
+    ...(approvalInvalid ? { approvalInvalid: true } : {}),
     connectedAt: connection.connectedAt,
     statusChangedAt: connection.statusChangedAt,
     lastWebhookAt: connection.lastWebhookAt,
     lastSyncedAt: connection.lastSyncedAt,
     lastOwnRecordingAt: connection.lastOwnRecordingAt,
-    historyImporting: Boolean(live?.history),
+    historyImporting: Boolean(live?.history) || (live ? await historyInFlight(ctx, live._id) : false),
     lastErrorCode: connection.lastErrorCode,
     otherRecorderDrops: live?.otherRecorderDrops ?? 0,
   };
@@ -274,6 +307,7 @@ export const approveCandidate = mutation({
       !grant ||
       grant.tenantId !== actor.tenantId ||
       grant.state !== "active" ||
+      grant.provenEmail !== undefined ||
       grant.candidate?.email !== email
     )
       throw rejectRequest(

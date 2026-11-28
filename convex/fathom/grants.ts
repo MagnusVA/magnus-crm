@@ -144,18 +144,36 @@ export const acquireRefreshLease = internalMutation({
   },
 });
 
-/** Marks that a refresh request is about to leave; false if the lease was lost. */
+/**
+ * Marks that a refresh request is about to leave, right before the POST,
+ * and renews the lease so the request and its save fit inside it. False if
+ * the lease was lost.
+ */
 export const markRefreshDispatched = internalMutation({
   args: { grantId: v.id("fathomGrants"), holder: v.string() },
   returns: v.boolean(),
   handler: async (ctx, a) => {
     const grant = await ctx.db.get("fathomGrants", a.grantId);
     const lease = grant?.refreshLease;
-    if (!grant || !lease || lease.holder !== a.holder || lease.until <= Date.now()) return false;
+    const now = Date.now();
+    if (!grant || !lease || lease.holder !== a.holder || lease.until <= now) return false;
     await ctx.db.patch("fathomGrants", grant._id, {
-      refreshLease: { ...lease, dispatchedAt: Date.now() },
+      refreshLease: { holder: lease.holder, until: now + REFRESH_LEASE_MS, dispatchedAt: now },
     });
     return true;
+  },
+});
+
+/** Lets go of a lease whose refresh never left (the token endpoint's pacing said wait). */
+export const releaseRefreshLease = internalMutation({
+  args: { grantId: v.id("fathomGrants"), holder: v.string() },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const grant = await ctx.db.get("fathomGrants", a.grantId);
+    const lease = grant?.refreshLease;
+    if (grant && lease?.holder === a.holder && lease.dispatchedAt === undefined)
+      await ctx.db.patch("fathomGrants", grant._id, { refreshLease: undefined });
+    return null;
   },
 });
 
@@ -254,13 +272,19 @@ export const noteRateLimited = internalMutation({
   },
 });
 
-export const setListActionItems = internalMutation({
-  args: { grantId: v.id("fathomGrants"), value: v.boolean() },
-  returns: v.null(),
+/** The closer's current 429 cooldown and heavy slowdown, read again at dispatch. */
+export const pacingState = internalQuery({
+  args: { connectionId: v.id("fathomCloserConnections") },
+  returns: v.object({
+    cooldownUntil: v.optional(v.number()),
+    heavySlowUntil: v.optional(v.number()),
+  }),
   handler: async (ctx, a) => {
-    const grant = await ctx.db.get("fathomGrants", a.grantId);
-    if (grant) await ctx.db.patch("fathomGrants", grant._id, { listActionItems: a.value });
-    return null;
+    const connection = await ctx.db.get("fathomCloserConnections", a.connectionId);
+    return {
+      cooldownUntil: connection?.cooldownUntil,
+      heavySlowUntil: connection?.heavySlowUntil,
+    };
   },
 });
 
@@ -316,6 +340,25 @@ export const saveWebhook = internalMutation({
   },
 });
 
+/**
+ * Clears a route reservation whose registration didn't save, so cleanup can
+ * go ahead and the sweep can register again without waiting it out.
+ */
+export const releaseRoute = internalMutation({
+  args: { grantId: v.id("fathomGrants"), routeKeyHash: v.string() },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const grant = await ctx.db.get("fathomGrants", a.grantId);
+    if (grant && grant.routeKeyHash === a.routeKeyHash && !grant.webhookId)
+      await ctx.db.patch("fathomGrants", grant._id, {
+        routeKeyHash: undefined,
+        routeReservedAt: undefined,
+        webhookSecretEnc: undefined,
+      });
+    return null;
+  },
+});
+
 export const routeLookup = internalQuery({
   args: { routeKeyHash: v.string() },
   returns: v.union(
@@ -345,12 +388,21 @@ export const routeLookup = internalQuery({
   },
 });
 
-/** Claims a retired grant's cleanup for one runner at a time. */
+/**
+ * Claims a retired grant's cleanup for one runner at a time. While a webhook
+ * registration is still in flight, cleanup waits for it: erasing the tokens
+ * first would leave its new webhook with nothing to delete it.
+ */
 export const claimCleanup = internalMutation({
   args: { grantId: v.id("fathomGrants") },
   returns: v.union(
     v.null(),
-    v.object({ webhookId: v.optional(v.string()), hasTokens: v.boolean() }),
+    v.object({ status: v.literal("wait"), retryAfterMs: v.number() }),
+    v.object({
+      status: v.literal("claimed"),
+      webhookId: v.optional(v.string()),
+      hasTokens: v.boolean(),
+    }),
   ),
   handler: async (ctx, { grantId }) => {
     const grant = await ctx.db.get("fathomGrants", grantId);
@@ -364,8 +416,19 @@ export const claimCleanup = internalMutation({
       (grant.cleanupDueAt ?? 0) > now
     )
       return null;
+    const registering =
+      grant.routeKeyHash !== undefined &&
+      !grant.webhookId &&
+      !grant.webhookSecretEnc &&
+      (grant.routeReservedAt ?? 0) > now - ROUTE_RESERVATION_MS;
+    if (registering)
+      return {
+        status: "wait" as const,
+        retryAfterMs: Math.min(60_000, (grant.routeReservedAt ?? now) + ROUTE_RESERVATION_MS - now),
+      };
     await ctx.db.patch("fathomGrants", grant._id, { cleanupLeaseUntil: now + CLEANUP_LEASE_MS });
     return {
+      status: "claimed" as const,
       ...(grant.webhookId ? { webhookId: grant.webhookId } : {}),
       hasTokens: Boolean(grant.refreshTokenEnc),
     };

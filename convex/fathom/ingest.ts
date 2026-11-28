@@ -193,10 +193,12 @@ export const classify = internalMutation({
     const verdict = await recorderVerdict(ctx, grant, email);
     if (verdict === "own") {
       if (!grant.provenEmail && email === normalizeRecorderEmail(user.email)) {
+        // The account is the closer's Magnus login: any waiting login was someone else's.
         await ctx.db.patch("fathomGrants", grant._id, {
           provenEmail: email,
           provenBy: "magnus_email",
           provenAt: Date.now(),
+          candidate: undefined,
         });
         await ctx.db.patch("fathomCloserConnections", connection._id, { accountEmail: email });
       }

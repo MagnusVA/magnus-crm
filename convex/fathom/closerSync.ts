@@ -623,6 +623,11 @@ export const cleanupGrant = internalAction({
       grantId: a.grantId,
     });
     if (!claim) return null;
+    if (claim.status === "wait") {
+      // A webhook registration is in flight; it deletes its own webhook if it lost.
+      await ctx.scheduler.runAfter(claim.retryAfterMs, internal.fathom.closerSync.cleanupGrant, a);
+      return null;
+    }
     try {
       if (claim.webhookId && claim.hasTokens)
         await deleteGrantWebhook(ctx, a.grantId, claim.webhookId);

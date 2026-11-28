@@ -99,6 +99,28 @@ export async function startDisconnect(
     });
 }
 
+/**
+ * Starts the disconnect for a user who is no longer an active closer, from
+ * the mutation that removed their access. The sweep catches anything missed.
+ */
+export async function disconnectFathomIfNotCloser(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+): Promise<void> {
+  const user = await ctx.db.get("users", userId);
+  if (!user || (user.isActive && user.role === "closer")) return;
+  const connection = await ctx.db
+    .query("fathomCloserConnections")
+    .withIndex("by_tenantId_and_userId", (q) =>
+      q.eq("tenantId", user.tenantId).eq("userId", userId),
+    )
+    .unique();
+  if (connection)
+    await startDisconnect(ctx, connection, {
+      reason: user.isActive ? "role_changed" : "deactivated",
+    });
+}
+
 /** Reopens a grant's history import for its listing emails, up to now. */
 export function reopenedHistory(
   grant: Doc<"fathomGrants">,

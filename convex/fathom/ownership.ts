@@ -21,9 +21,10 @@ export type MagnusOwner =
   | { kind: "ambiguous" }
   | { kind: "none" };
 
-// Old, deactivated profiles can share an email with the active one; past
-// this many rows the answer is unsure, so nobody owns it.
-const OWNER_SCAN_CAP = 50;
+// Magnus emails are stored as entered, so ownership compares normalized
+// emails across the tenant's active users. Past this many users the answer
+// is unsure, so nobody owns the recording.
+const OWNER_SCAN_CAP = 2000;
 
 export async function magnusOwnerOf(
   ctx: QueryCtx | MutationCtx,
@@ -36,11 +37,11 @@ export async function magnusOwnerOf(
   let scanned = 0;
   for await (const user of ctx.db
     .query("users")
-    .withIndex("by_tenantId_and_email", (q) =>
-      q.eq("tenantId", tenantId).eq("email", normalized),
+    .withIndex("by_tenantId_and_isActive", (q) =>
+      q.eq("tenantId", tenantId).eq("isActive", true),
     )) {
     if (scanned++ === OWNER_SCAN_CAP) return { kind: "ambiguous" };
-    if (!user.isActive) continue;
+    if (normalizeRecorderEmail(user.email) !== normalized) continue;
     if (owner) return { kind: "ambiguous" };
     owner = user;
   }
@@ -68,9 +69,6 @@ export async function recorderVerdict(
   if (owner.kind === "ambiguous") return "ambiguous";
   if (owner.kind === "user")
     return owner.user._id === grant.userId ? "own" : "other";
-  // The index matches stored emails exactly, and some are stored with capitals.
-  const closer = await ctx.db.get("users", grant.userId);
-  if (closer?.isActive && normalizeRecorderEmail(closer.email) === normalized) return "own";
   if (grant.provenBy === "admin" && grant.provenEmail === normalized) return "own";
   return "unknown";
 }
@@ -96,12 +94,12 @@ export async function approvalBlocker(
     return `This is ${owner.user.fullName ?? "another user"}'s Magnus email.`;
   const holders = await ctx.db
     .query("fathomGrants")
-    .withIndex("by_tenantId_and_provenEmail", (q) =>
-      q.eq("tenantId", args.tenantId).eq("provenEmail", email),
+    .withIndex("by_tenantId_and_provenEmail_and_state", (q) =>
+      q.eq("tenantId", args.tenantId).eq("provenEmail", email).eq("state", "active"),
     )
     .take(20);
   for (const grant of holders) {
-    if (grant.connectionId === args.connectionId || grant.state !== "active") continue;
+    if (grant.connectionId === args.connectionId) continue;
     const connection = await ctx.db.get("fathomCloserConnections", grant.connectionId);
     if (
       connection &&

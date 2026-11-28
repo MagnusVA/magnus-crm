@@ -131,7 +131,7 @@ export const fathomTables = {
     .index("by_routeKeyHash", ["routeKeyHash"])
     .index("by_state", ["state"])
     .index("by_cleanupDueAt", ["cleanupDueAt"])
-    .index("by_tenantId_and_provenEmail", ["tenantId", "provenEmail"]),
+    .index("by_tenantId_and_provenEmail_and_state", ["tenantId", "provenEmail", "state"]),
 
   // One row per sign-in attempt, used once and deleted after it expires.
   fathomOAuthStates: defineTable({
