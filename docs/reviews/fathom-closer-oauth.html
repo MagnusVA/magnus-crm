@@ -424,8 +424,8 @@ footer.foot{padding:40px 0 56px;color:var(--muted-fg);font-size:13px}
           <div class="flowline"><span>Admin's API key</span><em>→</em><span>Fathom</span><em>→</em><span>only team-shared recordings</span><em>→</em><span>roster maps emails to closers</span></div>
           <div class="flowline"><span class="x">Private recordings</span><span class="x">Other Fathom logins</span><span class="x">Recorder not on the roster</span></div>
           <ol class="small" style="margin-top:10px">
-            <li><b>Uros.</b> His recording email isn't in the Fathom roster at all. All 8 of his checked recordings are missing. He most likely records under a different Fathom login.</li>
-            <li><b>Johann.</b> He is an active roster member, yet his 9 recordings from meetings marked held never appear. The likely cause is that his recordings are private or shared with a team outside the admin's view.</li>
+            <li><b>One closer.</b> Their recording email isn't in the Fathom roster at all. All 8 of their checked recordings are missing. They most likely record under a different Fathom login.</li>
+            <li><b>Another closer.</b> They are an active roster member, yet their 9 recordings from meetings marked held never appear. The likely cause is that their recordings are private or shared with a team outside the admin's view.</li>
             <li>The new key did turn up 3 other external recordings Magnus hadn't imported, so some gaps were also on our side.</li>
           </ol>
         </div>
@@ -684,7 +684,7 @@ footer.foot{padding:40px 0 56px;color:var(--muted-fg);font-size:13px}
         <dl class="facts" style="margin:0">
           <div><dt>Calendly</dt><dd><span class="word w-ink">Linked</span></dd></div>
           <div><dt>Fathom</dt><dd><span class="word w-ink">Connected</span> <span class="hint">since Nov 18</span></dd></div>
-          <div><dt>Fathom account</dt><dd>marco.diaz@gmail.com <span class="hint">· personal, not his Magnus email</span></dd></div>
+          <div><dt>Fathom account</dt><dd>marco.diaz@example.com <span class="hint">· personal, not his Magnus email</span></dd></div>
           <div><dt>Recording rate</dt><dd><span class="cond" style="font-weight:600;font-size:15px">11 of 12 · 92%</span> <span class="hint">last 14 business days</span></dd></div>
           <div><dt>Last recording</dt><dd><span class="cond" style="font-weight:600;font-size:15px">Today · 11:42 AM</span></dd></div>
         </dl>
@@ -873,7 +873,7 @@ footer.foot{padding:40px 0 56px;color:var(--muted-fg);font-size:13px}
         <ol class="checklist">
           <li>Register the Magnus app in Fathom with dev and production redirects; set the three env vars on dev and production.</li>
           <li>Connect the matching account. Its last 30 days import, match to meetings, and queue call insights and second opinion.</li>
-          <li>Connect the other account (and, if you can, a plain member of PT DOM's Fathom workspace). After one recorded call, the login waits for approval in Settings → Fathom; approve it and history imports.</li>
+          <li>Connect the other account (and, if you can, a plain member of the team's Fathom workspace). After one recorded call, the login waits for approval in Settings → Fathom; approve it and history imports.</li>
           <li>Share a call from one account to the other, and from a Fathom user who isn't in Magnus. It never becomes the recipient's recording, and their status doesn't change.</li>
           <li>Check the Profile card and the Settings table against your test meetings.</li>
           <li>Disconnect and reconnect one account. The old webhook stops; no duplicates appear.</li>
@@ -978,7 +978,7 @@ footer.foot{padding:40px 0 56px;color:var(--muted-fg);font-size:13px}
 </section>
 </main>
 
-<footer class="foot"><div class="wrap">Magnus CRM · Fathom per closer · plan v2, Nov 27, 2026. Sources: Fathom developer docs and help center (developers.fathom.ai, help.fathom.video), the repo at <code>convex/fathom/*</code>, and the PT DOM checks from the earlier recording investigation.</div></footer>
+<footer class="foot"><div class="wrap">Magnus CRM · Fathom per closer · plan v2, Nov 27, 2026. Sources: Fathom developer docs and help center (developers.fathom.ai, help.fathom.video), the repo at <code>convex/fathom/*</code>, and the production checks from the earlier recording investigation.</div></footer>
 
 <script>
 (function(){
@@ -1091,11 +1091,11 @@ const PF={
    facts:factRow("Fathom account","marco@company.com")+factRow("Connected",fig("Today · 9:14 AM"))+factRow("Last recording",fig("Today · 11:42 AM"))+factRow("Recording rate",fig("11 of 12 · 92%")+' <span class="hint">held calls you recorded, last 14 business days</span>'),
    act:'<span class="aside"></span><button class="btn ghost" type="button">Disconnect</button>'},
  pending:{toast:"",word:'<span class="word w-ink">Connected</span>',
-   note:'<div class="note owed">Your first recording came from the Fathom login marco.diaz@gmail.com, which isn\'t your Magnus email. An admin needs to approve it before Magnus imports calls recorded under it. Calls recorded as marco@company.com keep coming in meanwhile.</div>',
-   facts:factRow("Fathom account",'marco.diaz@gmail.com <span class="hint">· waiting for an admin</span>')+factRow("Seen on",'"Discovery call · Ana Reyes" · '+fig("Nov 25 · 2:02 PM")),
+   note:'<div class="note owed">Your first recording came from the Fathom login marco.diaz@example.com, which isn\'t your Magnus email. An admin needs to approve it before Magnus imports calls recorded under it. Calls recorded as marco@company.com keep coming in meanwhile.</div>',
+   facts:factRow("Fathom account",'marco.diaz@example.com <span class="hint">· waiting for an admin</span>')+factRow("Seen on",'"Discovery call · Ana Reyes" · '+fig("Nov 25 · 2:02 PM")),
    act:'<span class="aside">Not your login? Say so and reconnect with the right one.</span><button class="btn" type="button">That\'s not me</button>'},
  approved:{toast:"",word:'<span class="word w-ink">Connected</span>',note:"",
-   facts:factRow("Fathom account",'marco.diaz@gmail.com <span class="hint">· approved by an admin, not your Magnus email</span>')+factRow("Connected",fig("Nov 18"))+factRow("Last recording",fig("Today · 11:42 AM"))+factRow("Recording rate",fig("11 of 12 · 92%")+' <span class="hint">held calls you recorded, last 14 business days</span>'),
+   facts:factRow("Fathom account",'marco.diaz@example.com <span class="hint">· approved by an admin, not your Magnus email</span>')+factRow("Connected",fig("Nov 18"))+factRow("Last recording",fig("Today · 11:42 AM"))+factRow("Recording rate",fig("11 of 12 · 92%")+' <span class="hint">held calls you recorded, last 14 business days</span>'),
    act:'<span class="aside">Recording with another Fathom login? Reconnect with that one.</span><button class="btn" type="button">Reconnect</button><button class="btn ghost" type="button">Disconnect</button>'},
  reconnect:{toast:"",word:'<span class="word w-owed">Reconnect</span>',
    note:'<div class="note owed">Fathom stopped accepting Magnus\'s access on Nov 20. Calls you recorded since then aren\'t coming in. Reconnecting picks up your last 30 days.</div>',
@@ -1117,9 +1117,9 @@ pf("none");
 
 /* ---------- closers table ---------- */
 const C=[
- {n:"Lucía Romero",acct:"lucia.romero@gmail.com · waiting for approval",w:["Connected","w-ink"],r:[3,9],prov:true,last:"Yesterday",sig:[["warn","Login waiting for approval"]],open:true,
-  approve:{email:"lucia.romero@gmail.com",seen:'"Discovery call · Omar Haddad" · Nov 25 · 2:02 PM',matched:"Started within 30 minutes of one of Lucía's meetings."}},
- {n:"Daniel Okafor",acct:"daniel.okafor@gmail.com",w:["Connected","w-ink"],r:[6,13],last:"Nov 19",sig:[["warn","Marked internal · 3"],["exist","Approved personal login"]],
+ {n:"Lucía Romero",acct:"lucia.romero@example.com · waiting for approval",w:["Connected","w-ink"],r:[3,9],prov:true,last:"Yesterday",sig:[["warn","Login waiting for approval"]],open:true,
+  approve:{email:"lucia.romero@example.com",seen:'"Discovery call · Omar Haddad" · Nov 25 · 2:02 PM',matched:"Started within 30 minutes of one of Lucía's meetings."}},
+ {n:"Daniel Okafor",acct:"daniel.okafor@example.com",w:["Connected","w-ink"],r:[6,13],last:"Nov 19",sig:[["warn","Marked internal · 3"],["exist","Approved personal login"]],
   miss:[["Nov 25 · 2:00 PM","Ana Reyes","No recording found"],["Nov 24 · 4:30 PM","Luis Mendez","Recorded 4:31 PM, marked internal by Fathom"],["Nov 21 · 11:00 AM","Grace Lee","Recorded 11:02 AM, marked internal by Fathom"],["Nov 20 · 3:00 PM","Omar Haddad","Recorded 3:01 PM, marked internal by Fathom"],["Nov 18 · 1:30 PM","Mia Torres","No recording found · over 7 days, so whether Fathom marked one internal is unknown"],["Nov 14 · 10:00 AM","Ben Carter","Recorded, not matched · assign it"],["Nov 10 · 5:00 PM","Ivy Chen","No recording found · over 7 days, reason unknown"]],
   side:[["Status","Connected since Nov 10"],["Last sync","9 min ago"],["Unmatched","1 recording waiting"],["Failed","0 recordings"],["No result logged","0 meetings"]]},
  {n:"Sara Lindqvist",acct:"—",w:["Not connected","w-owed"],r:[0,10],last:"—",sig:[["warn","Never connected"]]},
