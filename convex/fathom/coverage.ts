@@ -270,14 +270,20 @@ async function readSignals(
   };
 }
 
+/** Under 80% with at least 3 held meetings, once the number is settled. */
+export function isLowRecordingRate(rate: typeof rateView.type): boolean {
+  return !rate.partial && !rate.provisional && rate.held >= 3 && rate.recorded / rate.held < 0.8;
+}
+
 function needsAttention({ connection, rate, signals }: CloserRow): boolean {
   return connection?.status !== "active" ||
     Boolean(connection.candidate) ||
+    Boolean(connection.approvalInvalid) ||
     signals.markedInternal7d > 0 ||
     signals.unmatched > 0 ||
     signals.failedReceipts > 0 ||
     signals.noResultLogged > 0 ||
-    (!rate.partial && !rate.provisional && rate.held >= 3 && rate.recorded / rate.held < 0.8);
+    isLowRecordingRate(rate);
 }
 
 export const mine = query({

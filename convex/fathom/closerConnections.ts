@@ -73,20 +73,30 @@ export type ConnectionView = typeof connectionView.type;
  * the rate isn't settled until they are, even after the last page was listed.
  */
 async function historyInFlight(ctx: QueryCtx | MutationCtx, grantId: Id<"fathomGrants">) {
-  const pending = await ctx.db
-    .query("fathomWebhookEvents")
-    .withIndex("by_grantId_and_status_and_nextAttemptAt", (q) =>
-      q.eq("grantId", grantId).eq("status", "pending"),
-    )
-    .take(25);
-  if (pending.some((e) => e.webhookMessageId.startsWith("hist:"))) return true;
-  const retrying = await ctx.db
-    .query("fathomWebhookEvents")
-    .withIndex("by_grantId_and_status_and_nextAttemptAt", (q) =>
-      q.eq("grantId", grantId).eq("status", "failed").gt("nextAttemptAt", 0),
-    )
-    .take(25);
-  return retrying.some((e) => e.webhookMessageId.startsWith("hist:"));
+  const scan = async (query: AsyncIterable<Doc<"fathomWebhookEvents">>) => {
+    let seen = 0;
+    for await (const receipt of query) {
+      if (receipt.webhookMessageId.startsWith("hist:")) return true;
+      if (++seen >= 200) break;
+    }
+    return false;
+  };
+  return (
+    (await scan(
+      ctx.db
+        .query("fathomWebhookEvents")
+        .withIndex("by_grantId_and_status_and_nextAttemptAt", (q) =>
+          q.eq("grantId", grantId).eq("status", "pending"),
+        ),
+    )) ||
+    (await scan(
+      ctx.db
+        .query("fathomWebhookEvents")
+        .withIndex("by_grantId_and_status_and_nextAttemptAt", (q) =>
+          q.eq("grantId", grantId).eq("status", "failed").gt("nextAttemptAt", 0),
+        ),
+    ))
+  );
 }
 
 /** The safe view of one connection and its current grant. */

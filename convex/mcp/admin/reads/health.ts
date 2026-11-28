@@ -3,6 +3,8 @@ import { internalQuery, type QueryCtx } from "../../../_generated/server";
 import { buildCalendlyConnectionStatus } from "../../../calendly/oauthQueriesCore";
 import { buildSlackInstallationStatus } from "../../../slack/channelsCore";
 import { closerConnectionRows } from "../../../fathom/closerConnections";
+import { closerRecordingRate, isLowRecordingRate } from "../../../fathom/coverage";
+import { createLiveReadState } from "../../../lib/liveQueryBounds";
 import { fathomConfigured } from "../../../fathom/config";
 import { buildBookingHealthIssues } from "../../../operations/bookingHealthCore";
 import { buildWorkHealth } from "../../../operations/workStatusCore";
@@ -132,8 +134,25 @@ export async function buildHealth(ctx: QueryCtx, me: Admin, area?: Area) {
   }
   if (wants("fathom")) {
     const configured = fathomConfigured();
-    const { rows: closers, capped } = await closerConnectionRows(ctx, me.tenantId);
+    const reads = createLiveReadState(ctx);
+    const { rows: closers, capped } = await closerConnectionRows(ctx, me.tenantId, reads);
     const reasons = [];
+    // The same recording rate Settings and magnus_setup show.
+    let lowRate = false;
+    let ratePartial = false;
+    const now = Date.now();
+    for (const { user, connection } of closers) {
+      if (connection?.status !== "active") continue;
+      const rate = await closerRecordingRate(ctx, {
+        tenantId: me.tenantId,
+        userId: user._id,
+        connection,
+        now,
+        state: reads,
+      });
+      lowRate ||= isLowRecordingRate(rate);
+      ratePartial ||= rate.partial;
+    }
     if (!configured) reasons.push("not_configured");
     if (closers.some(({ connection }) => !connection || connection.status === "disconnected" || connection.status === "disconnecting"))
       reasons.push("closers_not_connected");
@@ -143,7 +162,10 @@ export async function buildHealth(ctx: QueryCtx, me: Admin, area?: Area) {
       reasons.push("waiting_for_approval");
     if (closers.some(({ connection }) => connection?.status === "active" && connection.candidateBlockedReason))
       reasons.push("approval_blocked");
-    if (capped) reasons.push("partial_settings");
+    if (closers.some(({ connection }) => connection?.status === "active" && connection.approvalInvalid))
+      reasons.push("approval_no_longer_valid");
+    if (lowRate) reasons.push("low_recording_rate");
+    if (capped || ratePartial) reasons.push("partial_settings");
     const observedAt = closers.reduce<number | null>((latest, { connection }) => {
       const dates = [connection?.lastWebhookAt, connection?.lastSyncedAt, connection?.statusChangedAt, connection?.connectedAt];
       for (const at of dates) {

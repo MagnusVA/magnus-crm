@@ -745,13 +745,20 @@ describe("Fathom closer webhook registration", () => {
         await registration;
       }
 
+      if (race === "grant") {
+        // The retired grant keeps the late webhook for its cleanup, which retries the delete.
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect((await f.grant()).webhookId).toBe("loser/hook");
+        await f.t.action(SYNC.cleanupGrant, { grantId: f.grantId });
+      }
       expect(fetch).toHaveBeenCalledTimes(2);
       expectApi(requests(fetch)[1], "/webhooks/loser%2Fhook", "DELETE");
       const grant = await f.grant();
-      expect(grant.webhookId).toBeUndefined();
+      if (race === "route") expect(grant.webhookId).toBeUndefined();
       expect(grant.webhookSecretEnc).toBeUndefined();
       if (race === "route") expect(grant.routeKeyHash).toBe(replacedRoute);
       else {
+        expect(grant.cleanupDoneAt).toEqual(expect.any(Number));
         expect(grant.state).toBe("retired");
         expect((await f.connection()).currentGrantId).toBe(replacementGrantId);
         const replacement = await f.t.run((ctx) => ctx.db.get("fathomGrants", replacementGrantId!));
@@ -813,13 +820,12 @@ describe("Fathom retired grant cleanup", () => {
       await registering;
     }
 
+    // The late webhook goes to the retired grant's cleanup, which deletes it with the grant's token.
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect((await f.grant()).webhookId).toBe("late-webhook");
+    await f.t.action(SYNC.cleanupGrant, cleanupArgs(f));
     expect(fetch).toHaveBeenCalledTimes(2);
     expectApi(requests(fetch)[1], "/webhooks/late-webhook", "DELETE");
-    const released = await f.grant();
-    expect(released.webhookId).toBeUndefined();
-    expect(released.routeKeyHash).toBeUndefined();
-    expect(released.routeReservedAt).toBeUndefined();
-    await f.t.action(SYNC.cleanupGrant, cleanupArgs(f));
     await expectErased(f);
     await expectDisconnected(f);
   });

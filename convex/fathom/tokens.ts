@@ -288,7 +288,11 @@ async function pace(ctx: ActionCtx, connectionId: Id<"fathomCloserConnections">,
   }
   if (heavy) await waitForSlot(ctx, "fathomHeavy", key);
   await waitForSlot(ctx, "fathomGeneral", key);
-  const now = await waitOutCooldown(ctx, connectionId);
+  // Callers that waited on the same cooldown would all leave at once:
+  // when one started meanwhile, try again later with fresh slots.
+  const now = await ctx.runQuery(internal.fathom.grants.pacingState, { connectionId });
+  const cooldown = (now.cooldownUntil ?? 0) - Date.now();
+  if (cooldown > 0) throw new FathomRetry(cooldown + Math.random() * 15_000);
   if (heavy && !slowed && (now.heavySlowUntil ?? 0) > Date.now())
     await waitForSlot(ctx, "fathomHeavySlow", key);
 }
@@ -428,10 +432,17 @@ export async function registerGrantWebhook(
         triggers,
       }));
     if (!saved) {
-      // Cleanup waits for this reservation, so the grant's token still works here.
-      await deleteGrantWebhook(ctx, grantId, created.id).catch(() =>
-        log.warn("fathom.webhook.race_cleanup_failed", { grantId }),
-      );
+      // A retired grant keeps the webhook for its cleanup, which retries the
+      // delete; otherwise delete it now (the grant's token still works).
+      const parked = await ctx.runMutation(internal.fathom.grants.parkWebhook, {
+        grantId,
+        routeKeyHash,
+        webhookId: created.id,
+      });
+      if (!parked)
+        await deleteGrantWebhook(ctx, grantId, created.id).catch(() =>
+          log.warn("fathom.webhook.race_cleanup_failed", { grantId }),
+        );
       return false;
     }
     log.info("fathom.webhook.registered", { grantId, triggers: triggers.length });

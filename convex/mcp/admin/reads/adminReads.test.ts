@@ -854,6 +854,19 @@ describe("queue variants and setup", () => {
     expect(await fathomHealth()).toMatchObject({ status: "warning", reasonCodes: ["reconnect_required"] });
     await f.t.run((ctx) => ctx.db.patch("fathomCloserConnections", seeded.connectionId, { status: "disconnected" }));
     expect(await fathomHealth()).toMatchObject({ status: "warning", reasonCodes: ["closers_not_connected"] });
+    // An approved login that became another active user's Magnus email stops counting.
+    await f.t.run(async (ctx) => {
+      const admin = (await ctx.db.get("users", f.adminId))!;
+      await ctx.db.patch("fathomCloserConnections", seeded.connectionId, { status: "active" });
+      await ctx.db.patch("fathomGrants", seeded.grantId, {
+        provenBy: "admin",
+        provenEmail: admin.email.toLowerCase(),
+      });
+    });
+    expect(await fathomHealth()).toMatchObject({
+      status: "warning",
+      reasonCodes: expect.arrayContaining(["approval_no_longer_valid"]),
+    });
   });
   it("keeps payment risk flags and refuses foreign payment IDs", async () => {
     const f = await fixture(),

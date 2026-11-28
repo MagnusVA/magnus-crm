@@ -22,9 +22,38 @@ export type MagnusOwner =
   | { kind: "none" };
 
 // Magnus emails are stored as entered, so ownership compares normalized
-// emails across the tenant's active users. Past this many users the answer
-// is unsure, so nobody owns the recording.
+// emails across the tenant's active users, read once per function call.
+// Past this many users the read stops and the exact index answers instead.
 const OWNER_SCAN_CAP = 2000;
+type UsersByEmail = Map<string, Doc<"users">[]>;
+const usersByEmailCache = new WeakMap<object, Map<string, Promise<UsersByEmail | null>>>();
+
+function activeUsersByEmail(
+  ctx: QueryCtx | MutationCtx,
+  tenantId: Id<"tenants">,
+): Promise<UsersByEmail | null> {
+  let perTenant = usersByEmailCache.get(ctx.db);
+  if (!perTenant) usersByEmailCache.set(ctx.db, (perTenant = new Map()));
+  let cached = perTenant.get(tenantId);
+  if (!cached) {
+    cached = (async () => {
+      const byEmail: UsersByEmail = new Map();
+      let scanned = 0;
+      for await (const user of ctx.db
+        .query("users")
+        .withIndex("by_tenantId_and_isActive", (q) =>
+          q.eq("tenantId", tenantId).eq("isActive", true),
+        )) {
+        if (++scanned > OWNER_SCAN_CAP) return null;
+        const key = normalizeRecorderEmail(user.email);
+        byEmail.set(key, [...(byEmail.get(key) ?? []), user]);
+      }
+      return byEmail;
+    })();
+    perTenant.set(tenantId, cached);
+  }
+  return cached;
+}
 
 export async function magnusOwnerOf(
   ctx: QueryCtx | MutationCtx,
@@ -33,19 +62,21 @@ export async function magnusOwnerOf(
 ): Promise<MagnusOwner> {
   const normalized = normalizeRecorderEmail(email);
   if (!normalized) return { kind: "none" };
-  let owner: Doc<"users"> | undefined;
-  let scanned = 0;
-  for await (const user of ctx.db
-    .query("users")
-    .withIndex("by_tenantId_and_isActive", (q) =>
-      q.eq("tenantId", tenantId).eq("isActive", true),
-    )) {
-    if (scanned++ === OWNER_SCAN_CAP) return { kind: "ambiguous" };
-    if (normalizeRecorderEmail(user.email) !== normalized) continue;
-    if (owner) return { kind: "ambiguous" };
-    owner = user;
-  }
-  return owner ? { kind: "user", user: owner } : { kind: "none" };
+  const byEmail = await activeUsersByEmail(ctx, tenantId);
+  const matches =
+    byEmail?.get(normalized) ??
+    (byEmail
+      ? []
+      : (
+          await ctx.db
+            .query("users")
+            .withIndex("by_tenantId_and_email", (q) =>
+              q.eq("tenantId", tenantId).eq("email", normalized),
+            )
+            .take(50)
+        ).filter((user) => user.isActive));
+  if (matches.length > 1) return { kind: "ambiguous" };
+  return matches.length === 1 ? { kind: "user", user: matches[0] } : { kind: "none" };
 }
 
 export type RecorderVerdict =
