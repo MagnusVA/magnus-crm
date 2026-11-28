@@ -239,7 +239,12 @@ describe("closerConnections.mine", () => {
     }));
 
     const mine = await f.closer.query(api.fathom.closerConnections.mine, {});
-    expect(mine.connection).toMatchObject({ status: "needs_reconnect", historyImporting: false });
+    expect(mine.connection).toMatchObject({
+      status: "needs_reconnect", historyImporting: false, historyPaused: true,
+    });
+    // The rate isn't settled while the import is unfinished.
+    const { rate } = await f.closer.query(api.fathom.coverage.mine, { now: NOW });
+    expect(rate.provisional).toBe(true);
   });
 
   it("is for closers only", async () => {

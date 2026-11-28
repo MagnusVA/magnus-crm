@@ -81,7 +81,8 @@ async function recordingWindow(ctx: QueryCtx, tenantId: Id<"tenants">, now: numb
 }
 
 function provisional(connection: ConnectionView | null, now: number, day: BusinessDaySetting) {
-  if (connection?.historyImporting) return true;
+  // An import still running, or paused by Reconnect: recordings may be missing.
+  if (connection?.historyImporting || connection?.historyPaused) return true;
   if (connection?.status !== "active") return false;
   if (connection.lastSyncedAt !== undefined && now - connection.lastSyncedAt > 90 * MINUTE_MS)
     return true;

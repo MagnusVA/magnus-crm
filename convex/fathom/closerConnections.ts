@@ -63,6 +63,8 @@ export const connectionView = v.object({
   lastSyncedAt: v.optional(v.number()),
   lastOwnRecordingAt: v.optional(v.number()),
   historyImporting: v.boolean(),
+  // A history import left unfinished while the connection waits for Reconnect.
+  historyPaused: v.optional(v.boolean()),
   lastErrorCode: v.optional(v.string()),
   otherRecorderDrops: v.number(),
 });
@@ -128,6 +130,7 @@ export async function toConnectionView(
     historyImporting:
       connection.status === "active" &&
       (Boolean(live?.history) || (live ? await historyInFlight(ctx, live._id) : false)),
+    ...(connection.status === "needs_reconnect" && live?.history ? { historyPaused: true } : {}),
     lastErrorCode: connection.lastErrorCode,
     otherRecorderDrops: live?.otherRecorderDrops ?? 0,
   };
