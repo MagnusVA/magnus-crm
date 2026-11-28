@@ -602,7 +602,7 @@ describe("Fathom stranded receipts", () => {
       }
       expect(receipt(pendingId)).toMatchObject({ processJobId: pendingJobId, attempts: 2 });
       expect(receipt(runningReceiptId)).toMatchObject({ processJobId: runningJobId, attempts: 2 });
-      expect(receipt(exhaustedId)).toMatchObject({ status: "failed", strandedRetries: MAX_ATTEMPTS + 1 });
+      expect(receipt(exhaustedId)).toMatchObject({ status: "failed", strandedRetries: MAX_ATTEMPTS });
       expect(receipt(exhaustedId).nextAttemptAt).toBeUndefined();
       expect(receipt(exhaustedId).processJobId).toBeUndefined();
       expect(receipt(futureId)).toMatchObject({ attempts: 2, nextAttemptAt: NOW + MINUTE });

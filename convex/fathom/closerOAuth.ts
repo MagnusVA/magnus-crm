@@ -257,6 +257,8 @@ export const activateGrant = internalMutation({
       ),
       accountEmail: undefined,
       lastErrorCode: undefined,
+      // The new grant hasn't synced yet; health counts from connectedAt.
+      lastSyncedAt: undefined,
       disconnectReason: undefined,
       disconnectedAt: undefined,
       disconnectedByUserId: undefined,

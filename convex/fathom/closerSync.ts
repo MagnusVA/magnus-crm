@@ -131,7 +131,6 @@ async function retryStranded(ctx: MutationCtx, grantId: Id<"fathomGrants">): Pro
       if (strandedRetries > MAX_ATTEMPTS || e.receivedAt + RECEIPT_LIFETIME_MS <= now) {
         await ctx.db.patch("fathomWebhookEvents", e._id, {
           status: "failed",
-          strandedRetries,
           error: "Processing stopped and won't be retried.",
           nextAttemptAt: undefined,
         });

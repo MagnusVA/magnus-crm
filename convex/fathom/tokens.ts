@@ -238,8 +238,9 @@ export async function grantAccessToken(
     if (lease.status === "gone") throw new FathomAuthLost("gone");
     if (lease.status === "lost") throw new FathomAuthLost("unclear");
     if (lease.status === "busy") {
-      // Waiting out a 429: nothing to wait for here, so reschedule at once.
-      if (lease.held) throw new FathomRetry(Math.max(1_000, lease.until - Date.now()), 429);
+      // Waiting out another worker's 429: a local wait (no status), so a
+      // cleanup doesn't spend an attempt on it.
+      if (lease.held) throw new FathomRetry(Math.max(1_000, lease.until - Date.now()));
       const wait = Math.min(1500, lease.until - Date.now());
       if (round >= 8) throw new FathomRetry(Math.max(15_000, lease.until - Date.now()));
       await sleep(wait);

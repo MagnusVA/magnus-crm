@@ -1035,6 +1035,19 @@ describe("Fathom grant checks at dispatch and save", () => {
     expect(fathom.calls).toHaveLength(0);
   });
 
+  it("clears the last sync time when a reconnect activates a new grant", async () => {
+    const f = await fixture();
+    mockFathom();
+    await connectOnce(f, "code_1");
+    const [connection] = await connections(f);
+    await f.t.run((ctx) =>
+      ctx.db.patch("fathomCloserConnections", connection._id, { lastSyncedAt: NOW - 300 * MINUTE }),
+    );
+    await connectOnce(f, "code_2");
+    const [after] = await connections(f);
+    expect(after.lastSyncedAt).toBeUndefined();
+  });
+
   it("answers true to a retried webhook save that already went through, and false to another webhook", async () => {
     const f = await fixture();
     const { grantId } = await seedGrant(f);
