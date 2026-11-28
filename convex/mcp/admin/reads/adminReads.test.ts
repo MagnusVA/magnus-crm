@@ -556,6 +556,53 @@ describe("admin read projections", () => {
 });
 
 describe("queue variants and setup", () => {
+  it("reports the same Fathom recording rate as the Settings closers table", async () => {
+    const f = await fixture();
+    const scheduledAt = f.now - 24 * 60 * 60_000;
+    await f.t.run(async (ctx) => {
+      await ctx.db.patch("meetings", f.heldId, { scheduledAt });
+      await insertCloserMeeting(ctx, {
+        tenantId: f.tenantId,
+        opportunityId: f.dealId,
+        closerId: f.closerId,
+        status: "held",
+        scheduledAt: scheduledAt + 60 * 60_000,
+      });
+      await ctx.db.insert("fathomCloserConnections", {
+        tenantId: f.tenantId,
+        userId: f.closerId,
+        status: "active",
+        revision: 1,
+        lastSyncedAt: scheduledAt,
+      });
+      await ctx.db.insert("callRecordings", {
+        tenantId: f.tenantId,
+        meetingId: f.heldId,
+        recordedByUserId: f.closerId,
+        recordedByEmail: "alex@northwind.example",
+        fathomRecordingId: 42,
+        url: "https://fathom.video/calls/42",
+        shareUrl: "https://fathom.video/share/42",
+        title: "Sales call",
+        recordingStartAt: scheduledAt,
+        recordingEndAt: scheduledAt + 30 * 60_000,
+        inviteeEmails: [],
+        matchStatus: "matched",
+        createdAt: scheduledAt,
+      });
+    });
+
+    const { rows } = await f.adminWeb.query(api.fathom.coverage.closers, { now: f.now });
+    const rate = rows.find((row) => row.userId === f.closerId)!.rate;
+    expect(rate).toMatchObject({ held: 2, recorded: 1, provisional: true });
+    const setup = await f.t.query(reads.setup.run, { caller: f.caller, area: "fathom_recorders" });
+    expect(setup.items.find((item) => item.id === f.closerId)?.values).toMatchObject({
+      heldMeetings: rate.held,
+      recordedMeetings: rate.recorded,
+      rateProvisional: rate.provisional,
+    });
+  });
+
   it("preserves shadow visibility and sanitizes every remaining queue", async () => {
     vi.stubEnv("FATHOM_CLIENT_ID", "test-client");
     vi.stubEnv("FATHOM_CLIENT_SECRET", "never-return-client-secret");

@@ -1,7 +1,7 @@
 import { convexTest } from "convex-test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerComponents } from "../../tests/bookingHarness";
-import { api } from "../_generated/api";
+import { api, internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import schema from "../schema";
 import { convexTestModules } from "../test.setup";
@@ -171,6 +171,7 @@ const VIEW_KEYS = new Set([
   "provenBy",
   "candidate",
   "candidateBlockedReason",
+  "approvalInvalid",
   "connectedAt",
   "statusChangedAt",
   "lastWebhookAt",
@@ -230,6 +231,38 @@ describe("closerConnections.mine", () => {
       connection: null,
     });
   });
+
+  it("shows history importing after listing ends until the pending receipt is processed", async () => {
+    const f = await fixture();
+    const { grantId } = await seedConnection(f, f.closerId);
+    const eventId = await f.t.run((ctx) => ctx.db.insert("fathomWebhookEvents", {
+      tenantId: f.tenantId,
+      grantId,
+      webhookMessageId: `hist:${grantId}:1:42`,
+      status: "pending",
+      receivedAt: NOW,
+      payload: JSON.stringify({
+        recording_id: 42,
+        recorded_by: { email: "closer@example.com" },
+        url: "https://fathom.video/calls/42",
+        share_url: "https://fathom.video/share/42",
+        title: "Sales call",
+        recording_start_time: new Date(NOW - 2 * HOUR).toISOString(),
+        recording_end_time: new Date(NOW - HOUR).toISOString(),
+        calendar_invitees_domains_type: "one_or_more_external",
+        calendar_invitees: [{ email: "buyer@example.com", is_external: true }],
+        default_summary: { markdown_formatted: "Summary" },
+        transcript: [],
+      }),
+    }));
+    const mine = () => f.closer.query(api.fathom.closerConnections.mine, {});
+
+    expect((await mine()).connection).toMatchObject({ historyImporting: true });
+    await f.t.action(internal.fathom.ingest.process, { eventId });
+    expect(await f.t.run((ctx) => ctx.db.get("fathomWebhookEvents", eventId)))
+      .toMatchObject({ status: "processed" });
+    expect((await mine()).connection).toMatchObject({ historyImporting: false });
+  });
 });
 
 describe("closerConnections.settings", () => {
@@ -266,9 +299,45 @@ describe("closerConnections.settings", () => {
       needsReconnectCount: 0,
     });
   });
+
+  it("flags the closer's approved login once it becomes another user's Magnus email", async () => {
+    const f = await fixture();
+    const { connectionId } = await seedConnection(f, f.closerId, {
+      provenEmail: ALT,
+      accountEmail: ALT,
+    });
+    const connection = async () => {
+      const { rows } = await f.admin.query(api.fathom.coverage.closers, { now: NOW });
+      return rows.find((row) => row.userId === f.closerId)?.connection;
+    };
+
+    const before = await connection();
+    expect(before).toMatchObject({ connectionId, provenBy: "admin" });
+    expect(before?.approvalInvalid).toBeUndefined();
+    await f.t.run((ctx) => ctx.db.patch("users", f.otherId, { email: ALT }));
+    expect(await connection()).toMatchObject({ connectionId, approvalInvalid: true });
+  });
 });
 
 describe("closerConnections disconnect", () => {
+  it.each(["role_changed", "deactivated"] as const)("starts disconnect immediately for %s", async (reason) => {
+    const f = await fixture();
+    const { connectionId, grantId } = await seedConnection(f, f.closerId);
+    const userId = f.closerId;
+
+    if (reason === "role_changed") {
+      await f.t.mutation(internal.workos.userMutations.updateRole, { userId, role: "tenant_admin" });
+    } else {
+      await f.t.mutation(internal.workos.userMutations.removeUser, { userId });
+    }
+
+    expect(await connectionDoc(f, connectionId)).toMatchObject({
+      status: "disconnecting",
+      disconnectReason: reason,
+    });
+    expect(await grantDoc(f, grantId)).toMatchObject({ state: "retired", retiredAt: NOW });
+  });
+
   it("disconnectMine fences the closer's own connection and retires the grant", async () => {
     const f = await fixture();
     const { connectionId, grantId } = await seedConnection(f, f.closerId, { accountEmail: ALT });

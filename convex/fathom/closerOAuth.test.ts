@@ -1,14 +1,16 @@
 import { convexTest } from "convex-test";
+import { RateLimiter } from "@convex-dev/rate-limiter";
 import rateLimiter from "@convex-dev/rate-limiter/test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerComponents } from "../../tests/bookingHarness";
-import { api, internal } from "../_generated/api";
+import { api, components, internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
 import schema from "../schema";
 import { convexTestModules } from "../test.setup";
 import { getErrorCode } from "../../lib/errors";
 import { openSecret, sealSecret, sha256Base64Url, sha256Hex } from "../lib/secretBox";
+import { FathomRetry } from "./client";
 import { grantAad, stateAad } from "./config";
 import { FathomAuthLost, grantAccessToken, grantFetch } from "./tokens";
 
@@ -712,6 +714,29 @@ function fetchStatus(f: Fixture, grantId: Id<"fathomGrants">) {
 }
 
 describe("Fathom tokens", () => {
+  it("releases the unsent refresh lease when token endpoint pacing refuses a slot", async () => {
+    const f = await fixture();
+    const { grantId, connectionId } = await seedGrant(f);
+    const fathom = mockFathom();
+    const limiter = new RateLimiter(components.rateLimiter);
+    // Seed debt from the older uncapped bucket, beyond the old 45-second wait.
+    await f.t.run((ctx) => limiter.limit(ctx, "fathomToken", {
+      key: "app",
+      reserve: true,
+      count: 40,
+      config: { kind: "token bucket", rate: 40, period: MINUTE, capacity: 5 },
+    }));
+
+    await expect(tokenFor(f, grantId)).rejects.toBeInstanceOf(FathomRetry);
+    expect(fathom.tokenCalls()).toEqual([]);
+    expect(await grantDoc(f, grantId)).not.toHaveProperty("refreshLease");
+    expect(await connectionDoc(f, connectionId)).toMatchObject({ status: "active" });
+
+    vi.setSystemTime(NOW + 2 * MINUTE);
+    await expect(tokenFor(f, grantId)).resolves.toMatchObject({ version: 2 });
+    expect(await connectionDoc(f, connectionId)).toMatchObject({ status: "active" });
+  });
+
   it("serializes two concurrent refreshes into one POST and gives both callers the new token", async () => {
     // Real timers so the busy caller's 1.5 s wait elapses; Date stays fixed.
     vi.useRealTimers();

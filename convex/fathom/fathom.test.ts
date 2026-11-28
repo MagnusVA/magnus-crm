@@ -1,6 +1,7 @@
 import rateLimiter from "@convex-dev/rate-limiter/test";
 import { convexTest } from "convex-test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getErrorCode } from "../../lib/errors";
 import { api, internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import schema from "../schema";
@@ -622,16 +623,16 @@ describe("Fathom assignment and retention", () => {
 
 const alternateEmail = "closer@personal.example";
 
-async function approveAlternateEmail(f: Fixture) {
+async function approveAlternateEmail(f: Fixture, email = alternateEmail) {
   await f.t.run(async (ctx) => {
     await ctx.db.patch("fathomGrants", f.grantId, {
-      provenEmail: alternateEmail,
+      provenEmail: email,
       provenBy: "admin",
       provenByUserId: f.adminId,
       provenAt: Date.now() - 3600_000,
     });
     await ctx.db.patch("fathomCloserConnections", f.connectionId, {
-      accountEmail: alternateEmail,
+      accountEmail: email,
     });
   });
 }
@@ -711,15 +712,39 @@ describe("Per-closer Fathom ingestion", () => {
     expect(f.fetch).not.toHaveBeenCalled();
   });
 
-  it("proves an unproven grant on delivery under the closer's Magnus email", async () => {
+  it("proves a grant under the closer's Magnus email and clears the waiting candidate", async () => {
     const f = await fixture();
-    await ingest(f, payload({ recorded_by: { email: " Closer@Example.com " } }));
+    await f.t.run((ctx) => ctx.db.patch("users", f.closerId, { email: "Closer@Example.COM" }));
+    await ingest(f, payload({ recorded_by: { email: alternateEmail } }), "candidate");
+    expect((await grant(f))?.candidate?.email).toBe(alternateEmail);
+
+    await ingest(f, payload({ recorded_by: { email: " closer@example.com " } }));
     expect(await grant(f)).toMatchObject({
       provenEmail: "closer@example.com",
       provenBy: "magnus_email",
       provenAt: Date.now(),
     });
+    expect((await grant(f))?.candidate).toBeUndefined();
     expect((await connection(f))?.accountEmail).toBe("closer@example.com");
+    expect(await recordings(f)).toMatchObject([{ recordedByUserId: f.closerId }]);
+  });
+
+  it("rejects approval of a leftover candidate on a proven grant", async () => {
+    const f = await fixture();
+    await ingest(f, payload({ recorded_by: { email: alternateEmail } }));
+    // Older grants could retain the candidate after proof by Magnus email.
+    await f.t.run((ctx) => ctx.db.patch("fathomGrants", f.grantId, {
+      provenEmail: "closer@example.com",
+      provenBy: "magnus_email",
+      provenAt: Date.now(),
+    }));
+
+    const approve = f.admin.mutation(api.fathom.closerConnections.approveCandidate, {
+      connectionId: f.connectionId,
+      grantId: f.grantId,
+      email: alternateEmail,
+    });
+    expect(await approve.then(() => "resolved", getErrorCode)).toBe("fathom.approval_stale");
   });
 
   it("preserves an admin's earlier proof when the closer records under their Magnus email", async () => {
@@ -817,6 +842,17 @@ describe("Per-closer Fathom ingestion", () => {
     await expectDiscarded(f, receipt);
     expect((await grant(f))?.otherRecorderDrops).toBe(1);
     expect(await recordings(f)).toEqual(before);
+  });
+
+  it("gives a Magnus email stored with capitals precedence over an approved login", async () => {
+    const f = await fixture();
+    const email = "owner@example.com";
+    await approveAlternateEmail(f, email);
+    await f.t.run((ctx) => ctx.db.patch("users", f.otherId, { email: "Owner@Example.COM" }));
+
+    const receipt = await ingest(f, payload({ recorded_by: { email } }));
+    expect(await recordings(f)).toEqual([]);
+    await expectDiscarded(f, receipt);
   });
 
   it("gives the active Magnus owner precedence over an approval even with five older inactive users", async () => {

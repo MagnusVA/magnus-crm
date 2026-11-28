@@ -9,7 +9,7 @@ import type { Doc, Id } from "../_generated/dataModel";
 import { initialSettings } from "../callInsights/settings";
 import { openSecret, sealSecret, sha256Hex } from "../lib/secretBox";
 import { FATHOM_TOKEN_URL, grantAad } from "./config";
-import { MAX_ATTEMPTS, STALE_AFTER_MS } from "./ingest";
+import { insertReceipt, MAX_ATTEMPTS, RECEIPT_LIFETIME_MS, STALE_AFTER_MS } from "./ingest";
 
 const NOW = Date.parse("2026-11-27T12:00:00Z");
 const MINUTE = 60_000;
@@ -185,6 +185,41 @@ function newReceipt(f: Fixture, fields: Partial<Receipt> & Pick<Receipt, "webhoo
 }
 
 describe("Fathom closer sync pages", () => {
+  it("drains a burst of 40 history receipts that each need a summary and transcript", async () => {
+    const f = await fixture();
+    // A recovered backlog has time for the fetches, but can't afford abandoned slots.
+    vi.setSystemTime(NOW - RECEIPT_LIFETIME_MS + 15 * MINUTE);
+    const recordedAt = Date.now() - DAY;
+    const recordingIds = Array.from({ length: 40 }, (_, index) => index + 1);
+    await f.t.run(async (ctx) => {
+      const grant = (await ctx.db.get("fathomGrants", f.grantId))!;
+      for (const id of recordingIds) {
+        const payloadStorageId = await ctx.storage.store(new Blob([JSON.stringify(item(id, EMAIL, recordedAt))]));
+        await insertReceipt(ctx, {
+          grant,
+          webhookMessageId: `hist:${f.grantId}:1:${id}`,
+          payloadStorageId,
+        });
+      }
+    });
+    vi.setSystemTime(NOW);
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    mockFathom((request) => {
+      const path = new URL(request.url).pathname;
+      if (path.endsWith("/summary")) return Response.json({ summary: { markdown_formatted: "Summary" } });
+      if (path.endsWith("/transcript")) return Response.json({ transcript: [] });
+      throw new Error(`Unexpected Fathom request to ${path}`);
+    });
+
+    await f.t.finishAllScheduledFunctions(vi.advanceTimersToNextTimer);
+
+    const rows = await f.t.run((ctx) => ctx.db.query("callRecordings").take(41));
+    expect.soft(rows.map((row) => row.fathomRecordingId).sort((a, b) => a - b)).toEqual(recordingIds);
+    const receipts = await f.t.run((ctx) => ctx.db.query("fathomWebhookEvents").take(41));
+    expect(receipts.map((receipt) => receipt.status)).toEqual(recordingIds.map(() => "processed"));
+    expect(receipts.some((receipt) => (receipt.attempts ?? 0) > 0)).toBe(true);
+  }, 20_000);
+
   it("opens a live window, pages with the same filters, and keeps a payload only for each new own recording", async () => {
     const f = await fixture({ provenBy: "admin", provenEmail: ALIAS });
     const watermark = (await f.grant()).liveWatermark;
@@ -748,6 +783,47 @@ async function expectDisconnected(f: Fixture, now = Date.now()) {
 }
 
 describe("Fathom retired grant cleanup", () => {
+  it("keeps a retired grant's tokens until its in-flight registration deletes the webhook", async () => {
+    const f = await fixture({ webhookId: undefined, webhookSecretEnc: undefined });
+    const posting = deferred<void>();
+    const reply = deferred<Response>();
+    const fetch = mockFathom((request) => {
+      if (request.method === "POST") {
+        posting.resolve();
+        return reply.promise;
+      }
+      return new Response(null, { status: 204 });
+    });
+
+    const registering = f.t.action(SYNC.ensureWebhook, { grantId: f.grantId });
+    try {
+      await posting.promise;
+      await f.closer.mutation(CONNECTIONS.disconnectMine, {});
+      await f.t.action(SYNC.cleanupGrant, cleanupArgs(f));
+      const during = await f.grant();
+      expect(during).toMatchObject({
+        state: "retired",
+        routeKeyHash: expect.any(String),
+        accessTokenEnc: expect.any(String),
+        refreshTokenEnc: expect.any(String),
+      });
+      expect(during.cleanupDoneAt).toBeUndefined();
+    } finally {
+      reply.resolve(Response.json({ id: "late-webhook", secret: SECRET }));
+      await registering;
+    }
+
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expectApi(requests(fetch)[1], "/webhooks/late-webhook", "DELETE");
+    const released = await f.grant();
+    expect(released.webhookId).toBeUndefined();
+    expect(released.routeKeyHash).toBeUndefined();
+    expect(released.routeReservedAt).toBeUndefined();
+    await f.t.action(SYNC.cleanupGrant, cleanupArgs(f));
+    await expectErased(f);
+    await expectDisconnected(f);
+  });
+
   it.each([
     { reason: "deactivated", fields: { isActive: false }, deleteStatus: 204 },
     { reason: "role_changed", fields: { role: "tenant_admin" as const }, deleteStatus: 404 },
