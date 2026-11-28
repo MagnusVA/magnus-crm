@@ -30,6 +30,10 @@ const app = defineApp({
     FATHOM_CLIENT_ID: v.optional(v.string()),
     FATHOM_CLIENT_SECRET: v.optional(v.string()),
     FATHOM_TOKEN_KEY: v.optional(v.string()),
+    // The app's webhook secret from Fathom's app page (whsec_…). Fathom's API
+    // docs only describe a secret per webhook; this one is used when a new
+    // webhook comes back without its own, and to verify deliveries it signs.
+    FATHOM_WEBHOOK_SECRET: v.optional(v.string()),
     // "on" adds PKCE (S256) to the sign-in. Off by default until it's been
     // seen to work against Fathom.
     FATHOM_OAUTH_PKCE: v.optional(v.string()),

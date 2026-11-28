@@ -767,6 +767,25 @@ describe("Fathom closer webhook registration", () => {
     )).toBe(created.secret);
   });
 
+  it("uses the app's webhook secret when Fathom returns none, and deletes the webhook if there's neither", async () => {
+    const appSecret = "whsec_app_level_secret";
+    const f = await fixture({ webhookId: undefined, webhookSecretEnc: undefined });
+    const fetch = mockFathom((request) =>
+      request.method === "DELETE" ? new Response(null, { status: 204 }) : Response.json({ id: 555 }, { status: 201 }));
+
+    await f.t.action(SYNC.ensureWebhook, { grantId: f.grantId });
+    expect(requests(fetch).map((r) => r.method)).toEqual(["POST", "DELETE"]);
+    expect((await f.grant()).webhookId).toBeUndefined();
+
+    vi.stubEnv("FATHOM_WEBHOOK_SECRET", appSecret);
+    await f.t.action(SYNC.ensureWebhook, { grantId: f.grantId });
+    const grant = await f.grant();
+    expect(grant.webhookId).toBe("555");
+    expect(await openSecret(
+      tokenKey, grant.webhookSecretEnc!, grantAad(f.tenantId, grant.grantKey, "webhookSecret"),
+    )).toBe(appSecret);
+  });
+
   it("does not fall back to my_recordings when webhook creation gets a 429", async () => {
     const f = await fixture({ webhookId: undefined, webhookSecretEnc: undefined });
     const fetch = mockFathom(() => new Response(null, { status: 429, headers: { "Retry-After": "90" } }));

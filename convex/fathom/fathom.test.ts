@@ -405,6 +405,26 @@ describe("Fathom webhook", () => {
     expect((await connection(f))?.lastWebhookAt).toBeUndefined();
   });
 
+  it("accepts a delivery signed with the app's webhook secret only when it's set", async () => {
+    const f = await fixture();
+    await reserveRoute(f, true);
+    // The webhook's own stored secret differs; Fathom signed with the app's.
+    const own = `whsec_${btoa("a-different-per-webhook-secret")}`;
+    const sealed = await sealSecret(tokenKey, own, grantAad(f.tenantId, f.grantKey, "webhookSecret"));
+    await f.t.run((ctx) => ctx.db.patch("fathomGrants", f.grantId, { webhookSecretEnc: sealed }));
+    const body = JSON.stringify(payload());
+    const post = async (id: string) =>
+      (await f.t.fetch(`/webhooks/fathom/g/${routeKey}`, {
+        method: "POST", headers: await signedHeaders(body, id), body,
+      })).status;
+
+    expect(await post("without-app-secret")).toBe(401);
+    vi.stubEnv("FATHOM_WEBHOOK_SECRET", secret);
+    expect(await post("with-app-secret")).toBe(200);
+    const receipts = await f.t.run((ctx) => ctx.db.query("fathomWebhookEvents").take(5));
+    expect(receipts.map((r) => r.webhookMessageId)).toEqual([`oauth:${f.grantId}:with-app-secret`]);
+  });
+
   it.each(["missing", "stale"])("rejects a %s webhook timestamp before reading the body", async (kind) => {
     const f = await fixture();
     await reserveRoute(f, true);

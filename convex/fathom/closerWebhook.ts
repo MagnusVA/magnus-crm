@@ -2,7 +2,7 @@ import { httpAction } from "../_generated/server";
 import { internal } from "../_generated/api";
 import { log, logRequestContext } from "../lib/observability/log";
 import { openSecret, sha256Hex } from "../lib/secretBox";
-import { fathomOAuthConfig, grantAad } from "./config";
+import { fathomAppWebhookSecret, fathomOAuthConfig, grantAad } from "./config";
 import { verifyFathomSignature } from "./webhook";
 
 /** Path prefix of each grant's webhook route: `/webhooks/fathom/g/<routeKey>`. */
@@ -48,7 +48,14 @@ export const handleCloserWebhook = httpAction(async (ctx, request) => {
     log.warn("fathom.webhook.secret_unreadable", { tenantId: route.tenantId });
     return new Response("Not ready", { status: 503 });
   }
-  if (!(await verifyFathomSignature(secret, request.headers, body))) {
+  // The webhook's own secret, or the app-level one Fathom may sign with.
+  const appSecret = fathomAppWebhookSecret();
+  const verified =
+    (await verifyFathomSignature(secret, request.headers, body)) ||
+    (appSecret !== undefined &&
+      appSecret !== secret &&
+      (await verifyFathomSignature(appSecret, request.headers, body)));
+  if (!verified) {
     log.warn("fathom.webhook.rejected", {
       tenantId: route.tenantId,
       reason: "invalid_signature",

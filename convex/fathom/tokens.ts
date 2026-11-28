@@ -9,6 +9,7 @@ import { log, reportError } from "../lib/observability/log";
 import { FATHOM_BASE, FathomRetry } from "./client";
 import {
   closerWebhookBase,
+  fathomAppWebhookSecret,
   FATHOM_TOKEN_URL,
   fathomOAuthConfig,
   grantAad,
@@ -442,7 +443,9 @@ export async function grantFetch(
 
 const createdWebhook = z.object({
   id: z.union([z.string(), z.number()]).transform(String),
-  secret: z.string().startsWith("whsec_"),
+  // Documented as always present; OAuth apps may instead sign with the
+  // app-level secret, so a missing one falls back to FATHOM_WEBHOOK_SECRET.
+  secret: z.string().startsWith("whsec_").nullish(),
 });
 
 /**
@@ -498,16 +501,19 @@ export async function registerGrantWebhook(
       await response.body?.cancel();
     }
     const created = createdWebhook.parse(await response!.json());
+    const secret = created.secret ?? fathomAppWebhookSecret();
+    if (!secret) log.warn("fathom.webhook.no_secret", { grantId });
     const state = await ctx.runQuery(internal.fathom.grants.tokenState, { grantId });
     const save = async () =>
       state !== null &&
+      secret !== undefined &&
       (await ctx.runMutation(internal.fathom.grants.saveWebhook, {
         grantId,
         routeKeyHash,
         webhookId: created.id,
         webhookSecretEnc: await sealSecret(
           config.tokenKey,
-          created.secret,
+          secret,
           grantAad(state.tenantId, state.grantKey, "webhookSecret"),
         ),
         triggers,

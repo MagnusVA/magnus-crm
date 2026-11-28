@@ -40,6 +40,13 @@ export function fathomOAuthConfig(): FathomOAuthConfig | null {
   };
 }
 
+/** The app-level webhook secret shown on Fathom's app page, if set. */
+export function fathomAppWebhookSecret(): string | undefined {
+  const raw = env.FATHOM_WEBHOOK_SECRET?.trim();
+  if (!raw) return undefined;
+  return raw.startsWith("whsec_") ? raw : `whsec_${raw}`;
+}
+
 export function fathomConfigured(): boolean {
   return fathomOAuthConfig() !== null;
 }
