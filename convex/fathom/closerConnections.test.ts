@@ -239,6 +239,7 @@ describe("closerConnections.mine", () => {
       tenantId: f.tenantId,
       grantId,
       webhookMessageId: `hist:${grantId}:1:42`,
+      fromHistory: true,
       status: "pending",
       receivedAt: NOW,
       payload: JSON.stringify({
@@ -262,6 +263,28 @@ describe("closerConnections.mine", () => {
     expect(await f.t.run((ctx) => ctx.db.get("fathomWebhookEvents", eventId)))
       .toMatchObject({ status: "processed" });
     expect((await mine()).connection).toMatchObject({ historyImporting: false });
+  });
+
+  it("keeps history importing while one retry is queued behind many final failures", async () => {
+    const f = await fixture();
+    const { grantId } = await seedConnection(f, f.closerId);
+    const receipt = (id: number, nextAttemptAt?: number) => ({
+      tenantId: f.tenantId,
+      grantId,
+      webhookMessageId: `hist:${grantId}:1:${id}`,
+      fromHistory: true,
+      status: "failed" as const,
+      receivedAt: NOW,
+      payload: "",
+      ...(nextAttemptAt ? { nextAttemptAt } : {}),
+    });
+    await f.t.run(async (ctx) => {
+      for (let id = 1; id <= 30; id++) await ctx.db.insert("fathomWebhookEvents", receipt(id));
+    });
+    const mine = () => f.closer.query(api.fathom.closerConnections.mine, {});
+    expect((await mine()).connection).toMatchObject({ historyImporting: false });
+    await f.t.run((ctx) => ctx.db.insert("fathomWebhookEvents", receipt(99, NOW + HOUR)));
+    expect((await mine()).connection).toMatchObject({ historyImporting: true });
   });
 });
 

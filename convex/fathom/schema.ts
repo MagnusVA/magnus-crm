@@ -233,6 +233,9 @@ export const fathomTables = {
     // it, so a crashed worker's receipt is retried but never twice at once.
     nextAttemptAt: v.optional(v.number()),
     processJobId: v.optional(v.id("_scheduled_functions")),
+    // Listed by a history import (`hist:` ids), so the rate stays provisional
+    // until every one of them is done.
+    fromHistory: v.optional(v.boolean()),
   })
     .index("by_tenantId_and_webhookMessageId", ["tenantId", "webhookMessageId"])
     .index("by_grantId_and_status_and_nextAttemptAt", [
@@ -240,11 +243,12 @@ export const fathomTables = {
       "status",
       "nextAttemptAt",
     ])
-    // Finds a grant's history-import receipts (`hist:` ids) by status.
-    .index("by_grantId_and_status_and_webhookMessageId", [
+    // A grant's history-import receipts still pending or waiting to retry.
+    .index("by_grantId_and_fromHistory_and_status_and_nextAttemptAt", [
       "grantId",
+      "fromHistory",
       "status",
-      "webhookMessageId",
+      "nextAttemptAt",
     ])
     .index("by_status_and_holdUntil", ["status", "holdUntil"])
     .index("by_status_and_receivedAt", ["status", "receivedAt"])

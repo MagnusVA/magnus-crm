@@ -69,6 +69,7 @@ export async function insertReceipt(
     payloadStorageId: args.payloadStorageId,
     status: "pending",
     nextAttemptAt: now + delayMs + STALE_AFTER_MS,
+    ...(args.webhookMessageId.startsWith("hist:") ? { fromHistory: true } : {}),
   });
   const processJobId = await ctx.scheduler.runAfter(delayMs, internal.fathom.ingest.process, {
     eventId,
