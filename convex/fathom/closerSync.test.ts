@@ -408,7 +408,7 @@ describe("Fathom closer sync pages", () => {
     expect((await f.grant()).live).toBeUndefined();
   });
 
-  it.each([400, 422])("restarts at page one without action items when Fathom returns %s", async (status) => {
+  it.each([400, 422])("restarts at page one with action items when a later page gets %s", async (status) => {
     const f = await fixture();
     await f.sweep();
     expect(await checkpoint(f, "live", (await f.grant()).live!, "page-with-action-items")).toBe(true);
@@ -416,16 +416,33 @@ describe("Fathom closer sync pages", () => {
     const fetch = mockFathom(() => fetch.mock.calls.length === 1 ? new Response(null, { status }) : page());
     await runSlot(f);
 
+    // A stale cursor is the likelier cause: start over, keeping action items.
     expectPageRequest(requests(fetch)[0], original, { cursor: "page-with-action-items" });
     const grant = await f.grant();
-    expect(grant.listActionItems).toBe(false);
+    expect(grant.listActionItems).not.toBe(false);
     expect(grant.live).toMatchObject({ fromMs: original.fromMs, toMs: original.toMs, holder: original.holder });
     expect(grant.live?.cursor).toBeUndefined();
     const jobs = await f.jobs(getFunctionName(SYNC.runPage));
     expect(jobs).toHaveLength(2);
     expect(jobs[1]).toMatchObject({
-      args: [{ ...slotRef(f.grantId, "live", original), attempt: 0 }], scheduledTime: NOW,
+      args: [{ ...slotRef(f.grantId, "live", original), attempt: 0, restarted: true }], scheduledTime: NOW,
     });
+    await runSlot(f);
+    expectPageRequest(requests(fetch)[1], original, {});
+    expect((await f.grant()).live).toBeUndefined();
+  });
+
+  it.each([400, 422])("restarts without action items when page one gets %s", async (status) => {
+    const f = await fixture();
+    await f.sweep();
+    const original = (await f.grant()).live!;
+    const fetch = mockFathom(() => fetch.mock.calls.length === 1 ? new Response(null, { status }) : page());
+    await runSlot(f);
+
+    expectPageRequest(requests(fetch)[0], original, {});
+    const grant = await f.grant();
+    expect(grant.listActionItems).toBe(false);
+    expect(grant.live?.cursor).toBeUndefined();
     await runSlot(f);
     expectPageRequest(requests(fetch)[1], original, { actionItems: false });
     expect((await f.grant()).live).toBeUndefined();

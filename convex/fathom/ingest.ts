@@ -192,8 +192,11 @@ export const classify = internalMutation({
     const { grant, connection, user } = live;
     const email = normalizeRecorderEmail(a.recorderEmail);
     const verdict = await recorderVerdict(ctx, grant, email);
+    // Only a signed delivery on the closer's own-recordings webhook proves
+    // whose account this is; a listing can include calls shared into it.
+    const fromWebhook = e.webhookMessageId.startsWith("oauth:");
     if (verdict === "own") {
-      if (!grant.provenEmail && email === normalizeRecorderEmail(user.email)) {
+      if (fromWebhook && !grant.provenEmail && email === normalizeRecorderEmail(user.email)) {
         // The account is the closer's Magnus login: any waiting login was someone else's.
         await ctx.db.patch("fathomGrants", grant._id, {
           provenEmail: email,
@@ -220,7 +223,6 @@ export const classify = internalMutation({
       }
       return { userId: grant.userId };
     }
-    const fromWebhook = e.webhookMessageId.startsWith("oauth:");
     const candidateWanted =
       verdict === "unknown" &&
       fromWebhook &&

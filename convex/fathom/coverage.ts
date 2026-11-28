@@ -193,7 +193,9 @@ function closerTraceStarts(
   connection: ConnectionView | null,
 ) {
   const emails = new Set([normalizeRecorderEmail(magnusEmail)]);
-  if (connection?.accountEmail) emails.add(normalizeRecorderEmail(connection.accountEmail));
+  // An approval that stopped counting no longer speaks for this closer.
+  if (connection?.accountEmail && !connection.approvalInvalid)
+    emails.add(normalizeRecorderEmail(connection.accountEmail));
   return [...emails].flatMap((email) => [...(byEmail.get(email)?.values() ?? [])]);
 }
 

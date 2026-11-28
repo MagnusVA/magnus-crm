@@ -89,6 +89,26 @@ export type RecorderVerdict =
   /** More than one active user has this Magnus email; fail closed. */
   | "ambiguous";
 
+/** The login is approved for another connection's current grant. */
+async function approvedForAnotherCloser(
+  ctx: QueryCtx | MutationCtx,
+  grant: Pick<Doc<"fathomGrants">, "tenantId" | "userId">,
+  email: string,
+): Promise<boolean> {
+  const holders = await ctx.db
+    .query("fathomGrants")
+    .withIndex("by_tenantId_and_provenEmail_and_state", (q) =>
+      q.eq("tenantId", grant.tenantId).eq("provenEmail", email).eq("state", "active"),
+    )
+    .take(20);
+  for (const holder of holders) {
+    if (holder.userId === grant.userId || holder.provenBy !== "admin") continue;
+    const connection = await ctx.db.get("fathomCloserConnections", holder.connectionId);
+    if (connection?.currentGrantId === holder._id && connection.status !== "disconnected") return true;
+  }
+  return false;
+}
+
 /** Whether the grant's closer owns a recording made under `email`. */
 export async function recorderVerdict(
   ctx: QueryCtx | MutationCtx,
@@ -101,6 +121,7 @@ export async function recorderVerdict(
   if (owner.kind === "user")
     return owner.user._id === grant.userId ? "own" : "other";
   if (grant.provenBy === "admin" && grant.provenEmail === normalized) return "own";
+  if (await approvedForAnotherCloser(ctx, grant, normalized)) return "other";
   return "unknown";
 }
 

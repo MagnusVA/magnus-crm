@@ -15,6 +15,14 @@ function getConvexUrl() {
   return convexUrl;
 }
 
+/** Refusals the Profile card explains; not errors to report. */
+const EXPECTED_CODES: Record<string, string> = {
+  "fathom.not_configured": "not_configured",
+  "fathom.disconnecting": "disconnecting",
+  "fathom.not_allowed": "not_allowed",
+  "fathom.too_many_attempts": "too_many_attempts",
+};
+
 /** Back to Profile with a result code its Fathom card explains. */
 function backToProfile(request: NextRequest, code: string) {
   const url = new URL("/workspace/profile", request.url);
@@ -57,9 +65,11 @@ export async function POST(request: NextRequest) {
 
   try {
     const { authorizeUrl, nonce } = await convex.action(api.fathom.closerOAuth.start, {});
+    const state = new URL(authorizeUrl).searchParams.get("state") ?? "";
     const response = NextResponse.redirect(authorizeUrl, 303);
     response.headers.set("Cache-Control", "no-store");
-    response.cookies.set(FATHOM_NONCE_COOKIE, nonce, {
+    // Bound to its sign-in's state, so another callback can't clear it.
+    response.cookies.set(FATHOM_NONCE_COOKIE, `${state}.${nonce}`, {
       httpOnly: true,
       sameSite: "lax",
       secure: process.env.NODE_ENV === "production",
@@ -69,9 +79,8 @@ export async function POST(request: NextRequest) {
     return response;
   } catch (error) {
     const backendCode = getErrorCode(error);
-    if (backendCode === "fathom.not_configured") {
-      return backToProfile(request, "not_configured");
-    }
+    const expected = backendCode ? EXPECTED_CODES[backendCode] : undefined;
+    if (expected) return backToProfile(request, expected);
     if (backendCode?.startsWith("auth.")) {
       return backToProfile(request, "signin_required");
     }

@@ -124,7 +124,10 @@ export async function toConnectionView(
     lastWebhookAt: connection.lastWebhookAt,
     lastSyncedAt: connection.lastSyncedAt,
     lastOwnRecordingAt: connection.lastOwnRecordingAt,
-    historyImporting: Boolean(live?.history) || (live ? await historyInFlight(ctx, live._id) : false),
+    // Only while the connection works: Reconnect pauses the import.
+    historyImporting:
+      connection.status === "active" &&
+      (Boolean(live?.history) || (live ? await historyInFlight(ctx, live._id) : false)),
     lastErrorCode: connection.lastErrorCode,
     otherRecorderDrops: live?.otherRecorderDrops ?? 0,
   };
@@ -191,10 +194,14 @@ export const mine = query({
     const actor = await requireTenantUser(ctx, ["closer"]);
     const user = await ctx.db.get("users", actor.userId);
     const connection = await connectionForUser(ctx, actor.tenantId, actor.userId);
+    const view = connection ? await toConnectionView(ctx, connection) : null;
+    // The admin's reason names another person; a closer only learns it's taken.
+    if (view?.candidateBlockedReason)
+      view.candidateBlockedReason = "This login belongs to someone else in Magnus.";
     return {
       configured: fathomConfigured(),
       magnusEmail: user?.email ?? "",
-      connection: connection ? await toConnectionView(ctx, connection) : null,
+      connection: view,
     };
   },
 });
@@ -346,37 +353,50 @@ export const approveCandidate = mutation({
   },
 });
 
-async function clearCandidate(ctx: MutationCtx, connection: Doc<"fathomCloserConnections">) {
-  const grant = connection.currentGrantId
-    ? await ctx.db.get("fathomGrants", connection.currentGrantId)
-    : null;
+const staleLogin = () =>
+  rejectRequest("fathom.approval_stale", "This login changed since you opened it. Refresh and try again.");
+
+/**
+ * Rejects the waiting login the caller saw, pinned to its grant and email
+ * like an approval: a newer login is never rejected by an older screen.
+ */
+async function clearCandidate(
+  ctx: MutationCtx,
+  connection: Doc<"fathomCloserConnections">,
+  pins: { grantId: Id<"fathomGrants">; email: string },
+) {
+  if (connection.currentGrantId !== pins.grantId) throw staleLogin();
+  const grant = await ctx.db.get("fathomGrants", pins.grantId);
   if (!grant?.candidate) return;
+  if (grant.candidate.email !== normalizeRecorderEmail(pins.email)) throw staleLogin();
   await ctx.db.patch("fathomGrants", grant._id, {
     candidate: undefined,
     rejectedEmails: withPreviousEmail(grant.rejectedEmails, grant.candidate.email),
   });
 }
 
+const candidatePins = { grantId: v.id("fathomGrants"), email: v.string() };
+
 /** The closer says the waiting login isn't theirs. */
 export const rejectMyCandidate = mutation({
-  args: {},
+  args: candidatePins,
   returns: v.null(),
-  handler: async (ctx) => {
+  handler: async (ctx, args) => {
     const actor = await requireTenantUser(ctx, ["closer"]);
     const connection = await connectionForUser(ctx, actor.tenantId, actor.userId);
-    if (connection) await clearCandidate(ctx, connection);
+    if (connection) await clearCandidate(ctx, connection, args);
     return null;
   },
 });
 
 /** An admin rejects the waiting login. */
 export const rejectCandidate = mutation({
-  args: { connectionId: v.id("fathomCloserConnections") },
+  args: { connectionId: v.id("fathomCloserConnections"), ...candidatePins },
   returns: v.null(),
   handler: async (ctx, args) => {
     const actor = await requireTenantUser(ctx, ADMIN_ROLES);
     const connection = await adminConnection(ctx, actor.tenantId, args.connectionId);
-    await clearCandidate(ctx, connection);
+    await clearCandidate(ctx, connection, args);
     return null;
   },
 });
@@ -387,15 +407,16 @@ export const rejectCandidate = mutation({
  * another login waits for approval again.
  */
 export const resetAccount = mutation({
-  args: { connectionId: v.id("fathomCloserConnections") },
+  args: { connectionId: v.id("fathomCloserConnections"), ...candidatePins },
   returns: v.null(),
   handler: async (ctx, args) => {
     const actor = await requireTenantUser(ctx, ADMIN_ROLES);
     const connection = await adminConnection(ctx, actor.tenantId, args.connectionId);
-    const grant = connection.currentGrantId
-      ? await ctx.db.get("fathomGrants", connection.currentGrantId)
-      : null;
-    if (!grant || grant.state !== "active") return null;
+    // Pinned to the grant and login the admin saw, so a newer one is never reset.
+    if (connection.currentGrantId !== args.grantId) throw staleLogin();
+    const grant = await ctx.db.get("fathomGrants", args.grantId);
+    if (!grant || grant.state !== "active" || grant.provenEmail === undefined) return null;
+    if (grant.provenEmail !== normalizeRecorderEmail(args.email)) throw staleLogin();
     await ctx.db.patch("fathomGrants", grant._id, {
       provenEmail: undefined,
       provenBy: undefined,

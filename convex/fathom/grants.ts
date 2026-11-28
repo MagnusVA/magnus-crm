@@ -5,8 +5,11 @@ import {
   type MutationCtx,
   type QueryCtx,
 } from "../_generated/server";
+import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import { log } from "../lib/observability/log";
+import { reopenedHistory } from "./grantLifecycle";
+import { listingEmails } from "./ownership";
 
 /**
  * A grant's server-side state: tokens (sealed), the refresh lease, the
@@ -164,14 +167,18 @@ export const markRefreshDispatched = internalMutation({
   },
 });
 
-/** Lets go of a lease whose refresh never left (the token endpoint's pacing said wait). */
+/**
+ * Lets go of a lease whose refresh never left (the token endpoint's pacing
+ * said wait), or that Fathom answered without using the refresh token
+ * (`answered`: a 429 or a refused app).
+ */
 export const releaseRefreshLease = internalMutation({
-  args: { grantId: v.id("fathomGrants"), holder: v.string() },
+  args: { grantId: v.id("fathomGrants"), holder: v.string(), answered: v.optional(v.boolean()) },
   returns: v.null(),
   handler: async (ctx, a) => {
     const grant = await ctx.db.get("fathomGrants", a.grantId);
     const lease = grant?.refreshLease;
-    if (grant && lease?.holder === a.holder && lease.dispatchedAt === undefined)
+    if (grant && lease?.holder === a.holder && (a.answered || lease.dispatchedAt === undefined))
       await ctx.db.patch("fathomGrants", grant._id, { refreshLease: undefined });
     return null;
   },
@@ -193,6 +200,9 @@ export const completeRefresh = internalMutation({
   returns: v.boolean(),
   handler: async (ctx, a) => {
     const grant = await ctx.db.get("fathomGrants", a.grantId);
+    // A retry of a save that already went through.
+    if (grant?.tokenVersion === a.expectedVersion + 1 && grant.accessTokenEnc === a.accessTokenEnc)
+      return true;
     if (!grant?.refreshTokenEnc || grant.tokenVersion !== a.expectedVersion) return false;
     const now = Date.now();
     const recovered = grant.authLostAtVersion === a.expectedVersion;
@@ -208,12 +218,22 @@ export const completeRefresh = internalMutation({
     });
     if (recovered && grant.state === "active") {
       const connection = await ctx.db.get("fathomCloserConnections", grant.connectionId);
-      if (connection?.currentGrantId === grant._id && connection.status === "needs_reconnect")
+      if (connection?.currentGrantId === grant._id && connection.status === "needs_reconnect") {
         await ctx.db.patch("fathomCloserConnections", connection._id, {
           status: "active",
           statusChangedAt: now,
           lastErrorCode: undefined,
         });
+        // Deliveries were turned away and receipts fenced while paused: list
+        // the last 30 days again to bring those recordings back.
+        const fresh = (await ctx.db.get("fathomGrants", grant._id))!;
+        await ctx.db.patch(
+          "fathomGrants",
+          grant._id,
+          reopenedHistory(fresh, await listingEmails(ctx, fresh), now),
+        );
+        await ctx.scheduler.runAfter(0, internal.fathom.closerSync.kickGrant, { grantId: grant._id });
+      }
     }
     return true;
   },
@@ -500,12 +520,18 @@ export const finishCleanup = internalMutation({
   },
 });
 
-/** A cleanup attempt failed: retry with backoff, or give up and erase. */
+/**
+ * A cleanup attempt failed: retry with backoff (at least `retryAfterMs`), or
+ * give up and erase. A wait that never reached Fathom (`countAttempt: false`)
+ * doesn't use up an attempt.
+ */
 export const cleanupFailed = internalMutation({
   args: {
     grantId: v.id("fathomGrants"),
     finishConnectionId: v.optional(v.id("fathomCloserConnections")),
     finishRevision: v.optional(v.number()),
+    retryAfterMs: v.optional(v.number()),
+    countAttempt: v.optional(v.boolean()),
   },
   returns: v.union(
     v.object({ status: v.literal("retry"), delayMs: v.number() }),
@@ -514,9 +540,12 @@ export const cleanupFailed = internalMutation({
   handler: async (ctx, a) => {
     const grant = await ctx.db.get("fathomGrants", a.grantId);
     if (!grant || grant.cleanupDoneAt !== undefined) return { status: "gave_up" as const };
-    const attempts = (grant.cleanupAttempts ?? 0) + 1;
+    const attempts = (grant.cleanupAttempts ?? 0) + (a.countAttempt === false ? 0 : 1);
     if (attempts < MAX_CLEANUP_ATTEMPTS) {
-      const delayMs = Math.min(6 * 3_600_000, 60_000 * 2 ** attempts);
+      const delayMs = Math.max(
+        a.retryAfterMs ?? 0,
+        Math.min(6 * 3_600_000, 60_000 * 2 ** Math.max(1, attempts)),
+      );
       await ctx.db.patch("fathomGrants", grant._id, {
         cleanupAttempts: attempts,
         cleanupLeaseUntil: undefined,

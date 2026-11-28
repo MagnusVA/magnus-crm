@@ -18,7 +18,7 @@ import {
   grantAad,
   stateAad,
 } from "./config";
-import { exchangeAuthorizationCode, FathomAuthLost, registerGrantWebhook } from "./tokens";
+import { exchangeAuthorizationCode, FathomAuthLost, fathomLimiter, registerGrantWebhook } from "./tokens";
 import { historyWindowStart, retireGrant, withPreviousEmail } from "./grantLifecycle";
 import { normalizeRecorderEmail } from "./ownership";
 
@@ -93,6 +93,12 @@ export const start = action({
     const actor = await requireTenantUserFromAction(ctx, ["closer"]);
     const config = fathomOAuthConfig();
     if (!config) throw rejectRequest("fathom.not_configured", "Fathom isn't set up yet.");
+    const allowed = await fathomLimiter.limit(ctx, "fathomConnectStart", { key: actor.userId });
+    if (!allowed.ok)
+      throw rejectRequest(
+        "fathom.too_many_attempts",
+        "Too many Fathom sign-ins. Wait a few minutes, then connect again.",
+      );
     const state = randomToken(32);
     const nonce = randomToken(32);
     const stateHash = await sha256Hex(state);

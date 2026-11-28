@@ -1,11 +1,11 @@
-import { MINUTE, RateLimiter } from "@convex-dev/rate-limiter";
+import { HOUR, MINUTE, RateLimiter } from "@convex-dev/rate-limiter";
 import { z } from "zod";
 import { components, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
 import { openSecret, randomToken, sealSecret, sha256Hex } from "../lib/secretBox";
 import { timeoutSignal } from "../lib/timeoutSignal";
-import { log } from "../lib/observability/log";
+import { log, reportError } from "../lib/observability/log";
 import { FATHOM_BASE, FathomRetry } from "./client";
 import {
   closerWebhookBase,
@@ -31,7 +31,12 @@ export const fathomLimiter = new RateLimiter(components.rateLimiter, {
   fathomHeavy: { kind: "token bucket", rate: 20, period: MINUTE, capacity: 3, maxReserved: 12 },
   // After a 429 heavy calls slow to one every 12 seconds, with no burst.
   fathomHeavySlow: { kind: "token bucket", rate: 5, period: MINUTE, capacity: 1, maxReserved: 3 },
-  fathomToken: { kind: "token bucket", rate: 40, period: MINUTE, capacity: 5, maxReserved: 24 },
+  // The token endpoint allows 60 a minute per app: refreshes get their own
+  // share so sign-ins can never starve them.
+  fathomToken: { kind: "token bucket", rate: 25, period: MINUTE, capacity: 5, maxReserved: 15 },
+  fathomTokenExchange: { kind: "token bucket", rate: 15, period: MINUTE, capacity: 3, maxReserved: 9 },
+  // Sign-ins one closer may start, so one person can't use up the exchanges.
+  fathomConnectStart: { kind: "token bucket", rate: 10, period: HOUR, capacity: 5 },
 });
 
 /** Fathom no longer accepts this grant: the closer has to reconnect. */
@@ -51,9 +56,13 @@ export class FathomRequestRejected extends Error {
 const REFRESH_MARGIN_MS = 5 * 60_000;
 const MAX_WAIT_MS = 45_000;
 
+/**
+ * The app's settings. Missing settings pause token work instead of failing
+ * it: the grant's tokens and retries are kept until the settings return.
+ */
 export function requireFathomConfig(): FathomOAuthConfig {
   const config = fathomOAuthConfig();
-  if (!config) throw new FathomAuthLost("not_configured");
+  if (!config) throw new FathomRetry(30 * 60_000);
   return config;
 }
 
@@ -68,7 +77,7 @@ async function sleep(ms: number) {
  */
 async function waitForSlot(
   ctx: ActionCtx,
-  name: "fathomGeneral" | "fathomHeavy" | "fathomHeavySlow" | "fathomToken",
+  name: "fathomGeneral" | "fathomHeavy" | "fathomHeavySlow" | "fathomToken" | "fathomTokenExchange",
   key: string,
 ) {
   const result = await fathomLimiter.limit(ctx, name, { key, reserve: true });
@@ -85,12 +94,17 @@ const tokenResponse = z.object({
 type TokenOutcome =
   | { kind: "ok"; accessToken: string; refreshToken: string; expiresAt: number }
   | { kind: "invalid_grant" }
-  | { kind: "unclear" };
+  | { kind: "unclear" }
+  // Definite answers that the grant wasn't looked at, so its refresh token is unspent.
+  | { kind: "client_rejected" }
+  | { kind: "rate_limited"; retryAfterMs: number };
 
 /**
  * POSTs to Fathom's token endpoint (form-encoded, per
- * https://developers.fathom.ai/sdks/oauth). 4xx is definitive; anything that
- * may have reached Fathom without an answer is unclear.
+ * https://developers.fathom.ai/sdks/oauth). A 429 or a refused app
+ * (invalid_client, RFC 6749 §5.2) leaves the grant untouched; other 4xx
+ * refuse the grant; anything that may have reached Fathom without an answer
+ * is unclear.
  */
 async function postToken(
   ctx: ActionCtx,
@@ -98,7 +112,12 @@ async function postToken(
   body: Record<string, string>,
   opts: { fallbackRefreshToken?: string; paced?: boolean } = {},
 ): Promise<TokenOutcome> {
-  if (!opts.paced) await waitForSlot(ctx, "fathomToken", "app");
+  if (!opts.paced)
+    await waitForSlot(
+      ctx,
+      body.grant_type === "authorization_code" ? "fathomTokenExchange" : "fathomToken",
+      "app",
+    );
   let response: Response;
   try {
     response = await fetch(FATHOM_TOKEN_URL, {
@@ -114,11 +133,35 @@ async function postToken(
   } catch {
     return { kind: "unclear" };
   }
-  log.info("fathom.oauth.token_response", { status: response.status, grantType: body.grant_type });
-  if (response.status >= 400 && response.status < 500 && response.status !== 429) {
+  if (response.status === 429) {
+    const seconds = Number(response.headers.get("Retry-After"));
     await response.body?.cancel();
-    return { kind: "invalid_grant" };
+    log.info("fathom.oauth.token_response", { status: 429, grantType: body.grant_type });
+    return {
+      kind: "rate_limited",
+      retryAfterMs: Math.max(60_000, Number.isFinite(seconds) ? seconds * 1000 : 0),
+    };
   }
+  if (response.status >= 400 && response.status < 500) {
+    // The error code only (never the description), per RFC 6749 §5.2.
+    const oauthError = await response
+      .json()
+      .then((data: unknown) =>
+        data && typeof data === "object" && typeof (data as { error?: unknown }).error === "string"
+          ? (data as { error: string }).error
+          : undefined,
+      )
+      .catch(() => undefined);
+    log.info("fathom.oauth.token_response", {
+      status: response.status,
+      grantType: body.grant_type,
+      oauthError,
+    });
+    return oauthError === "invalid_client" || oauthError === "unauthorized_client"
+      ? { kind: "client_rejected" }
+      : { kind: "invalid_grant" };
+  }
+  log.info("fathom.oauth.token_response", { status: response.status, grantType: body.grant_type });
   if (!response.ok) {
     await response.body?.cancel();
     return { kind: "unclear" };
@@ -220,6 +263,20 @@ export async function grantAccessToken(
       { grant_type: "refresh_token", refresh_token: refreshToken },
       { fallbackRefreshToken: refreshToken, paced: true },
     );
+    if (outcome.kind === "rate_limited" || outcome.kind === "client_rejected") {
+      // Fathom answered without using the refresh token: keep it, try later.
+      await ctx.runMutation(internal.fathom.grants.releaseRefreshLease, {
+        grantId,
+        holder,
+        answered: true,
+      });
+      if (outcome.kind === "client_rejected")
+        reportError("fathom.oauth.client_rejected", new Error("Fathom refused the app's credentials"), {
+          grantId,
+          integration: "fathom",
+        });
+      throw new FathomRetry(outcome.kind === "rate_limited" ? outcome.retryAfterMs : 30 * 60_000);
+    }
     if (outcome.kind === "ok") {
       const [accessTokenEnc, refreshTokenEnc] = await Promise.all([
         sealSecret(config.tokenKey, outcome.accessToken, grantAad(state.tenantId, state.grantKey, "access")),
@@ -315,6 +372,11 @@ export async function grantFetch(
   let auth = await grantAccessToken(ctx, grantId, { allowRetired: opts.allowRetired });
   const send = async (token: string) => {
     await pace(ctx, auth.state.connectionId, opts.heavy ?? false);
+    if (!opts.allowRetired) {
+      // A disconnect may have come while this request waited for its slot.
+      const now = await ctx.runQuery(internal.fathom.grants.tokenState, { grantId });
+      if (now?.state !== "active") throw new FathomAuthLost("retired");
+    }
     try {
       return await fetch(`${FATHOM_BASE}${path}`, {
         ...init,
@@ -327,7 +389,8 @@ export async function grantFetch(
         signal: timeoutSignal(20_000),
       });
     } catch {
-      throw new FathomRetry(60_000);
+      // Status 0: no answer from Fathom, which still counts as an attempt.
+      throw new FathomRetry(60_000, 0);
     }
   };
   let response = await send(auth.token);
@@ -340,12 +403,14 @@ export async function grantFetch(
     response = await send(auth.token);
     if (response.status === 401) {
       await response.body?.cancel();
-      await ctx.runMutation(internal.fathom.grants.refreshFailed, {
+      const verdict = await ctx.runMutation(internal.fathom.grants.refreshFailed, {
         grantId,
         holder: "api_401",
         expectedVersion: auth.version,
         reason: "unauthorized",
       });
+      // Another worker saved newer tokens meanwhile: try again with them.
+      if (verdict === "peer_refreshed") throw new FathomRetry(5_000);
       throw new FathomAuthLost("unauthorized");
     }
   }
@@ -396,43 +461,56 @@ export async function registerGrantWebhook(
     return false;
   let saved = false;
   try {
-    const body = (triggered_for: string[]) =>
+    const body = (triggered_for: string[], withContent: boolean) =>
       JSON.stringify({
         destination_url: `${base}${routeKey}`,
         triggered_for,
-        include_transcript: true,
-        include_summary: true,
+        include_transcript: withContent,
+        include_summary: withContent,
         include_action_items: true,
       });
-    let triggers = ["my_recordings", "my_shared_with_team_recordings"];
-    let response = await grantFetch(
-      ctx,
-      grantId,
-      "/webhooks",
-      { method: "POST", body: body(triggers) },
-      { allowed: [400, 422] },
-    );
-    if (response.status === 400 || response.status === 422) {
-      // Accounts without a Team plan may reject the team trigger.
-      await response.body?.cancel();
-      triggers = ["my_recordings"];
-      response = await grantFetch(ctx, grantId, "/webhooks", { method: "POST", body: body(triggers) });
-    }
-    const created = createdWebhook.parse(await response.json());
-    const state = await ctx.runQuery(internal.fathom.grants.tokenState, { grantId });
-    saved =
-      state !== null &&
-      (await ctx.runMutation(internal.fathom.grants.saveWebhook, {
+    // Accounts without a Team plan may reject the team trigger, and OAuth apps
+    // may not get transcripts or summaries in deliveries (ingest fetches them).
+    const attempts: [string[], boolean][] = [
+      [["my_recordings", "my_shared_with_team_recordings"], true],
+      [["my_recordings"], true],
+      [["my_recordings"], false],
+    ];
+    let triggers: string[] = [];
+    let response: Response | undefined;
+    for (const [index, [triggeredFor, withContent]] of attempts.entries()) {
+      const last = index === attempts.length - 1;
+      response = await grantFetch(
+        ctx,
         grantId,
-        routeKeyHash,
-        webhookId: created.id,
-        webhookSecretEnc: await sealSecret(
-          config.tokenKey,
-          created.secret,
-          grantAad(state.tenantId, state.grantKey, "webhookSecret"),
-        ),
-        triggers,
-      }));
+        "/webhooks",
+        { method: "POST", body: body(triggeredFor, withContent) },
+        last ? {} : { allowed: [400, 422] },
+      );
+      triggers = triggeredFor;
+      if (response.status !== 400 && response.status !== 422) break;
+      await response.body?.cancel();
+    }
+    const created = createdWebhook.parse(await response!.json());
+    const state = await ctx.runQuery(internal.fathom.grants.tokenState, { grantId });
+    try {
+      saved =
+        state !== null &&
+        (await ctx.runMutation(internal.fathom.grants.saveWebhook, {
+          grantId,
+          routeKeyHash,
+          webhookId: created.id,
+          webhookSecretEnc: await sealSecret(
+            config.tokenKey,
+            created.secret,
+            grantAad(state.tenantId, state.grantKey, "webhookSecret"),
+          ),
+          triggers,
+        }));
+    } catch {
+      // Handled like a lost race below, so the new webhook isn't left behind.
+      saved = false;
+    }
     if (!saved) {
       // A retired grant keeps the webhook for its cleanup, which retries the
       // delete; otherwise delete it now (the grant's token still works).

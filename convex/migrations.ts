@@ -1446,9 +1446,13 @@ export const assertProgramLinkCodes = migrations.define({
 });
 
 // Per-closer Fathom (docs/reviews/fathom-closer-oauth.html, "Two PRs"). Run
-// in order right after fathom/legacyShutdown:run reports every key erased;
-// each step is paired with its assert. Steps 3 and 5 refuse to run until
-// step 2's assert passed after step 2's latest run.
+// on production (`npx convex run --prod migrations:run '{"fn":"migrations:<name>"}'`)
+// in order, right after fathom/legacyShutdown:status reports done. Each step
+// is paired with its assert; wait for a migration to finish
+// (`npx convex run --prod --component migrations lib:getStatus`) before
+// starting the next. Steps 3 and 5 refuse to run until step 2's assert
+// passed after step 2's latest run; an assert started too early needs a
+// rerun with "reset": true.
 const recorderEmailOf = (recording: Doc<"callRecordings">) =>
   recording.recordedByEmail.trim().toLowerCase();
 

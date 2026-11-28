@@ -126,7 +126,11 @@ async function retryStranded(ctx: MutationCtx, grantId: Id<"fathomGrants">): Pro
         }
       }
       const attempts = (e.attempts ?? 0) + 1;
-      if (attempts > MAX_ATTEMPTS || e.receivedAt + RECEIPT_LIFETIME_MS <= now) {
+      // A failed receipt already has a retry that `fail` allowed (rate limits
+      // retry for the receipt's whole life); only one that never got that far
+      // is capped by attempts.
+      const outOfAttempts = status === "pending" && attempts > MAX_ATTEMPTS;
+      if (outOfAttempts || e.receivedAt + RECEIPT_LIFETIME_MS <= now) {
         await ctx.db.patch("fathomWebhookEvents", e._id, {
           status: "failed",
           attempts,
@@ -404,19 +408,22 @@ export const checkpointPage = internalMutation({
   },
 });
 
-/** Fathom refused `include_action_items` on the list: restart the slot without it. */
-export const restartWithoutActionItems = internalMutation({
-  args: slotRef,
+/**
+ * Fathom refused a list request: restart the slot at page one, also without
+ * `include_action_items` when `dropActionItems` (the cursor wasn't the cause).
+ */
+export const restartSlot = internalMutation({
+  args: { ...slotRef, dropActionItems: v.boolean() },
   returns: v.boolean(),
   handler: async (ctx, a) => {
     const held = await heldSlot(ctx, a);
     if (!held) return false;
     const restarted = { ...held.slot, cursor: undefined, leaseUntil: Date.now() + SLOT_LEASE_MS };
     await ctx.db.patch("fathomGrants", held.grant._id, {
-      listActionItems: false,
+      ...(a.dropActionItems ? { listActionItems: false } : {}),
       ...(a.slot === "live" ? { live: restarted } : { history: restarted }),
     });
-    log.info("fathom.sync.action_items_off", { grantId: held.grant._id });
+    log.info("fathom.sync.restarted", { grantId: held.grant._id, dropActionItems: a.dropActionItems });
     return true;
   },
 });
@@ -469,7 +476,8 @@ const receiptKey = (
 
 /** Lists one page of a slot and saves it. Schedules the next page. */
 export const runPage = internalAction({
-  args: { ...slotRef, attempt: v.number() },
+  // `restarted` marks a slot already restarted at page one after a refusal.
+  args: { ...slotRef, attempt: v.number(), restarted: v.optional(v.boolean()) },
   returns: v.null(),
   handler: async (ctx, a) => {
     const state = await ctx.runQuery(internal.fathom.closerSync.slotState, {
@@ -489,18 +497,24 @@ export const runPage = internalAction({
       if (state.listActionItems) params.set("include_action_items", "true");
       for (const email of slot.emails) params.append("recorded_by[]", email);
       if (slot.cursor) params.set("cursor", slot.cursor);
-      const response = await grantFetch(
-        ctx,
-        a.grantId,
-        `/meetings?${params}`,
-        {},
-        state.listActionItems ? { allowed: [400, 422] } : {},
-      );
+      const response = await grantFetch(ctx, a.grantId, `/meetings?${params}`, {}, {
+        allowed: [400, 422],
+      });
       if (response.status === 400 || response.status === 422) {
         await response.body?.cancel();
-        if (await ctx.runMutation(internal.fathom.closerSync.restartWithoutActionItems, ref))
-          await ctx.scheduler.runAfter(0, internal.fathom.closerSync.runPage, { ...a, attempt: 0 });
-        return null;
+        // A page cursor can go stale: start over at page one first. If page
+        // one is refused too, drop action items, then give up for this sweep.
+        const dropActionItems = !slot.cursor && state.listActionItems;
+        if ((slot.cursor && !a.restarted) || dropActionItems) {
+          if (await ctx.runMutation(internal.fathom.closerSync.restartSlot, { ...ref, dropActionItems }))
+            await ctx.scheduler.runAfter(0, internal.fathom.closerSync.runPage, {
+              ...a,
+              attempt: 0,
+              restarted: !dropActionItems,
+            });
+          return null;
+        }
+        throw new FathomRequestRejected(response.status);
       }
       const page = listPage.parse(await response.json());
       // Only the closer's own recordings, even if Fathom ignored the filter.
@@ -633,22 +647,33 @@ export const cleanupGrant = internalAction({
         await deleteGrantWebhook(ctx, a.grantId, claim.webhookId);
       else if (claim.webhookId) log.warn("fathom.grant.webhook_orphaned", { grantId: a.grantId });
     } catch (error) {
-      if (!(error instanceof FathomAuthLost)) {
-        reportError(
-          "fathom.grant.cleanup_failed",
-          new Error(
-            error instanceof FathomRetry || error instanceof FathomRequestRejected
-              ? error.message
-              : "Fathom grant cleanup failed",
-          ),
-          { grantId: a.grantId, integration: "fathom", severity: "warning" },
-        );
-        const verdict = await ctx.runMutation(internal.fathom.grants.cleanupFailed, a);
+      if (error instanceof FathomAuthLost || error instanceof FathomRequestRejected) {
+        // The token no longer works, or Fathom definitively refused: erase
+        // anyway. The webhook's route already answers 404.
+        log.warn("fathom.grant.webhook_orphaned", {
+          grantId: a.grantId,
+          ...(error instanceof FathomRequestRejected ? { status: error.status } : {}),
+        });
+      } else {
+        // A wait that never reached Fathom (pacing, missing app settings)
+        // doesn't use up an attempt; Retry-After sets the earliest retry.
+        const reachedFathom = !(error instanceof FathomRetry) || error.status !== undefined;
+        if (reachedFathom)
+          reportError(
+            "fathom.grant.cleanup_failed",
+            new Error(error instanceof FathomRetry ? error.message : "Fathom grant cleanup failed"),
+            { grantId: a.grantId, integration: "fathom", severity: "warning" },
+          );
+        const verdict = await ctx.runMutation(internal.fathom.grants.cleanupFailed, {
+          ...a,
+          ...(error instanceof FathomRetry ? { retryAfterMs: error.delayMs } : {}),
+          countAttempt: reachedFathom,
+        });
         if (verdict.status === "retry") {
           await ctx.scheduler.runAfter(verdict.delayMs, internal.fathom.closerSync.cleanupGrant, a);
           return null;
         }
-      } else log.warn("fathom.grant.webhook_orphaned", { grantId: a.grantId });
+      }
     }
     await ctx.runMutation(internal.fathom.grants.finishCleanup, a);
     return null;

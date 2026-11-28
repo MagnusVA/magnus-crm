@@ -534,12 +534,19 @@ describe("closerConnections candidate rejection and reset", () => {
   it("rejectMyCandidate clears the closer's candidate and remembers the email", async () => {
     const f = await fixture();
     const { grantId } = await seedConnection(f, f.closerId, { candidate: ALT });
-    await f.closer.mutation(api.fathom.closerConnections.rejectMyCandidate, {});
+    // A screen showing another login can't reject the current one.
+    expect(
+      await codeOf(
+        f.closer.mutation(api.fathom.closerConnections.rejectMyCandidate, { grantId, email: "older@x.example" }),
+      ),
+    ).toBe("fathom.approval_stale");
+    expect((await grantDoc(f, grantId))!.candidate?.email).toBe(ALT);
+    await f.closer.mutation(api.fathom.closerConnections.rejectMyCandidate, { grantId, email: ALT });
     const grant = await grantDoc(f, grantId);
     expect(grant!.candidate).toBeUndefined();
     expect(grant!.rejectedEmails).toEqual([ALT]);
     expect(
-      await codeOf(f.admin.mutation(api.fathom.closerConnections.rejectMyCandidate, {})),
+      await codeOf(f.admin.mutation(api.fathom.closerConnections.rejectMyCandidate, { grantId, email: ALT })),
     ).toBe("auth.insufficient_permissions");
   });
 
@@ -547,13 +554,18 @@ describe("closerConnections candidate rejection and reset", () => {
     const f = await fixture();
     const { connectionId, grantId } = await seedConnection(f, f.closerId, { candidate: ALT });
     expect(
-      await codeOf(f.adminB.mutation(api.fathom.closerConnections.rejectCandidate, { connectionId })),
+      await codeOf(f.adminB.mutation(api.fathom.closerConnections.rejectCandidate, { connectionId, grantId, email: ALT })),
     ).toBe("fathom.connection_not_found");
     expect(
-      await codeOf(f.closer.mutation(api.fathom.closerConnections.rejectCandidate, { connectionId })),
+      await codeOf(f.closer.mutation(api.fathom.closerConnections.rejectCandidate, { connectionId, grantId, email: ALT })),
     ).toBe("auth.insufficient_permissions");
+    expect(
+      await codeOf(
+        f.admin.mutation(api.fathom.closerConnections.rejectCandidate, { connectionId, grantId, email: "older@x.example" }),
+      ),
+    ).toBe("fathom.approval_stale");
     expect((await grantDoc(f, grantId))!.candidate?.email).toBe(ALT);
-    await f.admin.mutation(api.fathom.closerConnections.rejectCandidate, { connectionId });
+    await f.admin.mutation(api.fathom.closerConnections.rejectCandidate, { connectionId, grantId, email: ALT });
     const grant = await grantDoc(f, grantId);
     expect(grant!.candidate).toBeUndefined();
     expect(grant!.rejectedEmails).toEqual([ALT]);
@@ -568,12 +580,17 @@ describe("closerConnections candidate rejection and reset", () => {
     });
     await f.t.run((ctx) => ctx.db.patch("fathomGrants", grantId, { provenByUserId: f.adminId }));
     expect(
-      await codeOf(f.adminB.mutation(api.fathom.closerConnections.resetAccount, { connectionId })),
+      await codeOf(f.adminB.mutation(api.fathom.closerConnections.resetAccount, { connectionId, grantId, email: ALT })),
     ).toBe("fathom.connection_not_found");
     expect(
-      await codeOf(f.closer.mutation(api.fathom.closerConnections.resetAccount, { connectionId })),
+      await codeOf(f.closer.mutation(api.fathom.closerConnections.resetAccount, { connectionId, grantId, email: ALT })),
     ).toBe("auth.insufficient_permissions");
-    await f.admin.mutation(api.fathom.closerConnections.resetAccount, { connectionId });
+    expect(
+      await codeOf(
+        f.admin.mutation(api.fathom.closerConnections.resetAccount, { connectionId, grantId, email: "older@x.example" }),
+      ),
+    ).toBe("fathom.approval_stale");
+    await f.admin.mutation(api.fathom.closerConnections.resetAccount, { connectionId, grantId, email: ALT });
     const grant = await grantDoc(f, grantId);
     expect(grant!.provenEmail).toBeUndefined();
     expect(grant!.provenBy).toBeUndefined();
@@ -599,11 +616,11 @@ describe("closerConnections access", () => {
       approveCandidate: (as: Fixture["t"]) =>
         as.mutation(api.fathom.closerConnections.approveCandidate, { connectionId, grantId, email: ALT }),
       rejectMyCandidate: (as: Fixture["t"]) =>
-        as.mutation(api.fathom.closerConnections.rejectMyCandidate, {}),
+        as.mutation(api.fathom.closerConnections.rejectMyCandidate, { grantId, email: ALT }),
       rejectCandidate: (as: Fixture["t"]) =>
-        as.mutation(api.fathom.closerConnections.rejectCandidate, { connectionId }),
+        as.mutation(api.fathom.closerConnections.rejectCandidate, { connectionId, grantId, email: ALT }),
       resetAccount: (as: Fixture["t"]) =>
-        as.mutation(api.fathom.closerConnections.resetAccount, { connectionId }),
+        as.mutation(api.fathom.closerConnections.resetAccount, { connectionId, grantId, email: ALT }),
     };
     return { connectionId, grantId, fns };
   }

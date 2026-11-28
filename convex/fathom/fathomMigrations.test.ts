@@ -165,7 +165,7 @@ describe("Fathom team-key shutdown", () => {
       });
       expect(JSON.stringify(status)).not.toMatch(/team-key-kept|team-secret-kept|apiKey|keyLast4/);
 
-      expect(await f.t.action(shutdown.run, { eraseKey: true })).toEqual([
+      expect(await f.t.action(shutdown.run, { eraseKeyFor: connectionId })).toEqual([
         { connectionId, outcome: "erased" },
       ]);
       expect(fetch).toHaveBeenCalledTimes(1);
@@ -450,7 +450,7 @@ describe("Fathom data migrations", () => {
       .toMatchObject({ apiKey: "team-key-live" });
     expect((await runMigration(f, migration.deleteFathomRoster)).state).toBe("success");
     await expect(assertEmpty()).rejects.toThrow("roster no, team-key rows yes");
-    await f.t.action(shutdown.run, { eraseKey: true });
+    await f.t.action(shutdown.run, { eraseKeyFor: liveId });
     expect((await runMigration(f, migration.deleteLegacyFathomConnections, { reset: true })).state)
       .toBe("success");
     expect(await assertEmpty()).toBeNull();

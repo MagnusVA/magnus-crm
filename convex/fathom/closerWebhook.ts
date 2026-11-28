@@ -25,6 +25,17 @@ export const handleCloserWebhook = httpAction(async (ctx, request) => {
   logRequestContext({ tenantId: route.tenantId });
   const config = fathomOAuthConfig();
   if (!route.webhookSecretEnc || !config) return new Response("Not ready", { status: 503 });
+  // Refuse unsigned or stale requests before reading a body that can be large.
+  const stamp = Number(request.headers.get("webhook-timestamp"));
+  if (
+    !request.headers.get("webhook-id") ||
+    !request.headers.get("webhook-signature") ||
+    !Number.isFinite(stamp) ||
+    Math.abs(Date.now() / 1000 - stamp) > 300
+  ) {
+    log.warn("fathom.webhook.rejected", { tenantId: route.tenantId, reason: "invalid_headers" });
+    return new Response("Invalid signature", { status: 401 });
+  }
   const body = await request.text();
   let secret: string;
   try {
@@ -46,11 +57,18 @@ export const handleCloserWebhook = httpAction(async (ctx, request) => {
   }
   // Raw content goes to storage: a transcript can exceed a document's 1 MiB.
   const storageId = await ctx.storage.store(new Blob([body], { type: "application/json" }));
-  const accepted = await ctx.runMutation(internal.fathom.ingest.receive, {
-    grantId: route.grantId,
-    webhookMessageId: `oauth:${route.grantId}:${request.headers.get("webhook-id")}`,
-    payloadStorageId: storageId,
-  });
+  let accepted: boolean;
+  try {
+    accepted = await ctx.runMutation(internal.fathom.ingest.receive, {
+      grantId: route.grantId,
+      webhookMessageId: `oauth:${route.grantId}:${request.headers.get("webhook-id")}`,
+      payloadStorageId: storageId,
+    });
+  } catch (error) {
+    // Nothing references the file yet; Fathom retries the delivery.
+    await ctx.storage.delete(storageId);
+    throw error;
+  }
   if (!accepted) await ctx.storage.delete(storageId);
   return new Response("OK", { status: 200 });
 });

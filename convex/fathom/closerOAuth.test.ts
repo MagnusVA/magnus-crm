@@ -221,6 +221,8 @@ describe("closerOAuth.start", () => {
   });
 
   it("stores only hashes with a 10-minute expiry and builds the authorize URL without PKCE", async () => {
+    // Off by default: don't inherit a PKCE setting from the shell.
+    vi.stubEnv("FATHOM_OAUTH_PKCE", "");
     const f = await fixture();
     const { url, state, nonce } = await startFlow(f.closer);
     expect(`${url.origin}${url.pathname}`).toBe(AUTHORIZE_URL);

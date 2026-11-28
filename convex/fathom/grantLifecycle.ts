@@ -73,7 +73,14 @@ export async function startDisconnect(
   connection: Doc<"fathomCloserConnections">,
   args: { reason: DisconnectReason; byUserId?: Id<"users"> },
 ): Promise<void> {
-  if (connection.status === "disconnected" || connection.status === "disconnecting") return;
+  if (connection.status === "disconnecting") return;
+  if (connection.status === "disconnected") {
+    // Nothing to retire, but a sign-in started before this must not finish.
+    await ctx.db.patch("fathomCloserConnections", connection._id, {
+      revision: connection.revision + 1,
+    });
+    return;
+  }
   const revision = connection.revision + 1;
   await ctx.db.patch("fathomCloserConnections", connection._id, {
     status: "disconnecting",

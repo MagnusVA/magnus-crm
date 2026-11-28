@@ -8,16 +8,19 @@ import { FATHOM_BASE } from "./client";
 
 /**
  * Turns the team API key off after the switch to per-closer connections.
- * Run by hand right after the deploy:
+ * Run by hand right after the deploy, against production (`--prod`; without
+ * it the CLI uses the deployment in .env.local):
  *
- *   npx convex run fathom/legacyShutdown:run
- *   npx convex run fathom/legacyShutdown:status
+ *   npx convex run --prod fathom/legacyShutdown:run
+ *   npx convex run --prod fathom/legacyShutdown:status
  *
  * Each run makes one attempt per team-key row: it deletes the row's webhook
  * in Fathom with the key, then erases the key and the webhook secret. If
  * Fathom refuses (401 or 403), the owner deletes that webhook in Fathom's API
- * settings and runs it again with `{"eraseKey": true}`, which erases the key
- * without calling Fathom. Magnus's old route already answers 404. Logs carry
+ * settings and runs it again with `{"eraseKeyFor": "<connectionId>"}`, which
+ * erases that one row's key without calling Fathom. Magnus's old route
+ * already answers 404. Afterwards, revoke the team key in Fathom too: a
+ * queued retry of an old webhook deletion can still hold a copy. Logs carry
  * ids and status codes only. The cleanup PR deletes this file.
  */
 
@@ -96,7 +99,9 @@ const outcome = v.union(
 );
 
 export const run = internalAction({
-  args: { eraseKey: v.optional(v.boolean()) },
+  // Erases this one row's key without calling Fathom, after the owner
+  // deleted its webhook in Fathom by hand.
+  args: { eraseKeyFor: v.optional(v.id("tenantFathomConnections")) },
   returns: v.array(v.object({ connectionId: v.id("tenantFathomConnections"), outcome })),
   handler: async (ctx, a) => {
     const rows: KeyRow[] = [];
@@ -116,7 +121,7 @@ export const run = internalAction({
         results.push({ connectionId, outcome: "already_erased" });
         continue;
       }
-      if (a.eraseKey || !row.webhookId) {
+      if (a.eraseKeyFor === connectionId || !row.webhookId) {
         await ctx.runMutation(internal.fathom.legacyShutdown.erase, { connectionId });
         results.push({ connectionId, outcome: "erased" });
         continue;
@@ -144,7 +149,7 @@ export const run = internalAction({
       } else if (status === 401 || status === 403) {
         await ctx.runMutation(internal.fathom.legacyShutdown.record, {
           connectionId,
-          note: `Fathom refused to delete webhook ${row.webhookId} (HTTP ${status}). Delete it in Fathom's API settings, then run legacyShutdown:run with eraseKey: true.`,
+          note: `Fathom refused to delete webhook ${row.webhookId} (HTTP ${status}). Delete it in Fathom's API settings, then run legacyShutdown:run with {"eraseKeyFor": "${connectionId}"}.`,
         });
         results.push({ connectionId, outcome: "delete_in_fathom" });
       } else {

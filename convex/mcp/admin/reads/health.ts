@@ -164,6 +164,16 @@ export async function buildHealth(ctx: QueryCtx, me: Admin, area?: Area) {
       reasons.push("approval_blocked");
     if (closers.some(({ connection }) => connection?.status === "active" && connection.approvalInvalid))
       reasons.push("approval_no_longer_valid");
+    // A failing sync, or one that hasn't caught up in 90 minutes.
+    if (
+      closers.some(
+        ({ connection }) =>
+          connection?.status === "active" &&
+          (connection.lastErrorCode?.startsWith("sync_") ||
+            (connection.lastSyncedAt !== undefined && now - connection.lastSyncedAt > 90 * 60_000)),
+      )
+    )
+      reasons.push("sync_error");
     if (lowRate) reasons.push("low_recording_rate");
     if (capped || ratePartial) reasons.push("partial_settings");
     const observedAt = closers.reduce<number | null>((latest, { connection }) => {
