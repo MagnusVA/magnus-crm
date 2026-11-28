@@ -85,8 +85,17 @@ function plural(count: number, one: string, many: string) {
 
 /** Closers connected, held calls recorded, and closers needing attention. */
 function FathomFigures({ settings, now }: { settings: FathomSettings; now: number }) {
-  const totals = useCoverage(now)?.totals;
+  const coverage = useCoverage(now);
+  const totals = coverage?.totals;
   const percent = totals && totals.held ? Math.round((totals.recorded / totals.held) * 100) : null;
+  // The same words the rows' rates carry: provisional or partial anywhere makes the total so.
+  const notes = coverage
+    ? [
+        coverage.rows.some((row) => row.rate.provisional) ? "provisional" : null,
+        coverage.capped || coverage.rows.some((row) => row.rate.partial) ? "partial" : null,
+      ].filter(Boolean)
+    : [];
+  const noteText = notes.length ? ` · ${notes.join(" · ")}` : "";
   return (
     <BandFigures>
       <BandFigure
@@ -108,7 +117,7 @@ function FathomFigures({ settings, now }: { settings: FathomSettings; now: numbe
         tip="Held meetings in the window with the closer's own recording matched to the meeting."
         value={totals ? (totals.held ? totals.recorded : "—") : "…"}
         of={totals && totals.held ? totals.held : undefined}
-        caption={percent === null ? "no held calls yet" : `${percent}% · own recording matched`}
+        caption={percent === null ? `no held calls yet${noteText}` : `${percent}% · own recording matched${noteText}`}
       />
       <BandFigure
         label="Need attention"

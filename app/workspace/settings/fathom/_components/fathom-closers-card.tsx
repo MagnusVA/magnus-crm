@@ -300,12 +300,13 @@ function ApprovalPanel({ row, connection, now }: { row: CloserRow; connection: C
   async function run(kind: "approve" | "reject") {
     setBusy(kind);
     try {
+      if (!connection.grantId) throw new Error("This login changed since you opened it. Refresh and try again.");
+      const pins = { connectionId: connection.connectionId, grantId: connection.grantId, email: candidate.email };
       if (kind === "approve") {
-        if (!connection.grantId) throw new Error("This login changed since you opened it. Refresh and try again.");
-        await approve({ connectionId: connection.connectionId, grantId: connection.grantId, email: candidate.email });
+        await approve(pins);
         toast.success(`Approved. ${first}'s last 30 days under this login are importing.`);
       } else {
-        await reject({ connectionId: connection.connectionId });
+        await reject(pins);
         toast.success(`Rejected. ${first} can reconnect with the right Fathom login.`);
       }
     } catch (error) {
@@ -469,7 +470,14 @@ function MissesPanel({
                     confirmLabel: "Reset account",
                     pendingLabel: "Resetting…",
                     run: async () => {
-                      await resetAccount({ connectionId: connection.connectionId });
+                      if (!connection.grantId || !connection.accountEmail) {
+                        throw new Error("This login changed since you opened it. Refresh and try again.");
+                      }
+                      await resetAccount({
+                        connectionId: connection.connectionId,
+                        grantId: connection.grantId,
+                        email: connection.accountEmail,
+                      });
                       toast.success(`${first}'s Fathom account was reset.`);
                     },
                   })

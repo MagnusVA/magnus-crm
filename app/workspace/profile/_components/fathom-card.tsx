@@ -39,6 +39,9 @@ const RETURN_MESSAGES: Record<string, { tone: "success" | "info" | "error"; titl
   signin_required: { tone: "error", title: "Your Magnus sign-in ended.", description: "Sign in and connect again." },
   failed: { tone: "error", title: "Fathom didn't finish connecting.", description: "Try again." },
   not_configured: { tone: "error", title: "Connecting Fathom isn't available yet." },
+  disconnecting: { tone: "info", title: "Fathom is still disconnecting.", description: "Try again in a few minutes." },
+  not_allowed: { tone: "error", title: "You can't connect Fathom right now.", description: "Ask an admin." },
+  too_many_attempts: { tone: "error", title: "Too many tries.", description: "Wait a few minutes, then connect again." },
 };
 
 /** Reads `?fathom=<code>` once, says what happened, then drops the param from the URL. */
@@ -108,10 +111,11 @@ function FathomCardBody({ connection, magnusEmail }: { connection: ConnectionVie
       },
     });
 
-  async function notMe() {
+  async function notMe(grantId: ConnectionView["grantId"], email: string) {
     setRejecting(true);
     try {
-      await rejectMyCandidate({});
+      if (!grantId) throw new Error("This login changed since you opened it. Refresh and try again.");
+      await rejectMyCandidate({ grantId, email });
       toast.success("Got it. Reconnect with the Fathom login you record sales calls with.");
     } catch (error) {
       toast.error(getErrorMessage(error, "Couldn't save that. Try again."));
@@ -167,6 +171,7 @@ function FathomCardBody({ connection, magnusEmail }: { connection: ConnectionVie
       </>
     );
   } else if (connection.candidate) {
+    const candidate = connection.candidate;
     const blocked = Boolean(connection.candidateBlockedReason);
     body = (
       <>
@@ -197,19 +202,36 @@ function FathomCardBody({ connection, magnusEmail }: { connection: ConnectionVie
           <span className="mr-auto text-[13px] text-muted-foreground">
             Not your login? Say so and reconnect with the right one.
           </span>
-          <Button type="button" variant="outline" size="sm" disabled={rejecting} onClick={() => void notMe()}>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={rejecting}
+            onClick={() => void notMe(connection.grantId, candidate.email)}
+          >
             {rejecting ? <Spinner data-icon="inline-start" /> : null}
             That&apos;s not me
           </Button>
-          {blocked ? <StartForm label="Reconnect Fathom" primary /> : null}
+          {blocked ? (
+            <StartForm label="Reconnect Fathom" primary />
+          ) : connection.provenBy !== "magnus_email" ? (
+            <StartForm label="Reconnect" />
+          ) : null}
           {disconnectButton}
         </ActionRow>
       </>
     );
   } else {
     const approved = connection.provenBy === "admin";
+    const invalid = Boolean(connection.approvalInvalid);
     body = (
       <>
+        {invalid ? (
+          <Note tone="warning">
+            That Fathom login is now someone else&apos;s Magnus email, so its calls no longer come in. Reconnect with
+            your own Fathom login.
+          </Note>
+        ) : null}
         {connection.historyImporting ? <Note>Importing your last 30 days of recordings.</Note> : null}
         <Facts>
           <AccountFact connection={connection} magnusEmail={magnusEmail} />
@@ -222,17 +244,24 @@ function FathomCardBody({ connection, magnusEmail }: { connection: ConnectionVie
           <RateFact />
         </Facts>
         <ActionRow>
-          {approved ? (
+          {invalid ? (
             <>
-              <span className="mr-auto text-[13px] text-muted-foreground">
-                Recording with another Fathom login? Reconnect with that one.
-              </span>
-              <StartForm label="Reconnect" />
+              <StartForm label="Reconnect Fathom" primary />
+              <span className="ml-auto">{disconnectButton}</span>
             </>
           ) : (
-            <span className="mr-auto" />
+            <>
+              {approved ? (
+                <span className="mr-auto text-[13px] text-muted-foreground">
+                  Recording with another Fathom login? Reconnect with that one.
+                </span>
+              ) : (
+                <span className="mr-auto" />
+              )}
+              {connection.provenBy !== "magnus_email" ? <StartForm label="Reconnect" /> : null}
+              {disconnectButton}
+            </>
           )}
-          {disconnectButton}
         </ActionRow>
       </>
     );
