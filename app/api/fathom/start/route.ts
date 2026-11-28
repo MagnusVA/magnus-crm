@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { api } from "@/convex/_generated/api";
 import { getErrorCode } from "@/lib/errors";
-import { FATHOM_CALLBACK_PATH, FATHOM_NONCE_COOKIE } from "@/lib/fathom-oauth";
+import { FATHOM_CALLBACK_PATH, fathomNonceCookie } from "@/lib/fathom-oauth";
 import { reportServerError } from "@/lib/observability/report-server-error";
 
 function getConvexUrl() {
@@ -68,8 +68,8 @@ export async function POST(request: NextRequest) {
     const state = new URL(authorizeUrl).searchParams.get("state") ?? "";
     const response = NextResponse.redirect(authorizeUrl, 303);
     response.headers.set("Cache-Control", "no-store");
-    // Bound to its sign-in's state, so another callback can't clear it.
-    response.cookies.set(FATHOM_NONCE_COOKIE, `${state}.${nonce}`, {
+    // Named for its sign-in's state, so another callback can't clear it.
+    response.cookies.set(fathomNonceCookie(state), nonce, {
       httpOnly: true,
       sameSite: "lax",
       secure: process.env.NODE_ENV === "production",

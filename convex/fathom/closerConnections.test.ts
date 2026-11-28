@@ -631,6 +631,27 @@ describe("closerConnections candidate rejection and reset", () => {
   });
 });
 
+describe("closerConnections stale screens", () => {
+  it("refuses Reject and Reset from a screen whose login changed meanwhile", async () => {
+    const f = await fixture();
+    const { connectionId, grantId } = await seedConnection(f, f.closerId, { candidate: ALT });
+    await f.admin.mutation(api.fathom.closerConnections.approveCandidate, { connectionId, grantId, email: ALT });
+    // An approval landed while another screen still showed Reject.
+    expect(
+      await codeOf(f.admin.mutation(api.fathom.closerConnections.rejectCandidate, { connectionId, grantId, email: ALT })),
+    ).toBe("fathom.approval_stale");
+    expect(
+      await codeOf(f.closer.mutation(api.fathom.closerConnections.rejectMyCandidate, { grantId, email: ALT })),
+    ).toBe("fathom.approval_stale");
+    expect((await grantDoc(f, grantId))!.provenEmail).toBe(ALT);
+    await f.admin.mutation(api.fathom.closerConnections.resetAccount, { connectionId, grantId, email: ALT });
+    // The proof is already gone: a second Reset from an old screen is refused.
+    expect(
+      await codeOf(f.admin.mutation(api.fathom.closerConnections.resetAccount, { connectionId, grantId, email: ALT })),
+    ).toBe("fathom.approval_stale");
+  });
+});
+
 describe("closerConnections access", () => {
   async function calls(f: Fixture) {
     const { connectionId, grantId } = await seedConnection(f, f.closerId, { candidate: ALT });

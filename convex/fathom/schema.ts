@@ -236,6 +236,8 @@ export const fathomTables = {
     // Listed by a history import (`hist:` ids), so the rate stays provisional
     // until every one of them is done.
     fromHistory: v.optional(v.boolean()),
+    // Times the sweep restarted this receipt after its job died.
+    strandedRetries: v.optional(v.number()),
   })
     .index("by_tenantId_and_webhookMessageId", ["tenantId", "webhookMessageId"])
     .index("by_grantId_and_status_and_nextAttemptAt", [

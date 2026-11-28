@@ -883,6 +883,16 @@ describe("queue variants and setup", () => {
       status: "warning",
       reasonCodes: expect.arrayContaining(["approval_no_longer_valid"]),
     });
+    // A first sync that never finished counts from the connect time.
+    await f.t.run(async (ctx) => {
+      await ctx.db.patch("fathomGrants", seeded.grantId, { provenBy: undefined, provenEmail: undefined });
+      await ctx.db.patch("fathomCloserConnections", seeded.connectionId, {
+        connectedAt: f.now - 2 * 3_600_000,
+        lastSyncedAt: undefined,
+        lastErrorCode: undefined,
+      });
+    });
+    expect(await fathomHealth()).toMatchObject({ reasonCodes: expect.arrayContaining(["sync_error"]) });
   });
   it("keeps payment risk flags and refuses foreign payment IDs", async () => {
     const f = await fixture(),

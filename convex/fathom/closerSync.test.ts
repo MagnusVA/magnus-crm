@@ -506,11 +506,14 @@ async function activate(f: Fixture, expectedRevision: number, key: string) {
 }
 
 describe("Fathom stranded receipts", () => {
-  it("reschedules a failed receipt over the attempt cap and finalizes a pending one over it", async () => {
+  it("restarts a stranded receipt whatever its attempts, and stops after its stranded-retry cap", async () => {
     const f = await fixture();
-    const due = { receivedAt: NOW - DAY, nextAttemptAt: NOW - MINUTE, attempts: MAX_ATTEMPTS + 1 };
-    const failedId = await newReceipt(f, { ...due, webhookMessageId: "failed", status: "failed" });
-    const pendingId = await newReceipt(f, { ...due, webhookMessageId: "pending" });
+    const due = { receivedAt: NOW - DAY, nextAttemptAt: NOW - MINUTE };
+    // Rate-limit retries raise attempts; only restarts after a dead job count here.
+    const failedId = await newReceipt(f, {
+      ...due, webhookMessageId: "failed", status: "failed", attempts: MAX_ATTEMPTS + 1,
+    });
+    const pendingId = await newReceipt(f, { ...due, webhookMessageId: "pending", strandedRetries: MAX_ATTEMPTS });
 
     await f.sweep();
 
@@ -557,7 +560,7 @@ describe("Fathom stranded receipts", () => {
       newReceipt(f, { ...due, webhookMessageId: "missing", processJobId: missingJobId }),
       newReceipt(f, { ...due, webhookMessageId: "failed", status: "failed", processJobId: failedJobId }),
       newReceipt(f, { ...due, webhookMessageId: "pending", status: "failed", processJobId: pendingJobId }),
-      newReceipt(f, { ...due, webhookMessageId: "exhausted", attempts: MAX_ATTEMPTS }),
+      newReceipt(f, { ...due, webhookMessageId: "exhausted", strandedRetries: MAX_ATTEMPTS }),
       newReceipt(f, { ...due, webhookMessageId: "future", nextAttemptAt: NOW + MINUTE }),
     ]);
 
@@ -588,7 +591,9 @@ describe("Fathom stranded receipts", () => {
       const receipt = (id: Id<"fathomWebhookEvents">) => afterSweep.find((row) => row._id === id)!;
       for (const [id, oldJobId] of [[missingId, missingJobId], [failedId, failedJobId]] as const) {
         const retried = receipt(id);
-        expect(retried.attempts).toBe(3);
+        // The sweep's restarts are counted apart from processing attempts.
+        expect(retried.attempts).toBe(2);
+        expect(retried.strandedRetries).toBe(1);
         expect(retried.processJobId).not.toBe(oldJobId);
         expect(retried.nextAttemptAt).toBeGreaterThan(Date.now());
         expect(await job(retried.processJobId!)).toMatchObject({
@@ -597,7 +602,7 @@ describe("Fathom stranded receipts", () => {
       }
       expect(receipt(pendingId)).toMatchObject({ processJobId: pendingJobId, attempts: 2 });
       expect(receipt(runningReceiptId)).toMatchObject({ processJobId: runningJobId, attempts: 2 });
-      expect(receipt(exhaustedId)).toMatchObject({ status: "failed", attempts: MAX_ATTEMPTS + 1 });
+      expect(receipt(exhaustedId)).toMatchObject({ status: "failed", strandedRetries: MAX_ATTEMPTS + 1 });
       expect(receipt(exhaustedId).nextAttemptAt).toBeUndefined();
       expect(receipt(exhaustedId).processJobId).toBeUndefined();
       expect(receipt(futureId)).toMatchObject({ attempts: 2, nextAttemptAt: NOW + MINUTE });
@@ -672,7 +677,7 @@ describe("Fathom stranded receipts", () => {
     await f.sweep();
     expect((await f.grant()).live?.fromMs).toBeGreaterThan(recordingAt);
     const [requeued] = await f.receipts();
-    expect(requeued).toMatchObject({ _id: stranded._id, attempts: 1, status: "pending" });
+    expect(requeued).toMatchObject({ _id: stranded._id, strandedRetries: 1, status: "pending" });
     expect(requeued.processJobId).not.toBe(stranded.processJobId);
 
     vi.advanceTimersByTime(1);

@@ -768,8 +768,12 @@ describe("Fathom tokens", () => {
     expect(connection?.lastErrorCode).toBeUndefined();
     const grant = await grantDoc(f, grantId);
     expect(grant).toMatchObject({ tokenVersion: 1 });
-    expect(grant?.refreshLease).toBeUndefined();
+    // Held, unsent, until the retry time, so no other worker resends it sooner.
+    expect(grant?.refreshLease).toMatchObject({ until: NOW + delayMs });
+    expect(grant?.refreshLease?.dispatchedAt).toBeUndefined();
     expect(grant?.authLostAtVersion).toBeUndefined();
+    await expect(tokenFor(f, grantId)).rejects.toBeInstanceOf(FathomRetry);
+    expect(fathom.tokenCalls()).toHaveLength(1);
 
     vi.setSystemTime(NOW + delayMs);
     await expect(tokenFor(f, grantId)).resolves.toMatchObject({ token: "at_new", version: 2 });
@@ -1016,5 +1020,37 @@ describe("Fathom tokens", () => {
     const grant = await grantDoc(f, grantId);
     expect(grant).toMatchObject({ tokenVersion: 2 });
     expect(grant!.authLostAtVersion).toBeUndefined();
+  });
+});
+
+describe("Fathom grant checks at dispatch and save", () => {
+  it("doesn't send a request while the connection waits for Reconnect", async () => {
+    const f = await fixture();
+    const { grantId, connectionId } = await seedGrant(f, { accessExpiresAt: NOW + 60 * MINUTE });
+    await f.t.run((ctx) =>
+      ctx.db.patch("fathomCloserConnections", connectionId, { status: "needs_reconnect" }),
+    );
+    const fathom = mockFathom();
+    expect(await lostReason(fetchStatus(f, grantId))).toBe("retired");
+    expect(fathom.calls).toHaveLength(0);
+  });
+
+  it("answers true to a retried webhook save that already went through, and false to another webhook", async () => {
+    const f = await fixture();
+    const { grantId } = await seedGrant(f);
+    await f.t.run((ctx) =>
+      ctx.db.patch("fathomGrants", grantId, { routeKeyHash: "route-hash", routeReservedAt: NOW }),
+    );
+    const args = {
+      grantId,
+      routeKeyHash: "route-hash",
+      webhookId: "wh_1",
+      webhookSecretEnc: "v1:k1:iv:ct",
+      triggers: ["my_recordings"],
+    };
+    expect(await f.t.mutation(internal.fathom.grants.saveWebhook, args)).toBe(true);
+    expect(await f.t.mutation(internal.fathom.grants.saveWebhook, args)).toBe(true);
+    expect(await f.t.mutation(internal.fathom.grants.saveWebhook, { ...args, webhookId: "wh_2" })).toBe(false);
+    expect((await grantDoc(f, grantId))?.webhookId).toBe("wh_1");
   });
 });

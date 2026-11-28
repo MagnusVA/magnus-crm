@@ -238,6 +238,8 @@ export async function grantAccessToken(
     if (lease.status === "gone") throw new FathomAuthLost("gone");
     if (lease.status === "lost") throw new FathomAuthLost("unclear");
     if (lease.status === "busy") {
+      // Waiting out a 429: nothing to wait for here, so reschedule at once.
+      if (lease.held) throw new FathomRetry(Math.max(1_000, lease.until - Date.now()), 429);
       const wait = Math.min(1500, lease.until - Date.now());
       if (round >= 8) throw new FathomRetry(Math.max(15_000, lease.until - Date.now()));
       await sleep(wait);
@@ -265,17 +267,20 @@ export async function grantAccessToken(
     );
     if (outcome.kind === "rate_limited" || outcome.kind === "client_rejected") {
       // Fathom answered without using the refresh token: keep it, try later.
+      const retryMs = outcome.kind === "rate_limited" ? outcome.retryAfterMs : 30 * 60_000;
+      // Held until then, so other workers don't resend it straight away.
       await ctx.runMutation(internal.fathom.grants.releaseRefreshLease, {
         grantId,
         holder,
         answered: true,
+        retryAt: Date.now() + retryMs,
       });
       if (outcome.kind === "client_rejected")
         reportError("fathom.oauth.client_rejected", new Error("Fathom refused the app's credentials"), {
           grantId,
           integration: "fathom",
         });
-      throw new FathomRetry(outcome.kind === "rate_limited" ? outcome.retryAfterMs : 30 * 60_000);
+      throw new FathomRetry(retryMs, outcome.kind === "rate_limited" ? 429 : 401);
     }
     if (outcome.kind === "ok") {
       const [accessTokenEnc, refreshTokenEnc] = await Promise.all([
@@ -373,9 +378,9 @@ export async function grantFetch(
   const send = async (token: string) => {
     await pace(ctx, auth.state.connectionId, opts.heavy ?? false);
     if (!opts.allowRetired) {
-      // A disconnect may have come while this request waited for its slot.
+      // A disconnect or Reconnect may have come while this waited for its slot.
       const now = await ctx.runQuery(internal.fathom.grants.tokenState, { grantId });
-      if (now?.state !== "active") throw new FathomAuthLost("retired");
+      if (!now?.current) throw new FathomAuthLost("retired");
     }
     try {
       return await fetch(`${FATHOM_BASE}${path}`, {
@@ -410,7 +415,7 @@ export async function grantFetch(
         reason: "unauthorized",
       });
       // Another worker saved newer tokens meanwhile: try again with them.
-      if (verdict === "peer_refreshed") throw new FathomRetry(5_000);
+      if (verdict === "peer_refreshed") throw new FathomRetry(5_000, 401);
       throw new FathomAuthLost("unauthorized");
     }
   }
@@ -493,23 +498,25 @@ export async function registerGrantWebhook(
     }
     const created = createdWebhook.parse(await response!.json());
     const state = await ctx.runQuery(internal.fathom.grants.tokenState, { grantId });
+    const save = async () =>
+      state !== null &&
+      (await ctx.runMutation(internal.fathom.grants.saveWebhook, {
+        grantId,
+        routeKeyHash,
+        webhookId: created.id,
+        webhookSecretEnc: await sealSecret(
+          config.tokenKey,
+          created.secret,
+          grantAad(state.tenantId, state.grantKey, "webhookSecret"),
+        ),
+        triggers,
+      }));
     try {
-      saved =
-        state !== null &&
-        (await ctx.runMutation(internal.fathom.grants.saveWebhook, {
-          grantId,
-          routeKeyHash,
-          webhookId: created.id,
-          webhookSecretEnc: await sealSecret(
-            config.tokenKey,
-            created.secret,
-            grantAad(state.tenantId, state.grantKey, "webhookSecret"),
-          ),
-          triggers,
-        }));
+      saved = await save();
     } catch {
-      // Handled like a lost race below, so the new webhook isn't left behind.
-      saved = false;
+      // Once more (a save that went through answers true); then it's handled
+      // like a lost race below, so the new webhook isn't left behind.
+      saved = await save().catch(() => false);
     }
     if (!saved) {
       // A retired grant keeps the webhook for its cleanup, which retries the

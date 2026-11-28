@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { api } from "@/convex/_generated/api";
 import { getErrorCode } from "@/lib/errors";
-import { FATHOM_CALLBACK_PATH, FATHOM_NONCE_COOKIE } from "@/lib/fathom-oauth";
+import { FATHOM_CALLBACK_PATH, fathomNonceCookie } from "@/lib/fathom-oauth";
 import { reportServerError } from "@/lib/observability/report-server-error";
 
 function getConvexUrl() {
@@ -21,14 +21,14 @@ function getConvexUrl() {
  * cookie is cleared only when it belongs to this callback's sign-in, so an
  * older or unrelated callback can't end a newer one.
  */
-function backToProfile(request: NextRequest, code: string, clearCookie: boolean) {
+function backToProfile(request: NextRequest, code: string, clearCookie?: string) {
   const url = new URL("/workspace/profile", request.url);
   url.searchParams.set("fathom", code);
   const response = NextResponse.redirect(url);
   response.headers.set("Cache-Control", "no-store");
   response.headers.set("Referrer-Policy", "no-referrer");
   if (clearCookie)
-    response.cookies.set(FATHOM_NONCE_COOKIE, "", {
+    response.cookies.set(clearCookie, "", {
       httpOnly: true,
       sameSite: "lax",
       secure: process.env.NODE_ENV === "production",
@@ -49,9 +49,10 @@ const RESULT_BY_CODE: Record<string, string> = {
 export async function GET(request: NextRequest) {
   const params = request.nextUrl.searchParams;
   const state = params.get("state");
-  // The cookie is "<state>.<nonce>" for the sign-in this browser started.
-  const [cookieState, nonce] = (request.cookies.get(FATHOM_NONCE_COOKIE)?.value ?? "").split(".");
-  const ours = Boolean(state && nonce && cookieState === state);
+  // This browser's nonce for the sign-in named by the state, if it started it.
+  const cookie = state ? fathomNonceCookie(state) : undefined;
+  const nonce = cookie ? request.cookies.get(cookie)?.value : undefined;
+  const ours = nonce ? cookie : undefined;
 
   const oauthError = params.get("error");
   if (oauthError) {
@@ -59,13 +60,13 @@ export async function GET(request: NextRequest) {
   }
 
   const code = params.get("code");
-  if (!code || !state || !ours) {
-    return backToProfile(request, "expired", false);
+  if (!code || !state || !nonce) {
+    return backToProfile(request, "expired");
   }
 
   const auth = await withAuth();
   if (!auth.user || !auth.accessToken) {
-    return backToProfile(request, "signin_required", true);
+    return backToProfile(request, "signin_required", ours);
   }
 
   const convex = new ConvexHttpClient(getConvexUrl());
@@ -73,11 +74,11 @@ export async function GET(request: NextRequest) {
 
   try {
     await convex.action(api.fathom.closerOAuth.complete, { code, state, nonce });
-    return backToProfile(request, "connected", true);
+    return backToProfile(request, "connected", ours);
   } catch (error) {
     const backendCode = getErrorCode(error);
     if (backendCode?.startsWith("auth.")) {
-      return backToProfile(request, "signin_required", true);
+      return backToProfile(request, "signin_required", ours);
     }
     const result = (backendCode && RESULT_BY_CODE[backendCode]) ?? "failed";
     if (result === "failed") {
@@ -90,6 +91,6 @@ export async function GET(request: NextRequest) {
         error_code: backendCode ?? "unknown",
       });
     }
-    return backToProfile(request, result, true);
+    return backToProfile(request, result, ours);
   }
 }

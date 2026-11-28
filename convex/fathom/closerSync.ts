@@ -125,15 +125,13 @@ async function retryStranded(ctx: MutationCtx, grantId: Id<"fathomGrants">): Pro
           continue;
         }
       }
-      const attempts = (e.attempts ?? 0) + 1;
-      // A failed receipt already has a retry that `fail` allowed (rate limits
-      // retry for the receipt's whole life); only one that never got that far
-      // is capped by attempts.
-      const outOfAttempts = status === "pending" && attempts > MAX_ATTEMPTS;
-      if (outOfAttempts || e.receivedAt + RECEIPT_LIFETIME_MS <= now) {
+      // Counted apart from `attempts`, which rate-limit retries also raise:
+      // a receipt whose job keeps dying stops after this many restarts.
+      const strandedRetries = (e.strandedRetries ?? 0) + 1;
+      if (strandedRetries > MAX_ATTEMPTS || e.receivedAt + RECEIPT_LIFETIME_MS <= now) {
         await ctx.db.patch("fathomWebhookEvents", e._id, {
           status: "failed",
-          attempts,
+          strandedRetries,
           error: "Processing stopped and won't be retried.",
           nextAttemptAt: undefined,
         });
@@ -144,7 +142,7 @@ async function retryStranded(ctx: MutationCtx, grantId: Id<"fathomGrants">): Pro
         eventId: e._id,
       });
       await ctx.db.patch("fathomWebhookEvents", e._id, {
-        attempts,
+        strandedRetries,
         processJobId,
         nextAttemptAt: now + delayMs + STALE_AFTER_MS,
       });

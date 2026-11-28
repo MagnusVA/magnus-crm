@@ -170,7 +170,8 @@ export async function buildHealth(ctx: QueryCtx, me: Admin, area?: Area) {
         ({ connection }) =>
           connection?.status === "active" &&
           (connection.lastErrorCode?.startsWith("sync_") ||
-            (connection.lastSyncedAt !== undefined && now - connection.lastSyncedAt > 90 * 60_000)),
+            // Measured from the connect until the first sync finishes.
+            now - (connection.lastSyncedAt ?? connection.connectedAt ?? now) > 90 * 60_000),
       )
     )
       reasons.push("sync_error");

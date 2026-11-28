@@ -367,8 +367,7 @@ async function clearCandidate(
 ) {
   if (connection.currentGrantId !== pins.grantId) throw staleLogin();
   const grant = await ctx.db.get("fathomGrants", pins.grantId);
-  if (!grant?.candidate) return;
-  if (grant.candidate.email !== normalizeRecorderEmail(pins.email)) throw staleLogin();
+  if (grant?.candidate?.email !== normalizeRecorderEmail(pins.email)) throw staleLogin();
   await ctx.db.patch("fathomGrants", grant._id, {
     candidate: undefined,
     rejectedEmails: withPreviousEmail(grant.rejectedEmails, grant.candidate.email),
@@ -415,8 +414,8 @@ export const resetAccount = mutation({
     // Pinned to the grant and login the admin saw, so a newer one is never reset.
     if (connection.currentGrantId !== args.grantId) throw staleLogin();
     const grant = await ctx.db.get("fathomGrants", args.grantId);
-    if (!grant || grant.state !== "active" || grant.provenEmail === undefined) return null;
-    if (grant.provenEmail !== normalizeRecorderEmail(args.email)) throw staleLogin();
+    if (grant?.state !== "active" || grant.provenEmail !== normalizeRecorderEmail(args.email))
+      throw staleLogin();
     await ctx.db.patch("fathomGrants", grant._id, {
       provenEmail: undefined,
       provenBy: undefined,

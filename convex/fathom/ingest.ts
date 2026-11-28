@@ -129,6 +129,25 @@ export const event = internalQuery({
   },
 });
 
+/** Whether a receipt with this message id holds this payload file. */
+export const receiptHoldsFile = internalQuery({
+  args: {
+    tenantId: v.id("tenants"),
+    webhookMessageId: v.string(),
+    payloadStorageId: v.id("_storage"),
+  },
+  returns: v.boolean(),
+  handler: async (ctx, a) => {
+    const receipt = await ctx.db
+      .query("fathomWebhookEvents")
+      .withIndex("by_tenantId_and_webhookMessageId", (q) =>
+        q.eq("tenantId", a.tenantId).eq("webhookMessageId", a.webhookMessageId),
+      )
+      .unique();
+    return receipt?.payloadStorageId === a.payloadStorageId;
+  },
+});
+
 export const exists = internalQuery({
   args: { tenantId: v.id("tenants"), fathomRecordingId: v.number() },
   returns: v.boolean(),

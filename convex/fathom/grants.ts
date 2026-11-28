@@ -21,6 +21,8 @@ import { listingEmails } from "./ownership";
  * reached Fathom. An unclear outcome is never resent; the closer reconnects.
  */
 const REFRESH_LEASE_MS = 60_000;
+// Holds the lease after a token-endpoint 429 until its Retry-After.
+const RETRY_HOLD = "retry-after";
 const ROUTE_RESERVATION_MS = 10 * 60_000;
 const CLEANUP_LEASE_MS = 2 * 60_000;
 const MAX_CLEANUP_ATTEMPTS = 8;
@@ -117,7 +119,7 @@ export const acquireRefreshLease = internalMutation({
     v.object({ status: v.literal("peer_refreshed") }),
     v.object({ status: v.literal("gone") }),
     v.object({ status: v.literal("lost") }),
-    v.object({ status: v.literal("busy"), until: v.number() }),
+    v.object({ status: v.literal("busy"), until: v.number(), held: v.boolean() }),
     v.object({
       status: v.literal("leased"),
       refreshTokenEnc: v.string(),
@@ -133,7 +135,7 @@ export const acquireRefreshLease = internalMutation({
     const now = Date.now();
     const lease = grant.refreshLease;
     if (lease && lease.until > now && lease.holder !== a.holder)
-      return { status: "busy" as const, until: lease.until };
+      return { status: "busy" as const, until: lease.until, held: lease.holder === RETRY_HOLD };
     if (lease && lease.until <= now && lease.dispatchedAt !== undefined) {
       // A refresh went out and its worker never reported back: unclear.
       await markAuthLost(ctx, grant, "unclear");
@@ -173,13 +175,21 @@ export const markRefreshDispatched = internalMutation({
  * (`answered`: a 429 or a refused app).
  */
 export const releaseRefreshLease = internalMutation({
-  args: { grantId: v.id("fathomGrants"), holder: v.string(), answered: v.optional(v.boolean()) },
+  args: {
+    grantId: v.id("fathomGrants"),
+    holder: v.string(),
+    answered: v.optional(v.boolean()),
+    // After a 429: no worker refreshes this grant again before then.
+    retryAt: v.optional(v.number()),
+  },
   returns: v.null(),
   handler: async (ctx, a) => {
     const grant = await ctx.db.get("fathomGrants", a.grantId);
     const lease = grant?.refreshLease;
     if (grant && lease?.holder === a.holder && (a.answered || lease.dispatchedAt === undefined))
-      await ctx.db.patch("fathomGrants", grant._id, { refreshLease: undefined });
+      await ctx.db.patch("fathomGrants", grant._id, {
+        refreshLease: a.retryAt === undefined ? undefined : { holder: RETRY_HOLD, until: a.retryAt },
+      });
     return null;
   },
 });
@@ -349,6 +359,8 @@ export const saveWebhook = internalMutation({
   handler: async (ctx, a) => {
     const grant = await ctx.db.get("fathomGrants", a.grantId);
     if (!grant) return false;
+    // A retry of a save that already went through.
+    if (grant.webhookId === a.webhookId && grant.routeKeyHash === a.routeKeyHash) return true;
     const { current } = await isCurrentGrant(ctx, grant);
     if (!current || grant.routeKeyHash !== a.routeKeyHash || grant.webhookId) return false;
     await ctx.db.patch("fathomGrants", grant._id, {
