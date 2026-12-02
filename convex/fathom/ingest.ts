@@ -16,7 +16,7 @@ import {
   recordingInput,
   summarySchema,
 } from "./validators";
-import { matchRecording } from "./matching";
+import { matchRecording, nearOwnMeeting } from "./matching";
 import { recordMatch } from "./recordings";
 import { FathomRetry } from "./client";
 import { FathomAuthLost, grantFetch } from "./tokens";
@@ -182,7 +182,8 @@ async function discard(ctx: MutationCtx, e: Doc<"fathomWebhookEvents">) {
 /**
  * Decides what happens to a receipt before anything is fetched:
  * - the closer's own call with a client: process it;
- * - their own internal call: drop it, keeping the 7-day trace call insights reads;
+ * - their own internal call (no external invitee and none of their meetings at
+ *   that time): drop it, keeping the 7-day trace call insights reads;
  * - someone else's call: discard it and count it;
  * - a login nobody owns yet, first seen on the closer's own-recordings
  *   webhook: hold it as a candidate for an admin to approve, and discard the
@@ -225,7 +226,15 @@ export const classify = internalMutation({
         });
         await ctx.db.patch("fathomCloserConnections", connection._id, { accountEmail: email });
       }
-      if (!a.hasExternalInvitee) {
+      // Internal only when Fathom saw no client and no meeting of theirs was at that time.
+      if (
+        !a.hasExternalInvitee &&
+        !(await nearOwnMeeting(ctx, {
+          tenantId: grant.tenantId,
+          userId: grant.userId,
+          recordingStartAt: a.recordingStartAt,
+        }))
+      ) {
         if (e.payloadStorageId) await ctx.storage.delete(e.payloadStorageId);
         await ctx.db.patch("fathomWebhookEvents", e._id, {
           status: "dropped",

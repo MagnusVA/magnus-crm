@@ -397,9 +397,24 @@ function MissesPanel({
   const misses = useQuery(api.fathom.coverage.misses, wanted ? { userId: row.userId, now } : "skip");
   const disconnect = useMutation(api.fathom.closerConnections.disconnectCloser);
   const resetAccount = useMutation(api.fathom.closerConnections.resetAccount);
+  const importPast = useMutation(api.fathom.closerConnections.importPastRecordings);
+  const [importing, setImporting] = useState(false);
   const connection = row.connection;
   const first = firstName(row.name);
   const missed = row.rate.held - row.rate.recorded;
+
+  async function syncPast() {
+    if (!connection?.grantId) return;
+    setImporting(true);
+    try {
+      await importPast({ connectionId: connection.connectionId, grantId: connection.grantId });
+      toast.success(`Importing ${first}'s last 30 days. Calls already in Magnus are skipped.`);
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Couldn't start the import."));
+    } finally {
+      setImporting(false);
+    }
+  }
 
   return (
     <div className="grid gap-x-8 gap-y-4 @3xl/closers:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
@@ -458,6 +473,18 @@ function MissesPanel({
         </dl>
         {connection && (connection.status === "active" || connection.status === "needs_reconnect") ? (
           <div className="mt-2.5 flex flex-wrap gap-2">
+            {connection.status === "active" && connection.grantId ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={importing || connection.historyImporting}
+                onClick={() => void syncPast()}
+              >
+                {importing || connection.historyImporting ? <Spinner data-icon="inline-start" /> : null}
+                {connection.historyImporting ? "Importing past 30 days…" : "Sync past 30 days"}
+              </Button>
+            ) : null}
             {connection.provenBy === "admin" && connection.accountEmail ? (
               <Button
                 type="button"

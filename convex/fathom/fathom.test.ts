@@ -750,6 +750,41 @@ describe("Per-closer Fathom ingestion", () => {
     expect(f.fetch).not.toHaveBeenCalled();
   });
 
+  it("keeps a call Fathom saw as internal when one of the closer's meetings was at that time", async () => {
+    const f = await fixture();
+    const internalOnly = { calendar_invitees_domains_type: "only_internal", calendar_invitees: [] };
+    const start = Date.now() - 3600_000;
+    const heldId = await meeting(f, { at: start + 10 * 60_000, status: "held" });
+    await meeting(f, { at: start - 4 * 3600_000, status: "canceled" });
+
+    const kept = await ingest(f, payload(internalOnly), "kept");
+    expect((await recordings(f))).toMatchObject([{ fathomRecordingId: 42, meetingId: heldId, matchStatus: "matched" }]);
+    expect((await f.t.run((ctx) => ctx.db.get("fathomWebhookEvents", kept.event._id)))?.status).toBe("processed");
+
+    // Only a canceled meeting near it: still an internal call.
+    const nearCanceled = new Date(start - 4 * 3600_000).toISOString();
+    const dropped = await ingest(f, payload({
+      ...internalOnly,
+      recording_id: 43,
+      recording_start_time: nearCanceled,
+      scheduled_start_time: nearCanceled,
+    }), "near-canceled");
+    // No meeting at all: an internal call.
+    const lone = new Date(start - 10 * 3600_000).toISOString();
+    const alone = await ingest(f, payload({
+      ...internalOnly,
+      recording_id: 44,
+      recording_start_time: lone,
+      scheduled_start_time: lone,
+    }), "alone");
+    for (const { event } of [dropped, alone])
+      expect(await f.t.run((ctx) => ctx.db.get("fathomWebhookEvents", event._id))).toMatchObject({
+        status: "dropped",
+        droppedRecordedByEmail: "closer@example.com",
+      });
+    expect((await recordings(f)).map((row) => row.fathomRecordingId)).toEqual([42]);
+  });
+
   it("ingests a sync recording but waits for a webhook to prove the Magnus email", async () => {
     const f = await fixture();
     await f.t.run((ctx) => ctx.db.patch("users", f.closerId, { email: "Closer@Example.COM" }));

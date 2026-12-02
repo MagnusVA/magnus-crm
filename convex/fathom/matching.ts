@@ -2,6 +2,29 @@ import type { Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { isPlaceholderEmail, normalizeEmail } from "../lib/normalization";
 
+/**
+ * Whether one of the closer's own meetings, not canceled, is scheduled within
+ * 30 minutes of a recording's start: the same window matching uses. Fathom
+ * marks a call internal when the prospect isn't on its calendar event, so
+ * this keeps a sales call that Fathom's invitee list misses.
+ */
+export async function nearOwnMeeting(
+  ctx: MutationCtx,
+  args: { tenantId: Id<"tenants">; userId: Id<"users">; recordingStartAt: number },
+) {
+  const nearby = await ctx.db
+    .query("meetings")
+    .withIndex("by_tenantId_and_assignedCloserId_and_scheduledAt", (q) =>
+      q
+        .eq("tenantId", args.tenantId)
+        .eq("assignedCloserId", args.userId)
+        .gte("scheduledAt", args.recordingStartAt - 30 * 60_000)
+        .lte("scheduledAt", args.recordingStartAt + 30 * 60_000),
+    )
+    .take(100);
+  return nearby.some((meeting) => meeting.status !== "canceled");
+}
+
 /** Matching only reads meetings and existing real identifiers. It never resolves or writes identity. */
 export async function matchRecording(
   ctx: MutationCtx,

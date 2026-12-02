@@ -358,6 +358,47 @@ export const approveCandidate = mutation({
   },
 });
 
+/**
+ * An admin imports a closer's last 30 days again, for calls missed or dropped
+ * the first time. A new import epoch gives every listed recording a new
+ * receipt id; recordings already in Magnus are skipped. Pinned to the grant
+ * the admin saw, and refused while an import is still unfinished.
+ */
+export const importPastRecordings = mutation({
+  args: {
+    connectionId: v.id("fathomCloserConnections"),
+    grantId: v.id("fathomGrants"),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const actor = await requireTenantUser(ctx, ADMIN_ROLES);
+    const connection = await adminConnection(ctx, actor.tenantId, args.connectionId);
+    const grant = await ctx.db.get("fathomGrants", args.grantId);
+    if (
+      connection.status !== "active" ||
+      connection.currentGrantId !== args.grantId ||
+      !grant ||
+      grant.tenantId !== actor.tenantId ||
+      grant.state !== "active"
+    )
+      throw rejectRequest(
+        "fathom.import_stale",
+        "This connection changed since you opened it. Refresh and try again.",
+      );
+    if (grant.history || (await historyInFlight(ctx, grant._id)))
+      throw rejectRequest("fathom.import_running", "Past recordings are still importing. Try again when it finishes.");
+    const now = Date.now();
+    await ctx.db.patch("fathomGrants", grant._id, reopenedHistory(grant, await listingEmails(ctx, grant), now));
+    await ctx.scheduler.runAfter(0, internal.fathom.closerSync.kickGrant, { grantId: grant._id });
+    log.info("fathom.history.reimport_started", {
+      tenantId: actor.tenantId,
+      connectionId: connection._id,
+      actorUserId: actor.userId,
+    });
+    return null;
+  },
+});
+
 const staleLogin = () =>
   rejectRequest("fathom.approval_stale", "This login changed since you opened it. Refresh and try again.");
 

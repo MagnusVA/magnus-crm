@@ -583,6 +583,83 @@ describe("closerConnections.approveCandidate", () => {
   });
 });
 
+describe("closerConnections.importPastRecordings", () => {
+  const historyReceipt = (f: Fixture, grantId: Id<"fathomGrants">, epoch: number, status: "pending" | "dropped") =>
+    f.t.run((ctx) => ctx.db.insert("fathomWebhookEvents", {
+      tenantId: f.tenantId,
+      grantId,
+      webhookMessageId: `hist:${grantId}:${epoch}:42`,
+      fromHistory: true,
+      status,
+      receivedAt: NOW,
+      payload: "",
+    }));
+
+  it("can't be called by a closer or another tenant's admin", async () => {
+    const f = await fixture();
+    const { connectionId, grantId } = await seedConnection(f, f.closerId);
+    expect(await codeOf(f.closer.mutation(api.fathom.closerConnections.importPastRecordings, { connectionId, grantId })))
+      .toBe("auth.insufficient_permissions");
+    expect(await codeOf(f.adminB.mutation(api.fathom.closerConnections.importPastRecordings, { connectionId, grantId })))
+      .not.toBe("resolved");
+    expect((await grantDoc(f, grantId))!.history).toBeUndefined();
+  });
+
+  it("reopens the 30-day import under a new epoch, so a dropped recording is listed again", async () => {
+    const f = await fixture();
+    const { connectionId, grantId } = await seedConnection(f, f.closerId);
+    await historyReceipt(f, grantId, 1, "dropped");
+    const at = NOW + HOUR;
+    vi.setSystemTime(at);
+    await f.admin.mutation(api.fathom.closerConnections.importPastRecordings, { connectionId, grantId });
+
+    const grant = await grantDoc(f, grantId);
+    expect(grant).toMatchObject({
+      historyEpoch: 2,
+      history: { fromMs: at - 30 * DAY, toMs: at, emails: ["closer@example.com"], epoch: 2, startedAt: at },
+    });
+    expect(grant!.historyDoneAt).toBeUndefined();
+    expect(
+      (await scheduled(f)).some((j) => j.name.includes("kickGrant") && j.args[0]?.grantId === grantId),
+    ).toBe(true);
+    // The earlier import's dropped receipt doesn't hide the recording from the new one.
+    expect(await f.t.query(internal.fathom.closerSync.unseen, {
+      tenantId: f.tenantId,
+      items: [{ recordingId: 42, webhookMessageId: `hist:${grantId}:2:42` }],
+    })).toEqual([42]);
+  });
+
+  it("refuses while an import is open or its receipts are unfinished", async () => {
+    const f = await fixture();
+    const { connectionId, grantId } = await seedConnection(f, f.closerId);
+    await historyReceipt(f, grantId, 1, "pending");
+    expect(await codeOf(f.admin.mutation(api.fathom.closerConnections.importPastRecordings, { connectionId, grantId })))
+      .toBe("fathom.import_running");
+
+    await f.t.run(async (ctx) => {
+      for (const e of await ctx.db.query("fathomWebhookEvents").take(10)) await ctx.db.delete("fathomWebhookEvents", e._id);
+      await ctx.db.patch("fathomGrants", grantId, {
+        history: { fromMs: NOW - 30 * DAY, toMs: NOW, emails: ["closer@example.com"], epoch: 1, startedAt: NOW },
+      });
+    });
+    expect(await codeOf(f.admin.mutation(api.fathom.closerConnections.importPastRecordings, { connectionId, grantId })))
+      .toBe("fathom.import_running");
+    expect((await grantDoc(f, grantId))!.historyEpoch).toBe(1);
+  });
+
+  it("refuses a connection that needs reconnecting or a grant the admin didn't see", async () => {
+    const f = await fixture();
+    const { connectionId, grantId } = await seedConnection(f, f.closerId, { status: "needs_reconnect" });
+    expect(await codeOf(f.admin.mutation(api.fathom.closerConnections.importPastRecordings, { connectionId, grantId })))
+      .toBe("fathom.import_stale");
+    const active = await seedConnection(f, f.otherId);
+    expect(await codeOf(f.admin.mutation(api.fathom.closerConnections.importPastRecordings, {
+      connectionId: active.connectionId,
+      grantId,
+    }))).toBe("fathom.import_stale");
+  });
+});
+
 describe("closerConnections candidate rejection and reset", () => {
   it("rejectMyCandidate clears the closer's candidate and remembers the email", async () => {
     const f = await fixture();
