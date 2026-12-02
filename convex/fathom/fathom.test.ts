@@ -755,6 +755,8 @@ describe("Per-closer Fathom ingestion", () => {
     const internalOnly = { calendar_invitees_domains_type: "only_internal", calendar_invitees: [] };
     const start = Date.now() - 3600_000;
     const heldId = await meeting(f, { at: start + 10 * 60_000, status: "held" });
+    // A canceled booking in the same window doesn't make the match ambiguous.
+    await meeting(f, { at: start - 10 * 60_000, status: "canceled" });
     await meeting(f, { at: start - 4 * 3600_000, status: "canceled" });
 
     const kept = await ingest(f, payload(internalOnly), "kept");

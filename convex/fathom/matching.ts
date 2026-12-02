@@ -36,7 +36,7 @@ export async function matchRecording(
     meetingUrl?: string;
   },
 ) {
-  const candidates = await ctx.db
+  const inWindow = await ctx.db
     .query("meetings")
     .withIndex("by_tenantId_and_assignedCloserId_and_scheduledAt", (q) =>
       q
@@ -46,7 +46,10 @@ export async function matchRecording(
         .lte("scheduledAt", args.recordingStartAt + 30 * 60_000),
     )
     .take(101);
-  if (candidates.length === 0 || candidates.length > 100) return null;
+  if (inWindow.length === 0 || inWindow.length > 100) return null;
+  // A canceled booking next to a held one isn't the call; it's a candidate only when nothing else is.
+  const live = inWindow.filter((meeting) => meeting.status !== "canceled");
+  const candidates = live.length ? live : inWindow;
   if (candidates.length === 1)
     return { meetingId: candidates[0]._id, matchMethod: "time_only" as const };
   if (args.inviteeEmails.length > 100) return null;
