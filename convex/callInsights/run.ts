@@ -228,17 +228,23 @@ export const load = internalQuery({
     const recorderUser = recording.recordedByUserId
       ? await ctx.db.get("users", recording.recordedByUserId)
       : null;
-    const rosterMember = await ctx.db
-      .query("fathomOrgMembers")
-      .withIndex("by_tenantId_and_email", (q) =>
-        q.eq("tenantId", run.tenantId).eq("email", recorderEmail),
-      )
-      .first();
+    // Fathom's name for the recorder; the roster is read only for recordings
+    // stored before the name was kept (the cleanup PR removes that fallback).
+    const rosterName = recording.recorderDisplayName
+      ? undefined
+      : (
+          await ctx.db
+            .query("fathomOrgMembers")
+            .withIndex("by_tenantId_and_email", (q) =>
+              q.eq("tenantId", run.tenantId).eq("email", recorderEmail),
+            )
+            .first()
+        )?.name;
     const recorderNames = [
       recorderUser?.tenantId === run.tenantId
         ? recorderUser.fullName
         : undefined,
-      rosterMember?.name,
+      recording.recorderDisplayName ?? rosterName,
     ].filter((name): name is string => Boolean(name && name.trim()));
 
     // Any other recording the same person made around this meeting, stored or

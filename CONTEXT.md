@@ -137,6 +137,9 @@ Priority (books soon; `normal` in code) or Standard (books further out; `extende
 Which event type each DM team's portal links book, per program and scheduling mode: one event type per cell. The Shared column covers every team that uses Shared and has nothing of its own in that cell. Coverage never changes which program a booking counts for; the event type decides that.
 _Avoid_: team routes, portal visibility, published event types
 
+**Recording rate**:
+The share of a closer's held meetings in the last 14 completed business days that have the closer's own matched recording.
+
 ## Credit and history
 
 **Team member**:

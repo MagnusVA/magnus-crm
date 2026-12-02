@@ -221,6 +221,15 @@ export async function applyPrepared<A>(
   approval?: { approvedByUserId: Id<"users">; approvedVia: string },
 ): Promise<ApplyOutcome> {
   const args = JSON.parse(row.argsJson ?? "null") as A;
+  // Stored single changes created by the old repair tool can outlive its schema.
+  if (row.tool === "magnus_repair" && (args as { action?: { kind?: string } } | null)?.action?.kind === "link_fathom_recorder") {
+    return await refusePrepared(
+      ctx,
+      row,
+      "fathom.recorder_link_removed",
+      "Fathom recorder linking has been retired. Each closer connects Fathom from their Magnus profile.",
+    );
+  }
   const before = JSON.parse(row.pinsJson ?? "{}") as Pins;
   const now = await committer.pins(ctx, actor, args);
   const keys = new Set([...Object.keys(before), ...Object.keys(now)]);

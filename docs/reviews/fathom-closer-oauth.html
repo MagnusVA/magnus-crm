@@ -1,0 +1,1158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fathom Per Closer</title>
+<meta name="description" content="Plan for replacing the team Fathom API key with a Fathom login per closer: why, architecture, the connect flow, screens, the recording rate, rollout and the decisions needed.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=Barlow+Condensed:wght@500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script>
+/* Theme before paint. Inside a host frame, follow the host's background; standalone, follow the OS or the toggle. */
+(function(){
+  var d=document.documentElement, embed=false;
+  try{embed=window.self!==window.top}catch(e){embed=true}
+  if(embed){
+    d.classList.add("embed");
+    var bg=getComputedStyle(d).getPropertyValue("--background").trim();
+    if(bg){
+      var c=document.createElement("canvas").getContext("2d");c.fillStyle=bg;var h=c.fillStyle;
+      if(/^#/.test(h)){var r=parseInt(h.substr(1,2),16),g=parseInt(h.substr(3,2),16),b=parseInt(h.substr(5,2),16);
+        d.setAttribute("data-theme",(0.299*r+0.587*g+0.114*b)<128?"dark":"light");}
+    }
+  }else{
+    try{var t=localStorage.getItem("fathom-plan-theme");if(t)d.setAttribute("data-theme",t)}catch(e){}
+  }
+})();
+</script>
+<style>
+/* Magnus tokens, copied from app/globals.css and DESIGN.md so the mockups read as the real app. */
+:root{
+  --radius:7px; --radius-card:9.8px;
+  --bg:#f5f6f8; --fg:#141a28; --card:#ffffff;
+  --primary:#84b135; --on-primary:#141a28; --primary-ink:#4a7212;
+  --muted:#eef1f5; --muted-fg:#4f596b; --border:#e3e7ed; --input:#d5dbe3;
+  --lost:#d93a40; --danger-ink:#b42328;
+  --warning:#f5b700; --warning-surface:#fff4cc; --warning-ink:#7a5200;
+  --booked:#4c6fd0; --booked-ink:#2b4aa8; --held:#8e99ac; --held-ink:#4f596b; --fu:#2a9d95; --fu-ink:#1d756f;
+  --sidebar:#141a28; --sidebar-fg:#e6eaf1; --sidebar-accent:#1d2536; --sidebar-border:rgb(242 244 247 / .08);
+  --board:#141a28; --board-fg:#eef1f6; --board-muted:#9aa4b6; --board-raised:#1d2536; --board-line:rgb(242 244 247 / .08);
+  --code-bg:#f0f2f6; --grid:rgb(20 26 40 / .05);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#090d14; --fg:#eef1f6; --card:#121826;
+    --primary-ink:#a6cf5e; --muted:#1a2131; --muted-fg:#98a2b3; --border:rgb(255 255 255 / .09); --input:rgb(255 255 255 / .14);
+    --lost:#e5484d; --danger-ink:#ff8a8e; --warning-surface:#3a2f0a; --warning-ink:#ffd666;
+    --booked:#6f8fe6; --booked-ink:#9db4f2; --held:#98a2b3; --held-ink:#b9c2d0; --fu:#3fb8b0; --fu-ink:#7ccbc6;
+    --sidebar:#0d121c; --sidebar-accent:#182032; --sidebar-border:rgb(242 244 247 / .07);
+    --board:#1b2336; --board-raised:#26304a; --board-line:rgb(242 244 247 / .1);
+    --code-bg:#151c2b; --grid:rgb(255 255 255 / .04);
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#090d14; --fg:#eef1f6; --card:#121826;
+  --primary-ink:#a6cf5e; --muted:#1a2131; --muted-fg:#98a2b3; --border:rgb(255 255 255 / .09); --input:rgb(255 255 255 / .14);
+  --lost:#e5484d; --danger-ink:#ff8a8e; --warning-surface:#3a2f0a; --warning-ink:#ffd666;
+  --booked:#6f8fe6; --booked-ink:#9db4f2; --held:#98a2b3; --held-ink:#b9c2d0; --fu:#3fb8b0; --fu-ink:#7ccbc6;
+  --sidebar:#0d121c; --sidebar-accent:#182032; --sidebar-border:rgb(242 244 247 / .07);
+  --board:#1b2336; --board-raised:#26304a; --board-line:rgb(242 244 247 / .1);
+  --code-bg:#151c2b; --grid:rgb(255 255 255 / .04);
+  color-scheme: dark;
+}
+
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:64px}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:Barlow,system-ui,sans-serif;font-size:15px;line-height:1.55;-webkit-font-smoothing:antialiased}
+.embed body{background:transparent}
+.embed .topbar{display:none}
+.cond{font-family:"Barlow Condensed",Barlow,sans-serif;font-variant-numeric:tabular-nums}
+.mono,code{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:.82em}
+code{background:var(--code-bg);padding:1px 5px;border-radius:4px;border:1px solid var(--border);overflow-wrap:anywhere}
+a{color:var(--primary-ink)}
+p{margin:0 0 .8em}
+.wrap{max-width:1240px;margin:0 auto;padding:0 24px}
+@media (max-width:640px){.wrap{padding:0 16px}}
+
+.topbar{position:sticky;top:0;z-index:50;background:var(--sidebar);color:var(--sidebar-fg);border-bottom:1px solid var(--sidebar-border)}
+.topbar .wrap{display:flex;align-items:center;gap:18px;height:52px}
+.brand{display:flex;align-items:center;gap:9px;font-weight:600;white-space:nowrap}
+.brand-mark{width:22px;height:22px;border-radius:6px;background:var(--primary);display:grid;place-items:center;color:var(--on-primary);font:700 13px "Barlow Condensed"}
+.toc{display:flex;gap:2px;overflow-x:auto;scrollbar-width:none;flex:1}
+.toc::-webkit-scrollbar{display:none}
+.toc a{color:var(--board-muted);text-decoration:none;font:600 12px/1 "Barlow Condensed";letter-spacing:.12em;text-transform:uppercase;padding:8px 9px;border-radius:5px;white-space:nowrap}
+.toc a:hover,.toc a.on{color:#fff;background:var(--sidebar-accent)}
+.toc a.on{box-shadow:inset 0 -2px 0 var(--primary)}
+.theme-btn{background:var(--board-raised);color:var(--board-fg);border:1px solid rgb(255 255 255 / .15);border-radius:6px;height:28px;padding:0 10px;font:600 12px "Barlow Condensed";letter-spacing:.1em;text-transform:uppercase;cursor:pointer}
+
+section.sec{padding:52px 0 8px}
+.eyebrow{font:600 12px/1 "Barlow Condensed";letter-spacing:.16em;text-transform:uppercase;color:var(--primary-ink);margin-bottom:10px}
+h1,h2,h3,h4,h5{margin:0;line-height:1.15}
+h2.sec-title{font-size:30px;font-weight:600;letter-spacing:-.01em;margin-bottom:10px}
+.lede{font-size:17px;color:var(--muted-fg);max-width:800px;margin-bottom:24px}
+h3.sub{font-size:20px;font-weight:600;margin:34px 0 8px}
+.sub-lede{color:var(--muted-fg);max-width:840px;margin-bottom:14px}
+.muted{color:var(--muted-fg)}
+.small{font-size:13px}
+
+.card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius-card)}
+.card-h{display:flex;align-items:center;gap:8px;min-height:44px;padding:8px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap}
+.card-h h4{font-size:15px;font-weight:600}
+.card-h .meta{margin-left:auto;font-size:13px;color:var(--muted-fg);display:flex;gap:8px;align-items:center}
+.card-b{padding:14px 16px}
+.card-f{display:flex;justify-content:space-between;align-items:center;gap:10px;min-height:40px;padding:8px 16px;border-top:1px solid var(--border);font-size:13px;color:var(--muted-fg);font-weight:500;flex-wrap:wrap}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+@media (max-width:900px){.grid2,.grid3{grid-template-columns:1fr}}
+
+.board{background:var(--board);color:var(--board-fg);border-radius:var(--radius-card);overflow:hidden}
+:root[data-theme="dark"] .board{box-shadow:0 0 0 1px rgb(238 241 246 / .1)}
+.lbl{font:600 11px/1 "Barlow Condensed";letter-spacing:.14em;text-transform:uppercase;color:var(--muted-fg)}
+.board .lbl{color:var(--board-muted)}
+
+.chip{display:inline-flex;align-items:center;gap:5px;font:700 11px/1 "Barlow Condensed";letter-spacing:.1em;text-transform:uppercase;padding:4px 6px;border-radius:4px;white-space:nowrap}
+.chip.new{background:color-mix(in srgb,var(--primary) 18%,transparent);color:var(--primary-ink)}
+.chip.exist{background:var(--muted);color:var(--muted-fg)}
+.chip.warn{background:var(--warning-surface);color:var(--warning-ink)}
+.chip.bad{background:color-mix(in srgb,var(--lost) 14%,transparent);color:var(--danger-ink)}
+.chip.blue{background:color-mix(in srgb,var(--booked) 15%,transparent);color:var(--booked-ink)}
+.chip.teal{background:color-mix(in srgb,var(--fu) 15%,transparent);color:var(--fu-ink)}
+.word{font:700 15px/1 "Barlow Condensed";letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
+.w-ink{color:var(--fg)} .w-owed{color:var(--warning-ink)} .w-bad{color:var(--danger-ink)} .w-slate{color:var(--muted-fg)}
+
+.btn{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;border-radius:var(--radius);border:1px solid var(--input);background:var(--bg);color:var(--fg);font:500 14px Barlow;cursor:pointer;white-space:nowrap}
+.btn:hover{background:var(--muted)}
+.btn.primary{background:var(--primary);border-color:var(--primary);color:var(--on-primary);font-weight:600}
+.btn.primary:hover{background:color-mix(in srgb,var(--primary) 80%,var(--bg))}
+.btn.ghost{background:transparent;border-color:transparent}
+.btn.ghost.danger{color:var(--danger-ink)}
+.btn.sm{height:28px;font-size:13px;padding:0 10px;border-radius:5.6px}
+.btn:focus-visible,.seg button:focus-visible,.steps button:focus-visible{outline:3px solid color-mix(in srgb,var(--primary-ink) 50%,transparent);outline-offset:1px}
+.seg{display:inline-flex;background:var(--muted);border-radius:var(--radius);padding:3px;gap:2px;flex-wrap:wrap}
+.seg button{border:0;background:transparent;color:var(--muted-fg);font:600 13px Barlow;height:26px;padding:0 10px;border-radius:5px;cursor:pointer}
+.seg button.on{background:var(--card);color:var(--fg);box-shadow:0 1px 2px rgb(20 26 40 / .12)}
+
+.callout{border:1px solid var(--border);border-left:3px solid var(--primary);background:var(--card);border-radius:var(--radius-card);padding:12px 16px;margin:14px 0}
+.callout.warn{border-left-color:var(--warning)}
+.callout.bad{border-left-color:var(--lost)}
+.callout b{font-weight:600}
+
+.dia{background:var(--card);border:1px solid var(--border);border-radius:var(--radius-card);overflow:hidden}
+.dia-h{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-height:46px;padding:8px 16px;border-bottom:1px solid var(--border)}
+.dia-h h4{font-size:15px;font-weight:600}
+.dia-h .ctrls{margin-left:auto;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.dia-body{padding:12px;background-image:radial-gradient(var(--grid) 1px,transparent 1px);background-size:18px 18px;overflow-x:auto}
+.dia-body svg{display:block;width:100%;height:auto;min-width:820px}
+.dia-legend{display:flex;flex-wrap:wrap;gap:14px;padding:10px 16px;border-top:1px solid var(--border);font-size:13px;color:var(--muted-fg)}
+.sw{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-1px;margin-right:6px}
+
+svg text{font-family:Barlow,sans-serif;fill:var(--fg)}
+svg .t-cond{font-family:"Barlow Condensed",sans-serif}
+svg .t-lbl{font:600 10.5px "Barlow Condensed";letter-spacing:.14em;text-transform:uppercase;fill:var(--muted-fg)}
+svg .t-muted{fill:var(--muted-fg)}
+svg .t-mono{font-family:"JetBrains Mono",monospace;font-size:10.5px;fill:var(--muted-fg)}
+svg .n rect{fill:var(--card);stroke:var(--input);stroke-width:1}
+svg .n.exist rect{fill:var(--muted);stroke:var(--input)}
+svg .n.new rect{stroke:var(--primary);stroke-width:1.6}
+svg .n.legacy rect{fill:transparent;stroke:var(--input);stroke-dasharray:5 4}
+svg .n.ext rect{fill:var(--board);stroke:var(--board)}
+svg .n.ext text{fill:var(--board-fg)}
+svg .n.ext .t-muted{fill:var(--board-muted)}
+svg .n.acct rect{fill:var(--board-raised);stroke:rgb(255 255 255 / .16)}
+svg .n.acct text{fill:var(--board-fg)}
+svg .e{fill:none;stroke:var(--muted-fg);stroke-width:1.4;opacity:.6}
+svg .e.flow{stroke-dasharray:5 5;animation:dash 1.1s linear infinite;opacity:.9}
+svg .e.new{stroke:var(--primary-ink);opacity:.9}
+svg .e.dim{opacity:.3}
+@keyframes dash{to{stroke-dashoffset:-20}}
+
+/* sequence diagram */
+.seq .lane-h rect{fill:var(--muted);stroke:var(--input)}
+.seq .lane-h.ext rect{fill:var(--board);stroke:var(--board)}
+.seq .lane-h.ext text{fill:var(--board-fg)}
+.seq .life{stroke:var(--input);stroke-dasharray:3 5}
+.seq .st{opacity:.32;transition:opacity .35s}
+.seq .st line,.seq .st path{stroke:var(--muted-fg);stroke-width:1.5;fill:none}
+.seq .st rect{fill:var(--card);stroke:var(--input)}
+.seq .st.done{opacity:.7}
+.seq .st.cur{opacity:1}
+.seq .st.cur line,.seq .st.cur path{stroke:var(--primary-ink);stroke-width:2.2}
+.seq .st.cur rect{stroke:var(--primary);stroke-width:2}
+.seq .st.cur .num{fill:var(--primary)}
+.seq .st .num{fill:var(--muted-fg)}
+.seq .st .numt{fill:#fff;font:700 11px "Barlow Condensed"}
+.seq .st.cur .numt{fill:var(--on-primary)}
+.narr{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);border-top:1px solid var(--border)}
+.narr>div{padding:14px 16px}
+.narr>div+div{border-left:1px solid var(--border)}
+@media (max-width:900px){.narr{grid-template-columns:1fr}.narr>div+div{border-left:0;border-top:1px solid var(--border)}}
+.step-no{font:700 13px "Barlow Condensed";letter-spacing:.1em;color:var(--primary-ink);text-transform:uppercase}
+.narr h5{font-size:17px;font-weight:600;margin:4px 0 6px}
+.narr .where{font-size:12.5px;color:var(--muted-fg);margin-top:8px}
+.progress{display:flex;gap:4px;padding:0 16px 12px}
+.progress i{flex:1;height:3px;border-radius:2px;background:var(--border);cursor:pointer}
+.progress i.done{background:color-mix(in srgb,var(--primary) 55%,transparent)}
+.progress i.cur{background:var(--primary)}
+
+table.t{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
+table.t th{font:600 11px "Barlow Condensed";letter-spacing:.14em;text-transform:uppercase;color:var(--muted-fg);text-align:left;padding:8px 12px;border-bottom:1px solid var(--border);white-space:nowrap}
+table.t td{padding:9px 12px;border-bottom:1px solid var(--border);vertical-align:top}
+table.t tr:last-child td{border-bottom:0}
+table.t .num{text-align:right;font-family:"Barlow Condensed";font-weight:600;font-size:15px}
+.tscroll{overflow-x:auto}
+
+/* mockup chrome */
+.mk-ctrl{display:flex;justify-content:flex-start;margin-bottom:10px;overflow-x:auto}
+.mk{position:relative;border:1px solid var(--border);border-radius:12px;overflow:hidden;background:var(--bg)}
+.mk-chrome{display:flex;align-items:center;gap:6px;height:30px;padding:0 12px;background:var(--muted);border-bottom:1px solid var(--border)}
+.mk-chrome i{width:9px;height:9px;border-radius:50%;background:var(--input)}
+.mk-url{margin-left:12px;font:11px "JetBrains Mono",monospace;color:var(--muted-fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.app{display:grid;grid-template-columns:184px minmax(0,1fr);min-height:420px}
+.app-side{background:var(--sidebar);color:var(--sidebar-fg);padding:12px 10px}
+.app-logo{display:flex;align-items:center;gap:8px;color:#fff;font-size:17px;padding:4px 6px 14px}
+.app-nav{display:flex;flex-direction:column;gap:2px}
+.app-nav a{font-size:13.5px;padding:7px 9px;border-radius:6px;color:var(--sidebar-fg);opacity:.85}
+.app-nav a.on{background:var(--sidebar-accent);opacity:1;box-shadow:inset 2px 0 0 var(--primary)}
+.app-main{min-width:0;display:flex;flex-direction:column;background:var(--bg)}
+.app-top{height:46px;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:0 16px;background:var(--card);border-bottom:1px solid var(--border);font-size:13.5px}
+.crumbs{color:var(--muted-fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.crumbs span{margin:0 4px}.crumbs b{color:var(--fg);font-weight:500}
+.app-search{border:1px solid var(--input);border-radius:7px;height:30px;display:flex;align-items:center;gap:20px;padding:0 10px;color:var(--muted-fg);font-size:13px;white-space:nowrap}
+.app-search kbd{font:11px "JetBrains Mono";background:var(--muted);padding:1px 5px;border-radius:4px}
+.app-page{padding:16px;display:flex;flex-direction:column;gap:14px}
+.col640{width:100%;max-width:640px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+.pband{padding:16px 18px}
+.pband h3{font-size:26px;font-weight:600;letter-spacing:-.01em}
+.pband p{margin:4px 0 0;font-size:13px;color:var(--board-muted)}
+.zones{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-top:1px solid var(--board-line);margin-top:14px}
+.zones>div{padding:10px 0 2px}
+.zones>div+div{border-left:1px solid var(--board-line);padding-left:16px}
+.zones .fig{font:600 26px/1.05 "Barlow Condensed";font-variant-numeric:tabular-nums}
+.zones .fig small{font-size:15px;color:var(--board-muted);font-weight:500}
+.zones .z-meta{font-size:12px;color:var(--board-muted);margin-top:2px}
+.facts>div{display:grid;grid-template-columns:110px minmax(0,1fr);gap:12px;padding:6px 16px;border-top:1px solid var(--border);align-items:baseline;font-size:14px;min-height:32px}
+.facts>div:first-child{border-top:0}
+.facts dt{font-size:13px;color:var(--muted-fg)} .facts dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.facts .hint{font-size:13px;color:var(--muted-fg)}
+.note{font-size:13px;color:var(--muted-fg);padding:10px 16px;border-bottom:1px solid var(--border)}
+.note.owed{background:var(--warning-surface);color:var(--warning-ink)}
+.note.bad{background:color-mix(in srgb,var(--lost) 9%,var(--card));color:var(--danger-ink)}
+.act-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-height:48px;padding:8px 16px;border-top:1px solid var(--border);background:var(--bg);border-radius:0 0 var(--radius-card) var(--radius-card)}
+.act-row .aside{font-size:13px;color:var(--muted-fg);margin-right:auto}
+.toast{display:flex;gap:10px;align-items:center;padding:9px 14px;border:1px solid var(--border);border-left:3px solid var(--primary);border-radius:8px;background:var(--card);font-size:13.5px}
+.toast.owed{border-left-color:var(--warning)} .toast.bad{border-left-color:var(--lost)}
+.dense>div{display:grid;grid-template-columns:6rem minmax(0,1fr);gap:12px;padding:6px 16px;border-top:1px solid var(--border);font-size:14px;align-items:baseline}
+.dense>div:first-child{border-top:0}
+.dense dt{font-size:13px;color:var(--muted-fg)} .dense dd{margin:0;min-width:0}
+
+/* closers table */
+.ct-h,.ct-r{display:grid;grid-template-columns:minmax(0,1.5fr) 150px minmax(0,1.2fr) 118px minmax(0,1.3fr) 20px;gap:14px;padding:0 16px;align-items:center}
+.ct-h{height:30px;border-bottom:1px solid var(--border)}
+.ct-r{min-height:52px;border-bottom:1px solid var(--border);font-size:14px;cursor:pointer}
+.ct-r:hover{background:color-mix(in srgb,var(--muted) 60%,transparent)}
+.ct-r.open{background:var(--muted)}
+.ct-r .who b{display:block;font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ct-r .who small{display:block;font-size:12.5px;color:var(--muted-fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rate{display:flex;flex-direction:column;gap:4px}
+.rate .rf{font:600 15px "Barlow Condensed";font-variant-numeric:tabular-nums;white-space:nowrap}
+.rate .rf span{color:var(--muted-fg);font-weight:500;margin-left:4px}
+.rate .bar{height:4px;border-radius:2px;background:var(--muted);overflow:hidden;max-width:160px}
+.rate .bar i{display:block;height:100%;background:var(--held)}
+.rate.low .bar i{background:var(--warning)}
+.rate.low .rf{color:var(--warning-ink)}
+.rate.prov .bar i{background:repeating-linear-gradient(45deg,var(--held) 0 3px,transparent 3px 6px)}
+.ct-r .when{font:600 14px "Barlow Condensed";letter-spacing:.02em;white-space:nowrap}
+.ct-r .sig{display:flex;flex-wrap:wrap;gap:5px}
+.ct-r .chev{color:var(--muted-fg);transition:transform .2s}
+.ct-r.open .chev{transform:rotate(90deg)}
+.ct-x{border-bottom:1px solid var(--border);background:color-mix(in srgb,var(--muted) 45%,var(--card));display:none}
+.ct-x.open{display:block}
+.ct-x-in{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:0}
+.ct-x-in>div{padding:12px 16px}
+.ct-x-in>div+div{border-left:1px solid var(--border)}
+.miss-r{display:grid;grid-template-columns:110px minmax(0,1fr) minmax(0,1.2fr);gap:12px;padding:7px 0;border-top:1px solid var(--border);font-size:13.5px;align-items:baseline}
+.miss-r:first-of-type{border-top:0}
+.miss-r .cond{font-weight:600}
+@media (max-width:1000px){
+  .app{grid-template-columns:1fr}.app-side{display:none}.app-search{display:none}
+  .ct-h{display:none}
+  .ct-r{grid-template-columns:minmax(0,1fr) auto;row-gap:6px;padding:10px 16px}
+  .ct-r .c-rate,.ct-r .c-last,.ct-r .c-sig{grid-column:1 / -1}
+  .ct-r .chev{display:none}
+  .ct-x-in{grid-template-columns:1fr}.ct-x-in>div+div{border-left:0;border-top:1px solid var(--border)}
+  .zones{grid-template-columns:1fr}.zones>div+div{border-left:0;padding-left:0;border-top:1px solid var(--board-line)}
+}
+
+/* compare cards */
+.cmp .card-b ol{margin:0;padding-left:20px}
+.cmp .card-b li{margin:0 0 6px}
+.flowline{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:10px 0 4px}
+.flowline span{font-size:13px;padding:5px 9px;border-radius:6px;border:1px solid var(--input);background:var(--bg)}
+.flowline span.x{border-color:var(--lost);color:var(--danger-ink);background:color-mix(in srgb,var(--lost) 7%,var(--card))}
+.flowline span.ok{border-color:var(--primary);background:color-mix(in srgb,var(--primary) 10%,var(--card))}
+.flowline em{font-style:normal;color:var(--muted-fg)}
+
+/* case table */
+.res{font:700 13px "Barlow Condensed";letter-spacing:.08em;text-transform:uppercase;white-space:nowrap}
+.res.keep{color:var(--primary-ink)} .res.skip{color:var(--muted-fg)} .res.wait{color:var(--warning-ink)} .res.drop{color:var(--muted-fg)}
+
+/* rollout */
+.ro{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:6px;padding:14px 16px}
+.ro button{all:unset;cursor:pointer;display:flex;flex-direction:column;gap:6px;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);min-height:76px}
+.ro button b{font:700 18px "Barlow Condensed";color:var(--muted-fg)}
+.ro button span{font-size:13px;font-weight:500;line-height:1.25}
+.ro button.cur{border-color:var(--primary);box-shadow:inset 0 0 0 1px var(--primary)}
+.ro button.cur b{color:var(--primary-ink)}
+.ro button:focus-visible{outline:3px solid color-mix(in srgb,var(--primary-ink) 50%,transparent)}
+@media (max-width:900px){.ro{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.ro-body{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);border-top:1px solid var(--border)}
+.ro-body>div{padding:14px 16px}
+.ro-body>div+div{border-left:1px solid var(--border)}
+@media (max-width:900px){.ro-body{grid-template-columns:1fr}.ro-body>div+div{border-left:0;border-top:1px solid var(--border)}}
+
+/* decisions */
+.dec .opts{display:flex;flex-direction:column;gap:6px;margin-top:10px}
+.dec .opt{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:7px 10px;border:1px solid var(--border);border-radius:7px;font-size:14px}
+.dec .opt.rec{border-color:var(--primary);background:color-mix(in srgb,var(--primary) 8%,var(--card))}
+.dec .why{font-size:13px;color:var(--muted-fg);margin-top:10px}
+
+.list-tight{margin:0;padding-left:18px}
+.list-tight li{margin:0 0 6px}
+.kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;font-size:13.5px}
+.kv code{font-size:12px}
+details.fold{border:1px solid var(--border);border-radius:var(--radius-card);background:var(--card)}
+details.fold summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:10px;min-height:44px;padding:8px 16px;font-weight:600}
+details.fold summary::-webkit-details-marker{display:none}
+details.fold summary::after{content:"Show";margin-left:auto;font:600 12px "Barlow Condensed";letter-spacing:.12em;text-transform:uppercase;color:var(--primary-ink)}
+details.fold[open] summary::after{content:"Hide"}
+details.fold[open] summary{border-bottom:1px solid var(--border)}
+footer.foot{padding:40px 0 56px;color:var(--muted-fg);font-size:13px}
+
+.runbook{list-style:none;margin:0;padding:0}
+.runbook>li{display:grid;grid-template-columns:150px minmax(0,1fr);gap:14px;padding:12px 16px;border-top:1px solid var(--border);font-size:14px}
+.runbook>li:first-child{border-top:0}
+.runbook .rb-when{font:700 12px/1.35 "Barlow Condensed";letter-spacing:.1em;text-transform:uppercase;color:var(--primary-ink)}
+.runbook .rb-who{display:block;font:600 11px/1.3 "Barlow Condensed";letter-spacing:.12em;text-transform:uppercase;color:var(--muted-fg);margin-top:3px}
+.runbook ul{margin:6px 0 0;padding-left:18px}
+.runbook li li{margin:0 0 4px}
+@media (max-width:700px){.runbook>li{grid-template-columns:1fr;gap:4px}}
+.appr{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.checklist{margin:0;padding:4px 16px 8px 36px;font-size:14px}
+.checklist li{margin:0 0 9px}
+.prcard ul{margin:0;padding-left:18px;font-size:14px}
+.prcard li{margin:0 0 6px}
+.settled .card-b{font-size:14px}
+.settled .pick{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:7px 10px;border:1px solid var(--primary);background:color-mix(in srgb,var(--primary) 8%,var(--card));border-radius:7px;margin-top:8px}
+
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important}
+}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--muted-fg)"/></marker>
+    <marker id="ahl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--primary-ink)"/></marker>
+  </defs>
+</svg>
+
+<header class="topbar">
+  <div class="wrap">
+    <div class="brand"><span class="brand-mark">M</span><span>Fathom per closer</span></div>
+    <nav class="toc" id="toc" aria-label="Sections">
+      <a href="#overview">Overview</a>
+      <a href="#why">Why</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#connect">Connect flow</a>
+      <a href="#whose">Whose call</a>
+      <a href="#screens">Screens</a>
+      <a href="#rate">Recording rate</a>
+      <a href="#safety">What can go wrong</a>
+      <a href="#data">Data</a>
+      <a href="#prs">Two PRs</a>
+      <a href="#checks">Fathom checks</a>
+      <a href="#decided">Decisions</a>
+      <a href="#council">Council</a>
+    </nav>
+    <button class="theme-btn" id="themeBtn" type="button">Theme</button>
+  </div>
+</header>
+
+<main>
+<!-- ============ HERO ============ -->
+<section class="sec" id="overview" style="padding-top:28px">
+  <div class="wrap">
+    <div class="board">
+      <div style="padding:22px 22px 18px;display:flex;flex-wrap:wrap;gap:22px;align-items:flex-end">
+        <div style="flex:1 1 440px;min-width:0">
+          <div class="lbl" style="margin-bottom:10px;color:var(--primary)">Plan v2 · one switch PR and one cleanup PR · nothing built yet · Nov 27, 2026</div>
+          <h1 style="font-size:34px;font-weight:600;letter-spacing:-.01em">Each closer connects their own Fathom</h1>
+          <p style="color:var(--board-muted);font-size:16px;margin:8px 0 0;max-width:680px">Today Magnus reads Fathom through one team API key. Fathom only shows that key the recordings people shared with the team, so private recordings and recordings made under other Fathom logins never reach Magnus. The fix is a Fathom login per closer. Each closer clicks <b style="color:var(--board-fg)">Connect Fathom</b> on their Profile, approves Magnus in Fathom, and from then on Magnus reads their own recordings. Admins see who is connected and how many held calls each closer actually recorded.</p>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(2,auto);border:1px solid var(--board-line);border-radius:8px;overflow:hidden">
+          <div style="padding:10px 16px;border-right:1px solid var(--board-line);border-bottom:1px solid var(--board-line)"><div class="lbl">Known missing</div><div class="cond" style="font-size:28px;font-weight:600">43</div><div style="font-size:12px;color:var(--board-muted)">recordings the team key can't see</div></div>
+          <div style="padding:10px 16px;border-bottom:1px solid var(--board-line)"><div class="lbl">After new key</div><div class="cond" style="font-size:28px;font-weight:600">0 of 43</div><div style="font-size:12px;color:var(--board-muted)">came back with an admin key</div></div>
+          <div style="padding:10px 16px;border-right:1px solid var(--board-line)"><div class="lbl">Logins</div><div class="cond" style="font-size:28px;font-weight:600">1 per closer</div><div style="font-size:12px;color:var(--board-muted)">no Fathom-to-Magnus mapping</div></div>
+          <div style="padding:10px 16px"><div class="lbl">Longest wait</div><div class="cond" style="font-size:28px;font-weight:600">30 min</div><div style="font-size:12px;color:var(--board-muted)">before Magnus checks Fathom again</div></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid3" style="margin-top:14px">
+      <div class="card"><div class="card-h"><h4>For a closer</h4></div><div class="card-b small">One button on Profile. They sign in to Fathom, approve Magnus, and come back connected. Their recordings fill in the meeting page, call notes and suggested results the way matched recordings do today.</div></div>
+      <div class="card"><div class="card-h"><h4>For an admin</h4></div><div class="card-b small">Settings → Fathom becomes a table of closers. Each row shows whether Fathom is connected, which Fathom account it is, the closer's <b>recording rate</b> (held calls with their recording), and what is missing.</div></div>
+      <div class="card"><div class="card-h"><h4>For the system</h4></div><div class="card-b small">The current pipeline stays: matching, manual assignment, transcripts, the 90-day purge, call insights and second opinion. What changes is where recordings come from and how Magnus knows whose they are.</div></div>
+    </div>
+    <div class="callout small"><b>What changed in this version.</b> No phased rollout: PR 1 switches every closer to their own Fathom login and turns the team key off in the same deploy, and PR 2 cleans up afterwards. Calls missed during the switch are accepted (connecting imports a closer's last 30 days anyway). The recommended decisions are settled. Fathom's unverified behaviours get safe defaults in code, and you check them on dev before merging. A council re-planned it: five planners, five critics, three votes. A Fathom login that differs from a closer's Magnus email now needs an admin's approval.</div>
+  </div>
+</section>
+
+<!-- ============ WHY ============ -->
+<section class="sec" id="why">
+  <div class="wrap">
+    <div class="eyebrow">Why the team key can't work</div>
+    <h2 class="sec-title">An admin key only sees what people shared</h2>
+    <p class="lede">We replaced the key with one from a Fathom account admin and checked again. It returned the full roster and none of the 43 recordings we know exist. Fathom documents why: an API credential reads the recordings its own user made, plus recordings shared with that user or their team. Being an admin doesn't unlock anyone's private recordings.</p>
+
+    <div class="grid2 cmp">
+      <div class="card">
+        <div class="card-h"><h4>Today</h4><span class="chip exist">Team API key</span></div>
+        <div class="card-b">
+          <div class="flowline"><span>Admin's API key</span><em>→</em><span>Fathom</span><em>→</em><span>only team-shared recordings</span><em>→</em><span>roster maps emails to closers</span></div>
+          <div class="flowline"><span class="x">Private recordings</span><span class="x">Other Fathom logins</span><span class="x">Recorder not on the roster</span></div>
+          <ol class="small" style="margin-top:10px">
+            <li><b>One closer.</b> Their recording email isn't in the Fathom roster at all. All 8 of their checked recordings are missing. They most likely record under a different Fathom login.</li>
+            <li><b>Another closer.</b> They are an active roster member, yet their 9 recordings from meetings marked held never appear. The likely cause is that their recordings are private or shared with a team outside the admin's view.</li>
+            <li>The new key did turn up 3 other external recordings Magnus hadn't imported, so some gaps were also on our side.</li>
+          </ol>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-h"><h4>With a login per closer</h4><span class="chip new">Fathom OAuth</span></div>
+        <div class="card-b">
+          <div class="flowline"><span class="ok">Closer's own Fathom login</span><em>→</em><span>Fathom</span><em>→</em><span class="ok">their own recordings, private ones too</span><em>→</em><span>stored as that closer's</span></div>
+          <ol class="small" style="margin-top:10px">
+            <li>Each closer approves a Magnus app inside Fathom. Fathom hands Magnus a token that reads that closer's account, whatever plan or team it's on.</li>
+            <li>No roster. A recording is the closer's when Fathom says the closer recorded it.</li>
+            <li>The coverage numbers then show whether a closer records their calls, because a missing recording can no longer be blamed on Magnus not seeing it.</li>
+          </ol>
+          <div class="callout warn small" style="margin:10px 0 0"><b>What it can't fix.</b> If a closer records with two Fathom logins, Magnus sees only the one they connect. If they don't record at all, there's nothing to read. Both cases show up in the admin table.</div>
+        </div>
+      </div>
+    </div>
+
+    <h3 class="sub">What Fathom gives us, and what you'll check on dev</h3>
+    <div class="tscroll card">
+      <table class="t">
+        <thead><tr><th>Fact</th><th>Status</th><th>What it means for the plan</th></tr></thead>
+        <tbody>
+          <tr><td>Fathom supports a public OAuth app that users of other Fathom accounts can authorize. One scope, <code>public_api</code>.</td><td><span class="chip new">Documented</span></td><td>One "Magnus" app serves every closer, whatever their plan or workspace.</td></tr>
+          <tr><td>Refresh tokens rotate on every use. Reusing an old one fails.</td><td><span class="chip new">Documented</span></td><td>Only one refresh at a time per closer, enforced in Convex.</td></tr>
+          <tr><td>There is no "who am I" endpoint. The token doesn't say which Fathom account it belongs to.</td><td><span class="chip new">Documented</span></td><td>A recording under the closer's Magnus email proves the account by itself. A different login is held as a candidate until an admin approves it.</td></tr>
+          <tr><td>A webhook created with a closer's token can be limited to that closer's own recordings (<code>my_recordings</code>).</td><td><span class="chip new">Documented</span></td><td>Every delivery on it is the closer's own call, which is how Magnus knows whose it is.</td></tr>
+          <tr><td>OAuth apps can't ask <code>/meetings</code> for transcripts. They fetch each one from <code>/recordings/{id}/transcript</code>.</td><td><span class="chip new">Documented</span></td><td>Two extra calls per new recording, paced under Fathom's limits.</td></tr>
+          <tr><td>Fathom skips the webhook for some short calls (no summary email, no webhook).</td><td><span class="chip new">Documented</span></td><td>A per-closer check every 30 minutes stays. It's the source of truth.</td></tr>
+          <tr><td>Free accounts and plain members of a managed workspace can approve an unreviewed app.</td><td><span class="chip warn">Not verified</span></td><td>Checked on dev before PR 1 merges (your checklist, step 3). If plain members can't, we talk to the workspace owner before shipping.</td></tr>
+          <tr><td>Whether webhooks stop when a closer revokes Magnus, and whether revoking one grant affects a newer one.</td><td><span class="chip warn">Not verified</span></td><td>PR 1 never calls Fathom's revoke, and a sync that fails authentication turns the closer to Reconnect within 30 minutes, so either answer is safe.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- ============ ARCHITECTURE ============ -->
+<section class="sec" id="architecture">
+  <div class="wrap">
+    <div class="eyebrow">Architecture</div>
+    <h2 class="sec-title">New credentials at the front, the same pipeline behind</h2>
+    <p class="lede">Three new tables hold the per-closer connection, its encrypted Fathom tokens and sync position, and short-lived sign-in attempts. Each closer gets a webhook and a 30-minute sync of their own. Everything after "whose recording is this?" is the code that runs today. The team key is switched off by the same deploy.</p>
+
+    <div class="dia">
+      <div class="dia-h"><h4>The system after the change</h4><div class="ctrls small muted">Green outline = new · grey = unchanged · dashed = the old team key, off from the deploy</div></div>
+      <div class="dia-body">
+        <svg viewBox="0 0 1100 520" role="img" aria-labelledby="archT archD">
+          <title id="archT">Architecture of per-closer Fathom</title>
+          <desc id="archD">Fathom accounts send recordings to a webhook route per grant and are polled by a sync every 30 minutes. A processor keeps recordings whose recorder is the closer, stores them in callRecordings, matches them to meetings and feeds call insights and second opinion. The recording rate reads meetings and recordings for Profile, Settings, Team and MCP.</desc>
+          <!-- Fathom band -->
+          <g class="n ext"><rect x="20" y="14" width="1060" height="92" rx="10"/>
+            <text x="40" y="40" class="t-lbl" style="fill:var(--board-muted)">Fathom · one OAuth app named Magnus</text>
+            <text x="40" y="62" style="font-size:13px" class="t-muted">Each closer approves it once.</text>
+            <text x="40" y="80" style="font-size:13px" class="t-muted">Their token reads only their account.</text>
+          </g>
+          <g class="n acct"><rect x="300" y="34" width="170" height="54" rx="7"/><text x="385" y="57" text-anchor="middle" style="font-size:13.5px;font-weight:600">Marco's account</text><text x="385" y="75" text-anchor="middle" class="t-mono" style="fill:var(--board-muted)">marco@company</text></g>
+          <g class="n acct"><rect x="490" y="34" width="170" height="54" rx="7"/><text x="575" y="57" text-anchor="middle" style="font-size:13.5px;font-weight:600">Priya's account</text><text x="575" y="75" text-anchor="middle" class="t-mono" style="fill:var(--board-muted)">priya@company</text></g>
+          <g class="n acct"><rect x="680" y="34" width="190" height="54" rx="7"/><text x="775" y="57" text-anchor="middle" style="font-size:13.5px;font-weight:600">Daniel's account</text><text x="775" y="75" text-anchor="middle" class="t-mono" style="fill:var(--board-muted)">personal Gmail</text></g>
+          <g class="n acct"><rect x="890" y="34" width="170" height="54" rx="7"/><text x="975" y="65" text-anchor="middle" style="font-size:13.5px;font-weight:600">…one per closer</text></g>
+
+          <!-- ingest row -->
+          <g class="n new"><rect x="20" y="150" width="250" height="66" rx="8"/><text x="36" y="174" style="font-size:14px;font-weight:600">Connect flow</text><text x="36" y="193" class="t-muted" style="font-size:12.5px">Profile → Fathom consent → tokens</text><text x="36" y="209" class="t-mono">oauth.start · /callback/fathom</text></g>
+          <g class="n new"><rect x="300" y="150" width="250" height="66" rx="8"/><text x="316" y="174" style="font-size:14px;font-weight:600">Webhook route per grant</text><text x="316" y="193" class="t-muted" style="font-size:12.5px">verified with that grant's secret</text><text x="316" y="209" class="t-mono">/webhooks/fathom/g/&lt;key&gt;</text></g>
+          <g class="n new"><rect x="580" y="150" width="250" height="66" rx="8"/><text x="596" y="174" style="font-size:14px;font-weight:600">Sync every 30 min, per grant</text><text x="596" y="193" class="t-muted" style="font-size:12.5px">lists the closer's own recordings</text><text x="596" y="209" class="t-mono">closerSync · GET /meetings</text></g>
+          <g class="n legacy"><rect x="860" y="150" width="220" height="66" rx="8"/><text x="876" y="174" style="font-size:14px;font-weight:600">Team key + roster</text><text x="876" y="193" class="t-muted" style="font-size:12.5px">switched off by PR 1</text><text x="876" y="209" class="t-mono">tenantFathomConnections</text></g>
+
+          <path class="e new flow" d="M385 88 V150" marker-end="url(#ahl)"/>
+          <path class="e new flow" d="M575 88 C575 120 425 120 425 150" marker-end="url(#ahl)"/>
+          <path class="e new" d="M775 106 V150" marker-start="url(#ahl)" marker-end="url(#ahl)"/>
+          <path class="e" d="M145 106 V150" marker-start="url(#ah)" marker-end="url(#ah)"/>
+          <path class="e dim" d="M970 106 V150" marker-end="url(#ah)"/>
+
+          <!-- processor -->
+          <g class="n new"><rect x="300" y="262" width="530" height="70" rx="8"/><text x="316" y="286" style="font-size:14px;font-weight:600">Whose recording is this?</text><text x="316" y="305" class="t-muted" style="font-size:12.5px">Kept only if the recorder email is the closer's Magnus email or a login an admin approved for them.</text><text x="316" y="322" class="t-muted" style="font-size:12.5px">A teammate's shared call is skipped here; their own grant brings it in.</text></g>
+          <path class="e new" d="M425 216 V262" marker-end="url(#ahl)"/>
+          <path class="e new" d="M705 216 V262" marker-end="url(#ahl)"/>
+          <path class="e dim" d="M970 216 C970 245 830 250 830 280" marker-end="url(#ah)"/>
+
+          <!-- stores -->
+          <g class="n new"><rect x="20" y="262" width="250" height="168" rx="8"/><text x="36" y="286" class="t-lbl">New tables</text>
+            <text x="36" y="312" class="t-mono" style="fill:var(--fg)">fathomCloserConnections</text><text x="36" y="328" class="t-muted" style="font-size:12px">status and health, safe to show</text>
+            <text x="36" y="356" class="t-mono" style="fill:var(--fg)">fathomGrants</text><text x="36" y="372" class="t-muted" style="font-size:12px">encrypted tokens, webhook, sync slots</text>
+            <text x="36" y="400" class="t-mono" style="fill:var(--fg)">fathomOAuthStates</text><text x="36" y="416" class="t-muted" style="font-size:12px">10-minute sign-in attempts</text></g>
+          <path class="e" d="M145 216 V262" marker-end="url(#ah)"/>
+
+          <g class="n exist"><rect x="300" y="378" width="230" height="58" rx="8"/><text x="316" y="402" style="font-size:14px;font-weight:600">callRecordings</text><text x="316" y="420" class="t-muted" style="font-size:12.5px">one row per Fathom recording</text></g>
+          <g class="n exist"><rect x="560" y="378" width="270" height="58" rx="8"/><text x="576" y="402" style="font-size:14px;font-weight:600">Match to the closer's meeting</text><text x="576" y="420" class="t-muted" style="font-size:12.5px">±30 min, same as today</text></g>
+          <g class="n exist"><rect x="860" y="378" width="220" height="58" rx="8"/><text x="876" y="402" style="font-size:14px;font-weight:600">Call insights · Second opinion</text><text x="876" y="420" class="t-muted" style="font-size:12.5px">unchanged</text></g>
+          <path class="e" d="M415 332 V378" marker-end="url(#ah)"/>
+          <path class="e" d="M530 407 H560" marker-end="url(#ah)"/>
+          <path class="e" d="M830 407 H860" marker-end="url(#ah)"/>
+
+          <g class="n new"><rect x="300" y="460" width="530" height="50" rx="8"/><text x="316" y="482" style="font-size:14px;font-weight:600">Recording rate</text><text x="316" y="499" class="t-muted" style="font-size:12.5px">held meetings + own matched recordings → Profile, Settings → Fathom, MCP health</text></g>
+          <path class="e new" d="M695 436 V460" marker-end="url(#ahl)"/>
+        </svg>
+      </div>
+      <div class="dia-legend">
+        <span><i class="sw" style="background:var(--card);border:1.6px solid var(--primary)"></i>New</span>
+        <span><i class="sw" style="background:var(--muted);border:1px solid var(--input)"></i>Unchanged</span>
+        <span><i class="sw" style="border:1px dashed var(--input)"></i>Old team key, removed by PR 1 and PR 2</span>
+        <span><i class="sw" style="background:var(--board)"></i>Fathom</span>
+      </div>
+    </div>
+
+    <div class="grid3" style="margin-top:14px">
+      <div class="card"><div class="card-h"><h4>Webhook and sync, both</h4></div><div class="card-b small">The webhook makes a recording show up within minutes, and its first delivery tells Magnus which Fathom account the closer connected. The 30-minute sync catches calls Fathom never sends and anything missed while Magnus or Fathom was down.</div></div>
+      <div class="card"><div class="card-h"><h4>Tokens stay on the server</h4></div><div class="card-b small">Tokens and webhook secrets are encrypted (AES-256-GCM, key in a Convex environment variable, each value bound to its grant). They're never returned to the browser, written to logs or PostHog, passed as scheduler arguments, or synced to ClickHouse. PR 1 never calls Fathom's revoke endpoint; disconnecting deletes the webhook and erases Magnus's copy of the tokens.</div></div>
+      <div class="card"><div class="card-h"><h4>Callback in Next.js</h4></div><div class="card-b small">Fathom sends the closer back to <code>/callback/fathom</code> in the web app, so Magnus can require the same signed-in closer who started. The code exchange and storage happen in Convex, the same split the Calendly connection uses.</div></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ CONNECT FLOW ============ -->
+<section class="sec" id="connect">
+  <div class="wrap">
+    <div class="eyebrow">The process</div>
+    <h2 class="sec-title">What happens when a closer clicks Connect Fathom</h2>
+    <p class="lede">Eleven steps, most of them invisible to the closer. They see Profile, Fathom's approval page, then Profile again with "Fathom connected". The last step is what happens when their first recording arrives. Step through it, or let it play.</p>
+
+    <div class="dia" id="seqDia">
+      <div class="dia-h"><h4>Connect sequence</h4>
+        <div class="ctrls">
+          <button class="btn sm" id="seqPrev" type="button">Back</button>
+          <button class="btn sm" id="seqPlay" type="button">Pause</button>
+          <button class="btn sm primary" id="seqNext" type="button">Next</button>
+        </div>
+      </div>
+      <div class="dia-body">
+        <svg class="seq" viewBox="0 0 1100 650" role="img" aria-labelledby="seqT">
+          <title id="seqT">Connect sequence between the closer's browser, the Magnus web app, the Magnus backend and Fathom</title>
+          <g class="lane-h"><rect x="40" y="12" width="200" height="42" rx="8"/><text x="140" y="38" text-anchor="middle" style="font-weight:600;font-size:14px">Closer's browser</text></g>
+          <g class="lane-h"><rect x="320" y="12" width="200" height="42" rx="8"/><text x="420" y="38" text-anchor="middle" style="font-weight:600;font-size:14px">Magnus web (Next.js)</text></g>
+          <g class="lane-h"><rect x="600" y="12" width="200" height="42" rx="8"/><text x="700" y="38" text-anchor="middle" style="font-weight:600;font-size:14px">Magnus backend (Convex)</text></g>
+          <g class="lane-h ext"><rect x="880" y="12" width="200" height="42" rx="8"/><text x="980" y="38" text-anchor="middle" style="font-weight:600;font-size:14px">Fathom</text></g>
+          <line class="life" x1="140" y1="54" x2="140" y2="640"/>
+          <line class="life" x1="420" y1="54" x2="420" y2="640"/>
+          <line class="life" x1="700" y1="54" x2="700" y2="640"/>
+          <line class="life" x1="980" y1="54" x2="980" y2="640"/>
+          <g id="seqSteps"></g>
+        </svg>
+      </div>
+      <div class="progress" id="seqProg"></div>
+      <div class="narr">
+        <div><div class="step-no" id="seqNo">Step 1</div><h5 id="seqTitle"></h5><div id="seqBody" class="small"></div><div class="where" id="seqWhere"></div></div>
+        <div><div class="lbl" style="margin-bottom:8px">If it goes wrong here</div><div id="seqFail" class="small"></div></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ WHOSE CALL ============ -->
+<section class="sec" id="whose">
+  <div class="wrap">
+    <div class="eyebrow">Attribution</div>
+    <h2 class="sec-title">Whose call is it? The recorder decides, not the token</h2>
+    <p class="lede">A closer's token also lists recordings that teammates shared with them, so "it came through Marco's token" isn't enough to call it Marco's. Magnus keeps a recording for a closer only when Fathom's <code>recorded_by</code> email belongs to them: their Magnus email, or a different Fathom login an admin approved for them. If an email is an active user's Magnus email, only that user can ever own recordings under it, even if it was approved for someone else earlier.</p>
+    <div class="card tscroll">
+      <table class="t">
+        <thead><tr><th>Case</th><th>Fathom says recorded by</th><th>Came through</th><th>Result</th><th>Why</th></tr></thead>
+        <tbody>
+          <tr><td>Marco's sales call, Fathom under his work email</td><td><code>marco@company</code> (his Magnus email)</td><td>Marco's grant</td><td><span class="res keep">Marco's</span></td><td>Works from the first recording, which also marks his Fathom account as proven.</td></tr>
+          <tr><td>Daniel records with his personal Gmail, approved</td><td><code>daniel@gmail</code></td><td>Daniel's grant</td><td><span class="res keep">Daniel's</span></td><td>An admin approved that login for Daniel. His last 30 days were imported at that moment.</td></tr>
+          <tr><td>Same, before an admin approves</td><td><code>daniel@gmail</code></td><td>Daniel's grant</td><td><span class="res wait">Waits</span></td><td>Nothing under that email is kept yet. The import after approval brings those calls in.</td></tr>
+          <tr><td>Priya shared her call with Marco</td><td><code>priya@company</code></td><td>Marco's grant</td><td><span class="res skip">Skipped</span></td><td>It's Priya's Magnus email, so only Priya can own it. Her own grant brings it in.</td></tr>
+          <tr><td>Someone outside the company shares a call with Lucía before her login is approved</td><td><code>partner@other</code></td><td>Lucía's grant</td><td><span class="res wait">Candidate only</span></td><td>At most it shows up as a login waiting for approval, which an admin rejects. No recording, no import.</td></tr>
+          <tr><td>Marco's internal team meeting</td><td><code>marco@company</code>, no outside guest</td><td>Marco's grant</td><td><span class="res drop">Dropped</span></td><td>Same rule as today. Counted as "marked internal" for admins.</td></tr>
+          <tr><td>A recording the team key already stored</td><td>anyone</td><td>Marco's grant</td><td><span class="res keep">Kept as is</span></td><td>One row per recording. Ingestion never writes to an existing recording.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="callout small"><b>Why an admin approves a different login.</b> Fathom's own-recordings webhook should only carry the closer's own calls, but that isn't verified yet, and Magnus has no way to email the closer a code. So an admin, not the closer, approves a login that differs from the closer's Magnus email. It's one click in Settings → Fathom, tied to that connection and that email, with the conflict checks run at that moment. Most closers record under their Magnus email and never see it. The closer can still reject a wrong one ("That's not me").</div>
+  </div>
+</section>
+
+<!-- ============ SCREENS ============ -->
+<section class="sec" id="screens">
+  <div class="wrap">
+    <div class="eyebrow">Mockups</div>
+    <h2 class="sec-title">Three screens change</h2>
+    <p class="lede">Drawn in the app's own design system. Names and numbers are made up; every state is reachable with the switches above each mockup.</p>
+
+    <h3 class="sub">Profile · the closer's Fathom card</h3>
+    <p class="sub-lede">It sits under the AI assistant card on the 640px Profile column, in the Settings integration grammar: one status word in the title row, dense facts, and lime only on Connect or Reconnect. The banner at the top is what the closer sees when Fathom sends them back.</p>
+    <div class="mk-ctrl"><div class="seg" id="pfSeg" role="group" aria-label="Fathom card state">
+      <button class="on" data-st="none" type="button">Not connected</button><button data-st="connected" type="button">Connected</button><button data-st="pending" type="button">Waiting for an admin</button><button data-st="approved" type="button">Different login, approved</button><button data-st="reconnect" type="button">Reconnect needed</button><button data-st="cancelled" type="button">Cancelled in Fathom</button>
+    </div></div>
+    <div class="mk">
+      <div class="mk-chrome"><i></i><i></i><i></i><span class="mk-url" id="pfUrl">magnus.app/workspace/profile</span></div>
+      <div class="app">
+        <aside class="app-side">
+          <div class="app-logo"><span class="brand-mark">M</span> <span style="font-weight:300;letter-spacing:.06em">magnus</span></div>
+          <div class="app-nav"><a>Today</a><a>My pipeline</a><a>Tasks</a><a>Leads &amp; Customers</a><a class="on">Profile</a></div>
+        </aside>
+        <div class="app-main">
+          <div class="app-top"><span class="crumbs"><b>Your profile</b></span><span class="app-search">Search people and deals <kbd>⌘K</kbd></span></div>
+          <div class="app-page">
+            <div class="col640">
+              <div class="board pband"><h3>Your profile</h3><p>Managed through your organization's sign-in.</p></div>
+              <div id="pfToast"></div>
+              <section class="card" id="pfCard" aria-label="Fathom"></section>
+              <section class="card" aria-label="Profile facts">
+                <dl class="dense" style="margin:0">
+                  <div><dt>Name</dt><dd>Marco Díaz</dd></div>
+                  <div><dt>Email</dt><dd>marco@company.com</dd></div>
+                  <div><dt>Role</dt><dd>Closer</dd></div>
+                  <div><dt>Calendly</dt><dd><span class="word w-ink">Linked</span></dd></div>
+                </dl>
+              </section>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <h3 class="sub">Settings → Fathom · the closers table</h3>
+    <p class="sub-lede">The admin page leads with every closer, connected or not. The band totals the floor; each row is one closer; clicking a row opens what's missing for them. A login waiting for approval opens with Approve and Reject. The team key's card is gone; the unmatched recordings card and the Second opinion control stay.</p>
+    <div class="mk">
+      <div class="mk-chrome"><i></i><i></i><i></i><span class="mk-url">magnus.app/workspace/settings/fathom</span></div>
+      <div class="app">
+        <aside class="app-side">
+          <div class="app-logo"><span class="brand-mark">M</span> <span style="font-weight:300;letter-spacing:.06em">magnus</span></div>
+          <div class="app-nav"><a>Overview</a><a>Leads &amp; Customers</a><a>Operations</a><a>Reports</a><a>Billing</a><a>Team</a><a class="on">Settings</a></div>
+        </aside>
+        <div class="app-main">
+          <div class="app-top"><span class="crumbs">Settings <span>›</span> <b>Fathom</b></span><span class="app-search">Search people and deals <kbd>⌘K</kbd></span></div>
+          <div class="app-page">
+            <div class="board pband">
+              <h3>Fathom</h3>
+              <p>Each closer connects their own Fathom from Profile. Last 14 completed business days · Nov 6 – Nov 25.</p>
+              <div class="zones">
+                <div><div class="lbl">Closers connected</div><div class="fig">6 <small>of 8</small></div><div class="z-meta">1 login waiting for your approval</div></div>
+                <div><div class="lbl">Held calls recorded</div><div class="fig">44 <small>of 77 · 57%</small></div><div class="z-meta">own recording matched to the meeting</div></div>
+                <div><div class="lbl">Need attention</div><div class="fig" style="color:var(--warning)">6</div><div class="z-meta">closers with an amber or red word</div></div>
+              </div>
+            </div>
+            <section class="card" aria-label="Closers">
+              <div class="card-h"><h4>Closers</h4><div class="meta">8 closers · needs attention first</div></div>
+              <div class="ct-h lbl"><span>Closer</span><span>Fathom</span><span>Recording rate</span><span>Last recording</span><span>Signals</span><span></span></div>
+              <div id="ctRows"></div>
+              <div class="card-f"><span>Rate = held meetings with the closer's own matched recording. "—" when a closer had no held calls.</span><span>How it's counted</span></div>
+            </section>
+            <section class="card" aria-label="Recordings without a meeting">
+              <div class="card-h"><h4>Recordings without a meeting</h4><div class="meta">2 waiting · unchanged from today</div></div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <h3 class="sub">Team → member drawer · in a follow-up PR</h3>
+    <p class="sub-lede">The Phone closer section already shows Calendly's link. A Fathom row goes under it with the same facts as the table row. It moved to a small follow-up PR to keep PR 1 reviewable; the Settings table answers the same question meanwhile.</p>
+    <div class="grid2">
+      <section class="card" aria-label="Phone closer section">
+        <div class="card-h"><h4>Phone closer</h4><div class="meta">Marco Díaz</div></div>
+        <dl class="facts" style="margin:0">
+          <div><dt>Calendly</dt><dd><span class="word w-ink">Linked</span></dd></div>
+          <div><dt>Fathom</dt><dd><span class="word w-ink">Connected</span> <span class="hint">since Nov 18</span></dd></div>
+          <div><dt>Fathom account</dt><dd>marco.diaz@example.com <span class="hint">· personal, not his Magnus email</span></dd></div>
+          <div><dt>Recording rate</dt><dd><span class="cond" style="font-weight:600;font-size:15px">11 of 12 · 92%</span> <span class="hint">last 14 business days</span></dd></div>
+          <div><dt>Last recording</dt><dd><span class="cond" style="font-weight:600;font-size:15px">Today · 11:42 AM</span></dd></div>
+        </dl>
+      </section>
+      <div class="card"><div class="card-h"><h4>What closers don't see</h4></div><div class="card-b small">
+        <ul class="list-tight">
+          <li>Other closers' rows, accounts or rates. A closer's queries only ever return their own connection.</li>
+          <li>Tokens, webhook ids or secrets. No public function returns them, to anyone, admins included.</li>
+          <li>The admin's Disconnect and Approve. A closer can disconnect themselves and reject a wrong login; only an admin can approve a different login or disconnect someone else.</li>
+        </ul>
+        <p style="margin:8px 0 0">MCP gets the same numbers: <code>magnus_health</code> and setup read the same recording-rate core, so the assistant and the page never disagree.</p>
+      </div></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ RECORDING RATE ============ -->
+<section class="sec" id="rate">
+  <div class="wrap">
+    <div class="eyebrow">Is Fathom being used properly?</div>
+    <h2 class="sec-title">One number per closer, and the signals that explain it</h2>
+    <p class="lede">The term is "recording rate", because "coverage" already means booking coverage in Magnus. It answers one question: of the calls this closer actually held, how many did they record?</p>
+
+    <div class="grid2">
+      <div class="card">
+        <div class="card-h"><h4>Recording rate, exactly</h4></div>
+        <div class="card-b">
+          <div class="kv">
+            <span class="lbl" style="padding-top:3px">Window</span><span>The last 14 completed business days, in the company's business day.</span>
+            <span class="lbl" style="padding-top:3px">Counts</span><span>Meetings assigned to the closer with status <b>held</b>, scheduled in the window.</span>
+            <span class="lbl" style="padding-top:3px">Recorded</span><span>Those meetings with a matched recording whose recorder is <b>that closer</b>.</span>
+            <span class="lbl" style="padding-top:3px">Shown as</span><span><span class="cond" style="font-weight:600;font-size:16px">11 of 12 · 92%</span>, or "—" with no held calls.</span>
+          </div>
+          <ul class="list-tight small" style="margin-top:12px">
+            <li>Recordings from the team key era count, and so do recordings an admin assigned by hand, as long as the closer recorded them.</li>
+            <li>A pasted Fathom link, someone else's recording, an unmatched recording or an internal-only call doesn't count.</li>
+            <li>Marked <b>provisional</b> while a history import is still running, while sync is over 90 minutes old, or for up to 3 business days while a login waits for an admin's approval. After that the number stands, so a closer who connects and never records shows 0, not "provisional". Marked <b>partial</b> if a read hit its limit. Recordings that failed to process show in the drill-down.</li>
+            <li>The drill-down only says "marked internal by Fathom" for misses in the last 7 days. Older misses say the reason is unknown, because Magnus keeps that trace for 7 days.</li>
+            <li>Computed live from the meetings index, one closer at a time (about 100 meetings each). No new totals table to keep in sync.</li>
+          </ul>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-h"><h4>Reading the table</h4></div>
+        <div class="tscroll">
+          <table class="t">
+            <thead><tr><th>You see</th><th>It usually means</th></tr></thead>
+            <tbody>
+              <tr><td><span class="word w-owed">Not connected</span></td><td>Magnus can't see their private recordings. Ask them to connect.</td></tr>
+              <tr><td>Connected, low rate, last recording days ago</td><td>Fathom isn't joining their calls: auto-record off, a different calendar, or the bot not admitted.</td></tr>
+              <tr><td><span class="chip warn">Marked internal</span></td><td>They recorded, but Fathom saw no one from outside the company on the invite and filed the call as internal. Usually a booking made outside Calendly. Magnus keeps this for 7 days.</td></tr>
+              <tr><td><span class="chip exist">Unmatched</span></td><td>Recorded, but Magnus couldn't tie it to a meeting (rescheduled, times off). Assign it in Needs outcome. A matching gap, not a recording gap.</td></tr>
+              <tr><td><span class="chip warn">No result logged</span></td><td>Past meetings still marked scheduled. The rate only counts held calls, so a closer who logs nothing looks blank, not bad.</td></tr>
+              <tr><td><span class="chip warn">Waiting for approval</span></td><td>Their first recording came from a Fathom login that isn't their Magnus email. Approve it if it's theirs; their last 30 days import straight away.</td></tr>
+              <tr><td><span class="chip exist">Personal account</span></td><td>They record with a Fathom login that isn't their Magnus email. Fine if intended, worth knowing.</td></tr>
+              <tr><td><span class="word w-owed">Reconnect</span></td><td>Fathom stopped accepting Magnus's access (revoked or expired). New calls aren't arriving.</td></tr>
+              <tr><td><span class="chip bad">Approval refused</span></td><td>The login belongs to someone else in Magnus (their Magnus email, or another closer's approved login). The closer needs their own.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <div class="callout warn small"><b>Amber line.</b> The proposal colours a rate amber under 80% once a closer has at least 3 held calls, so one missed call on a slow week doesn't light up the table. The threshold is decision 2 below.</div>
+  </div>
+</section>
+
+<!-- ============ SAFETY ============ -->
+<section class="sec" id="safety">
+  <div class="wrap">
+    <div class="eyebrow">What can go wrong</div>
+    <h2 class="sec-title">Eight real failure cases, and what stops each one</h2>
+    <p class="lede">The council spent most of its time here. These are the cases that would credit the wrong closer, damage stored recordings, or leave a token usable after it should be dead. Missing a few calls during the switch itself is accepted.</p>
+    <div class="grid2" id="safetyGrid"></div>
+  </div>
+</section>
+
+<!-- ============ DATA ============ -->
+<section class="sec" id="data">
+  <div class="wrap">
+    <div class="eyebrow">Data model</div>
+    <h2 class="sec-title">Three new tables, two widened fields, nothing rewritten</h2>
+    <p class="lede">Every schema change in PR 1 is a widening, so the push accepts today's rows. Data steps right after the deploy clear the old fields and rows, which is what lets PR 2 remove them. Existing recordings keep their ids, matches, transcripts, insights and second opinions.</p>
+    <div class="grid2">
+      <div class="card"><div class="card-h"><h4>fathomCloserConnections</h4><span class="chip new">New</span></div><div class="card-b small">
+        <p>One row per closer. What the Profile card and the admin table read. Holds no secrets.</p>
+        <p class="mono" style="font-size:12px;line-height:1.7;margin:0">tenantId · userId · status (active, needs_reconnect,<br>disconnecting, disconnected) · revision · currentGrantId<br>accountEmail (display copy) · previousAccountEmails<br>connectedAt · disconnectedAt/By/Reason<br>lastWebhookAt · lastSyncedAt · lastOwnRecordingAt · lastErrorCode</p>
+      </div></div>
+      <div class="card"><div class="card-h"><h4>fathomGrants</h4><span class="chip new">New · server only</span></div><div class="card-b small">
+        <p>One row per Fathom authorization. A reconnect makes a new row and moves the pointer; the old row keeps its tokens only long enough to delete its webhook.</p>
+        <p class="mono" style="font-size:12px;line-height:1.7;margin:0">tenantId · connectionId · userId · grantKey · state<br>provenEmail · provenBy (magnus_email, admin) · candidate<br>accessTokenEnc · refreshTokenEnc · tokenVersion · refreshLease<br>webhookId · webhookSecretEnc · routeKeyHash<br>live and history sync slots · liveWatermark · cleanup</p>
+      </div></div>
+      <div class="card"><div class="card-h"><h4>fathomOAuthStates</h4><span class="chip new">New</span></div><div class="card-b small">
+        <p>One row per sign-in attempt, used once and deleted after 10 minutes. The same pattern as Slack's install state.</p>
+        <p class="mono" style="font-size:12px;line-height:1.7;margin:0">tenantId · userId · connectionRevision<br>stateHash · nonceHash · pkceVerifierEnc · expiresAt · consumedAt</p>
+      </div></div>
+      <div class="card"><div class="card-h"><h4>Widened, not new</h4><span class="chip exist">Existing</span></div><div class="card-b small">
+        <p><code>callRecordings.connectionId</code> and <code>fathomWebhookEvents.connectionId</code> become optional; receipts gain <code>grantId</code>. Recordings gain <code>recorderDisplayName</code>, which call insights uses to tell the closer's voice from the prospect's once the roster is gone.</p>
+        <p style="margin:0">Receipts are the retry store: no ledger, no sync-run table. A sweep retries receipts stuck after a crash, within the existing 7-day life.</p>
+      </div></div>
+    </div>
+    <div class="callout small"><b>Why new tables rather than reshaping the old one?</b> The old table holds one team key per company, with the key fields required and three reads that assume a single row. Reshaping it would mean widening and narrowing it on a live table for no gain. Three clean tables keep secrets off the row closers and admins read, and PR 2 drops the old table whole.</div>
+  </div>
+</section>
+
+<!-- ============ TWO PRS ============ -->
+<section class="sec" id="prs">
+  <div class="wrap">
+    <div class="eyebrow">How it ships</div>
+    <h2 class="sec-title">One PR switches it on, one PR cleans up</h2>
+    <p class="lede">No phases and no overlap. When PR 1 deploys, the team key stops and closers can connect. Calls recorded before a closer connects may be missed, which you've accepted; connecting imports their last 30 days anyway. PR 2 removes what PR 1 left behind once a few checks pass.</p>
+    <div class="grid2">
+      <div class="card prcard"><div class="card-h"><h4>PR 1 · the switch</h4><div class="meta">about 40 files · 2,500 to 3,500 lines with tests</div></div><div class="card-b">
+        <ul>
+          <li>Three new tables and the widened fields; Fathom settings as optional env vars.</li>
+          <li>Connect from Profile, encrypted tokens, one refresh at a time, Reconnect when unsure.</li>
+          <li>A webhook and a 30-minute sync per closer; history import on connect and on approval.</li>
+          <li>The recorder rule, admin approval of a different login, and existing recordings never rewritten.</li>
+          <li>Settings → Fathom closers table, Profile card, Integrations card, MCP health.</li>
+          <li>The team key's code, route, cron and screens deleted; a one-off shutdown action and four data migrations for right after deploy.</li>
+        </ul>
+      </div></div>
+      <div class="card prcard"><div class="card-h"><h4>PR 2 · cleanup</h4><div class="meta">code and schema only</div></div><div class="card-b">
+        <ul>
+          <li>Drop the old tables (<code>tenantFathomConnections</code>, <code>fathomOrgMembers</code>).</li>
+          <li>Drop both <code>connectionId</code> fields, the <code>held</code> status, <code>holdUntil</code> and its index, with the matching branch of the daily purge.</li>
+          <li>Delete the two kept legacy functions, the shutdown action, the migrations, the roster fallback in call insights, and legacy test fixtures.</li>
+        </ul>
+        <p class="small muted" style="margin:10px 0 0">It can only deploy once the data steps have run: Convex checks every existing row against the new schema when it pushes, so a leftover <code>connectionId</code> would fail the push. The checks below make that impossible to miss.</p>
+      </div></div>
+    </div>
+
+    <h3 class="sub">Deploy day, step by step</h3>
+    <div class="card">
+      <ol class="runbook">
+        <li><div class="rb-when">Before merge<span class="rb-who">You</span></div><div>Register the Magnus app in Fathom (development and production redirects to <code>/callback/fathom</code>). Set <code>FATHOM_CLIENT_ID</code>, <code>FATHOM_CLIENT_SECRET</code> and <code>FATHOM_TOKEN_KEY</code> on the dev <b>and production</b> Convex deployments. Run your Fathom checks on dev (next section).</div></li>
+        <li><div class="rb-when">Before merge<span class="rb-who">Engineering</span></div><div>Rehearse on a dev deployment seeded with team-key data: deploy PR 1, confirm old queued jobs fail without writing, run the shutdown and the four migrations, then push PR 2's schema against that data. Count the past calls the history import could send to second opinion (the monthly cap still applies). Exclude the new tables from the ClickHouse sync.</div></li>
+        <li><div class="rb-when">Merge PR 1<span class="rb-who">Engineering</span></div><div>Convex deploys first, then the web app. From this moment the team key's route answers 404 and nothing new reaches it.</div></li>
+        <li><div class="rb-when">Right after<span class="rb-who">Engineering, then you</span></div><div>Run the shutdown action: it deletes the team key's webhook in Fathom and erases the key. Then the data steps, each with its check:
+          <ul><li>copy each old recording's recorder name from the roster onto the recording;</li><li>clear <code>connectionId</code> on recordings;</li><li>retire old receipts (internal-call traces kept for their 7 days, the rest deleted);</li><li>delete the roster and the old connection row.</li></ul>
+          You look in Fathom's API settings for any other webhook pointing at <code>/webhooks/fathom?c=</code> and delete it.</div></li>
+        <li><div class="rb-when">Same day<span class="rb-who">Closers</span></div><div>Each closer clicks Connect Fathom on Profile. Approve any login that waits for you in Settings → Fathom.</div></li>
+        <li><div class="rb-when">24 hours or more later<span class="rb-who">Engineering</span></div><div>Check the gate: every data step's check passed after its latest run, on each deployment PR 2 will reach; no old jobs pending; the shutdown reports done (or you confirmed a webhook removed by hand). Then merge PR 2.</div></li>
+      </ol>
+    </div>
+    <div class="callout warn small"><b>If something goes wrong after the deploy, fix forward.</b> Reverting PR 1 wouldn't type-check against the widened schema, and a team key couldn't see the private calls anyway. The shutdown erases the key and the last data step deletes the roster; after those, only forward fixes.</div>
+
+    <h3 class="sub">PR 1, commit by commit</h3>
+    <div class="card tscroll">
+      <table class="t">
+        <thead><tr><th style="width:36px">#</th><th>Commit</th><th>Main files</th></tr></thead>
+        <tbody>
+          <tr><td class="num">1</td><td><b>Schema and encryption.</b> Three new tables, widened fields, optional env vars, AES-256-GCM helpers bound to each grant.</td><td><code>convex/fathom/schema.ts</code> · <code>convex/schema.ts</code> · <code>convex/convex.config.ts</code> · <code>convex/lib/secretBox.ts</code></td></tr>
+          <tr><td class="num">2</td><td><b>Connect and tokens.</b> Start and callback routes, one-use sign-in attempts, compare-and-set activation, refresh lease, per-closer rate limits.</td><td><code>app/api/fathom/start/route.ts</code> · <code>app/callback/fathom/route.ts</code> · <code>convex/fathom/oauth.ts</code> · <code>oauthState.ts</code> · <code>tokens.ts</code> · <code>client.ts</code></td></tr>
+          <tr><td class="num">3</td><td><b>Webhook and ingest.</b> A route per grant, signature check, the recorder rule with the Magnus-owner check, candidates and admin approval, new <code>ingest</code> functions that never write to an existing recording.</td><td><code>convex/http.ts</code> · <code>convex/fathom/webhook.ts</code> · <code>ingest.ts</code> · <code>closerConnections.ts</code></td></tr>
+          <tr><td class="num">4</td><td><b>Sync and disconnect.</b> Live and history slots on the grant, the 30-minute sweep (retries, cleanup, stuck disconnects), disconnect on deactivation or role change.</td><td><code>convex/fathom/closerSync.ts</code> · <code>convex/crons.ts</code> · <code>convex/workos/userMutations.ts</code></td></tr>
+          <tr><td class="num">5</td><td><b>Screens and MCP.</b> Profile card, Settings closers table with approval, Integrations card, Second opinion control, MCP setup and health.</td><td><code>convex/fathom/coverage.ts</code> · <code>components/fathom/*</code> · <code>app/workspace/settings/fathom/**</code> · <code>app/workspace/profile/**</code> · <code>convex/mcp/admin/reads/*</code></td></tr>
+          <tr><td class="num">6</td><td><b>Team key shutdown.</b> Delete the old functions, route, cron, screens and roster repair (keeping <code>processor.ingest</code> as a no-op that returns false, and <code>maintenance.deleteWebhook</code> as a plain delete); the shutdown action; the four migrations; call insights reads the saved recorder name; tests that used deleted functions removed or ported.</td><td><code>convex/fathom/legacyShutdown.ts</code> · <code>convex/migrations.ts</code> · <code>convex/callInsights/run.ts</code> · <code>eval/judge.ts</code> · <code>convex/mcp/admin/writes/repairs.ts</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3 class="sub">What came out of the phased plan</h3>
+    <div class="card tscroll">
+      <table class="t">
+        <thead><tr><th>Removed</th><th>Why it's safe now</th></tr></thead>
+        <tbody>
+          <tr><td>Pilot, pause and on/off switch; overlap audit; paused soak; the 43-call inventory</td><td>There's no period where both feeds run. The deploy is the switch.</td></tr>
+          <tr><td>The feed ledger and the sync-run table</td><td>They existed to compare two feeds. Receipts already dedupe and retry; sync positions live on the grant.</td></tr>
+          <tr><td>Fix recorder and its second-opinion change</td><td>It fixed roster-era mistakes found during the overlap. Existing recordings are kept as they are; manual assignment stays.</td></tr>
+          <tr><td>The "last good auth" fence, retry on an unclear refresh, revoke</td><td>The sync notices a dead grant within 30 minutes; an unclear refresh asks the closer to reconnect, which re-imports 30 days; nothing calls revoke until its scope is known.</td></tr>
+          <tr><td>The Team drawer row</td><td>Moved to a small follow-up PR to keep PR 1 reviewable.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- ============ FATHOM CHECKS ============ -->
+<section class="sec" id="checks">
+  <div class="wrap">
+    <div class="eyebrow">Before merging PR 1</div>
+    <h2 class="sec-title">Your Fathom checks, about an hour on dev</h2>
+    <p class="lede">The code doesn't wait on Fathom's answers: every unverified behaviour has a safe default. These checks tell us whether a default needs changing before production. You'll need two Fathom accounts: one whose email matches a dev closer's Magnus email, and one that doesn't.</p>
+    <div class="grid2">
+      <div class="card"><div class="card-h"><h4>Checklist</h4></div>
+        <ol class="checklist">
+          <li>Register the Magnus app in Fathom with dev and production redirects; set the three env vars on dev and production.</li>
+          <li>Connect the matching account. Its last 30 days import, match to meetings, and queue call insights and second opinion.</li>
+          <li>Connect the other account (and, if you can, a plain member of the team's Fathom workspace). After one recorded call, the login waits for approval in Settings → Fathom; approve it and history imports.</li>
+          <li>Share a call from one account to the other, and from a Fathom user who isn't in Magnus. It never becomes the recipient's recording, and their status doesn't change.</li>
+          <li>Check the Profile card and the Settings table against your test meetings.</li>
+          <li>Disconnect and reconnect one account. The old webhook stops; no duplicates appear.</li>
+          <li>Set <code>FATHOM_OAUTH_PKCE=on</code> and connect again. If it works, turn it on in production too.</li>
+        </ol>
+      </div>
+      <div class="card tscroll"><div class="card-h"><h4>Safe defaults in code</h4></div>
+        <table class="t">
+          <thead><tr><th>If Fathom…</th><th>The code</th></tr></thead>
+          <tbody>
+            <tr><td>doesn't support PKCE</td><td>doesn't send it unless the env var says so</td></tr>
+            <tr><td>has no way to tell us the account email</td><td>doesn't ask; a recording proves it, or an admin approves</td></tr>
+            <tr><td>rotates the refresh token on an unclear request</td><td>never resends it; asks the closer to reconnect</td></tr>
+            <tr><td>revokes more than one grant at a time</td><td>never calls revoke</td></tr>
+            <tr><td>rejects the team-plan webhook trigger</td><td>retries with own recordings only</td></tr>
+            <tr><td>rejects action items on the list call</td><td>turns them off for that closer and lists again</td></tr>
+            <tr><td>leaves out transcript or summary on a webhook</td><td>fetches them</td></tr>
+            <tr><td>keeps posting after a revoke</td><td>stops committing once the sync fails authentication</td></tr>
+            <tr><td>sends a shared call on the own-recordings webhook</td><td>holds the login as a candidate for an admin</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ DECISIONS ============ -->
+<section class="sec settled" id="decided">
+  <div class="wrap">
+    <div class="eyebrow">Settled</div>
+    <h2 class="sec-title">Decisions</h2>
+    <p class="lede">Your answers to the first version's questions, plus the two decisions this version adds.</p>
+    <div class="grid3">
+      <div class="card"><div class="card-h"><h4>Who connects</h4></div><div class="card-b">Who gets the Connect Fathom card.<div class="pick"><span>Closers only</span><span class="chip new">Decided</span></div></div></div>
+      <div class="card"><div class="card-h"><h4>Recording rate</h4></div><div class="card-b">How a closer's rate is judged.<div class="pick"><span>14 completed business days, amber under 80% with 3+ held calls</span><span class="chip new">Decided</span></div></div></div>
+      <div class="card"><div class="card-h"><h4>History on connect</h4></div><div class="card-b">What happens to the last 30 days.<div class="pick"><span>Imported; call insights and second opinion run as today's import does</span><span class="chip new">Decided</span></div></div></div>
+      <div class="card"><div class="card-h"><h4>Fathom logins</h4></div><div class="card-b">A closer with a work and a personal Fathom.<div class="pick"><span>One login per closer for sales calls</span><span class="chip new">Decided</span></div></div></div>
+      <div class="card"><div class="card-h"><h4>Closers see their rate</h4></div><div class="card-b">Whether Profile shows it.<div class="pick"><span>Yes, their own only</span><span class="chip new">Decided</span></div></div></div>
+      <div class="card"><div class="card-h"><h4>Rollout</h4></div><div class="card-b">How it ships.<div class="pick"><span>One switch PR, then a cleanup PR; calls missed during the switch are accepted</span><span class="chip new">Decided</span></div></div></div>
+    </div>
+    <div class="callout small"><b>New in this version: an admin approves a Fathom login that differs from a closer's Magnus email.</b> It answers the council's main safety finding without needing an email service. The first version's cut-over sign-off question no longer applies, because there's no cut-over phase.</div>
+  </div>
+</section>
+
+<!-- ============ COUNCIL ============ -->
+<section class="sec" id="council">
+  <div class="wrap">
+    <div class="eyebrow">How this plan was made</div>
+    <h2 class="sec-title">Two council rounds</h2>
+    <p class="lede">The first round designed the feature with a phased rollout. After you asked for one switch PR and a cleanup PR, a second round re-planned how it ships: five fresh planners from two model families (Codex Sol and Claude Opus), five critics scoring the drafts blind, and three rounds of five voters. All three votes split the same way, Opus approving and Codex blocking on narrower points each time. Every blocking finding was fixed. After the third vote the rules hand the call to the chair; I adopted that vote's three fixes, and the final text wasn't voted on again.</p>
+    <h3 class="sub" style="margin-top:8px">Round 2 · one switch PR plus cleanup</h3>
+    <div class="card tscroll">
+      <table class="t">
+        <thead><tr><th>Lens</th><th>Draft, avg of 5 critics</th><th>Vote 1</th><th>Vote 2</th><th>Vote 3</th></tr></thead>
+        <tbody>
+          <tr><td>Sol · smallest change (draft A)</td><td class="cond">7.3</td><td class="cond" style="color:var(--warning-ink)">block · 7</td><td class="cond" style="color:var(--warning-ink)">block · 8</td><td class="cond" style="color:var(--warning-ink)">block · 8</td></tr>
+          <tr><td>Opus · correctness (draft B)</td><td class="cond">6.8</td><td class="cond">approve · 8</td><td class="cond">approve · 8</td><td class="cond">approve · 8</td></tr>
+          <tr><td>Sol · verification and rollback (draft C, the base)</td><td class="cond">7.5</td><td class="cond" style="color:var(--warning-ink)">block · 6</td><td class="cond" style="color:var(--warning-ink)">block · 6</td><td class="cond" style="color:var(--warning-ink)">block · 8</td></tr>
+          <tr><td>Sol · data and schema (draft D)</td><td class="cond">6.1</td><td class="cond" style="color:var(--warning-ink)">block · 8</td><td class="cond" style="color:var(--warning-ink)">block · 8</td><td class="cond" style="color:var(--warning-ink)">block · 8</td></tr>
+          <tr><td>Opus · a different architecture (draft E)</td><td class="cond">6.3</td><td class="cond">approve · 8</td><td class="cond">approve · 8</td><td class="cond">approve · 8</td></tr>
+        </tbody>
+      </table>
+      <div class="card-f"><span>Scores out of 10. Each round's voters were new agents with the same lens as the drafter in that row.</span></div>
+    </div>
+    <div class="card tscroll" style="margin-top:14px">
+      <div class="card-h"><h4>What each vote's blocks changed</h4></div>
+      <table class="t">
+        <thead><tr><th>Vote</th><th>Blocking finding</th><th>Fix in the final plan</th></tr></thead>
+        <tbody>
+          <tr><td class="cond">1</td><td>A shared call could set a closer's Fathom account. An in-flight team-key request could leave a file behind at deploy. The prepared revert wouldn't type-check. Tests called deleted functions.</td><td>A different login became a candidate; <code>processor.ingest</code> kept as a no-op; fix forward; tests move with the code.</td></tr>
+          <tr><td class="cond">2</td><td>A closer's own "Yes" was too weak to bind a different login. A crashed processor could strand a receipt. PR 2 could run while an old request was still in flight.</td><td>Admin approval; a sweep for stranded receipts; PR 2 waits at least 24 hours.</td></tr>
+          <tr><td class="cond">3</td><td>An approved login could later become another user's Magnus email. Production could ship without Fathom settings. The kept delete job depended on a row the migration deletes.</td><td>The current Magnus owner always wins; production settings before merge; the delete job reads no row.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <details class="fold" style="margin-top:14px">
+      <summary>Round 2 dissent log: where reviewers disagreed and what I decided</summary>
+      <div class="tscroll"><table class="t">
+        <thead><tr><th>Disagreement</th><th>Decision</th><th>Reason</th></tr></thead>
+        <tbody>
+          <tr><td>Two tables, with the sign-in attempt on the connection row (three reviewers) vs three</td><td>Three</td><td>The same pattern as Slack's sign-in state, and it keeps hashes off the row closers and admins read.</td></tr>
+          <tr><td>No-op stubs for every old function vs deleting them</td><td>Delete, and give new names to anything that changes; keep only <code>processor.ingest</code> and <code>maintenance.deleteWebhook</code></td><td>Convex fails a queued job whose function is gone. Those two are the only old calls whose failure would strand a file or a webhook.</td></tr>
+          <tr><td>The old webhook URL: 200 and drop vs 404</td><td>404</td><td>Nothing to keep or remove later, and a failing delivery exposes a webhook that survived cleanup.</td></tr>
+          <tr><td>PKCE on by default vs off</td><td>Off, one env flip after your dev check</td><td>Off can't break Connect; on is a config change once proven.</td></tr>
+          <tr><td>Retry an unclear refresh once vs reconnect</td><td>Reconnect</td><td>Reconnecting re-imports 30 days, so it loses nothing and never resends a token that may be spent.</td></tr>
+          <tr><td>Keep the "last good auth" fence vs drop it</td><td>Drop</td><td>The 30-minute sync notices a dead grant sooner than a 2-hour fence, and the fence could drop calls during a Fathom outage.</td></tr>
+          <tr><td>Prove a different login by a challenge recording, an emailed link, or the closer's own "Yes"</td><td>An admin approves</td><td>Magnus can't send email; a challenge relies on unverified Fathom behaviour; the closer's own "Yes" wasn't independent enough.</td></tr>
+          <tr><td>When to delete the team webhook and key</td><td>Right after deploy</td><td>The route is gone at deploy, so waiting keeps nothing. The key stays until the webhook is confirmed gone or you say to erase it.</td></tr>
+          <tr><td>PR 2 waits for old receipts to age out vs migrating them</td><td>Migrate in PR 1</td><td>PR 2 then waits on checks, not the calendar; internal-call traces keep their 7 days for call insights.</td></tr>
+          <tr><td>Fill missing fields on existing recordings</td><td>Dropped</td><td>It was the only write to stored recordings and could refill a transcript the retention job had removed.</td></tr>
+          <tr><td>Revoke on disconnect</td><td>Not in PR 1</td><td>Its scope is unverified; deleting the webhook and erasing tokens stops Magnus's access.</td></tr>
+        </tbody>
+      </table></div>
+    </details>
+    <details class="fold" style="margin-top:14px">
+      <summary>Round 1 · the first design (phased rollout)</summary>
+      <div class="card-b small">
+        <p>Five planners, five critics and three votes designed the feature itself: the connect flow, encryption, the refresh lease, a webhook and sync per closer, the recorder rule, the recording rate and the screens. Draft scores from the critics: smallest change 7.6, correctness 6.5, verification 7.4, data and performance 6.7, a different architecture 6.0. Vote 3 ended two approve, three block; the chair adopted the blocking fixes. Everything about rollout (pilot, overlap, ledger audit, paused soak) was replaced by round 2.</p>
+      </div>
+    </details>
+  </div>
+</section>
+</main>
+
+<footer class="foot"><div class="wrap">Magnus CRM · Fathom per closer · plan v2, Nov 27, 2026. Sources: Fathom developer docs and help center (developers.fathom.ai, help.fathom.video), the repo at <code>convex/fathom/*</code>, and the production checks from the earlier recording investigation.</div></footer>
+
+<script>
+(function(){
+"use strict";
+const $=(s,r=document)=>r.querySelector(s), $$=(s,r=document)=>[...r.querySelectorAll(s)];
+const RM=matchMedia("(prefers-reduced-motion: reduce)").matches;
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+/* theme toggle */
+const tb=$("#themeBtn");
+if(tb) tb.onclick=()=>{const d=document.documentElement;const cur=d.getAttribute("data-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light");const nx=cur==="dark"?"light":"dark";d.setAttribute("data-theme",nx);try{localStorage.setItem("fathom-plan-theme",nx)}catch(e){}};
+
+/* toc highlight */
+const links=$$("#toc a");const secs=links.map(a=>$(a.getAttribute("href")));
+if("IntersectionObserver" in window){const io=new IntersectionObserver(es=>{es.forEach(e=>{if(e.isIntersecting){links.forEach(a=>a.classList.toggle("on",a.getAttribute("href")==="#"+e.target.id));}});},{rootMargin:"-45% 0px -50% 0px"});secs.forEach(s=>s&&io.observe(s));}
+
+/* ---------- connect sequence ---------- */
+const L={b:140,w:420,c:700,f:980};
+const S=[
+ {a:"b",z:"w",t:"Connect Fathom",s:"POST /api/fathom/start",
+  title:"The closer clicks Connect Fathom on Profile",
+  body:"Profile posts to a Next.js route. The route checks there's a signed-in Magnus session and that the request came from Magnus itself.",
+  where:"app/workspace/profile/_components/fathom-card.tsx · app/api/fathom/start/route.ts",
+  fail:"Not signed in: back to sign-in, then Profile. Not a closer, or Fathom isn't set up on this deployment yet: the button isn't shown, and the server refuses anyway."},
+ {a:"w",z:"c",t:"oauth.start",s:"closer? set up? save attempt",
+  title:"Convex records a 10-minute sign-in attempt",
+  body:"Convex takes the tenant and user from the session, never from the request. It stores a hash of a random state value, a hash of a browser nonce and the connection's current revision, and returns Fathom's authorize URL (scope public_api). PKCE is added only when the env switch is on.",
+  where:"convex/fathom/oauth.ts · fathomOAuthStates",
+  fail:"Refused while a disconnect for this closer is still finishing, or while the company is being deleted."},
+ {a:"w",z:"b",t:"redirect + cookie",s:"HttpOnly nonce, path /callback/fathom",
+  title:"The browser goes to Fathom with a nonce cookie",
+  body:"The route sets a Secure, HttpOnly, SameSite=Lax cookie holding the nonce, scoped to /callback/fathom, then redirects to Fathom. The cookie ties the return trip to this browser, so a link someone else started can't complete in it.",
+  where:"app/api/fathom/start/route.ts",
+  fail:"Nothing stored yet except the attempt row, which expires on its own."},
+ {a:"b",z:"f",t:"sign in, approve Magnus",s:"Fathom's own page",
+  title:"The closer approves Magnus inside Fathom",
+  body:"Fathom shows its own sign-in and approval page. Until Fathom reviews the app it may warn that the app is unverified; the Profile card tells closers to expect that. The closer picks the Fathom login they record sales calls with.",
+  where:"Fathom-hosted",
+  fail:"Cancel in Fathom: back to Profile with \"You cancelled in Fathom\" and the Connect button."},
+ {a:"f",z:"w",t:"back to /callback/fathom",s:"?code&state",
+  title:"Fathom sends the closer back with a one-time code",
+  body:"The callback is in Next.js so it can demand the same signed-in Magnus user. It clears the cookie on every response, sends no-store and no-referrer headers, and never logs the URL, because the URL holds the code.",
+  where:"app/callback/fathom/route.ts",
+  fail:"Signed out in between: \"Sign in and connect again.\" A different user signed in: refused as the wrong user."},
+ {a:"w",z:"c",t:"oauth.complete",s:"use the attempt once",
+  title:"Convex uses the attempt once, atomically",
+  body:"In one mutation: the state must exist, be unused and unexpired; the nonce must match; tenant and user must equal the signed-in caller. Then it's marked used.",
+  where:"convex/fathom/oauthState.ts",
+  fail:"Replay, a second tab or an expired link: \"That link expired. Click Connect again.\""},
+ {a:"c",z:"f",t:"exchange code for tokens",s:"POST /oauth2/token",
+  title:"Convex trades the code for tokens, server to server",
+  body:"Fathom returns an access token, a refresh token and expires_in. The client secret never leaves Convex. The answer doesn't say which Fathom account this is.",
+  where:"convex/fathom/oauth.ts",
+  fail:"Exchange fails: \"Fathom didn't finish connecting. Try again.\" Any earlier connection keeps working."},
+ {box:"c",t:"activate the grant",s:"recheck, encrypt, point",
+  title:"One mutation activates the new grant",
+  body:"A compare-and-set: the revision is unchanged, no disconnect is running, the user is still an active closer and the company isn't being deleted. Then it stores the encrypted tokens on a new fathomGrants row, points the connection at it, bumps the revision, opens a history import for the last 30 days, and retires the previous grant so its webhook can be deleted.",
+  where:"convex/fathom/oauth.ts · fathomCloserConnections · fathomGrants",
+  fail:"An admin disconnected the closer, or their role changed, while they were in Fathom: nothing is written and the new tokens are dropped. Nothing ever calls Fathom's revoke."},
+ {a:"c",z:"f",t:"register webhook",s:"my_recordings → /webhooks/fathom/g/<key>",
+  title:"Convex creates the closer's own-recordings webhook",
+  body:"Using the closer's token, with only their own recordings as triggers and transcript, summary and action items requested. If Fathom rejects the team-plan trigger, it retries with own recordings only. Magnus saves the webhook only if the grant is still the current one; otherwise it deletes it at once.",
+  where:"convex/fathom/webhook.ts",
+  fail:"Registration fails: the closer is still connected and the 30-minute sweep retries. The sync brings recordings in meanwhile."},
+ {a:"w",z:"b",t:"Profile: Fathom connected",s:"history import running",
+  title:"The closer is back on Profile, connected",
+  body:"The card shows Connected and the history import's progress. Recordings under the closer's Magnus email start arriving straight away.",
+  where:"app/workspace/profile",
+  fail:"Nothing new; the rest happens in the background."},
+ {a:"f",z:"c",t:"first recording arrives",s:"signed · whose login is it?",dash:true,
+  title:"Later: the first recording tells Magnus whose login this is",
+  body:"Fathom posts the closer's next recording to their route and Magnus checks the signature. If it was recorded under the closer's Magnus email, the account is proven and nothing else happens. If it was recorded under another email, Magnus keeps nothing yet: it shows that login to admins as waiting for approval. Once an admin approves it, that email's last 30 days import.",
+  where:"convex/http.ts · convex/fathom/ingest.ts · convex/fathom/closerConnections.ts",
+  fail:"The login is another user's Magnus email, or another closer's approved login: the approval is refused with a message, and the closer's Magnus-email recordings keep arriving."}
+];
+const g=$("#seqSteps");
+const y0=96,dy=50;
+g.innerHTML=S.map((st,i)=>{
+  const y=y0+i*dy;
+  if(st.box){const x=L[st.box];return `<g class="st" data-i="${i}"><rect x="${x-120}" y="${y-18}" width="240" height="36" rx="7"/><circle class="num" cx="${x-102}" cy="${y}" r="10"/><text class="numt" x="${x-102}" y="${y+4}" text-anchor="middle">${i+1}</text><text x="${x-86}" y="${y-2}" style="font-size:13px;font-weight:600">${esc(st.t)}</text><text x="${x-86}" y="${y+12}" class="t-mono">${esc(st.s)}</text></g>`;}
+  const x1=L[st.a],x2=L[st.z],dir=x2>x1?1:-1,mx=(x1+x2)/2;
+  return `<g class="st" data-i="${i}"><line x1="${x1}" y1="${y}" x2="${x2-dir*6}" y2="${y}" marker-end="url(#ah)" ${st.dash?'stroke-dasharray="6 5"':""}/><circle class="num" cx="${x1+dir*16}" cy="${y}" r="10"/><text class="numt" x="${x1+dir*16}" y="${y+4}" text-anchor="middle">${i+1}</text><text x="${mx}" y="${y-8}" text-anchor="middle" style="font-size:13px;font-weight:600">${esc(st.t)}</text><text x="${mx}" y="${y+16}" text-anchor="middle" class="t-mono">${esc(st.s)}</text></g>`;
+}).join("");
+const prog=$("#seqProg");prog.innerHTML=S.map((_,i)=>`<i data-i="${i}" title="Step ${i+1}"></i>`).join("");
+let si=0,playing=!RM,hold=0;
+function seqGo(i){si=(i+S.length)%S.length;
+  $$(".st",g).forEach((e,j)=>{e.classList.toggle("cur",j===si);e.classList.toggle("done",j<si);});
+  $$("i",prog).forEach((e,j)=>{e.classList.toggle("cur",j===si);e.classList.toggle("done",j<si);});
+  const st=S[si];$("#seqNo").textContent=`Step ${si+1} of ${S.length}`;$("#seqTitle").textContent=st.title;$("#seqBody").textContent=st.body;$("#seqWhere").textContent=st.where;$("#seqFail").textContent=st.fail;}
+$("#seqNext").onclick=()=>{seqGo(si+1);hold=Date.now()+12000;};
+$("#seqPrev").onclick=()=>{seqGo(si-1);hold=Date.now()+12000;};
+$("#seqPlay").onclick=()=>{playing=!playing;$("#seqPlay").textContent=playing?"Pause":"Play";};
+if(!playing)$("#seqPlay").textContent="Play";
+$$("i",prog).forEach(e=>e.onclick=()=>{seqGo(+e.dataset.i);hold=Date.now()+12000;});
+$$(".st",g).forEach(e=>{e.style.cursor="pointer";e.onclick=()=>{seqGo(+e.dataset.i);hold=Date.now()+12000;};});
+seqGo(0);
+let seqVisible=false;
+if("IntersectionObserver" in window){new IntersectionObserver(es=>{seqVisible=es[0].isIntersecting},{threshold:.25}).observe($("#seqDia"));}else seqVisible=true;
+setInterval(()=>{if(playing&&seqVisible&&Date.now()>hold&&!document.hidden)seqGo(si+1);},4600);
+
+/* ---------- profile card states ---------- */
+const factRow=(l,v)=>`<div><dt>${l}</dt><dd>${v}</dd></div>`;
+const fig=t=>`<span class="cond" style="font-weight:600;font-size:15px">${t}</span>`;
+const PF={
+ none:{toast:"",word:'<span class="word w-owed">Not connected</span>',
+   note:'<div class="note">Magnus reads your Fathom recordings to fill in your call notes and suggested results. Connect the Fathom login you record sales calls with.</div>',
+   facts:factRow("Magnus reads","Recordings you made. Not calls others shared with you.")+factRow("You'll see","Fathom's own approval page. It may say the app isn't verified yet."),
+   act:'<span class="aside">Takes about a minute.</span><button class="btn primary" type="button">Connect Fathom</button>'},
+ connected:{toast:'<div class="toast"><b>Fathom connected.</b> Your last 30 days are being imported.</div>',word:'<span class="word w-ink">Connected</span>',note:"",
+   facts:factRow("Fathom account","marco@company.com")+factRow("Connected",fig("Today · 9:14 AM"))+factRow("Last recording",fig("Today · 11:42 AM"))+factRow("Recording rate",fig("11 of 12 · 92%")+' <span class="hint">held calls you recorded, last 14 business days</span>'),
+   act:'<span class="aside"></span><button class="btn ghost" type="button">Disconnect</button>'},
+ pending:{toast:"",word:'<span class="word w-ink">Connected</span>',
+   note:'<div class="note owed">Your first recording came from the Fathom login marco.diaz@example.com, which isn\'t your Magnus email. An admin needs to approve it before Magnus imports calls recorded under it. Calls recorded as marco@company.com keep coming in meanwhile.</div>',
+   facts:factRow("Fathom account",'marco.diaz@example.com <span class="hint">· waiting for an admin</span>')+factRow("Seen on",'"Discovery call · Ana Reyes" · '+fig("Nov 25 · 2:02 PM")),
+   act:'<span class="aside">Not your login? Say so and reconnect with the right one.</span><button class="btn" type="button">That\'s not me</button>'},
+ approved:{toast:"",word:'<span class="word w-ink">Connected</span>',note:"",
+   facts:factRow("Fathom account",'marco.diaz@example.com <span class="hint">· approved by an admin, not your Magnus email</span>')+factRow("Connected",fig("Nov 18"))+factRow("Last recording",fig("Today · 11:42 AM"))+factRow("Recording rate",fig("11 of 12 · 92%")+' <span class="hint">held calls you recorded, last 14 business days</span>'),
+   act:'<span class="aside">Recording with another Fathom login? Reconnect with that one.</span><button class="btn" type="button">Reconnect</button><button class="btn ghost" type="button">Disconnect</button>'},
+ reconnect:{toast:"",word:'<span class="word w-owed">Reconnect</span>',
+   note:'<div class="note owed">Fathom stopped accepting Magnus\'s access on Nov 20. Calls you recorded since then aren\'t coming in. Reconnecting picks up your last 30 days.</div>',
+   facts:factRow("Fathom account","marco@company.com")+factRow("Last recording",fig("Nov 20 · 3:10 PM")),
+   act:'<span class="aside"></span><button class="btn primary" type="button">Reconnect Fathom</button>'},
+ cancelled:{toast:'<div class="toast owed"><b>You cancelled in Fathom.</b> Nothing was connected.</div>',word:'<span class="word w-owed">Not connected</span>',
+   note:'<div class="note">Magnus reads your Fathom recordings to fill in your call notes and suggested results. Connect the Fathom login you record sales calls with.</div>',
+   facts:factRow("Magnus reads","Recordings you made. Not calls others shared with you."),
+   act:'<span class="aside"></span><button class="btn primary" type="button">Connect Fathom</button>'}
+};
+const URL_={none:"magnus.app/workspace/profile",connected:"magnus.app/workspace/profile?fathom=connected",pending:"magnus.app/workspace/profile",approved:"magnus.app/workspace/profile",reconnect:"magnus.app/workspace/profile",cancelled:"magnus.app/workspace/profile?fathom=cancelled"};
+function pf(st){const s=PF[st];
+  $("#pfToast").innerHTML=s.toast;$("#pfToast").style.display=s.toast?"block":"none";
+  $("#pfUrl").textContent=URL_[st];
+  $("#pfCard").innerHTML=`<div class="card-h"><h4>Fathom</h4><div class="meta">${s.word}</div></div>${s.note}<dl class="facts" style="margin:0">${s.facts}</dl><div class="act-row">${s.act}</div>`;
+  $$("#pfSeg button").forEach(b=>b.classList.toggle("on",b.dataset.st===st));}
+$$("#pfSeg button").forEach(b=>b.onclick=()=>pf(b.dataset.st));
+pf("none");
+
+/* ---------- closers table ---------- */
+const C=[
+ {n:"Lucía Romero",acct:"lucia.romero@example.com · waiting for approval",w:["Connected","w-ink"],r:[3,9],prov:true,last:"Yesterday",sig:[["warn","Login waiting for approval"]],open:true,
+  approve:{email:"lucia.romero@example.com",seen:'"Discovery call · Omar Haddad" · Nov 25 · 2:02 PM',matched:"Started within 30 minutes of one of Lucía's meetings."}},
+ {n:"Daniel Okafor",acct:"daniel.okafor@example.com",w:["Connected","w-ink"],r:[6,13],last:"Nov 19",sig:[["warn","Marked internal · 3"],["exist","Approved personal login"]],
+  miss:[["Nov 25 · 2:00 PM","Ana Reyes","No recording found"],["Nov 24 · 4:30 PM","Luis Mendez","Recorded 4:31 PM, marked internal by Fathom"],["Nov 21 · 11:00 AM","Grace Lee","Recorded 11:02 AM, marked internal by Fathom"],["Nov 20 · 3:00 PM","Omar Haddad","Recorded 3:01 PM, marked internal by Fathom"],["Nov 18 · 1:30 PM","Mia Torres","No recording found · over 7 days, so whether Fathom marked one internal is unknown"],["Nov 14 · 10:00 AM","Ben Carter","Recorded, not matched · assign it"],["Nov 10 · 5:00 PM","Ivy Chen","No recording found · over 7 days, reason unknown"]],
+  side:[["Status","Connected since Nov 10"],["Last sync","9 min ago"],["Unmatched","1 recording waiting"],["Failed","0 recordings"],["No result logged","0 meetings"]]},
+ {n:"Sara Lindqvist",acct:"—",w:["Not connected","w-owed"],r:[0,10],last:"—",sig:[["warn","Never connected"]]},
+ {n:"Ana Costa",acct:"ana@company.com",w:["Connected","w-ink"],r:[2,7],last:"Nov 6",sig:[["bad","Approval refused · login is Priya Shah's"]]},
+ {n:"Tom Becker",acct:"tom@company.com",w:["Reconnect","w-owed"],r:[8,11],last:"Nov 20",sig:[["warn","Access ended Nov 20"]]},
+ {n:"Kevin Tran",acct:"kevin@company.com",w:["Connected","w-ink"],r:[0,0],last:"Nov 21",sig:[["warn","No result logged · 5"]]},
+ {n:"Marco Díaz",acct:"marco@company.com",w:["Connected","w-ink"],r:[11,12],last:"Today",sig:[]},
+ {n:"Priya Shah",acct:"priya@company.com",w:["Connected","w-ink"],r:[14,15],last:"Today",sig:[]}
+];
+function rateCell(c){const[a,b]=c.r;if(!b)return `<div class="rate"><div class="rf">—<span>no held calls</span></div></div>`;
+  const p=Math.round(a/b*100),low=b>=3&&p<80&&!c.prov;return `<div class="rate${low?" low":""}${c.prov?" prov":""}"><div class="rf">${a} of ${b}<span>· ${p}%${c.prov?" · provisional":""}</span></div><div class="bar"><i style="width:${p}%"></i></div></div>`;}
+$("#ctRows").innerHTML=C.map((c,i)=>{
+  const row=`<div class="ct-r${c.open?" open":""}" data-i="${i}" role="button" tabindex="0" aria-expanded="${c.open?"true":"false"}"><div class="who"><b>${esc(c.n)}</b><small>${esc(c.acct)}</small></div><div><span class="word ${c.w[1]}">${c.w[0]}</span></div><div class="c-rate">${rateCell(c)}</div><div class="when c-last">${c.last}</div><div class="sig c-sig">${c.sig.map(s=>`<span class="chip ${s[0]}">${esc(s[1])}</span>`).join("")}</div><div class="chev">›</div></div>`;
+  let x="";
+  if(c.approve){x=`<div class="ct-x open" data-x="${i}"><div class="ct-x-in"><div><div class="lbl" style="margin-bottom:8px">Fathom login waiting for your approval</div><dl class="dense" style="margin:0 -16px"><div><dt>Login</dt><dd>${esc(c.approve.email)}</dd></div><div><dt>First seen</dt><dd>${esc(c.approve.seen)}</dd></div><div><dt>Check</dt><dd>${esc(c.approve.matched)} Not anyone's Magnus email, not another closer's login.</dd></div></dl><div class="appr"><button class="btn sm primary" type="button">Approve</button><button class="btn sm" type="button">Reject</button></div><p class="small muted" style="margin:10px 0 0">Approving imports Lucía's last 30 days recorded under this login. Until then only calls recorded as her Magnus email count, which is why her rate is provisional.</p></div><div><div class="lbl" style="margin-bottom:8px">Why you approve it</div><p class="small muted" style="margin:0">Her first recording came from a Fathom login that isn't her Magnus email. Fathom's own-recordings webhook should only carry her own calls, but until that's verified a person who knows the team confirms the login is hers. Most closers record under their Magnus email and never need this.</p></div></div></div>`;}
+  else if(c.miss){x=`<div class="ct-x" data-x="${i}"><div class="ct-x-in"><div><div class="lbl" style="margin-bottom:8px">Held calls without Daniel's recording · ${c.miss.length}</div>${c.miss.map(m=>`<div class="miss-r"><span class="cond">${m[0]}</span><span>${m[1]}</span><span class="muted">${m[2]}</span></div>`).join("")}</div><div><div class="lbl" style="margin-bottom:8px">Daniel's Fathom</div><dl class="dense" style="margin:0 -16px">${c.side.map(s=>`<div><dt>${s[0]}</dt><dd>${s[1]}</dd></div>`).join("")}</dl><p class="small muted" style="margin:10px 0 0">Three of last week's misses were recorded, but the invite had no one from outside the company, so Fathom filed them as internal. That points at how these meetings get booked, not at Daniel skipping Fathom.</p><div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap"><button class="btn sm" type="button">Open Daniel's meetings</button><button class="btn sm ghost danger" type="button">Disconnect</button></div></div></div></div>`;}
+  else{x=`<div class="ct-x" data-x="${i}"><div class="card-b small muted">${c.r[1]?`${c.r[1]-c.r[0]} held call${c.r[1]-c.r[0]===1?"":"s"} without ${esc(c.n.split(" ")[0])}'s recording in the window.`:"No held calls in the window."} The full list opens here, the same as Daniel's.</div></div>`;}
+  return row+x;}).join("");
+$$(".ct-r").forEach(r=>{const tog=()=>{const i=r.dataset.i,x=$(`.ct-x[data-x="${i}"]`);const o=!r.classList.contains("open");r.classList.toggle("open",o);x.classList.toggle("open",o);r.setAttribute("aria-expanded",o);};r.onclick=tog;r.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();tog();}};});
+
+/* ---------- safety ---------- */
+const SAFE=[
+ ["Fathom rotates the refresh token on every use","Two workers refreshing at once would send the same refresh token, and an unclear answer (a timeout) may mean the token was already spent.","One refresh at a time per grant: a 60-second lease in Convex, a version number only the first writer can bump, and a marker written before the request so a crashed worker is noticed. If the outcome is unclear, Magnus never resends the token; the closer sees Reconnect, and reconnecting re-imports their last 30 days, so nothing is lost."],
+ ["A closer revokes Magnus in Fathom","If Fathom keeps sending webhooks after a revoke (not verified), Magnus could keep storing calls after consent was withdrawn.","The 30-minute sync and every transcript fetch use the closer's token. The first one that fails authentication turns the closer to Reconnect, and nothing commits for a connection that isn't active."],
+ ["An admin disconnects a closer mid-connect, or the closer leaves","The closer is on Fathom's page when the admin clicks Disconnect, or their account is deactivated. Without a check, finishing in Fathom would switch the connection back on.","The sign-in attempt carries the connection's revision. Disconnect, deactivation and role changes bump it. Activation is a compare-and-set on the revision, the role and the company's state, so it refuses. The sweep finishes a disconnect that got stuck."],
+ ["A shared call, or a login that isn't the closer's","Fathom's own-recordings webhook might carry a call someone else shared, or a closer might connect a login that belongs to someone else.","A login other than the closer's Magnus email is only a candidate until an admin approves it, and nothing under it is kept before then. If an email is an active user's Magnus email, only that user can own recordings under it, at approval, at classification and again at commit."],
+ ["The same recording arrives several ways","The webhook, the 30-minute sync and the history import can all see one call, and the team key may have stored it before the switch.","One recording row per Fathom recording id, decided inside a single mutation. Ingestion never writes to an existing recording, so stored matches, transcripts, insights and second opinions can't change."],
+ ["Processing crashes or keeps failing","Fathom's transcript endpoint throttles, or a worker dies after the sync moved past the recording.","Receipts are the retry store. A sweep picks up receipts stuck or due for a retry within their 7-day life, without scheduling the same one twice. Anything older comes back when the closer reconnects (30-day import)."],
+ ["Team-key work still running at deploy","A team-key webhook or sync that started before the deploy finishes after it, mid-way through storing a payload file.","One old function stays as a no-op that answers \"rejected\", so that work deletes its file as it does today. Every other old call fails harmlessly. The kept delete job for old webhooks reads no rows, so it still works after the data steps."],
+ ["Tokens leak","A dashboard export, a ClickHouse sync, a log line or a scheduled job argument exposes a token.","AES-256-GCM, each value bound to its grant so a copied ciphertext won't decrypt elsewhere. Scheduled jobs get ids only. The new tables are excluded from the ClickHouse sync. No public function returns a grant row."]
+];
+$("#safetyGrid").innerHTML=SAFE.map(s=>`<div class="card"><div class="card-h"><h4>${esc(s[0])}</h4></div><div class="card-b small"><p class="muted" style="margin-bottom:8px">${esc(s[1])}</p><p style="margin:0">${esc(s[2])}</p></div></div>`).join("");
+})();
+</script>
+</body>
+</html>

@@ -78,7 +78,7 @@ export const adminWriteTools: McpToolRegistration[] = [
   defineMcpMutation({
     name: "magnus_repair",
     title: "Prepare a repair",
-    description: `Prepares one repair from magnus_health: retry a blocked booking delivery or a failed projection (pass the generation you read), link a Fathom recorder to a teammate or ignore them, or attach an unmatched recording to a meeting. Retries are queued; magnus_health shows the outcome. ${SINGLE}`,
+    description: `Prepare one repair. Retry a blocked booking delivery or failed projection using the generation from magnus_health, or assign an unmatched recording from magnus_queue to a meeting or mark it as not a sales call. Retries are queued. Read the outcome in magnus_health. ${SINGLE}`,
     fn: internal.mcp.admin.writes.repairs.prepareRepair,
     args: repairArgs,
     identityArg: "caller",

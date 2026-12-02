@@ -2,7 +2,10 @@ import { v } from "convex/values";
 import { internalQuery, type QueryCtx } from "../../../_generated/server";
 import { buildCalendlyConnectionStatus } from "../../../calendly/oauthQueriesCore";
 import { buildSlackInstallationStatus } from "../../../slack/channelsCore";
-import { buildFathomSettings } from "../../../fathom/connectionCore";
+import { closerConnectionRows } from "../../../fathom/closerConnections";
+import { closerRecordingRate, isLowRecordingRate } from "../../../fathom/coverage";
+import { createLiveReadState } from "../../../lib/liveQueryBounds";
+import { fathomConfigured } from "../../../fathom/config";
 import { buildBookingHealthIssues } from "../../../operations/bookingHealthCore";
 import { buildWorkHealth } from "../../../operations/workStatusCore";
 import { getTenantCalendlyConnectionState } from "../../../lib/tenantCalendlyConnection";
@@ -130,29 +133,62 @@ export async function buildHealth(ctx: QueryCtx, me: Admin, area?: Area) {
     );
   }
   if (wants("fathom")) {
-    const f = await buildFathomSettings(ctx, me.tenantId),
-      c = f.connection;
-    const unlinked = f.members.some((m) => !m.ignored && !m.userId);
+    const configured = fathomConfigured();
+    const reads = createLiveReadState(ctx);
+    const { rows: closers, capped } = await closerConnectionRows(ctx, me.tenantId, reads);
+    const reasons = [];
+    // The same recording rate Settings and magnus_setup show.
+    let lowRate = false;
+    let ratePartial = false;
+    const now = Date.now();
+    for (const { user, connection } of closers) {
+      if (connection?.status !== "active") continue;
+      const rate = await closerRecordingRate(ctx, {
+        tenantId: me.tenantId,
+        userId: user._id,
+        connection,
+        now,
+        state: reads,
+      });
+      lowRate ||= isLowRecordingRate(rate);
+      ratePartial ||= rate.partial;
+    }
+    if (!configured) reasons.push("not_configured");
+    if (closers.some(({ connection }) => !connection || connection.status === "disconnected" || connection.status === "disconnecting"))
+      reasons.push("closers_not_connected");
+    if (closers.some(({ connection }) => connection?.status === "needs_reconnect"))
+      reasons.push("reconnect_required");
+    if (closers.some(({ connection }) => connection?.status === "active" && connection.candidate && !connection.candidateBlockedReason))
+      reasons.push("waiting_for_approval");
+    if (closers.some(({ connection }) => connection?.status === "active" && connection.candidateBlockedReason))
+      reasons.push("approval_blocked");
+    if (closers.some(({ connection }) => connection?.status === "active" && connection.approvalInvalid))
+      reasons.push("approval_no_longer_valid");
+    // A failing sync, or one that hasn't caught up in 90 minutes.
+    if (
+      closers.some(
+        ({ connection }) =>
+          connection?.status === "active" &&
+          (connection.lastErrorCode?.startsWith("sync_") ||
+            // Measured from the connect until the first sync finishes.
+            now - (connection.lastSyncedAt ?? connection.connectedAt ?? now) > 90 * 60_000),
+      )
+    )
+      reasons.push("sync_error");
+    if (lowRate) reasons.push("low_recording_rate");
+    if (capped || ratePartial) reasons.push("partial_settings");
+    const observedAt = closers.reduce<number | null>((latest, { connection }) => {
+      const dates = [connection?.lastWebhookAt, connection?.lastSyncedAt, connection?.statusChangedAt, connection?.connectedAt];
+      for (const at of dates) {
+        if (at !== undefined && (latest === null || at > latest)) latest = at;
+      }
+      return latest;
+    }, null);
     push(
       "fathom",
-      !c
-        ? "unknown"
-        : c.status !== "connected"
-          ? "error"
-          : c.lastError || unlinked || f.capped || c.droppedCount > 0
-            ? "warning"
-            : "ok",
-      !c
-        ? ["not_connected"]
-        : c.status !== "connected"
-          ? ["reconnect_required"]
-          : [
-              ...(c.lastError ? ["sync_error"] : []),
-              ...(unlinked ? ["unlinked_recorders"] : []),
-              ...(f.capped ? ["partial_settings"] : []),
-              ...(c.droppedCount ? ["dropped_recordings"] : []),
-            ],
-      c?.lastWebhookAt ?? c?.lastReconciledAt ?? null,
+      !configured ? "unknown" : reasons.length ? "warning" : "ok",
+      reasons,
+      observedAt,
       "/workspace/settings/fathom",
     );
   }

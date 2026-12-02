@@ -39,6 +39,11 @@ type Env = {
   readonly CLICKHOUSE_URL: string | undefined;
   readonly CLICKHOUSE_USER: string | undefined;
   readonly CONVEX_SITE_URL: string | undefined;
+  readonly FATHOM_CLIENT_ID: string | undefined;
+  readonly FATHOM_CLIENT_SECRET: string | undefined;
+  readonly FATHOM_OAUTH_PKCE: string | undefined;
+  readonly FATHOM_TOKEN_KEY: string | undefined;
+  readonly FATHOM_WEBHOOK_SECRET: string | undefined;
   readonly FIVETRAN_WEBHOOK_SECRET: string | undefined;
   readonly INVITE_SIGNING_SECRET: string;
   readonly LINK_PORTAL_PASSWORD_PEPPER: string | undefined;

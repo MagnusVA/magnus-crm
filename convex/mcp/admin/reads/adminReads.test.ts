@@ -492,6 +492,22 @@ describe("admin read projections", () => {
     });
     privateAbsent(h);
   });
+
+  it("reports sync_error in Fathom health for an active closer with a sync failure", async () => {
+    const f = await fixture();
+    await f.t.run((ctx) => ctx.db.insert("fathomCloserConnections", {
+      tenantId: f.tenantId,
+      userId: f.closerId,
+      status: "active",
+      revision: 1,
+      lastSyncedAt: f.now,
+      lastErrorCode: "sync_failed",
+    }));
+
+    const health = await f.t.query(reads.health.run, { caller: f.caller, area: "fathom" });
+    expect(health.rows.find((row) => row.area === "fathom")?.reasonCodes).toContain("sync_error");
+  });
+
   it("lists a waiting plan and then its applied outcome without secrets", async () => {
     const f = await fixture();
     const first = await f.t.query(reads.assistantActivity.run, {
@@ -556,7 +572,58 @@ describe("admin read projections", () => {
 });
 
 describe("queue variants and setup", () => {
+  it("reports the same Fathom recording rate as the Settings closers table", async () => {
+    const f = await fixture();
+    const scheduledAt = f.now - 24 * 60 * 60_000;
+    await f.t.run(async (ctx) => {
+      await ctx.db.patch("meetings", f.heldId, { scheduledAt });
+      await insertCloserMeeting(ctx, {
+        tenantId: f.tenantId,
+        opportunityId: f.dealId,
+        closerId: f.closerId,
+        status: "held",
+        scheduledAt: scheduledAt + 60 * 60_000,
+      });
+      await ctx.db.insert("fathomCloserConnections", {
+        tenantId: f.tenantId,
+        userId: f.closerId,
+        status: "active",
+        revision: 1,
+        lastSyncedAt: scheduledAt,
+      });
+      await ctx.db.insert("callRecordings", {
+        tenantId: f.tenantId,
+        meetingId: f.heldId,
+        recordedByUserId: f.closerId,
+        recordedByEmail: "alex@northwind.example",
+        fathomRecordingId: 42,
+        url: "https://fathom.video/calls/42",
+        shareUrl: "https://fathom.video/share/42",
+        title: "Sales call",
+        recordingStartAt: scheduledAt,
+        recordingEndAt: scheduledAt + 30 * 60_000,
+        inviteeEmails: [],
+        matchStatus: "matched",
+        createdAt: scheduledAt,
+      });
+    });
+
+    const { rows } = await f.adminWeb.query(api.fathom.coverage.closers, { now: f.now });
+    const rate = rows.find((row) => row.userId === f.closerId)!.rate;
+    expect(rate).toMatchObject({ held: 2, recorded: 1, provisional: true });
+    const setup = await f.t.query(reads.setup.run, { caller: f.caller, area: "fathom_recorders" });
+    expect(setup.items.find((item) => item.id === f.closerId)?.values).toMatchObject({
+      heldMeetings: rate.held,
+      recordedMeetings: rate.recorded,
+      rateProvisional: rate.provisional,
+    });
+  });
+
   it("preserves shadow visibility and sanitizes every remaining queue", async () => {
+    vi.stubEnv("FATHOM_CLIENT_ID", "test-client");
+    vi.stubEnv("FATHOM_CLIENT_SECRET", "never-return-client-secret");
+    vi.stubEnv("FATHOM_TOKEN_KEY", "never-return-token-key");
+    vi.stubEnv("APP_URL", "https://magnus.example");
     const f = await fixture();
     const seeded = await f.t.run(async (ctx) => {
       await ctx.db.patch("tenants", f.tenantId, {
@@ -567,19 +634,30 @@ describe("queue variants and setup", () => {
           changedByUserId: f.ownerId,
         },
       });
-      const connectionId = await ctx.db.insert("tenantFathomConnections", {
+      await ctx.db.patch("users", f.closerId, { fullName: INJECTION });
+      const connectionId = await ctx.db.insert("fathomCloserConnections", {
         tenantId: f.tenantId,
-        apiKey: "never-return-fathom-key",
-        keyLast4: "1234",
-        triggeredFor: [],
-        connectionStatus: "connected",
-        connectedByUserId: f.ownerId,
+        userId: f.closerId,
+        status: "active",
+        revision: 1,
         connectedAt: f.now,
-        lastError: `raw-error ${EMAIL}`,
+        lastErrorCode: `raw-error ${EMAIL}`,
       });
+      const grantId = await ctx.db.insert("fathomGrants", {
+        tenantId: f.tenantId,
+        userId: f.closerId,
+        connectionId,
+        state: "active",
+        grantKey: "never-return-grant-key",
+        accessTokenEnc: "never-return-access-token",
+        tokenVersion: 1,
+        liveWatermark: f.now,
+        historyEpoch: 1,
+        candidate: { email: EMAIL, name: INJECTION, seenAt: f.now, matchedOwnMeeting: false },
+      });
+      await ctx.db.patch("fathomCloserConnections", connectionId, { currentGrantId: grantId });
       const recordingId = await ctx.db.insert("callRecordings", {
         tenantId: f.tenantId,
-        connectionId,
         recordedByUserId: f.closerId,
         recordedByEmail: EMAIL,
         fathomRecordingId: 1,
@@ -591,13 +669,6 @@ describe("queue variants and setup", () => {
         inviteeEmails: [EMAIL],
         matchStatus: "unmatched",
         createdAt: f.now - 3600000,
-      });
-      await ctx.db.insert("fathomOrgMembers", {
-        tenantId: f.tenantId,
-        email: EMAIL,
-        name: INJECTION,
-        ignored: false,
-        lastSyncedAt: f.now,
       });
       const opinionId = await ctx.db.insert("secondOpinions", {
         tenantId: f.tenantId,
@@ -669,7 +740,7 @@ describe("queue variants and setup", () => {
         displayName: INJECTION,
         createdAt: f.now,
       });
-      return { recordingId, opinionId, missedId, reviewId, deliveryId };
+      return { recordingId, opinionId, missedId, reviewId, deliveryId, connectionId, grantId };
     });
     // Admins work the queue during the shadow run, as on the web.
     const adminView = await f.t.query(reads.queue.run, {
@@ -772,14 +843,56 @@ describe("queue variants and setup", () => {
       caller: f.caller,
       area: "fathom_recorders",
     });
-    expect(recorders.items[0].state).toBe("unlinked");
+    expect(recorders.items).toMatchObject([{
+      id: f.closerId,
+      title: { text: INJECTION, by: "admin" },
+      state: "waiting_for_approval",
+      values: { configured: true },
+      allowedActions: ["magnus_setup"],
+    }]);
     const h = await f.t.query(reads.health.run, { caller: f.caller });
     privateAbsent(h);
     expect(JSON.stringify(h)).not.toContain("raw-error");
-    expect(h.rows.find((r) => r.area === "fathom")?.status).toBe("warning");
+    expect(h.rows.find((r) => r.area === "fathom")).toMatchObject({
+      status: "warning",
+      reasonCodes: ["waiting_for_approval"],
+    });
     expect(h.rows.find((r) => r.area === "booking_deliveries")?.status).toBe(
       "warning",
     );
+    const fathomHealth = async () => (await f.t.query(reads.health.run, {
+      caller: f.caller,
+      area: "fathom",
+    })).rows[0];
+    await f.t.run((ctx) => ctx.db.patch("fathomGrants", seeded.grantId, { candidate: undefined }));
+    expect(await fathomHealth()).toMatchObject({ status: "ok", reasonCodes: [] });
+    await f.t.run((ctx) => ctx.db.patch("fathomCloserConnections", seeded.connectionId, { status: "needs_reconnect" }));
+    expect(await fathomHealth()).toMatchObject({ status: "warning", reasonCodes: ["reconnect_required"] });
+    await f.t.run((ctx) => ctx.db.patch("fathomCloserConnections", seeded.connectionId, { status: "disconnected" }));
+    expect(await fathomHealth()).toMatchObject({ status: "warning", reasonCodes: ["closers_not_connected"] });
+    // An approved login that became another active user's Magnus email stops counting.
+    await f.t.run(async (ctx) => {
+      const admin = (await ctx.db.get("users", f.adminId))!;
+      await ctx.db.patch("fathomCloserConnections", seeded.connectionId, { status: "active" });
+      await ctx.db.patch("fathomGrants", seeded.grantId, {
+        provenBy: "admin",
+        provenEmail: admin.email.toLowerCase(),
+      });
+    });
+    expect(await fathomHealth()).toMatchObject({
+      status: "warning",
+      reasonCodes: expect.arrayContaining(["approval_no_longer_valid"]),
+    });
+    // A first sync that never finished counts from the connect time.
+    await f.t.run(async (ctx) => {
+      await ctx.db.patch("fathomGrants", seeded.grantId, { provenBy: undefined, provenEmail: undefined });
+      await ctx.db.patch("fathomCloserConnections", seeded.connectionId, {
+        connectedAt: f.now - 2 * 3_600_000,
+        lastSyncedAt: undefined,
+        lastErrorCode: undefined,
+      });
+    });
+    expect(await fathomHealth()).toMatchObject({ reasonCodes: expect.arrayContaining(["sync_error"]) });
   });
   it("keeps payment risk flags and refuses foreign payment IDs", async () => {
     const f = await fixture(),

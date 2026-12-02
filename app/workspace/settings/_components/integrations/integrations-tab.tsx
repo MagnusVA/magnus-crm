@@ -1,6 +1,6 @@
 "use client";
 
-import { type Preloaded, usePreloadedQuery } from "convex/react";
+import type { Preloaded } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { SectionErrorBoundary } from "@/app/workspace/_components/section-error-boundary";
 import { CallInsightsIntegrationCard } from "@/components/call-insights/integration-card";
@@ -9,7 +9,7 @@ import { IntegrationCardSkeleton } from "../settings-skeleton";
 import { AiAssistantsCard } from "./ai-assistants-card";
 import { ApiKeysCard } from "./api-keys-card";
 import { CalendlyConnection } from "./calendly-connection";
-import { calendlyConnected, slackState, type CalendlyStatus } from "./integration-status";
+import { calendlyConnected, type CalendlyStatus } from "./integration-status";
 import { SlackIntegrationCard } from "./slack-integration-card";
 
 /**
@@ -25,7 +25,6 @@ export function IntegrationsTab({
   /** `undefined` while loading; the page reads it once for the card and the band. */
   calendlyStatus: CalendlyStatus | null | undefined;
 }) {
-  const slackStatus = usePreloadedQuery(preloadedSlackStatus);
   const calendlyFirst =
     calendlyStatus === null || (calendlyStatus !== undefined && !calendlyConnected(calendlyStatus));
   return (
@@ -45,8 +44,7 @@ export function IntegrationsTab({
         />
       </SectionErrorBoundary>
       <SectionErrorBoundary sectionName="Fathom">
-        {/* Fathom's Connect is lime only once Calendly and Slack are connected. */}
-        <FathomIntegrationCard quiet={calendlyFirst || !slackState(slackStatus).connected} />
+        <FathomIntegrationCard />
       </SectionErrorBoundary>
       <SectionErrorBoundary sectionName="AI assistants">
         <AiAssistantsCard />

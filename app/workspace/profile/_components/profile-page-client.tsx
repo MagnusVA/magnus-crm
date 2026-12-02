@@ -1,6 +1,7 @@
 "use client";
 
 import { ConnectAiAssistantCard } from "./connect-ai-assistant-card";
+import { FathomCard } from "./fathom-card";
 
 import { useRef, useState } from "react";
 import { useMutation, useQuery } from "convex/react";
@@ -11,6 +12,7 @@ import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { MemberAvatar } from "@/app/workspace/_components/member-avatar";
 import { PageBand } from "@/app/workspace/_components/page-band";
+import { SectionErrorBoundary } from "@/app/workspace/_components/section-error-boundary";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Spinner } from "@/components/ui/spinner";
@@ -68,6 +70,9 @@ export function ProfilePageClient() {
       />
 
       <ConnectAiAssistantCard />
+      <SectionErrorBoundary sectionName="Fathom">
+        <FathomCard />
+      </SectionErrorBoundary>
       <Card className="w-full gap-0 py-0">
         <div className="divide-y [&>dl]:py-1">
           <ProfilePictureControl user={user} />

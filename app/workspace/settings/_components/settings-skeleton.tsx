@@ -90,7 +90,7 @@ export function IntegrationsSkeleton() {
     <div className="grid gap-3.5 @4xl:grid-cols-2 @4xl:items-start">
       <IntegrationCardSkeleton label="Loading Calendly connection" />
       <IntegrationCardSkeleton label="Loading Slack integration" groups={[2, 5]} />
-      <IntegrationCardSkeleton label="Loading Fathom connection" groups={[3, 2]} />
+      <IntegrationCardSkeleton label="Loading Fathom" groups={[1, 2]} />
       <IntegrationCardSkeleton label="Loading AI assistant settings" groups={[3]} />
       <div className="@4xl:col-span-2">
         <ApiKeysCardSkeleton />

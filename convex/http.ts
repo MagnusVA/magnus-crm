@@ -9,11 +9,13 @@ import { interactivity } from "./slack/interactivity";
 import { oauthRedirect } from "./slack/oauth";
 import { registerMcpRoutes } from "./mcp/http";
 
-import { handleFathomWebhook } from "./fathom/webhook";
+import { CLOSER_WEBHOOK_PREFIX, handleCloserWebhook } from "./fathom/closerWebhook";
 
 const http = httpRouter();
 authKit.registerRoutes(http);
-http.route({ path: "/webhooks/fathom", method: "POST", handler: handleFathomWebhook });
+// Each closer's own-recordings webhook. The team key's `/webhooks/fathom?c=`
+// route is gone: anything still posting there gets 404.
+http.route({ pathPrefix: CLOSER_WEBHOOK_PREFIX, method: "POST", handler: handleCloserWebhook });
 
 http.route({
   path: "/webhooks/calendly",

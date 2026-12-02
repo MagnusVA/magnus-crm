@@ -3,7 +3,8 @@ import { internalQuery } from "../../../_generated/server";
 import { listProgramsForTenant } from "../../../tenantPrograms/shared";
 import { buildCoverage } from "../../../bookingSetup/queriesCore";
 import { buildSlackInstallationStatus } from "../../../slack/channelsCore";
-import { buildFathomSettings } from "../../../fathom/connectionCore";
+import { closerConnectionRows } from "../../../fathom/closerConnections";
+import { fathomConfigured } from "../../../fathom/config";
 import { getTenantBusinessDay } from "../../../lib/tenantBusinessDay";
 import {
   resolveSharedCell,
@@ -14,7 +15,8 @@ import {
   portalReadiness,
   isCalendlyBookable,
 } from "../../../lib/eventTypeBookability";
-import { readLiveQueryRows } from "../../../lib/liveQueryBounds";
+import { createLiveReadState, readLiveQueryRows } from "../../../lib/liveQueryBounds";
+import { closerRecordingRate } from "../../../fathom/coverage";
 import { mcpCallerValidator, requireMcpAdmin } from "../../guard";
 import { text, textValidator, fitRows } from "./common";
 import { appLink } from "../prepare";
@@ -318,31 +320,50 @@ export const run = internalQuery({
       );
     } else {
       editor = "/workspace/settings/fathom";
-      const f = await buildFathomSettings(ctx, me.tenantId);
-      isPartial = f.capped;
-      items = f.members
-        .sort(
-          (a, b) =>
-            Number(!b.userId && !b.ignored) - Number(!a.userId && !a.ignored),
-        )
-        .map((m) =>
+      const reads = createLiveReadState(ctx);
+      const { rows, capped } = await closerConnectionRows(ctx, me.tenantId, reads);
+      const configured = fathomConfigured();
+      const now = Date.now();
+      isPartial = capped || rows.length > 25;
+      const stateOf = (connection: (typeof rows)[number]["connection"]) => {
+        if (connection?.status !== "active") return connection?.status ?? "not_connected";
+        if (connection.candidateBlockedReason) return "approval_blocked";
+        if (connection.approvalInvalid) return "approval_no_longer_valid";
+        return connection.candidate ? "waiting_for_approval" : "connected";
+      };
+      // Sort and trim first, so the read budget goes to the rows returned.
+      const shown = rows
+        .map((row) => ({ ...row, state: stateOf(row.connection) }))
+        .sort((a, b) => Number(a.state === "connected") - Number(b.state === "connected"))
+        .slice(0, 25);
+      items = [];
+      for (const { user, connection, state } of shown) {
+        // The recording rate Settings shows: held meetings in the last 14
+        // completed business days, and how many have the closer's own recording.
+        const rate = await closerRecordingRate(ctx, {
+          tenantId: me.tenantId,
+          userId: user._id,
+          connection,
+          now,
+          state: reads,
+        });
+        items.push(
           entry(
-            m.memberId,
-            m.name ?? "Unnamed recorder",
-            m.ignored ? "ignored" : m.userId ? "linked" : "unlinked",
-            { userId: m.userId ?? null, ignored: m.ignored },
+            user._id,
+            user.fullName ?? "Unnamed closer",
+            state,
+            {
+              configured,
+              userId: user._id,
+              heldMeetings: rate.held,
+              recordedMeetings: rate.recorded,
+              rateProvisional: rate.provisional,
+              ratePartial: rate.partial,
+            },
             editor,
-            "integration",
-            [
-              "magnus_setup",
-              ...(!m.ignored &&
-              !m.userId &&
-              me.writeFamilies.includes("repairs")
-                ? ["magnus_repair"]
-                : []),
-            ],
           ),
         );
+      }
     }
     isPartial ||= items.length > 25;
     const fitted = fitRows(items.slice(0, 25));

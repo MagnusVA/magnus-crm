@@ -1444,3 +1444,150 @@ export const assertProgramLinkCodes = migrations.define({
     }
   },
 });
+
+// Per-closer Fathom (docs/reviews/fathom-closer-oauth.html, "Two PRs"). Run
+// on production (`npx convex run --prod migrations:run '{"fn":"migrations:<name>"}'`)
+// in order, right after fathom/legacyShutdown:status reports done. Each step
+// is paired with its assert; wait for a migration to finish
+// (`npx convex run --prod --component migrations lib:getStatus`) before
+// starting the next. Steps 3 and 5 refuse to run until step 2's assert
+// passed after step 2's latest run; an assert started too early needs a
+// rerun with "reset": true.
+const recorderEmailOf = (recording: Doc<"callRecordings">) =>
+  recording.recordedByEmail.trim().toLowerCase();
+
+async function rosterNameFor(ctx: MutationCtx, recording: Doc<"callRecordings">) {
+  const member = await ctx.db
+    .query("fathomOrgMembers")
+    .withIndex("by_tenantId_and_email", (q) =>
+      q.eq("tenantId", recording.tenantId).eq("email", recorderEmailOf(recording)),
+    )
+    .first();
+  return member?.name?.trim() || undefined;
+}
+
+async function requireRecorderNamesAsserted(ctx: MutationCtx) {
+  const statuses = await migrations.getStatus(ctx, {
+    migrations: ["migrations:copyFathomRecorderNames", "migrations:assertFathomRecorderNames"],
+  });
+  const copy = statuses.find((s) => s.name.endsWith(":copyFathomRecorderNames"));
+  const check = statuses.find((s) => s.name.endsWith(":assertFathomRecorderNames"));
+  const passed =
+    copy?.isDone &&
+    check?.isDone &&
+    check.state === "success" &&
+    copy.latestEnd !== undefined &&
+    copy.latestEnd <= check.latestStart;
+  if (!passed)
+    throw new Error(
+      "Run migrations:copyFathomRecorderNames, then migrations:assertFathomRecorderNames, first",
+    );
+}
+
+// Step 2: call insights tells the closer's voice by Fathom's name for the
+// recorder; recordings stored before that name was kept take the roster's.
+export const copyFathomRecorderNames = migrations.define({
+  table: "callRecordings",
+  batchSize: 100,
+  migrateOne: async (ctx, recording) => {
+    if (recording.recorderDisplayName) return;
+    const name = await rosterNameFor(ctx, recording);
+    if (name) return { recorderDisplayName: name };
+  },
+});
+
+export const assertFathomRecorderNames = migrations.define({
+  table: "callRecordings",
+  batchSize: 100,
+  migrateOne: async (ctx, recording) => {
+    if (!recording.recorderDisplayName && (await rosterNameFor(ctx, recording)))
+      throw new Error(`Recording ${recording._id} lacks the roster's recorder name`);
+  },
+});
+
+// Step 3: recordings stop pointing at the team-key connection.
+export const unsetRecordingConnectionIds = migrations.define({
+  table: "callRecordings",
+  batchSize: 100,
+  migrateOne: async (ctx, recording) => {
+    if (recording.connectionId === undefined) return;
+    await requireRecorderNamesAsserted(ctx);
+    return { connectionId: undefined };
+  },
+});
+
+export const assertNoRecordingConnectionIds = migrations.define({
+  table: "callRecordings",
+  batchSize: 200,
+  migrateOne: async (_ctx, recording) => {
+    if (recording.connectionId !== undefined)
+      throw new Error(`Recording ${recording._id} still has a team-key connection`);
+  },
+});
+
+// Step 4: team-key receipts. Dropped ones keep their 7-day trace without the
+// connection; every other one goes with its payload file.
+export const retireLegacyFathomReceipts = migrations.define({
+  table: "fathomWebhookEvents",
+  batchSize: 50,
+  migrateOne: async (ctx, receipt) => {
+    const legacy =
+      receipt.connectionId !== undefined ||
+      receipt.holdUntil !== undefined ||
+      receipt.status === "held";
+    if (!legacy) return;
+    if (receipt.status === "dropped") return { connectionId: undefined, holdUntil: undefined };
+    if (receipt.payloadStorageId && (await ctx.db.system.get("_storage", receipt.payloadStorageId)))
+      await ctx.storage.delete(receipt.payloadStorageId);
+    await ctx.db.delete("fathomWebhookEvents", receipt._id);
+  },
+});
+
+export const assertNoLegacyReceipts = migrations.define({
+  table: "fathomWebhookEvents",
+  batchSize: 200,
+  migrateOne: async (_ctx, receipt) => {
+    if (
+      receipt.connectionId !== undefined ||
+      receipt.holdUntil !== undefined ||
+      receipt.status === "held"
+    )
+      throw new Error(`Receipt ${receipt._id} is still a team-key receipt`);
+  },
+});
+
+// Step 5: the roster and the team-key rows. A row whose key isn't erased yet
+// is skipped; run fathom/legacyShutdown:run first. Then
+// assertLegacyFathomTablesEmpty.
+export const deleteFathomRoster = migrations.define({
+  table: "fathomOrgMembers",
+  batchSize: 50,
+  migrateOne: async (ctx, member) => {
+    await requireRecorderNamesAsserted(ctx);
+    await ctx.db.delete("fathomOrgMembers", member._id);
+  },
+});
+
+export const deleteLegacyFathomConnections = migrations.define({
+  table: "tenantFathomConnections",
+  batchSize: 10,
+  migrateOne: async (ctx, row) => {
+    if (row.apiKey !== "") return;
+    await requireRecorderNamesAsserted(ctx);
+    await ctx.db.delete("tenantFathomConnections", row._id);
+  },
+});
+
+export const assertLegacyFathomTablesEmpty = internalQuery({
+  args: {},
+  returns: v.null(),
+  handler: async (ctx) => {
+    const roster = await ctx.db.query("fathomOrgMembers").take(1);
+    const connections = await ctx.db.query("tenantFathomConnections").take(1);
+    if (roster.length || connections.length)
+      throw new Error(
+        `Legacy Fathom rows remain: roster ${roster.length ? "yes" : "no"}, team-key rows ${connections.length ? "yes" : "no"}`,
+      );
+    return null;
+  },
+});

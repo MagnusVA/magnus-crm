@@ -1,8 +1,155 @@
 import { defineTable } from "convex/server";
 import { v } from "convex/values";
 
-/** Fathom recordings in Magnus (docs/plans/closer-assistant.md §4.1, §6.5). */
+/** A page-by-page sync window on a grant: live or history (closerSync.ts). */
+export const syncSlot = v.object({
+  fromMs: v.number(),
+  toMs: v.number(),
+  // Recorder emails the listing asks Fathom for: the closer's Magnus email
+  // and, once an admin approved it, their Fathom login.
+  emails: v.array(v.string()),
+  cursor: v.optional(v.string()),
+  holder: v.optional(v.string()),
+  leaseUntil: v.optional(v.number()),
+  epoch: v.number(),
+  startedAt: v.number(),
+});
+
+/**
+ * Fathom recordings in Magnus (docs/plans/closer-assistant.md §4.1, §6.5;
+ * docs/reviews/fathom-closer-oauth.html for the per-closer connection).
+ */
 export const fathomTables = {
+  // One row per closer who ever started connecting Fathom. What Profile and
+  // the admin table read: no tokens, no secrets.
+  fathomCloserConnections: defineTable({
+    tenantId: v.id("tenants"),
+    userId: v.id("users"),
+    status: v.union(
+      v.literal("active"),
+      v.literal("needs_reconnect"),
+      v.literal("disconnecting"),
+      v.literal("disconnected"),
+    ),
+    // Bumped by every activation, disconnect and fence, so a sign-in that
+    // started before one of those can't activate after it.
+    revision: v.number(),
+    currentGrantId: v.optional(v.id("fathomGrants")),
+    // Display copy of the current grant's proven Fathom login.
+    accountEmail: v.optional(v.string()),
+    previousAccountEmails: v.optional(v.array(v.string())),
+    connectedAt: v.optional(v.number()),
+    statusChangedAt: v.optional(v.number()),
+    disconnectedAt: v.optional(v.number()),
+    disconnectedByUserId: v.optional(v.id("users")),
+    disconnectReason: v.optional(
+      v.union(
+        v.literal("self"),
+        v.literal("admin"),
+        v.literal("deactivated"),
+        v.literal("role_changed"),
+      ),
+    ),
+    lastWebhookAt: v.optional(v.number()),
+    lastSyncedAt: v.optional(v.number()),
+    lastOwnRecordingAt: v.optional(v.number()),
+    lastErrorCode: v.optional(v.string()),
+    // Set only after a 429, so the per-closer pacing slows down and waits.
+    cooldownUntil: v.optional(v.number()),
+    heavySlowUntil: v.optional(v.number()),
+  })
+    .index("by_tenantId_and_userId", ["tenantId", "userId"])
+    .index("by_status", ["status"]),
+
+  // One row per Fathom authorization. Never returned by a public function.
+  // A reconnect makes a new row and moves the connection's pointer; the old
+  // row keeps its tokens only until its webhook is deleted.
+  fathomGrants: defineTable({
+    tenantId: v.id("tenants"),
+    connectionId: v.id("fathomCloserConnections"),
+    userId: v.id("users"),
+    // Random, made before the row exists; binds each ciphertext to this grant.
+    grantKey: v.string(),
+    state: v.union(v.literal("active"), v.literal("retired")),
+    accessTokenEnc: v.optional(v.string()),
+    refreshTokenEnc: v.optional(v.string()),
+    accessExpiresAt: v.optional(v.number()),
+    tokenVersion: v.number(),
+    refreshLease: v.optional(
+      v.object({
+        holder: v.string(),
+        until: v.number(),
+        dispatchedAt: v.optional(v.number()),
+      }),
+    ),
+    lastAuthOkAt: v.optional(v.number()),
+    lastRefreshOkAt: v.optional(v.number()),
+    // The token version at which this grant lost Fathom's authorization, so
+    // a refresh that completes late at that version can undo it.
+    authLostAtVersion: v.optional(v.number()),
+    // The webhook: the route key is random per registration; only its hash
+    // is stored. No secret yet means a registration is in flight.
+    routeKeyHash: v.optional(v.string()),
+    routeReservedAt: v.optional(v.number()),
+    webhookId: v.optional(v.string()),
+    webhookSecretEnc: v.optional(v.string()),
+    webhookTriggers: v.optional(v.array(v.string())),
+    // Whose Fathom login this grant is. A recording under the closer's
+    // Magnus email proves it; any other login needs an admin's approval.
+    provenEmail: v.optional(v.string()),
+    provenBy: v.optional(v.union(v.literal("magnus_email"), v.literal("admin"))),
+    provenAt: v.optional(v.number()),
+    provenByUserId: v.optional(v.id("users")),
+    candidate: v.optional(
+      v.object({
+        email: v.string(),
+        name: v.optional(v.string()),
+        seenAt: v.number(),
+        callTitle: v.optional(v.string()),
+        recordingStartAt: v.optional(v.number()),
+        matchedOwnMeeting: v.boolean(),
+      }),
+    ),
+    rejectedEmails: v.optional(v.array(v.string())),
+    otherRecorderDrops: v.optional(v.number()),
+    // Sync position. Live sync re-lists from the watermark minus six hours;
+    // history runs once on connect and again after an approval.
+    liveWatermark: v.number(),
+    live: v.optional(syncSlot),
+    history: v.optional(syncSlot),
+    historyEpoch: v.number(),
+    historyDoneAt: v.optional(v.number()),
+    // Undefined means true; false after Fathom rejected the flag.
+    listActionItems: v.optional(v.boolean()),
+    retiredAt: v.optional(v.number()),
+    cleanupDueAt: v.optional(v.number()),
+    cleanupAttempts: v.optional(v.number()),
+    cleanupLeaseUntil: v.optional(v.number()),
+    cleanupDoneAt: v.optional(v.number()),
+  })
+    .index("by_connectionId", ["connectionId"])
+    .index("by_routeKeyHash", ["routeKeyHash"])
+    .index("by_state", ["state"])
+    .index("by_cleanupDueAt", ["cleanupDueAt"])
+    .index("by_tenantId_and_provenEmail_and_state", ["tenantId", "provenEmail", "state"]),
+
+  // One row per sign-in attempt, used once and deleted after it expires.
+  fathomOAuthStates: defineTable({
+    tenantId: v.id("tenants"),
+    userId: v.id("users"),
+    connectionId: v.id("fathomCloserConnections"),
+    connectionRevision: v.number(),
+    stateHash: v.string(),
+    nonceHash: v.string(),
+    redirectUri: v.string(),
+    pkceVerifierEnc: v.optional(v.string()),
+    expiresAt: v.number(),
+    consumedAt: v.optional(v.number()),
+  })
+    .index("by_tenantId", ["tenantId"])
+    .index("by_stateHash", ["stateHash"])
+    .index("by_expiresAt", ["expiresAt"]),
+
   // One row per tenant, like tenantCalendlyConnections. Only internal
   // functions read the key and the webhook secret; the browser sees keyLast4.
   tenantFathomConnections: defineTable({
@@ -57,7 +204,10 @@ export const fathomTables = {
   // Raw deliveries, kept until processed and purged after 7 days.
   fathomWebhookEvents: defineTable({
     tenantId: v.id("tenants"),
-    connectionId: v.id("tenantFathomConnections"),
+    // Team-key receipts only; PR 2 removes it once no row has it.
+    connectionId: v.optional(v.id("tenantFathomConnections")),
+    // Per-closer receipts: the grant that received or listed the recording.
+    grantId: v.optional(v.id("fathomGrants")),
     webhookMessageId: v.string(),
     receivedAt: v.number(),
     payload: v.string(),
@@ -79,8 +229,29 @@ export const fathomTables = {
     droppedRecordedByEmail: v.optional(v.string()),
     droppedRecordingStartAt: v.optional(v.number()),
     droppedRecordingEndAt: v.optional(v.number()),
+    // When the sweep may look at this receipt again, and the job processing
+    // it, so a crashed worker's receipt is retried but never twice at once.
+    nextAttemptAt: v.optional(v.number()),
+    processJobId: v.optional(v.id("_scheduled_functions")),
+    // Listed by a history import (`hist:` ids), so the rate stays provisional
+    // until every one of them is done.
+    fromHistory: v.optional(v.boolean()),
+    // Times the sweep restarted this receipt after its job died.
+    strandedRetries: v.optional(v.number()),
   })
     .index("by_tenantId_and_webhookMessageId", ["tenantId", "webhookMessageId"])
+    .index("by_grantId_and_status_and_nextAttemptAt", [
+      "grantId",
+      "status",
+      "nextAttemptAt",
+    ])
+    // A grant's history-import receipts still pending or waiting to retry.
+    .index("by_grantId_and_fromHistory_and_status_and_nextAttemptAt", [
+      "grantId",
+      "fromHistory",
+      "status",
+      "nextAttemptAt",
+    ])
     .index("by_status_and_holdUntil", ["status", "holdUntil"])
     .index("by_status_and_receivedAt", ["status", "receivedAt"])
     .index("by_tenantId_and_status_and_receivedAt", [
@@ -93,9 +264,13 @@ export const fathomTables = {
   // come from the meeting, so a merge or a deal move needs nothing here.
   callRecordings: defineTable({
     tenantId: v.id("tenants"),
-    connectionId: v.id("tenantFathomConnections"),
+    // Team-key recordings only; PR 2 removes it once no row has it.
+    connectionId: v.optional(v.id("tenantFathomConnections")),
     recordedByUserId: v.optional(v.id("users")),
     recordedByEmail: v.string(),
+    // Fathom's name for the recorder, which call insights uses to tell the
+    // closer's voice from the prospect's.
+    recorderDisplayName: v.optional(v.string()),
     meetingId: v.optional(v.id("meetings")),
     fathomRecordingId: v.number(),
     url: v.string(),

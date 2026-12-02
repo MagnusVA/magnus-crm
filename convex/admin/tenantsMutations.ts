@@ -1,10 +1,12 @@
 import { deleteActivityEventCounts } from "../reporting/activityEventCounts";
 import { deletePipelineHealthAggregates } from "../reporting/pipelineHealthAggregates";
+import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
-import type { DataModel, Id } from "../_generated/dataModel";
-import { internalMutation, type MutationCtx } from "../_generated/server";
+import type { DataModel, Doc, Id } from "../_generated/dataModel";
+import { internalMutation, internalQuery, type MutationCtx } from "../_generated/server";
 
 import { deleteLeadGenDealAggregate } from "../leadGen/leadGenDealsAggregate";
+import { rejectRequest } from "../lib/observability/errors";
 import { resparkResultsByWorker } from "../lib/respark/items";
 import { deleteResparkPoolEntry } from "../lib/respark/state";
 
@@ -43,6 +45,9 @@ const TENANT_INDEX_BY_TABLE = {
   tenantFathomConnections: "by_tenantId",
   fathomOrgMembers: "by_tenantId_and_email",
   fathomWebhookEvents: "by_tenantId_and_webhookMessageId",
+  fathomOAuthStates: "by_tenantId",
+  fathomGrants: "by_tenantId_and_provenEmail_and_state",
+  fathomCloserConnections: "by_tenantId_and_userId",
   callRecordings: "by_tenantId_and_fathomRecordingId",
   secondOpinions: "by_tenantId_and_createdAt",
   callInsightRuns: "by_tenantId_and_createdAt",
@@ -61,6 +66,71 @@ const TENANT_INDEX_BY_TABLE = {
 };
 
 type TenantScopedTable = keyof typeof TENANT_INDEX_BY_TABLE;
+
+function requireCleanedFathomGrant(grant: Doc<"fathomGrants">) {
+  if (grant.state !== "retired" || grant.cleanupDoneAt === undefined) {
+    throw rejectRequest(
+      "fathom.teardown_cleanup_pending",
+      "A Fathom webhook still needs cleanup. Retry tenant teardown after cleanup finishes.",
+    );
+  }
+}
+
+export const suspendTenantForTeardown = internalMutation({
+  args: { tenantId: v.id("tenants") },
+  returns: v.null(),
+  handler: async (ctx, { tenantId }) => {
+    // The OAuth start and activation mutations read this tenant in their writes.
+    await ctx.db.patch("tenants", tenantId, { status: "suspended" });
+    return null;
+  },
+});
+
+export const retireFathomGrantsBatch = internalMutation({
+  args: { tenantId: v.id("tenants"), paginationOpts: paginationOptsValidator },
+  returns: v.object({
+    grantIds: v.array(v.id("fathomGrants")),
+    continueCursor: v.string(),
+    isDone: v.boolean(),
+  }),
+  handler: async (ctx, { tenantId, paginationOpts }) => {
+    const tenant = await ctx.db.get("tenants", tenantId);
+    if (tenant?.status !== "suspended") {
+      throw rejectRequest("fathom.teardown_not_started", "Start tenant teardown before retiring its Fathom grants.");
+    }
+    const { page, continueCursor, isDone } = await ctx.db
+      .query("fathomGrants")
+      .withIndex("by_tenantId_and_provenEmail_and_state", (q) => q.eq("tenantId", tenantId))
+      .paginate(paginationOpts);
+    const now = Date.now();
+    const grantIds: Id<"fathomGrants">[] = [];
+    for (const grant of page) {
+      if (grant.state === "active") {
+        await ctx.db.patch("fathomGrants", grant._id, {
+          state: "retired",
+          retiredAt: now,
+          cleanupDueAt: now,
+          live: undefined,
+          history: undefined,
+        });
+      }
+      if (grant.cleanupDoneAt === undefined) grantIds.push(grant._id);
+    }
+    return { grantIds, continueCursor, isDone };
+  },
+});
+
+export const assertFathomGrantsCleaned = internalQuery({
+  args: { grantIds: v.array(v.id("fathomGrants")) },
+  returns: v.null(),
+  handler: async (ctx, { grantIds }) => {
+    for (const id of grantIds) {
+      const grant = await ctx.db.get("fathomGrants", id);
+      if (grant) requireCleanedFathomGrant(grant);
+    }
+    return null;
+  },
+});
 
 async function deletePaymentRecordsBatch(
   ctx: MutationCtx,
@@ -86,6 +156,17 @@ async function deleteByTenantIdBatch<TableName extends TenantScopedTable>(
   tableName: TableName,
   tenantId: Id<"tenants">,
 ) {
+  if (tableName === "fathomGrants") {
+    const grants = await ctx.db
+      .query("fathomGrants")
+      .withIndex(TENANT_INDEX_BY_TABLE.fathomGrants, (q) => q.eq("tenantId", tenantId))
+      .take(CLEANUP_BATCH_SIZE);
+    for (const grant of grants) {
+      requireCleanedFathomGrant(grant);
+      await ctx.db.delete("fathomGrants", grant._id);
+    }
+    return grants.length;
+  }
   if (tableName === "dealAttributions") {
     const rows = await ctx.db
       .query("dealAttributions")
