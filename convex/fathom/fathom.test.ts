@@ -787,6 +787,14 @@ describe("Per-closer Fathom ingestion", () => {
     expect((await recordings(f)).map((row) => row.fathomRecordingId)).toEqual([42]);
   });
 
+  it("still matches a canceled booking when the prospect's email points to it", async () => {
+    const f = await fixture();
+    const canceledId = await meeting(f, { status: "canceled", email: "prospect@example.com" });
+    await meeting(f, { at: Date.now() - 3600_000 + 5 * 60_000, status: "scheduled" });
+    await ingest(f);
+    expect(await recordings(f)).toMatchObject([{ meetingId: canceledId, matchMethod: "time_email" }]);
+  });
+
   it("ingests a sync recording but waits for a webhook to prove the Magnus email", async () => {
     const f = await fixture();
     await f.t.run((ctx) => ctx.db.patch("users", f.closerId, { email: "Closer@Example.COM" }));

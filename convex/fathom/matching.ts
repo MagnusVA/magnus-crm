@@ -36,7 +36,7 @@ export async function matchRecording(
     meetingUrl?: string;
   },
 ) {
-  const inWindow = await ctx.db
+  const candidates = await ctx.db
     .query("meetings")
     .withIndex("by_tenantId_and_assignedCloserId_and_scheduledAt", (q) =>
       q
@@ -46,10 +46,7 @@ export async function matchRecording(
         .lte("scheduledAt", args.recordingStartAt + 30 * 60_000),
     )
     .take(101);
-  if (inWindow.length === 0 || inWindow.length > 100) return null;
-  // A canceled booking next to a held one isn't the call; it's a candidate only when nothing else is.
-  const live = inWindow.filter((meeting) => meeting.status !== "canceled");
-  const candidates = live.length ? live : inWindow;
+  if (candidates.length === 0 || candidates.length > 100) return null;
   if (candidates.length === 1)
     return { meetingId: candidates[0]._id, matchMethod: "time_only" as const };
   if (args.inviteeEmails.length > 100) return null;
@@ -90,7 +87,11 @@ export async function matchRecording(
         matchMethod: emailMatch ? "time_email" : "time_url",
       });
   }
-  return matches.length === 1 ? matches[0] : null;
+  if (matches.length === 1) return matches[0];
+  if (matches.length > 1) return null;
+  // No email or URL evidence: a canceled booking next to the one live meeting isn't the call.
+  const live = candidates.filter((meeting) => meeting.status !== "canceled");
+  return live.length === 1 ? { meetingId: live[0]._id, matchMethod: "time_only" as const } : null;
 }
 function normalizeJoinUrl(value?: string) {
   if (!value) return null;
