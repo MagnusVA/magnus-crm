@@ -112,6 +112,10 @@ export async function toConnectionView(
     live?.provenBy === "admin" &&
     live.provenEmail !== undefined &&
     (await recorderVerdict(ctx, live, live.provenEmail)) !== "own";
+  // The last page may be listed while its receipts are still being processed.
+  const importUnfinished = live
+    ? Boolean(live.history) || (await historyInFlight(ctx, live._id))
+    : false;
   return {
     connectionId: connection._id,
     ...(live ? { grantId: live._id } : {}),
@@ -127,10 +131,8 @@ export async function toConnectionView(
     lastSyncedAt: connection.lastSyncedAt,
     lastOwnRecordingAt: connection.lastOwnRecordingAt,
     // Only while the connection works: Reconnect pauses the import.
-    historyImporting:
-      connection.status === "active" &&
-      (Boolean(live?.history) || (live ? await historyInFlight(ctx, live._id) : false)),
-    ...(connection.status === "needs_reconnect" && live?.history ? { historyPaused: true } : {}),
+    historyImporting: connection.status === "active" && importUnfinished,
+    ...(connection.status === "needs_reconnect" && importUnfinished ? { historyPaused: true } : {}),
     lastErrorCode: connection.lastErrorCode,
     otherRecorderDrops: live?.otherRecorderDrops ?? 0,
   };

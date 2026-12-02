@@ -247,6 +247,27 @@ describe("closerConnections.mine", () => {
     expect(rate.provisional).toBe(true);
   });
 
+  it("shows history as paused during Reconnect while listed receipts are unfinished", async () => {
+    const f = await fixture();
+    const { grantId } = await seedConnection(f, f.closerId, { status: "needs_reconnect" });
+    await f.t.run((ctx) => ctx.db.insert("fathomWebhookEvents", {
+      tenantId: f.tenantId,
+      grantId,
+      webhookMessageId: `hist:${grantId}:1:42`,
+      fromHistory: true,
+      status: "pending",
+      receivedAt: NOW,
+      payload: JSON.stringify({ recording_id: 42 }),
+    }));
+
+    const mine = await f.closer.query(api.fathom.closerConnections.mine, {});
+    expect(mine.connection).toMatchObject({
+      status: "needs_reconnect", historyImporting: false, historyPaused: true,
+    });
+    const { rate } = await f.closer.query(api.fathom.coverage.mine, { now: NOW });
+    expect(rate.provisional).toBe(true);
+  });
+
   it("is for closers only", async () => {
     const f = await fixture();
     expect(await codeOf(f.admin.query(api.fathom.closerConnections.mine, {}))).toBe(
