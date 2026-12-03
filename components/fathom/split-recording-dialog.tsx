@@ -170,12 +170,22 @@ export default function SplitRecordingDialog({
     ...(list?.meetings ?? []),
   ];
   const close = () => onOpenChange(false);
+  // The confirmation is about the calls on screen when it was opened: details
+  // that load afterwards don't change what it will be checked against.
+  const [confirming, setConfirming] = useState<{ revision: number | undefined; callCount: number | undefined }>();
+  const confirm = (next: "one" | "none") => {
+    setConfirming({
+      revision: detail?.partsRevision ?? opened.partsRevision,
+      callCount: detail || opened.calls ? own.length : undefined,
+    });
+    setView(next);
+  };
   const wholeActions = (
     <div className="flex flex-wrap gap-1">
-      <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setView("one")}>
+      <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => confirm("one")}>
         It&apos;s all one call
       </Button>
-      <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setView("none")}>
+      <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => confirm("none")}>
         Not a sales call
       </Button>
     </div>
@@ -196,12 +206,12 @@ export default function SplitRecordingDialog({
         {view !== "split" ? (
           <WholeRecording
             recordingId={recordingId}
-            expectedRevision={detail?.partsRevision ?? opened.partsRevision}
+            expectedRevision={confirming?.revision}
             choice={view}
             meetings={meetings}
             listed={list?.meetings}
               capped={list?.capped ?? false}
-            callCount={detail || opened.calls ? own.length : undefined}
+            callCount={confirming?.callCount}
             busy={busy}
             onBusy={setBusy}
             onBack={() => setView("split")}

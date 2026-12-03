@@ -12,6 +12,7 @@ import {
   type QueryCtx,
 } from "../_generated/server";
 import { rejectRequest } from "../lib/observability/errors";
+import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
 import { log } from "../lib/observability/log";
 import { PERMISSIONS } from "../lib/permissions";
 import { requireTenantUser } from "../requireTenantUser";
@@ -304,6 +305,7 @@ export const detail = action({
     const { speakers } = summarizeSpeakers(lines.map((l) => ({ ...l, atMs: lineMs(l.timestamp) })));
     const known = knownRanges(a, lines);
     const spans = speakerSpans(a, lines, speakers, staff);
+    const label = speakerLabels(lines);
     return {
       partsRevision: a.partsRevision,
       reviewToken: a.reviewToken,
@@ -311,7 +313,7 @@ export const detail = action({
       speakers: speakers
         .filter((s) => s.words > 0)
         .map((s) => ({
-          name: s.name,
+          name: label({ speaker: s.name, email: s.email }),
           staff: staffKind(s, staff) !== null,
           firstMs: s.firstMs,
           lastMs: s.lastMs,
@@ -417,10 +419,11 @@ export const preview = action({
     const range = shown ?? lineRange(lines, args.startMs, args.endMs);
     const omit = new Set(shown?.omitLines ?? []);
     const inside = lines.slice(range.startLine, range.endLineExclusive).filter((_, i) => !omit.has(range.startLine + i));
-    const show = (line: TranscriptLine) => ({ at: line.timestamp, speaker: line.speaker, text: line.text.slice(0, 240) });
+    const label = speakerLabels(lines);
+    const show = (line: TranscriptLine) => ({ at: line.timestamp, speaker: label(line), text: line.text.slice(0, 240) });
     const words = new Map<string, number>();
     for (const line of inside)
-      words.set(line.speaker, (words.get(line.speaker) ?? 0) + (line.text.trim() ? line.text.trim().split(/\s+/).length : 0));
+      words.set(label(line), (words.get(label(line)) ?? 0) + (line.text.trim() ? line.text.trim().split(/\s+/).length : 0));
     return {
       first: inside.slice(0, PREVIEW_LINES).map(show),
       last: inside.length > PREVIEW_LINES ? inside.slice(-PREVIEW_LINES).map(show) : [],
@@ -429,6 +432,24 @@ export const preview = action({
     };
   },
 });
+
+/**
+ * What to call each line's speaker on screen. Two people who joined under one
+ * name are told apart by their emails; they show as "Alex (1)" and "Alex (2)",
+ * numbered in the order they first speak, and the emails stay unshown.
+ */
+function speakerLabels(lines: TranscriptLine[]) {
+  const keysByName = new Map<string, string[]>();
+  for (const line of lines) {
+    const name = line.speaker.trim().toLowerCase();
+    const keys = keysByName.get(name) ?? [];
+    if (!keys.includes(speakerKey(line))) keysByName.set(name, [...keys, speakerKey(line)]);
+  }
+  return (line: { speaker: string; email?: string }) => {
+    const keys = keysByName.get(line.speaker.trim().toLowerCase()) ?? [];
+    return keys.length > 1 ? `${line.speaker} (${keys.indexOf(speakerKey(line)) + 1})` : line.speaker;
+  };
+}
 
 /** The range on record that the dialog shows at exactly these times, if any. Preview and save both use it. */
 function rangeOnRecord(a: Access, lines: TranscriptLine[], times: { startMs: number; endMs: number }) {
@@ -609,12 +630,16 @@ export const splitSettings = query({
     const actor = await requireTenantUser(ctx, ADMIN_ROLES);
     const tenant = await ctx.db.get("tenants", actor.tenantId);
     const since = Date.now() - 30 * 86_400_000;
-    const read = await ctx.db
-      .query("fathomSplitJobs")
-      .withIndex("by_tenantId_and_createdAt", (q) => q.eq("tenantId", actor.tenantId).gte("createdAt", since))
-      .order("desc")
-      .take(TRIAL_JOBS + 1);
-    const jobs = read.slice(0, TRIAL_JOBS);
+    // Stops at 500 rows or before the query's read limits; either way the figures say they are partial.
+    const read = await readLiveQueryRows(
+      ctx.db
+        .query("fathomSplitJobs")
+        .withIndex("by_tenantId_and_createdAt", (q) => q.eq("tenantId", actor.tenantId).gte("createdAt", since))
+        .order("desc"),
+      TRIAL_JOBS,
+      createLiveReadState(ctx),
+    );
+    const jobs = read.rows;
     const count = (status: string) => jobs.filter((j) => j.status === status).length;
     return {
       mode: tenant?.fathomSplit?.mode ?? "manual",
@@ -624,7 +649,7 @@ export const splitSettings = query({
         disagreed: count("disagreed"),
         failed: count("failed"),
         spentUsd: jobs.reduce((n, j) => n + j.spentMicroUsd, 0) / 1_000_000,
-        partial: read.length > TRIAL_JOBS,
+        partial: read.capped,
       },
     };
   },

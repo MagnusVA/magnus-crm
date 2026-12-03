@@ -635,6 +635,41 @@ describe("what a person is shown and allowed", () => {
     ).toBe(false);
   });
 
+  it("tells two guests who joined under one name apart, without showing their emails", async () => {
+    const f = await fixture();
+    const alex = (email: string, min: number, text: string) => ({
+      speaker: { display_name: "Alex", matched_calendar_invitee_email: email },
+      timestamp: stamp(min),
+      text,
+    });
+    await ingest(
+      f,
+      payload({
+        transcript: [
+          closerLine(0),
+          alex("alex.one@example.com", 1, "First of all thank you for making the time for this today."),
+          closerLine(2),
+          alex("alex.one@example.com", 20, "Goodbye and thanks again for everything you showed me."),
+          alex("alex.two@example.com", 20, "Hi, am I in the right place for the two o'clock call?"),
+          closerLine(21),
+          alex("alex.two@example.com", 40, "That all sounds good to me, send the details over."),
+        ],
+      }),
+    );
+    const [row] = await rows(f);
+    const detail = await f.closer.action(api.fathom.review.detail, { recordingId: row._id });
+    expect(detail.speakers.map((s) => s.name)).toEqual(["Casey Closer", "Alex (1)", "Alex (2)"]);
+    // The first Alex's call through its last second takes in the second Alex's greeting: the check says so.
+    const preview = await f.closer.action(api.fathom.review.preview, {
+      recordingId: row._id,
+      startMs: 1 * MIN,
+      endMs: 20 * MIN,
+    });
+    expect(preview.speakers.map((s) => s.name)).toEqual(["Alex (1)", "Casey Closer", "Alex (2)"]);
+    expect(preview.first.map((l) => l.speaker)).toEqual(["Alex (1)", "Casey Closer", "Alex (1)", "Alex (2)"]);
+    expect(JSON.stringify([detail, preview])).not.toContain("example.com");
+  });
+
   it("suggests no range when someone else speaks in the same second as the call's only line", async () => {
     const f = await fixture();
     await ingest(

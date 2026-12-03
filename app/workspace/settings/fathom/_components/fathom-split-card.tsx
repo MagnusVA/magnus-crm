@@ -124,7 +124,7 @@ export function FathomSplitCard() {
           label="Cost"
           tip={
             trial.partial
-              ? "What the newest 500 checks cost. There were more than 500 in the last 30 days, so the full cost is higher."
+              ? "What the newest 500 checks cost. There were more than 500 in the last 30 days; the rest aren't counted here."
               : "What the models' checks cost in the last 30 days."
           }
         >
