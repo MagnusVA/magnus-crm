@@ -176,6 +176,11 @@ export const claim = internalMutation({
     const now = Date.now();
     if (!job || (job.status !== "queued" && !(job.status === "running" && (job.claim?.leaseUntil ?? 0) <= now)))
       return null;
+    // A retry that was still waiting when recovery ran the last attempt.
+    if (job.attempts >= MAX_ATTEMPTS) {
+      await abandon(ctx, job, now);
+      return null;
+    }
     const stale = async (reason: string) => {
       await dropStaged(ctx, job);
       await ctx.db.patch("fathomSplitJobs", job._id, {
@@ -471,6 +476,22 @@ export const finish = internalMutation({
   },
 });
 
+/** Gives up on a job that has had every attempt, and asks a person. */
+async function abandon(ctx: MutationCtx, job: Doc<"fathomSplitJobs">, now: number) {
+  await dropStaged(ctx, job);
+  await ctx.db.patch("fathomSplitJobs", job._id, {
+    status: "failed",
+    reason: "abandoned",
+    claim: undefined,
+    spentMicroUsd: held(job),
+    finishedAt: now,
+    stagedStorageIds: undefined,
+  });
+  const source = await ctx.db.get("callRecordings", job.recordingId);
+  if (source && (source.partsRevision ?? 0) === job.partsRevision)
+    await ctx.db.patch("callRecordings", source._id, { reviewState: "needs_review", reviewReason: "split_failed" });
+}
+
 /** Requeues jobs whose worker died, and gives up on ones that keep dying. */
 export const recover = internalMutation({
   args: {},
@@ -484,23 +505,8 @@ export const recover = internalMutation({
         .take(20);
       for (const job of jobs) {
         if (status === "running" && (job.claim?.leaseUntil ?? 0) > now) continue;
-        if (job.attempts >= MAX_ATTEMPTS) {
-          await dropStaged(ctx, job);
-          await ctx.db.patch("fathomSplitJobs", job._id, {
-            status: "failed",
-            reason: "abandoned",
-            claim: undefined,
-            spentMicroUsd: held(job),
-            finishedAt: now,
-            stagedStorageIds: undefined,
-          });
-          const source = await ctx.db.get("callRecordings", job.recordingId);
-          if (source && (source.partsRevision ?? 0) === job.partsRevision)
-            await ctx.db.patch("callRecordings", source._id, {
-              reviewState: "needs_review",
-              reviewReason: "split_failed",
-            });
-        } else await ctx.scheduler.runAfter(0, internal.fathom.split.run, { jobId: job._id });
+        if (job.attempts >= MAX_ATTEMPTS) await abandon(ctx, job, now);
+        else await ctx.scheduler.runAfter(0, internal.fathom.split.run, { jobId: job._id });
       }
     }
     return null;
