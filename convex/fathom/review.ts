@@ -203,6 +203,16 @@ async function sourceLines(
   return storedLines.parse(JSON.parse(await blob.text()));
 }
 
+type DetailCall = {
+  meetingId: Id<"meetings">;
+  label: string;
+  scheduledAt: number;
+  state: "waiting" | "ready";
+  startMs?: number;
+  endMs?: number;
+  proposedBy: "saved" | "models" | "speaker" | "none";
+};
+
 /**
  * What the dialog shows for a recording: who spoke and when, and for each
  * call the range the models agreed on, else the span its person spoke over.
@@ -261,7 +271,7 @@ export const detail = action({
           lastMs: s.lastMs,
           words: s.words,
         })),
-      calls: a.calls.map((call) => {
+      calls: a.calls.map((call): DetailCall => {
         const base = { meetingId: call.meetingId, label: call.label, scheduledAt: call.scheduledAt, state: call.state };
         if (call.startMs !== undefined && call.endMs !== undefined)
           return { ...base, startMs: call.startMs, endMs: call.endMs, proposedBy: "saved" as const };
