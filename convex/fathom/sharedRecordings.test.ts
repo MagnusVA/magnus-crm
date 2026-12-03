@@ -668,6 +668,34 @@ describe("what a person is shown and allowed", () => {
     expect(preview.speakers.map((s) => s.name)).toEqual(["Alex (1)", "Casey Closer", "Alex (2)"]);
     expect(preview.first.map((l) => l.speaker)).toEqual(["Alex (1)", "Casey Closer", "Alex (1)", "Alex (2)"]);
     expect(JSON.stringify([detail, preview])).not.toContain("example.com");
+
+    // A guest really called "Alex (1)" keeps the name, and the same Alex under another spelling stays one speaker.
+    const g = await fixture();
+    await ingest(
+      g,
+      payload({
+        transcript: [
+          closerLine(0),
+          alex("alex.one@example.com", 1, "First of all thank you for making the time for this today."),
+          { ...alex("alex.one@example.com", 2, "And sorry I was a little late joining."), speaker: { display_name: "ALEX", matched_calendar_invitee_email: "alex.one@example.com" } },
+          guestLine("Alex (1)", 3, "I am only here to listen in, carry on without me please."),
+          closerLine(21),
+          alex("alex.two@example.com", 40, "That all sounds good to me, send the details over."),
+        ],
+      }),
+    );
+    const [other] = await rows(g);
+    const all = await g.closer.action(api.fathom.review.preview, { recordingId: other._id, startMs: 0, endMs: 60 * MIN });
+    expect(all.speakers).toEqual([
+      { name: "Casey Closer", words: 26 },
+      // Both spellings of the first Alex, counted together.
+      { name: "Alex (2)", words: 20 },
+      { name: "Alex (1)", words: 12 },
+      { name: "Alex (3)", words: 10 },
+    ]);
+    expect((await g.closer.action(api.fathom.review.detail, { recordingId: other._id })).speakers.map((s) => s.name)).toEqual(
+      all.speakers.map((s) => s.name),
+    );
   });
 
   it("suggests no range when someone else speaks in the same second as the call's only line", async () => {

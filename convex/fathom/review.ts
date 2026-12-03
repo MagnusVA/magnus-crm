@@ -434,21 +434,37 @@ export const preview = action({
 });
 
 /**
- * What to call each line's speaker on screen. Two people who joined under one
- * name are told apart by their emails; they show as "Alex (1)" and "Alex (2)",
- * numbered in the order they first speak, and the emails stay unshown.
+ * What to call each line's speaker on screen: one label per speaker, in the
+ * spelling they first appear under. Two people who joined under one name are
+ * told apart by their emails; they show as "Alex (1)" and "Alex (2)", in the
+ * order they first speak, skipping a number that is somebody's actual name.
+ * The emails stay unshown.
  */
 function speakerLabels(lines: TranscriptLine[]) {
+  const fold = (name: string) => name.trim().toLowerCase();
+  const spelling = new Map<string, string>();
   const keysByName = new Map<string, string[]>();
   for (const line of lines) {
-    const name = line.speaker.trim().toLowerCase();
-    const keys = keysByName.get(name) ?? [];
-    if (!keys.includes(speakerKey(line))) keysByName.set(name, [...keys, speakerKey(line)]);
+    const key = speakerKey(line);
+    if (spelling.has(key)) continue;
+    spelling.set(key, line.speaker);
+    keysByName.set(fold(line.speaker), [...(keysByName.get(fold(line.speaker)) ?? []), key]);
   }
-  return (line: { speaker: string; email?: string }) => {
-    const keys = keysByName.get(line.speaker.trim().toLowerCase()) ?? [];
-    return keys.length > 1 ? `${line.speaker} (${keys.indexOf(speakerKey(line)) + 1})` : line.speaker;
-  };
+  const taken = new Set(keysByName.keys());
+  const labels = new Map<string, string>();
+  for (const keys of keysByName.values()) {
+    let n = 0;
+    for (const key of keys) {
+      let label = spelling.get(key)!;
+      if (keys.length > 1) {
+        do label = `${spelling.get(key)!} (${++n})`;
+        while (taken.has(fold(label)));
+        taken.add(fold(label));
+      }
+      labels.set(key, label);
+    }
+  }
+  return (line: { speaker: string; email?: string }) => labels.get(speakerKey(line)) ?? line.speaker;
 }
 
 /** The range on record that the dialog shows at exactly these times, if any. Preview and save both use it. */
@@ -617,7 +633,7 @@ export const splitSettings = query({
   returns: v.object({
     mode: v.union(v.literal("manual"), v.literal("shadow"), v.literal("auto")),
     waiting: v.number(),
-    // `partial`: more checks than are counted here, so these are the newest 500.
+    // `partial`: more checks than are counted here, so these are only the newest.
     trial: v.object({
       agreed: v.number(),
       disagreed: v.number(),

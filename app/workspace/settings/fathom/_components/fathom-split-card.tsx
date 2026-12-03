@@ -58,7 +58,7 @@ export function FathomSplitCard() {
         title: "Let the models split recordings?",
         description:
           "When all three models agree where each call starts and ends, its transcript goes to the meeting without a person checking it. When they disagree, a person checks.",
-        note: `${trial.partial ? "Newest 500 checks" : "Last 30 days"}: the models agreed on ${trial.agreed}, disagreed on ${trial.disagreed} and failed on ${trial.failed}.`,
+        note: `${trial.partial ? "Last 30 days, newest checks only" : "Last 30 days"}: the models agreed on ${trial.agreed}, disagreed on ${trial.disagreed} and failed on ${trial.failed}.`,
         confirmLabel: "Let the models split",
         pendingLabel: "Saving…",
         run: async () => {
@@ -107,8 +107,8 @@ export function FathomSplitCard() {
       </div>
       <Facts>
         <Fact
-          label={trial.partial ? "Newest 500 checks" : "Last 30 days"}
-          tip="Recordings the three models checked, and whether they agreed on every call's start and end. With more than 500 checks in 30 days, only the newest 500 are counted."
+          label={trial.partial ? "Last 30 days, partial" : "Last 30 days"}
+          tip="Recordings the three models checked, and whether they agreed on every call's start and end. When there are too many checks to read at once (more than 500), only the newest are counted and this says partial."
         >
           <span className="text-[13px] text-muted-foreground">
             <Count n={trial.agreed} /> agreed · <Count n={trial.disagreed} /> disagreed · <Count n={trial.failed} /> failed
@@ -124,7 +124,7 @@ export function FathomSplitCard() {
           label="Cost"
           tip={
             trial.partial
-              ? "What the newest 500 checks cost. There were more than 500 in the last 30 days; the rest aren't counted here."
+              ? "What the newest checks cost. There were more in the last 30 days than are counted here."
               : "What the models' checks cost in the last 30 days."
           }
         >
