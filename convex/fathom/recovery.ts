@@ -349,8 +349,8 @@ export const applyRematch = internalMutation({
 /**
  * Runs the matcher over a closer's stored unmatched recordings, fetching a
  * transcript Fathom has by now for one that came without. Evidence links a
- * recording; anything less leaves a suggestion. A recording with no
- * transcript to be had is still matched by who was invited.
+ * recording; anything less leaves a suggestion. A recording Fathom says has
+ * no transcript is still matched by who was invited, as a new one is.
  */
 export const rematch = internalAction({
   args: {
@@ -379,6 +379,9 @@ export const rematch = internalAction({
           // A file that can't be read says nothing about who spoke.
           if (!parsed?.success) continue;
           lines = parsed.data;
+        } else if (row.canFetch && !page.grantId) {
+          // Fathom can't be asked whether it has a transcript by now: nothing is decided without knowing.
+          continue;
         } else if (page.grantId && row.canFetch) {
           const response = await grantFetch(ctx, page.grantId, `/recordings/${row.fathomRecordingId}/transcript`, {}, { heavy: true });
           const body = z.object({ transcript: z.unknown() }).parse(await response.json());
@@ -418,6 +421,12 @@ export const rematch = internalAction({
           return null;
         }
         // Still failing, or a file that can't be parsed: it waits for the next run.
+        log.warn("fathom.rematch.skipped", {
+          tenantId: a.tenantId,
+          userId: a.userId,
+          recordingId: row.recordingId,
+          reason: error instanceof FathomRetry ? "fathom_busy" : "unreadable",
+        });
         continue;
       }
       const context = await ctx.runQuery(internal.fathom.recovery.matchContextFor, {

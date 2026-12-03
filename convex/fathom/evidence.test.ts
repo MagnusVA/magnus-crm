@@ -93,6 +93,8 @@ describe("staffKind", () => {
     expect(isStaffOnly([closer, alt], fathomLogin)).toBe(false);
     // The recorder under two labels is one person, not a team call.
     expect(isStaffOnly([closer, speaker("Casey Closer")], staff)).toBe(false);
+    // The recorder's name with no email, beside a team member: it could be a prospect with that name.
+    expect(isStaffOnly([speaker("Casey Closer"), speaker("M", 0, 5, { email: "manager@team.test" })], staff)).toBe(false);
     // The recorder's name with someone else's email is someone else.
     expect(isStaffOnly([closer, speaker("Casey Closer", 0, 5, { email: "dana@client.test" })], staff)).toBe(false);
   });

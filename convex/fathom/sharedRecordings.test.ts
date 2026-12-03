@@ -1350,16 +1350,24 @@ describe("recordings stored before these rules", () => {
     }
   });
 
-  it("matches a recording with no transcript to be had by who was invited", async () => {
+  it("matches a recording Fathom has no transcript for by who was invited, and waits when Fathom can't be asked", async () => {
     const f = await fixture();
     await f.t.run(async (ctx) => {
       const dana = (await ctx.db.get("meetings", f.danaId))!;
       await ctx.db.patch("leads", (await ctx.db.get("opportunities", dana.opportunityId))!.leadId, { email: "dana@example.com" });
-      // Disconnected: Fathom can't be asked for a transcript.
       await ctx.db.patch("fathomCloserConnections", f.connectionId, { status: "needs_reconnect" });
     });
     await bare(f, ["dana@example.com"]);
+    // Disconnected: nobody knows whether there is a transcript, so nothing is decided.
     await f.t.action(internal.fathom.recovery.rematch, { tenantId: f.tenantId, userId: f.closerId });
+    expect(await rows(f)).toMatchObject([{ matchStatus: "unmatched" }]);
+    await f.t.run((ctx) => ctx.db.patch("fathomCloserConnections", f.connectionId, { status: "active" }));
+    const fetch = vi.spyOn(tokens, "grantFetch").mockImplementation(async () => Response.json({ transcript: [] }));
+    try {
+      await f.t.action(internal.fathom.recovery.rematch, { tenantId: f.tenantId, userId: f.closerId });
+    } finally {
+      fetch.mockRestore();
+    }
     expect(await rows(f)).toMatchObject([{ meetingId: f.danaId, matchMethod: "time_email", scope: "single" }]);
   });
 });

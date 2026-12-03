@@ -59,7 +59,7 @@ A person works in the split dialog (`review.ts`): who spoke and when, each call'
 
 - `recovery.assessLegacy` looks once at every recording matched as one call before these rules. Nothing runs it: after the deploy a person runs it by hand, first with `dryRun: true` to read the counts, then with `dryRun: false`, and `recovery.unassessedCount` says when none are left. Until then a recording matched under the old rules shows as it did before. One whose transcript shows a second caller (a guest who isn't the booked person, speaking outside the time that person was on), or that was matched by time or by meeting link alone to a meeting while the one who spoke gave another full name, becomes a source and what was read from its whole transcript comes off. The rest are marked `single` and keep everything. It has a dry run.
 - "Sync past 90 days" imports the whole transcript lifetime (it was 30 days), so calls dropped by the old rule come back.
-- "Find matches again" runs the matcher over a closer's stored unmatched recordings, fetching a transcript Fathom has by now. A recording with no transcript to be had is matched by who was invited, as a new one is. When Fathom asks to wait, the same page runs again after the wait, up to five times.
+- "Find matches again" runs the matcher over a closer's stored unmatched recordings, fetching a transcript Fathom has by now. A recording Fathom says has no transcript is matched by who was invited, as a new one is; one whose closer is disconnected waits, because Fathom can't be asked. When Fathom asks to wait, the same page runs again after the wait, up to five times.
 
 ## Decisions
 

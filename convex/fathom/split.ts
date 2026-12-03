@@ -259,7 +259,10 @@ export const claim = internalMutation({
 
 /** Deletes the part files a job's worker stored and never handed over. */
 async function dropStaged(ctx: MutationCtx, job: Doc<"fathomSplitJobs">) {
-  for (const id of job.stagedStorageIds ?? []) await ctx.storage.delete(id).catch(() => undefined);
+  // Only a file that is already gone is passed over. Any other failure fails
+  // the mutation, so the job keeps its list and the next pass tries again.
+  for (const id of job.stagedStorageIds ?? [])
+    if (await ctx.db.system.get("_storage", id)) await ctx.storage.delete(id);
 }
 
 /** What a job has cost or is holding: earlier attempts, plus this attempt's votes. */

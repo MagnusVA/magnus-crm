@@ -166,7 +166,8 @@ export function isStaffOnly(speakers: Speaker[], staff: Staff): boolean {
   const people = new Set<string>();
   for (const speaker of spoke) {
     const kind = staffKind(speaker, staff);
-    if (!proven(kind)) return false;
+    // A name alone never drops a call: a prospect can join under the recorder's name.
+    if (!proven(kind) || emailKey(speaker.email) === "") return false;
     people.add(kind === "recorder" ? "recorder" : emailKey(speaker.email));
   }
   return people.size >= 2;
