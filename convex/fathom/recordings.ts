@@ -10,15 +10,22 @@ import type { Doc, Id } from "../_generated/dataModel";
 import { requireTenantUser } from "../requireTenantUser";
 import type { CrmRole } from "../lib/roleMapping";
 import { rejectRequest } from "../lib/observability/errors";
-import { emitDomainEvent } from "../lib/domainEvents";
-import { provenanceMetadata, WEB, type Provenance } from "../lib/outcomeCores";
+import { WEB, type Provenance } from "../lib/outcomeCores";
 import { readLiveQueryRows } from "../lib/liveQueryBounds";
 import { actionItem } from "./validators";
-import { queueSecondOpinion } from "../secondOpinion/trigger";
+import { onRecordingUnmatchedForInsights } from "../callInsights/trigger";
 import {
-  onRecordingMatchedForInsights,
-  onRecordingUnmatchedForInsights,
-} from "../callInsights/trigger";
+  isPart,
+  partsOf,
+  recordMatch,
+  requestSplit,
+  retirePart,
+  sliceServed,
+  withRejected,
+} from "./parts";
+
+export { recordMatch } from "./parts";
+export { onRecordingMatched } from "./matchHooks";
 
 export type RecordingActor = {
   tenantId: Id<"tenants">;
@@ -39,14 +46,23 @@ export const recordingView = v.object({
       v.literal("time_email"),
       v.literal("time_url"),
       v.literal("time_only"),
+      v.literal("speaker_name"),
       v.literal("manual"),
     ),
   ),
   transcriptPageCount: v.number(),
   transcriptDeletedAt: v.optional(v.number()),
   recordedByUserId: v.optional(v.id("users")),
+  // This prospect's part of a recording that holds several calls. "waiting"
+  // until its start and end are checked: the meeting has a recording, but
+  // nothing of it can be read yet.
+  part: v.optional(v.union(v.literal("waiting"), v.literal("ready"))),
 });
-export function toRecordingView(row: Doc<"callRecordings">) {
+export function toRecordingView(row: Doc<"callRecordings">, tenant: Doc<"tenants"> | null = null) {
+  // A recording of several calls never shows its lines, its summary or its
+  // action items whole: they name every prospect on it.
+  const shared = !isPart(row) && row.scope === "shared";
+  const served = isPart(row) ? sliceServed(row, tenant) : !shared;
   return {
     recordingId: row._id,
     meetingId: row.meetingId,
@@ -54,14 +70,15 @@ export function toRecordingView(row: Doc<"callRecordings">) {
     url: row.shareUrl || row.url,
     recordedAt: row.recordingStartAt,
     minutes: Math.max(0, (row.recordingEndAt - row.recordingStartAt) / 60_000),
-    summary: row.summaryMarkdown,
-    actionItems: row.actionItems ?? [],
+    summary: shared || isPart(row) ? undefined : row.summaryMarkdown,
+    actionItems: shared || isPart(row) ? [] : (row.actionItems ?? []),
     matchMethod: row.matchMethod,
-    transcriptPageCount: row.transcriptStorageId
+    transcriptPageCount: served && row.transcriptStorageId
       ? Math.ceil((row.transcriptLineCount ?? 0) / 100)
       : 0,
     transcriptDeletedAt: row.transcriptDeletedAt,
     recordedByUserId: row.recordedByUserId,
+    ...(isPart(row) ? { part: served ? ("ready" as const) : ("waiting" as const) } : {}),
   };
 }
 export type RecordingView = ReturnType<typeof toRecordingView>;
@@ -97,42 +114,8 @@ export async function getRecordingForMeeting(
     .withIndex("by_meetingId", (q) => q.eq("meetingId", meetingId))
     .first();
   return row && row.tenantId === actor.tenantId && row.matchStatus === "matched"
-    ? toRecordingView(row)
+    ? toRecordingView(row, await ctx.db.get("tenants", actor.tenantId))
     : null;
-}
-/** Every automatic and manual match queues a check once a result exists. */
-export async function onRecordingMatched(
-  ctx: MutationCtx,
-  args: { meetingId: Id<"meetings">; recordingId: Id<"callRecordings"> },
-): Promise<void> {
-  await queueSecondOpinion(ctx, { meetingId: args.meetingId, trigger: "recording_matched" });
-  // Call insights reads the call too. Gated and non-throwing: with the
-  // feature off this is two reads and nothing else.
-  await onRecordingMatchedForInsights(ctx, { recordingId: args.recordingId });
-}
-export async function recordMatch(
-  ctx: MutationCtx,
-  args: {
-    tenantId: Id<"tenants">;
-    meetingId: Id<"meetings">;
-    recordingId: Id<"callRecordings">;
-    actorUserId?: Id<"users">;
-    provenance?: Provenance;
-  },
-) {
-  await emitDomainEvent(ctx, {
-    tenantId: args.tenantId,
-    entityType: "meeting",
-    entityId: args.meetingId,
-    eventType: "meeting.recording_matched",
-    source: "system",
-    actorUserId: args.actorUserId,
-    metadata: {
-      recordingId: args.recordingId,
-      ...provenanceMetadata(args.provenance ?? WEB),
-    },
-  });
-  await onRecordingMatched(ctx, args);
 }
 export const attachArgs = {
   recordingId: v.id("callRecordings"),
@@ -162,26 +145,60 @@ export async function attachRecordingCore(
     );
   const row = await ctx.db.get("callRecordings", args.recordingId);
   const admin = actor.role === "tenant_master" || actor.role === "tenant_admin";
+  // A closer resolves their own recordings: an unmatched one, one whose calls
+  // still need checking, and a call cut from a longer recording.
+  const open =
+    row !== null &&
+    (row.matchStatus === "unmatched" ||
+      row.reviewState === "needs_review" ||
+      row.scope === "shared" ||
+      isPart(row));
   if (
     !row ||
     row.tenantId !== actor.tenantId ||
     (!admin &&
-      (actor.role !== "closer" ||
-        row.recordedByUserId !== actor.userId ||
-        row.matchStatus !== "unmatched"))
+      (actor.role !== "closer" || row.recordedByUserId !== actor.userId || !open))
   ) {
     throw rejectRequest(
       "fathom.recording_forbidden",
       "You cannot assign this recording.",
     );
   }
+  const now = Date.now();
+  if (isPart(row)) {
+    // A part is one prospect's lines. It can leave its meeting; a different
+    // meeting for those lines is a new split of the source.
+    if (!args.notASalesCall)
+      throw rejectRequest(
+        "fathom.part_fixed",
+        "This is one call from a longer recording. Open the recording to change which meeting each call belongs to.",
+      );
+    const source = await ctx.db.get("callRecordings", row.sourceRecordingId!);
+    if (row.matchStatus !== "matched" || !row.meetingId || !source) return null;
+    await retirePart(ctx, row, now);
+    await ctx.db.patch("callRecordings", source._id, {
+      partsRevision: (source.partsRevision ?? 0) + 1,
+      rejectedMeetingIds: withRejected(source, row.meetingId),
+      matchedByUserId: actor.userId,
+      ...((await partsOf(ctx, source._id)).length === 0 ? { matchStatus: "unmatched" as const } : {}),
+    });
+    await requestSplit(ctx, source._id, now);
+    return null;
+  }
+  const parts = await partsOf(ctx, row._id);
   if (args.notASalesCall) {
+    for (const part of parts) await retirePart(ctx, part, now);
     await ctx.db.patch("callRecordings", row._id, {
       meetingId: undefined,
       matchStatus: "ignored",
       matchMethod: "manual",
       matchedByUserId: actor.userId,
-      matchedAt: Date.now(),
+      matchedAt: now,
+      reviewState: undefined,
+      reviewReason: undefined,
+      suggestedMeetingIds: undefined,
+      ...(parts.length ? { partsRevision: (row.partsRevision ?? 0) + 1 } : {}),
+      ...(row.meetingId ? { rejectedMeetingIds: withRejected(row, row.meetingId) } : {}),
     });
     // Call insights stops counting the call. Non-throwing: for a recording
     // Call insights never read this is one indexed read and nothing else.
@@ -194,18 +211,32 @@ export async function attachRecordingCore(
     .query("callRecordings")
     .withIndex("by_meetingId", (q) => q.eq("meetingId", meetingId))
     .first();
-  if (existing && existing._id !== row._id)
+  if (existing && existing._id !== row._id && existing.sourceRecordingId !== row._id)
     throw rejectRequest(
       "fathom.meeting_has_recording",
       "This meeting already has a recording. Reassign it first.",
     );
   if (row.meetingId === meetingId && row.matchStatus === "matched") return null;
+  // A person says the whole recording is this one meeting: any parts go, and
+  // the recording itself carries the meeting again.
+  let rejectedMeetingIds = row.rejectedMeetingIds;
+  for (const part of parts) {
+    if (part.meetingId !== meetingId)
+      rejectedMeetingIds = withRejected({ ...row, rejectedMeetingIds }, part.meetingId!);
+    await retirePart(ctx, part, now);
+  }
   await ctx.db.patch("callRecordings", row._id, {
     meetingId,
     matchStatus: "matched",
     matchMethod: "manual",
-    matchedAt: Date.now(),
+    matchedAt: now,
     matchedByUserId: actor.userId,
+    scope: "single",
+    reviewState: undefined,
+    reviewReason: undefined,
+    suggestedMeetingIds: undefined,
+    rejectedMeetingIds,
+    ...(parts.length ? { partsRevision: (row.partsRevision ?? 0) + 1 } : {}),
   });
   await recordMatch(ctx, {
     tenantId: actor.tenantId,
@@ -237,7 +268,7 @@ export async function listUnmatchedRecordings(
     50,
   );
   return {
-    recordings: result.rows.map(toRecordingView),
+    recordings: result.rows.map((row) => toRecordingView(row)),
     capped: result.capped,
   };
 }
@@ -346,11 +377,16 @@ export const transcriptAccess = internalQuery({
   ),
   handler: async (ctx, args) => {
     const row = await ctx.db.get("callRecordings", args.recordingId);
-    return row
-      ? {
-          storageId: row.transcriptStorageId,
-          expiresAt: row.recordingStartAt + 90 * 86400_000,
-        }
-      : null;
+    if (!row) return null;
+    // The lines of a recording of several calls are read through its parts,
+    // each verified to hold one prospect. The review dialog reads the source
+    // itself through `review.ts`.
+    const readable = isPart(row)
+      ? sliceServed(row, await ctx.db.get("tenants", row.tenantId))
+      : row.scope !== "shared";
+    return {
+      storageId: readable ? row.transcriptStorageId : undefined,
+      expiresAt: row.transcriptExpiresAt ?? row.recordingStartAt + 90 * 86400_000,
+    };
   },
 });

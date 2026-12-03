@@ -32,7 +32,7 @@ export const recordingInput = v.object({
   recordingStartAt: v.number(),
   recordingEndAt: v.number(),
   inviteeEmails: v.array(v.string()),
-  hasExternalInvitee: v.boolean(),
+  onlyInternal: v.boolean(),
   summaryMarkdown: v.optional(v.string()),
   actionItems: v.array(actionItem),
   transcriptLanguage: v.optional(v.string()),
@@ -111,9 +111,10 @@ export function recordingFields(data: FathomMeeting) {
     inviteeEmails: data.calendar_invitees.flatMap((i) =>
       i.email ? [i.email.trim().toLowerCase()] : [],
     ),
-    hasExternalInvitee:
-      data.calendar_invitees_domains_type === "one_or_more_external" &&
-      data.calendar_invitees.some((i) => i.is_external),
+    // Fathom's own verdict. A call started from a personal Zoom room lists
+    // only the closer as an invitee and is still "one_or_more_external", so
+    // the invitee list says nothing about who was on it.
+    onlyInternal: data.calendar_invitees_domains_type === "only_internal",
     summaryMarkdown: data.default_summary?.markdown_formatted ?? undefined,
     actionItems: (data.action_items ?? []).map((i) => ({
       description: i.description,

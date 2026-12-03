@@ -185,12 +185,15 @@ describe("assessWhole", () => {
   const assess = (
     lines: ReturnType<typeof line>[],
     anchorNames: string[],
-    extra: { links?: number; other?: number } = {},
+    extra: { links?: number; other?: number; method?: "invitee_email" | "speaker_name" } = {},
   ) => {
     const { speakers, turns } = summarizeSpeakers(lines);
     const anchors = speakers.flatMap((s, i) => (anchorNames.includes(s.name) ? [i] : []));
     return assessWhole({
-      links: Array.from({ length: extra.links ?? 1 }, () => ({ anchors })),
+      links: Array.from({ length: extra.links ?? 1 }, () => ({
+        anchors,
+        method: extra.method ?? ("speaker_name" as const),
+      })),
       speakers,
       turns,
       staff,
@@ -204,6 +207,16 @@ describe("assessWhole", () => {
   });
   it("fails without an identified speaker", () => {
     expect(assess(call, [])).toEqual({ whole: false, reason: "no_anchor" });
+  });
+  it("takes the one guest, or nobody, as the prospect the calendar event invited", () => {
+    const unnamed = call.map((l) => (l.speaker === "Dana Whitfield" ? { ...l, speaker: "iPhone" } : l));
+    expect(assess(unnamed, [], { method: "invitee_email" })).toEqual({ whole: true });
+    expect(assess([line("Casey Closer", 0)], [], { method: "invitee_email" })).toEqual({ whole: true });
+    const two = [...unnamed, line("Galaxy", 9)];
+    expect(assess(two, [], { method: "invitee_email" })).toEqual({
+      whole: false,
+      reason: "unidentified_guest",
+    });
   });
   it("fails on any other guest, even one who speaks inside the prospect's span", () => {
     const withGuest = [...call.slice(0, 2), line("iPhone", 3), ...call.slice(2)];

@@ -234,7 +234,7 @@ export type WholeVerdict =
  * side longer than `guestGapMs` can hide a second caller.
  */
 export function assessWhole(a: {
-  links: Pick<EvidenceLink, "anchors">[];
+  links: Pick<EvidenceLink, "anchors" | "method">[];
   speakers: Speaker[];
   turns: TranscriptTurn[];
   staff: Staff;
@@ -243,11 +243,16 @@ export function assessWhole(a: {
 }): WholeVerdict {
   if (a.links.length !== 1) return { whole: false, reason: "not_one_link" };
   const anchors = new Set(a.links[0].anchors);
-  if (anchors.size === 0) return { whole: false, reason: "no_anchor" };
   const guest = a.speakers.map((s) => !proven(staffKind(s, a.staff)));
-  for (let at = 0; at < a.speakers.length; at++)
-    if (guest[at] && a.speakers[at].words >= REAL_SPEECH_WORDS && !anchors.has(at))
-      return { whole: false, reason: "unidentified_guest" };
+  const unidentified = a.speakers.filter(
+    (s, at) => guest[at] && s.words >= REAL_SPEECH_WORDS && !anchors.has(at),
+  ).length;
+  if (anchors.size === 0) {
+    // The calendar event named this prospect, so the one guest who spoke (or
+    // nobody: a no-show) is them. Any other evidence needs a speaker it fits.
+    if (a.links[0].method !== "invitee_email") return { whole: false, reason: "no_anchor" };
+    if (unidentified > 1) return { whole: false, reason: "unidentified_guest" };
+  } else if (unidentified > 0) return { whole: false, reason: "unidentified_guest" };
   let last: number | undefined;
   for (const turn of [...a.turns].sort((x, y) => x.atMs - y.atMs)) {
     if (!guest[turn.speaker] || turn.words === 0) continue;

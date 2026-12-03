@@ -244,7 +244,7 @@ export const settings = query({
         (c) => c.status === "active" && c.candidate && !c.candidateBlockedReason,
       ).length,
       needsReconnectCount: connections.filter((c) => c.status === "needs_reconnect").length,
-      unmatched: unmatched.rows.map(toRecordingView),
+      unmatched: unmatched.rows.map((row) => toRecordingView(row)),
       capped: closers.capped || unmatched.capped,
     };
   },
