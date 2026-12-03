@@ -366,6 +366,17 @@ export const fathomTables = {
     suggestedMeetingIds: v.optional(v.array(v.id("meetings"))),
     // Meetings a person removed or refused; automation never links them again.
     rejectedMeetingIds: v.optional(v.array(v.id("meetings"))),
+    // What a person's decision about a whole recording replaced, so it can be
+    // put back exactly. Only counts while `partsRevision` is still `revision`.
+    decidedFrom: v.optional(
+      v.object({
+        revision: v.number(),
+        scope: v.optional(v.union(v.literal("single"), v.literal("shared"))),
+        suggestedMeetingIds: v.optional(v.array(v.id("meetings"))),
+        rejectedMeetingIds: v.optional(v.array(v.id("meetings"))),
+        matchedByUserId: v.optional(v.id("users")),
+      }),
+    ),
   })
     .index("by_tenantId_and_recordedByUserId_and_matchStatus", [
       "tenantId",
@@ -380,6 +391,7 @@ export const fathomTables = {
     .index("by_meetingId", ["meetingId"])
     .index("by_sourceRecordingId_and_matchStatus", ["sourceRecordingId", "matchStatus"])
     .index("by_tenantId_and_slice_verifiedBy", ["tenantId", "slice.verifiedBy"])
+    .index("by_tenantId_and_reviewState", ["tenantId", "reviewState"])
     .index("by_tenantId_and_recordedByUserId_and_reviewState", [
       "tenantId",
       "recordedByUserId",

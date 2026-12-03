@@ -81,9 +81,11 @@ function FathomSummary() {
           </Fact>
         ) : null}
         {unmatched > 0 ? (
-          <Fact label="No meeting" tip="Recordings Magnus couldn't tie to a meeting. Assign them on the Fathom page.">
+          <Fact label="No meeting" tip="Recordings Magnus couldn't tie to a meeting. Match them under Operations, Recordings.">
             <span className="text-warning-ink">
-              <span className={FACT_FIGURE}>{unmatched}</span> {unmatched === 1 ? "recording" : "recordings"}
+              <Link href="/workspace/operations/recordings" className="underline underline-offset-2">
+                <span className={FACT_FIGURE}>{unmatched}</span> {unmatched === 1 ? "recording" : "recordings"}
+              </Link>
             </span>
           </Fact>
         ) : null}

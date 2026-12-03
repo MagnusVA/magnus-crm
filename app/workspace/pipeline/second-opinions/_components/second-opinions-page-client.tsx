@@ -80,7 +80,7 @@ export function SecondOpinionsPageClient() {
           <EmptyHeader>
             <EmptyTitle>The second opinion is off.</EmptyTitle>
             <EmptyDescription>
-              An owner can turn it on in Settings → Integrations → Fathom.
+              An owner can turn it on in Settings → Fathom → Automatic checks.
             </EmptyDescription>
           </EmptyHeader>
         </Empty>

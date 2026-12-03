@@ -28,6 +28,7 @@ import {
   TargetIcon,
   UsersIcon,
   UsersRoundIcon,
+  VideoIcon,
   WaypointsIcon,
   type LucideIcon,
 } from "lucide-react";
@@ -86,6 +87,11 @@ const operationsNavItem: NavItem = {
       href: "/workspace/operations/booking-reviews",
       label: "Booking Reviews",
       icon: GitMergeIcon,
+    },
+    {
+      href: "/workspace/operations/recordings",
+      label: "Recordings",
+      icon: VideoIcon,
     },
   ],
 };

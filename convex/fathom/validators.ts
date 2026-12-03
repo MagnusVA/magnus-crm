@@ -1,6 +1,13 @@
 import { v } from "convex/values";
 import { z } from "zod";
 
+/** A meeting's attendance, as the meetings table stores it. */
+export const meetingStatus = v.union(
+  v.literal("scheduled"),
+  v.literal("held"),
+  v.literal("canceled"),
+  v.literal("no_show"),
+);
 export const actionItem = v.object({
   description: v.string(),
   assigneeEmail: v.optional(v.string()),

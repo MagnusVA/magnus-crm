@@ -39,7 +39,7 @@ import type { TranscriptLine } from "./validators";
  * that. Only the closer who recorded it and the tenant's admins get in: the
  * source transcript holds every prospect on it.
  */
-const ROLES = ["closer", "tenant_admin", "tenant_master"] as const;
+export const ROLES = ["closer", "tenant_admin", "tenant_master"] as const;
 const ADMIN_ROLES = [...PERMISSIONS["settings:manage"]];
 const MAX_CALLS = 8;
 const PREVIEW_LINES = 4;
@@ -142,7 +142,7 @@ export const queue = query({
   },
 });
 
-type Access = {
+export type Access = {
   tenantId: Id<"tenants">;
   actorUserId: Id<"users">;
   recordingId: Id<"callRecordings">;
@@ -170,60 +170,67 @@ type Access = {
 export const access = internalQuery({
   args: { recordingId: v.id("callRecordings") },
   returns: v.any(),
-  handler: async (ctx, args): Promise<Access> => {
-    const actor = await requireTenantUser(ctx, [...ROLES]);
-    const row = await ctx.db.get("callRecordings", args.recordingId);
-    const mine = row && row.tenantId === actor.tenantId && (actor.role !== "closer" || row.recordedByUserId === actor.userId);
-    if (!row || !mine || isPart(row) || !row.recordedByUserId)
-      throw rejectRequest("fathom.recording_forbidden", "You cannot open this recording.");
-    const recorder = await ctx.db.get("users", row.recordedByUserId);
-    if (!recorder) throw rejectRequest("fathom.recording_forbidden", "You cannot open this recording.");
-    const item = await toQueueItem(ctx, row);
-    const match = await loadMatchContext(ctx, {
-      tenantId: row.tenantId,
-      userId: recorder._id,
-      recordingStartAt: row.recordingStartAt,
-      recordingEndAt: row.recordingEndAt,
-    });
-    const candidates = match && !match.overflow ? match.candidates : [];
-    const calls: Access["calls"] = [];
-    for (const call of item.calls) {
-      const part = await ctx.db.get("callRecordings", call.partId);
-      calls.push({
-        ...call,
-        leadId: candidates.find((c) => c.meetingId === call.meetingId)?.leadId ?? null,
-        ...(part?.slice
-          ? {
-              startLine: part.slice.startLine,
-              endLineExclusive: part.slice.endLineExclusive,
-              omitLines: part.slice.omitLines,
-            }
-          : {}),
-      });
-    }
-    const { job, token } = await reviewTokenOf(ctx, row);
-    const expired = (row.transcriptExpiresAt ?? row.recordingStartAt + 90 * 86_400_000) <= Date.now();
-    return {
-      tenantId: row.tenantId,
-      actorUserId: actor.userId,
-      recordingId: row._id,
-      storageId: expired ? null : (row.transcriptStorageId ?? null),
-      partsRevision: row.partsRevision ?? 0,
-      recordingStartAt: row.recordingStartAt,
-      durationMs: Math.max(0, row.recordingEndAt - row.recordingStartAt),
-      recorderDisplayName: row.recorderDisplayName,
-      recordedByEmail: row.recordedByEmail,
-      staff: match?.staff ?? { recorderEmail: recorder.email, recorderNames: [], users: [] },
-      candidates,
-      calls,
-      shadow: job?.status === "agreed" ? (job.result ?? []) : [],
-      reviewToken: token,
-    };
-  },
+  handler: async (ctx, args): Promise<Access> => (await loadAccess(ctx, args.recordingId)).access,
 });
 
+/** What a dialog or the Recordings desk may read of a recording, with its row. Throws for anyone else. */
+export async function loadAccess(
+  ctx: QueryCtx,
+  recordingId: Id<"callRecordings">,
+): Promise<{ row: Doc<"callRecordings">; access: Access }> {
+  const actor = await requireTenantUser(ctx, [...ROLES]);
+  const row = await ctx.db.get("callRecordings", recordingId);
+  const mine = row && row.tenantId === actor.tenantId && (actor.role !== "closer" || row.recordedByUserId === actor.userId);
+  if (!row || !mine || isPart(row) || !row.recordedByUserId)
+    throw rejectRequest("fathom.recording_forbidden", "You cannot open this recording.");
+  const recorder = await ctx.db.get("users", row.recordedByUserId);
+  if (!recorder) throw rejectRequest("fathom.recording_forbidden", "You cannot open this recording.");
+  const item = await toQueueItem(ctx, row);
+  const match = await loadMatchContext(ctx, {
+    tenantId: row.tenantId,
+    userId: recorder._id,
+    recordingStartAt: row.recordingStartAt,
+    recordingEndAt: row.recordingEndAt,
+  });
+  const candidates = match && !match.overflow ? match.candidates : [];
+  const calls: Access["calls"] = [];
+  for (const call of item.calls) {
+    const part = await ctx.db.get("callRecordings", call.partId);
+    calls.push({
+      ...call,
+      leadId: candidates.find((c) => c.meetingId === call.meetingId)?.leadId ?? null,
+      ...(part?.slice
+        ? {
+            startLine: part.slice.startLine,
+            endLineExclusive: part.slice.endLineExclusive,
+            omitLines: part.slice.omitLines,
+          }
+        : {}),
+    });
+  }
+  const { job, token } = await reviewTokenOf(ctx, row);
+  const expired = (row.transcriptExpiresAt ?? row.recordingStartAt + 90 * 86_400_000) <= Date.now();
+  const access: Access = {
+    tenantId: row.tenantId,
+    actorUserId: actor.userId,
+    recordingId: row._id,
+    storageId: expired ? null : (row.transcriptStorageId ?? null),
+    partsRevision: row.partsRevision ?? 0,
+    recordingStartAt: row.recordingStartAt,
+    durationMs: Math.max(0, row.recordingEndAt - row.recordingStartAt),
+    recorderDisplayName: row.recorderDisplayName,
+    recordedByEmail: row.recordedByEmail,
+    staff: match?.staff ?? { recorderEmail: recorder.email, recorderNames: [], users: [] },
+    candidates,
+    calls,
+    shadow: job?.status === "agreed" ? (job.result ?? []) : [],
+    reviewToken: token,
+  };
+  return { row, access };
+}
+
 /** Names what a dialog showed: the state of the recording's calls, and the trial answer on record for them. */
-async function reviewTokenOf(ctx: QueryCtx | MutationCtx, row: Doc<"callRecordings">) {
+export async function reviewTokenOf(ctx: QueryCtx | MutationCtx, row: Doc<"callRecordings">) {
   // The newest answer for this state of the recording: an older job from another mode may sit before it.
   const jobs = await ctx.db
     .query("fathomSplitJobs")
@@ -242,10 +249,10 @@ const staleDialog = () =>
 const storedLines = z.array(
   z.object({ speaker: z.string(), email: z.string().optional(), timestamp: z.string(), text: z.string() }),
 );
-const lineMs = (timestamp: string) =>
+export const lineMs = (timestamp: string) =>
   timestamp.split(":").reduce((n, part) => n * 60 + Number(part), 0) * 1000;
 
-async function sourceLines(
+export async function sourceLines(
   ctx: { storage: { get: (id: Id<"_storage">) => Promise<Blob | null> } },
   a: Access,
 ): Promise<TranscriptLine[]> {
@@ -338,7 +345,7 @@ export const detail = action({
 });
 
 /** The line ranges already on record for a recording's calls: saved by a person, or agreed by the models. */
-function knownRanges(a: Access, lines: TranscriptLine[]) {
+export function knownRanges(a: Access, lines: TranscriptLine[]) {
   const known = new Map<
     Id<"meetings">,
     { startLine: number; endLineExclusive: number; omitLines?: number[]; by: "saved" | "models" }
@@ -359,7 +366,7 @@ function knownRanges(a: Access, lines: TranscriptLine[]) {
  * when another guest speaks between that person's first and last line: the
  * span would take in someone else's call.
  */
-function speakerSpans(a: Access, lines: TranscriptLine[], speakers: Speaker[], staff: Staff) {
+export function speakerSpans(a: Access, lines: TranscriptLine[], speakers: Speaker[], staff: Staff) {
   const anchors = anchorsFor({
     recordingStartAt: a.recordingStartAt,
     speakers,
@@ -440,7 +447,7 @@ export const preview = action({
  * order they first speak, skipping a number that is somebody's actual name.
  * The emails stay unshown.
  */
-function speakerLabels(lines: TranscriptLine[]) {
+export function speakerLabels(lines: TranscriptLine[]) {
   // As the screen shows it: runs of spaces look like one.
   const fold = (name: string) => name.trim().replace(/\s+/g, " ").toLowerCase();
   const spelling = new Map<string, string>();

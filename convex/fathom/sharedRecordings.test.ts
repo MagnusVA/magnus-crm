@@ -1228,6 +1228,187 @@ describe("the three-model split check", () => {
   });
 });
 
+describe("the Recordings desk", () => {
+  const page = { numItems: 50, cursor: null };
+  const list = async (as: Fixture["closer"], lane: "split" | "unmatched") =>
+    (await as.query(api.fathom.desk.list, { lane, paginationOpts: page })).page;
+  const open = (f: Fixture, recordingId: Id<"callRecordings">, as = f.closer) =>
+    as.action(api.fathom.desk.evidence, { recordingId });
+
+  it("lists each recording once, under what there is to do, to its closer and the admins", async () => {
+    const f = await fixture("shadow");
+    gateway({ gpt: [1], claude: [1], jev: [1] });
+    await ingest(f);
+    const { source } = await state(f);
+    expect(await list(f.admin, "split")).toMatchObject([
+      { recordingId: source._id, group: "set_times", linked: true, recorder: { userId: f.closerId, name: "Casey Closer" } },
+    ]);
+    await runSplit(f);
+    expect(await list(f.closer, "split")).toMatchObject([{ group: "save_split", people: ["Dana Whitfield", "Rui Almeida"] }]);
+    expect(await list(f.closer, "unmatched")).toEqual([]);
+    expect(await list(f.other, "split")).toEqual([]);
+    expect(await open(f, source._id, f.other).then(() => "ok", getErrorCode)).toBe("fathom.recording_forbidden");
+
+    // With its transcript gone there is nothing left to check: its calls stay on their meetings.
+    await f.t.run((ctx) => ctx.db.patch("callRecordings", source._id, { transcriptExpiresAt: NOW }));
+    expect(await list(f.admin, "split")).toEqual([]);
+    expect(await open(f, source._id)).toMatchObject({ transcript: "gone", speakers: [], opening: [] });
+  });
+
+  it("shows whose call each one is, and a guest nobody has claimed", async () => {
+    const f = await fixture();
+    await ingest(f, payload({ transcript: [...sharedTranscript, ...talk("Carlos Perez", 82, 88, "CARLOS-ONLY")] }));
+    const first = await proposed(f);
+    const before = await open(f, first.source._id);
+    // Nothing is agreed yet, so nobody is outside it.
+    expect(before).toMatchObject({ calls: [{ agreed: false }, { agreed: false }], unclaimed: [] });
+    await f.closer.action(api.fathom.review.saveSplit, {
+      recordingId: first.source._id,
+      expectedRevision: first.detail.partsRevision,
+      calls: first.calls,
+    });
+    const after = await open(f, first.source._id);
+    expect(after.calls).toMatchObject([
+      { label: "Dana Whitfield", agreed: true, identified: true, speakers: ["Dana Whitfield"] },
+      { label: "Rui Almeida", agreed: true, identified: true, speakers: ["Rui Almeida"] },
+    ]);
+    expect(after.unclaimed).toEqual([{ name: "Carlos Perez", startMs: 82 * MIN, endMs: 88 * MIN }]);
+  });
+
+  it("never lets a suggestion take a recording with a second caller, even one who joined early", async () => {
+    const f = await fixture();
+    // Two bookings for Dana: the matcher can only suggest them.
+    const again = await meeting(f, "Dana Whitfield", START + 10 * MIN);
+    await f.t.run(async (ctx) => {
+      const second = (await ctx.db.get("meetings", again))!;
+      const dana = (await ctx.db.get("meetings", f.danaId))!;
+      await ctx.db.patch("meetings", second._id, { opportunityId: dana.opportunityId });
+      await ctx.db.delete("meetings", f.ruiId);
+    });
+    const alone = payload({ transcript: singleTranscript });
+    await ingest(f, alone);
+    const [row] = await rows(f);
+    expect((await open(f, row._id)).choices).toMatchObject([
+      { meetingId: f.danaId, likeness: "close", speakers: ["Dana Whitfield"], severalCalls: false, taken: false, status: "held" },
+      { meetingId: again, likeness: "close", severalCalls: false },
+    ]);
+    // Someone on an iPhone joins before Dana leaves and stays.
+    const joined = [...singleTranscript, ...talk("iPhone", 28, 60, RUI)].sort((x, y) => x.timestamp.localeCompare(y.timestamp));
+    await ingest(f, payload({ recording_id: 78, transcript: joined }), "two");
+    const overlap = (await rows(f)).find((r) => r.fathomRecordingId === 78)!;
+    expect(overlap.scope).toBeUndefined();
+    expect((await open(f, overlap._id)).choices).toMatchObject([{ severalCalls: true }, { severalCalls: true }]);
+  });
+
+  it("takes someone else booked while it ran for a second call, whatever the transcript calls them", async () => {
+    const f = await fixture();
+    // One "iPhone" throughout, across Dana's booking and Rui's.
+    await ingest(f, payload({ transcript: [closerLine(0), ...talk("iPhone", 1, 80, DANA)] }));
+    const [row] = await rows(f);
+    const choice = async () => (await open(f, row._id)).choices.find((c) => c.meetingId === f.danaId);
+    expect(await choice()).toMatchObject({ severalCalls: true, likeness: null });
+    // Rui canceled, so it can only be one call.
+    await f.t.run((ctx) => ctx.db.patch("meetings", f.ruiId, { status: "canceled" }));
+    expect(await choice()).toMatchObject({ severalCalls: false });
+    // An agreed split says who was booked and is on no call.
+    await f.t.run((ctx) => ctx.db.patch("meetings", f.ruiId, { status: "held" }));
+    await f.closer.action(api.fathom.review.saveSplit, {
+      recordingId: row._id,
+      expectedRevision: row.partsRevision ?? 0,
+      calls: [{ meetingId: f.danaId, startMs: 0, endMs: 40 * MIN }],
+    });
+    expect(await open(f, row._id)).toMatchObject({ choices: [], booked: [{ meetingId: f.ruiId, label: "Rui Almeida" }] });
+  });
+
+  it("finds the caller among the closer's other days, by name before time", async () => {
+    const f = await fixture();
+    const jo = await meeting(f, "Jo Martin", START + 4 * 24 * 60 * MIN);
+    await meeting(f, "Jo Nolan", START - 5 * 24 * 60 * MIN);
+    await ingest(f, payload({ transcript: [closerLine(0), ...talk("Joanna Martin", 1, 29, DANA)] }));
+    const [row] = await rows(f);
+    expect((await open(f, row._id)).choices).toMatchObject([
+      { meetingId: jo, likeness: "close", speakers: ["Joanna Martin"] },
+      { label: "Dana Whitfield", likeness: null },
+      { label: "Rui Almeida", likeness: null },
+    ]);
+  });
+
+  it("puts a decision back exactly as it was, once, and only while nothing changed since", async () => {
+    const f = await fixture();
+    await ingest(f, payload({ transcript: [closerLine(0), ...talk("iPhone", 1, 29, DANA)] }));
+    const [row] = await rows(f);
+    expect(row).toMatchObject({ matchStatus: "unmatched", suggestedMeetingIds: [f.danaId] });
+    const seen = row.partsRevision ?? 0;
+    const undo = (as: Fixture["closer"], expectedRevision: number) =>
+      as.mutation(api.fathom.desk.reopen, { recordingId: row._id, expectedRevision }).then(() => "ok", getErrorCode);
+    for (const decision of [{ meetingId: f.danaId }, { notASalesCall: true }]) {
+      const revision = (await f.t.run((ctx) => ctx.db.get("callRecordings", row._id)))!.partsRevision ?? 0;
+      await f.closer.mutation(api.fathom.recordings.attach, { recordingId: row._id, expectedRevision: revision, ...decision });
+      expect(await undo(f.other, revision + 1)).toBe("fathom.recording_forbidden");
+      expect(await undo(f.closer, revision)).toBe("fathom.decision_changed");
+      expect(await undo(f.closer, revision + 1)).toBe("ok");
+      expect(await undo(f.closer, revision + 1)).toBe("fathom.decision_changed");
+    }
+    const back = (await f.t.run((ctx) => ctx.db.get("callRecordings", row._id)))!;
+    expect(back).toMatchObject({ matchStatus: "unmatched", suggestedMeetingIds: [f.danaId] });
+    expect([back.meetingId, back.scope, back.matchedByUserId, back.matchMethod, back.decidedFrom]).toEqual([
+      undefined, undefined, undefined, undefined, undefined,
+    ]);
+    expect(back.partsRevision).toBe(seen + 4);
+    expect(await f.closer.query(api.fathom.recordings.forMeeting, { meetingId: f.danaId })).toBeNull();
+  });
+
+  it("offers no way back from adding a call to a recording that holds several", async () => {
+    const f = await fixture();
+    const unknown = [closerLine(0), ...talk("iPhone", 1, 20, DANA), closerLine(22), ...talk("Galaxy S21", 30, 50, RUI)];
+    await ingest(f, payload({ transcript: unknown }));
+    const [row] = await rows(f);
+    expect(await list(f.admin, "unmatched")).toMatchObject([{ group: "set_times", linked: false }]);
+    await f.closer.mutation(api.fathom.recordings.attach, { recordingId: row._id, meetingId: f.danaId });
+    const { source } = await state(f);
+    expect(
+      await f.closer
+        .mutation(api.fathom.desk.reopen, { recordingId: row._id, expectedRevision: source.partsRevision! })
+        .then(() => "ok", getErrorCode),
+    ).toBe("fathom.decision_changed");
+  });
+
+  it("refuses a choice made before Magnus matched the recording itself", async () => {
+    const f = await fixture();
+    await ingest(f, payload({ transcript: [closerLine(0), ...talk("iPhone", 1, 29, DANA)] }));
+    const [row] = await rows(f);
+    await f.t.run((ctx) =>
+      applyEvidence(
+        ctx,
+        row._id,
+        { links: [{ meetingId: f.danaId, method: "speaker_name" }], suggestions: [], whole: true },
+        NOW,
+      ),
+    );
+    expect(
+      await f.closer
+        .mutation(api.fathom.recordings.attach, {
+          recordingId: row._id,
+          notASalesCall: true,
+          expectedRevision: row.partsRevision ?? 0,
+        })
+        .then(() => "ok", getErrorCode),
+    ).toBe("fathom.split_stale");
+  });
+
+  it("offers the bookings nearest to the recording, however busy the weeks around it", async () => {
+    const f = await fixture();
+    for (let i = 0; i < 105; i++) await meeting(f, `Later ${i}`, START + (i + 3) * 60 * MIN);
+    const { meetings, capped } = await f.admin.query(api.fathom.recordings.assignmentMeetings, {
+      recordedAt: START + 1,
+      userId: f.closerId,
+    });
+    expect(capped).toBe(true);
+    expect(meetings.map((m) => m.label)).toEqual(expect.arrayContaining(["Dana Whitfield", "Rui Almeida", "Later 0"]));
+    expect(meetings.map((m) => m.label)).not.toContain("Later 104");
+  });
+});
+
 describe("recordings stored before these rules", () => {
   async function legacy(f: Fixture, transcript: unknown[], fathomRecordingId: number) {
     return f.t.run(async (ctx) => {

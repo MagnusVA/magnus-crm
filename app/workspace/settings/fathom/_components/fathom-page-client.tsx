@@ -5,24 +5,20 @@ import type { FunctionReturnType } from "convex/server";
 import { api } from "@/convex/_generated/api";
 import { SectionErrorBoundary } from "@/app/workspace/_components/section-error-boundary";
 import { BandFigure, BandFigures } from "@/app/workspace/team/_components/band/band-figure";
-import { CARD } from "@/app/workspace/team/_components/team-ui";
+import { plural } from "@/app/workspace/team/_components/team-ui";
 import { SETTINGS_ROOT } from "@/app/workspace/settings/_components/settings-ui";
-import { SecondOpinionSettingsRow } from "@/components/second-opinion/settings-row";
-import { UnmatchedRecordingList } from "@/components/fathom/unmatched-recordings";
 import { useCoverageNow } from "@/components/fathom/closer-fathom";
 import { usePageTitle } from "@/hooks/use-page-title";
 import { FathomClosersCard, type FathomCoverage } from "./fathom-closers-card";
-import { FathomPageBand } from "./fathom-page-band";
-import { FathomSplitCard } from "./fathom-split-card";
+import { CLOSERS_LINE, FathomPageBand } from "./fathom-page-band";
 import { ClosersCardSkeleton, FathomPageSkeleton } from "./fathom-page-skeleton";
 
 type FathomSettings = FunctionReturnType<typeof api.fathom.closerConnections.settings>;
 
 /**
- * Settings → Fathom (docs/reviews/fathom-closer-oauth.html, Screens): the
- * band totals the floor, the closers table leads, then recordings without a
- * meeting, how recordings with several calls are split, and the second
- * opinion. Each card fails in place.
+ * Settings → Fathom: who is connected, and whose held calls are recorded. The
+ * recordings waiting for a person are under Operations → Recordings. Each part
+ * fails in place.
  */
 export function FathomPageClient() {
   usePageTitle("Fathom");
@@ -33,10 +29,14 @@ export function FathomPageClient() {
   return (
     <div className={SETTINGS_ROOT}>
       <FathomPageBand
-        windowLabel={
-          <SectionErrorBoundary sectionName="Fathom window" fallback={<span hidden />}>
-            <WindowPhrase now={now} />
-          </SectionErrorBoundary>
+        current="Closers"
+        description={
+          <>
+            {CLOSERS_LINE}
+            <SectionErrorBoundary sectionName="Fathom window" fallback={<span hidden />}>
+              <WindowPhrase now={now} />
+            </SectionErrorBoundary>
+          </>
         }
         figures={
           <SectionErrorBoundary sectionName="Fathom figures" fallback={<span hidden />}>
@@ -47,23 +47,6 @@ export function FathomPageClient() {
       <SectionErrorBoundary sectionName="Closers">
         <ClosersSection configured={settings.configured} now={now} />
       </SectionErrorBoundary>
-      <div className="grid gap-3.5 @4xl:grid-cols-2 @4xl:items-start">
-        <SectionErrorBoundary sectionName="Recordings without a meeting">
-          <section aria-label="Recordings without a meeting" className={CARD}>
-            <UnmatchedRecordingList recordings={settings.unmatched} capped={settings.capped} list="unmatched" />
-          </section>
-        </SectionErrorBoundary>
-        <div className="flex min-w-0 flex-col gap-3.5">
-          <SectionErrorBoundary sectionName="Recordings with several calls">
-            <FathomSplitCard />
-          </SectionErrorBoundary>
-          <SectionErrorBoundary sectionName="Second opinion">
-            <section aria-label="Second opinion" className={CARD}>
-              <SecondOpinionSettingsRow fathomConnected={settings.connectedCount > 0} />
-            </section>
-          </SectionErrorBoundary>
-        </div>
-      </div>
     </div>
   );
 }
@@ -86,11 +69,7 @@ function ClosersSection({ configured, now }: { configured: boolean; now: number 
   return <FathomClosersCard coverage={coverage} configured={configured} now={now} />;
 }
 
-function plural(count: number, one: string, many: string) {
-  return `${count} ${count === 1 ? one : many}`;
-}
-
-/** Closers connected, held calls recorded, and closers needing attention. */
+/** Closers connected, and held calls recorded. */
 function FathomFigures({ settings, now }: { settings: FathomSettings; now: number }) {
   const coverage = useCoverage(now);
   const totals = coverage?.totals;
@@ -125,13 +104,6 @@ function FathomFigures({ settings, now }: { settings: FathomSettings; now: numbe
         value={totals ? (totals.held ? totals.recorded : "—") : "…"}
         of={totals && totals.held ? totals.held : undefined}
         caption={percent === null ? `no held calls yet${noteText}` : `${percent}% · own recording matched${noteText}`}
-      />
-      <BandFigure
-        label="Need attention"
-        tip="Closers with an amber or red status word or recording rate."
-        value={totals ? totals.needAttention : "…"}
-        tone={totals?.needAttention ? "warning" : "default"}
-        caption="closers with an amber or red word"
       />
     </BandFigures>
   );

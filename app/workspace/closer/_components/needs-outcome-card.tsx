@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { SecondOpinionHint } from "@/components/second-opinion/needs-outcome-hint";
-import { UnmatchedRecordings } from "@/components/fathom/unmatched-recordings";
+import { RecordingsToCheck } from "@/components/fathom/recordings-to-check";
 import type { FunctionReturnType } from "convex/server";
 import type { api } from "@/convex/_generated/api";
 import { meetingAttendanceDisplay } from "@/lib/status-config";
@@ -123,7 +123,7 @@ export function NeedsOutcomeCard({
           ) : null}
         </>
       )}
-      <UnmatchedRecordings />
+      <RecordingsToCheck />
     </section>
   );
 }

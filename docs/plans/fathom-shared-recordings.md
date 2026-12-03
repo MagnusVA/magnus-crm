@@ -37,7 +37,7 @@ A part gets its lines when its range of the source is verified. The lines are co
 
 ## Verifying a split
 
-`tenants.fathomSplit.mode` (Settings → Fathom, admins):
+`tenants.fathomSplit.mode` (Settings → Fathom → Automatic checks, admins):
 
 - `manual` (default): a person verifies every split.
 - `shadow`: the three models run and their answer is kept on the job; a person still verifies. This is the trial.
@@ -53,7 +53,9 @@ Leaving `auto` bumps the epoch at once: no automatic split from an earlier epoch
 
 The lines of a part are written to a file before the job hands them over. The job lists those files on its row, so a worker that dies leaves nothing behind: the next attempt, or the recovery pass, deletes them. (A worker that dies in the instant between storing a file and listing it would leave that one file; nothing references it, and it is not cleaned up.) An answer is used only if each meeting is still with the person the job read it for, and the source's transcript hasn't expired meanwhile.
 
-A person works in the split dialog (`review.ts`): who spoke and when, each call's meeting, start and end, a preview of the first and last lines, and "it's all one call" or "not a sales call". The suggested start and end for a call are when its person spoke, and none are suggested when someone else speaks in between; the preview lists everyone who speaks in a range. Times in the dialog are whole seconds, as Fathom's are: when two people speak in the same second at a call's edge, a range that takes one takes the other, the preview shows both, and the person chooses. A saved split replaces the recording's parts; a meeting taken off is remembered in `rejectedMeetingIds`, and automation never touches a recording a person decided on.
+A person works through the waiting recordings on the Recordings page (`desk.ts`; admins under Operations, closers from Today), which opens one at a time with who spoke. One press saves a split only when the models agree on every call, each call's person speaks in it, and nobody is left out: no guest with real speech outside the calls, and nobody else booked while it ran who has no recording. One press gives a whole recording to a meeting only when it has one caller by the same two tests. Anything else opens the split dialog. A decision about a whole recording keeps what it replaced (`decidedFrom`), so Undo puts it back exactly until something else changes the recording.
+
+A person sets times in the split dialog (`review.ts`): who spoke and when, each call's meeting, start and end, a preview of the first and last lines, and "it's all one call" or "not a sales call". The suggested start and end for a call are when its person spoke, and none are suggested when someone else speaks in between; the preview lists everyone who speaks in a range. Times in the dialog are whole seconds, as Fathom's are: when two people speak in the same second at a call's edge, a range that takes one takes the other, the preview shows both, and the person chooses. A saved split replaces the recording's parts; a meeting taken off is remembered in `rejectedMeetingIds`, and automation never touches a recording a person decided on.
 
 ## Stored recordings
 
