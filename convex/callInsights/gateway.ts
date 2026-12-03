@@ -32,6 +32,35 @@ export function buildMessagesRequest(a: {
     provider: { zdr: true, data_collection: "deny", require_parameters: true },
   };
 }
+
+export function buildResponsesRequest(a: {
+  model: string;
+  system: string;
+  user: string;
+  schema: Record<string, unknown>;
+  schemaName: string;
+  maxOutputTokens: number;
+  effort: "low" | "medium" | "high";
+}): Record<string, unknown> {
+  return {
+    model: a.model,
+    instructions: a.system,
+    input: [{ role: "user", content: a.user }],
+    max_output_tokens: a.maxOutputTokens,
+    reasoning: { effort: a.effort },
+    text: {
+      format: {
+        type: "json_schema",
+        name: a.schemaName,
+        schema: a.schema,
+        strict: true,
+      },
+    },
+    store: false,
+    provider: { zdr: true, data_collection: "deny", require_parameters: true },
+  };
+}
+
 const object = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const number = (value: unknown): number | undefined =>
@@ -39,14 +68,18 @@ const number = (value: unknown): number | undefined =>
     ? value
     : undefined;
 
-export async function callMessages(
+async function callGateway(
+  endpoint: "messages" | "responses",
   request: Record<string, unknown>,
   getToken: () => Promise<string>,
-  fetchImpl: typeof fetch = fetch,
-): Promise<MessagesCallResult> {
+  fetchImpl: typeof fetch,
+): Promise<
+  | { kind: "ok"; body: Record<string, unknown> }
+  | Extract<MessagesCallResult, { kind: "busy" | "rejected" | "format_changed" }>
+> {
   let response: Response;
   try {
-    response = await fetchImpl("https://ai-gateway.convex.dev/v1/messages", {
+    response = await fetchImpl(`https://ai-gateway.convex.dev/v1/${endpoint}`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -83,6 +116,17 @@ export async function callMessages(
     return { kind: "format_changed" };
   }
   if (!object(body)) return { kind: "format_changed" };
+  return { kind: "ok", body };
+}
+
+export async function callMessages(
+  request: Record<string, unknown>,
+  getToken: () => Promise<string>,
+  fetchImpl: typeof fetch = fetch,
+): Promise<MessagesCallResult> {
+  const result = await callGateway("messages", request, getToken, fetchImpl);
+  if (result.kind !== "ok") return result;
+  const { body } = result;
   const usage = object(body.usage) ? body.usage : {};
   const costUsd = number(usage.cost);
   if (body.stop_reason === "refusal") return { kind: "refused", costUsd };
@@ -107,13 +151,54 @@ export async function callMessages(
   };
 }
 
+export async function callResponses(
+  request: Record<string, unknown>,
+  getToken: () => Promise<string>,
+  fetchImpl: typeof fetch = fetch,
+): Promise<MessagesCallResult> {
+  const result = await callGateway("responses", request, getToken, fetchImpl);
+  if (result.kind !== "ok") return result;
+  const { body } = result;
+  const usage = object(body.usage) ? body.usage : {};
+  const costUsd = number(usage.cost);
+  if (body.status === "incomplete" || !Array.isArray(body.output))
+    return { kind: "format_changed", costUsd };
+
+  const textParts: string[] = [];
+  for (const item of body.output) {
+    if (!object(item) || item.type !== "message" || !Array.isArray(item.content))
+      continue;
+    for (const part of item.content) {
+      if (!object(part)) continue;
+      if (part.type === "refusal") return { kind: "refused", costUsd };
+      if (part.type === "output_text" && typeof part.text === "string")
+        textParts.push(part.text);
+    }
+  }
+  const text = textParts.join("");
+  if (!text.trim()) return { kind: "format_changed", costUsd };
+  return {
+    kind: "ok",
+    text,
+    id: typeof body.id === "string" ? body.id : undefined,
+    inputTokens: number(usage.input_tokens),
+    outputTokens: number(usage.output_tokens),
+    costUsd,
+  };
+}
+
+const modelRates = new Map<string, readonly [number, number]>([
+  ["anthropic/claude-sonnet-5.5", [2, 10]],
+  // GPT-6.2 Sol standard rates: https://openrouter.ai/openai/gpt-6.2-sol
+  ["openai/gpt-6.2-sol", [2, 10]],
+]);
+
 export function maxCostMicroUsd(
   model: string,
   estimatedInputTokens: number,
   maxOutputTokens: number,
 ): number {
-  const [input, output] =
-    model === "anthropic/claude-sonnet-5.5" ? [2, 10] : [4, 20];
+  const [input, output] = modelRates.get(model) ?? [4, 20];
   return Math.ceil(
     Math.max(0, estimatedInputTokens) * input +
       Math.max(0, maxOutputTokens) * output,
