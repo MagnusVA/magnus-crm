@@ -8,6 +8,7 @@ import type { Id } from "../_generated/dataModel";
 import { initialSettings } from "../callInsights/settings";
 import schema from "../schema";
 import { convexTestModules } from "../test.setup";
+import { likeness } from "./desk";
 import { insertReceipt } from "./ingest";
 import { FathomRetry } from "./client";
 import { applyEvidence, installConsensus, requestSplit } from "./parts";
@@ -1272,7 +1273,7 @@ describe("the Recordings desk", () => {
       { label: "Dana Whitfield", agreed: true, identified: true, speakers: ["Dana Whitfield"] },
       { label: "Rui Almeida", agreed: true, identified: true, speakers: ["Rui Almeida"] },
     ]);
-    expect(after.unclaimed).toEqual([{ name: "Carlos Perez", startMs: 82 * MIN, endMs: 88 * MIN }]);
+    expect(after.unclaimed).toEqual([{ name: "Carlos Perez", startMs: 82 * MIN, endMs: 88 * MIN, alone: true }]);
   });
 
   it("never lets a suggestion take a recording with a second caller, even one who joined early", async () => {
@@ -1289,8 +1290,8 @@ describe("the Recordings desk", () => {
     await ingest(f, alone);
     const [row] = await rows(f);
     expect((await open(f, row._id)).choices).toMatchObject([
-      { meetingId: f.danaId, likeness: "close", speakers: ["Dana Whitfield"], severalCalls: false, taken: false, status: "held" },
-      { meetingId: again, likeness: "close", severalCalls: false },
+      { meetingId: f.danaId, likeness: "same", severalCalls: false, taken: false, status: "held" },
+      { meetingId: again, likeness: "same", severalCalls: false },
     ]);
     // Someone on an iPhone joins before Dana leaves and stays.
     const joined = [...singleTranscript, ...talk("iPhone", 28, 60, RUI)].sort((x, y) => x.timestamp.localeCompare(y.timestamp));
@@ -1320,14 +1321,38 @@ describe("the Recordings desk", () => {
     expect(await open(f, row._id)).toMatchObject({ choices: [], booked: [{ meetingId: f.ruiId, label: "Rui Almeida" }] });
   });
 
+  it("calls a surname or a first name in common part of a name, and another email another person", () => {
+    const alice = { names: ["Alice Brown"], emails: ["alicebrown@example.com"] };
+    const like = (name: string, email?: string) => likeness({ name, email }, alice);
+    expect([like("Alice Brown"), like("Alice"), like("Alice Brown", "alicebrown@example.com")]).toEqual(["same", "same", "same"]);
+    expect([like("Alex Brown"), like("Alice Grey")]).toEqual(["part", "part"]);
+    expect([like("Alice Brown", "someone@else.com"), like("iPhone"), like("Carlos Perez")]).toEqual([null, null, null]);
+  });
+
+  it("sends a recording with a second guest to the times, even one who spoke in the middle", async () => {
+    const f = await fixture();
+    await f.t.run((ctx) => ctx.db.patch("meetings", f.ruiId, { status: "canceled" }));
+    const middle = [...singleTranscript, ...talk("Galaxy S21", 10, 14, RUI)].sort((x, y) => x.timestamp.localeCompare(y.timestamp));
+    await ingest(f, payload({ transcript: middle }));
+    const { source, dana } = await state(f);
+    // The matcher linked Dana and wants a person to set her times.
+    expect([source.scope, dana?.matchMethod]).toEqual(["shared", "speaker_name"]);
+    await f.closer.mutation(api.fathom.recordings.attach, { recordingId: dana!._id, notASalesCall: true });
+    await f.t.run((ctx) => ctx.db.patch("callRecordings", source._id, { scope: undefined }));
+    const choice = (await open(f, source._id)).choices.find((c) => c.meetingId === f.danaId)!;
+    expect(choice).toMatchObject({ likeness: "same", severalCalls: true });
+    // No times are guessed across someone else's words.
+    expect(choice.startMs).toBeUndefined();
+  });
+
   it("finds the caller among the closer's other days, by name before time", async () => {
     const f = await fixture();
     const jo = await meeting(f, "Jo Martin", START + 4 * 24 * 60 * MIN);
     await meeting(f, "Jo Nolan", START - 5 * 24 * 60 * MIN);
-    await ingest(f, payload({ transcript: [closerLine(0), ...talk("Joanna Martin", 1, 29, DANA)] }));
+    await ingest(f, payload({ transcript: [closerLine(0), ...talk("Jo Martin", 1, 29, DANA)] }));
     const [row] = await rows(f);
     expect((await open(f, row._id)).choices).toMatchObject([
-      { meetingId: jo, likeness: "close", speakers: ["Joanna Martin"] },
+      { meetingId: jo, likeness: "same", startMs: MIN, endMs: 29 * MIN },
       { label: "Dana Whitfield", likeness: null },
       { label: "Rui Almeida", likeness: null },
     ]);

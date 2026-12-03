@@ -376,29 +376,35 @@ export function speakerSpans(a: Access, lines: TranscriptLine[], speakers: Speak
   });
   const spans = new Map<Id<"meetings">, { startMs: number; endMs: number }>();
   for (const { part, anchors: own } of anchors) {
-    if (own.length === 0) continue;
-    const startMs = Math.min(...own.map((i) => speakers[i].firstMs));
-    const endMs = Math.max(...own.map((i) => speakers[i].lastMs));
-    const intruder = speakers.some(
-      (s, i) =>
-        !own.includes(i) &&
-        s.words > 0 &&
-        staffKind(s, staff) !== "recorder" &&
-        staffKind(s, staff) !== "email" &&
-        lines.some(
-          (l) =>
-            // The same folding that made these lines one speaker.
-            speakerKey(l) === speakerKey({ speaker: s.name, email: s.email }) &&
-            l.text.trim() !== "" &&
-            // Whole seconds and inclusive, as a save is: a line in the same
-            // second as the span's first or last line is inside it.
-            second(lineMs(l.timestamp)) >= second(startMs) &&
-            second(lineMs(l.timestamp)) <= second(endMs),
-        ),
-    );
-    if (!intruder) spans.set(part, { startMs, endMs });
+    const span = spanAlone(lines, speakers, staff, own);
+    if (span) spans.set(part, span);
   }
   return spans;
+}
+
+/** From these speakers' first line to their last, unless another guest speaks in between. */
+export function spanAlone(lines: TranscriptLine[], speakers: Speaker[], staff: Staff, own: number[]) {
+  if (own.length === 0) return null;
+  const startMs = Math.min(...own.map((i) => speakers[i].firstMs));
+  const endMs = Math.max(...own.map((i) => speakers[i].lastMs));
+  const intruder = speakers.some(
+    (s, i) =>
+      !own.includes(i) &&
+      s.words > 0 &&
+      staffKind(s, staff) !== "recorder" &&
+      staffKind(s, staff) !== "email" &&
+      lines.some(
+        (l) =>
+          // The same folding that made these lines one speaker.
+          speakerKey(l) === speakerKey({ speaker: s.name, email: s.email }) &&
+          l.text.trim() !== "" &&
+          // Whole seconds and inclusive, as a save is: a line in the same
+          // second as the span's first or last line is inside it.
+          second(lineMs(l.timestamp)) >= second(startMs) &&
+          second(lineMs(l.timestamp)) <= second(endMs),
+      ),
+  );
+  return intruder ? null : { startMs, endMs };
 }
 
 /** The first and last lines of a range, so a person can see a cut is in the right place. */

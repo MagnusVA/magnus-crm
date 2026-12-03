@@ -9,7 +9,6 @@ import { withdrawOpinions } from "../secondOpinion/trigger";
 import { requireTenantUser } from "../requireTenantUser";
 import { requireTenantUserFromAction } from "../requireTenantUserFromAction";
 import {
-  hasSecondCaller,
   leadsOf,
   nameRelation,
   nameTokens,
@@ -29,6 +28,7 @@ import {
   reviewTokenOf,
   ROLES,
   sourceLines,
+  spanAlone,
   speakerLabels,
   speakerSpans,
   type Access,
@@ -242,15 +242,24 @@ export const withRecording = internalQuery({
 const mayHaveHappened = (status: Doc<"meetings">["status"]) => status === "held" || status === "scheduled";
 
 /**
- * How much a speaker's name is a booked person's. "close": the same name, or
- * the same surname. "first": only the first name, which two people often share.
+ * How much a speaker looks like a booked person. "same": the same name, or
+ * their own email. "part": a surname or first name in common, which two
+ * people can share. A speaker with an email that isn't theirs is someone else.
  */
-export function likeness(speaker: string, person: string): "close" | "first" | null {
-  if (nameRelation(speaker, person)) return "close";
-  const [a, b] = [nameTokens(speaker), nameTokens(person)];
-  if (!a.length || !b.length) return null;
-  if (a[a.length - 1] === b[b.length - 1]) return "close";
-  return a[0] === b[0] ? "first" : null;
+export function likeness(
+  speaker: { name: string; email?: string },
+  person: { names: string[]; emails: string[] },
+): "same" | "part" | null {
+  const email = speaker.email?.trim().toLowerCase();
+  if (email && person.emails.length) return person.emails.includes(email) ? "same" : null;
+  const tokens = nameTokens(speaker.name);
+  if (!tokens.length) return null;
+  if (
+    person.names.some((name) => nameRelation(speaker.name, name)) ||
+    person.emails.some((own) => tokens.every((token) => own.split("@")[0].includes(token)))
+  )
+    return "same";
+  return person.names.some((name) => nameTokens(name).some((token) => tokens.includes(token))) ? "part" : null;
 }
 
 const shownLine = v.object({ at: v.string(), speaker: v.string(), text: v.string() });
@@ -292,7 +301,15 @@ const evidenceView = v.object({
     }),
   ),
   // Guests who really spoke outside every call above, and when.
-  unclaimed: v.array(v.object({ name: v.string(), startMs: v.number(), endMs: v.number() })),
+  unclaimed: v.array(
+    v.object({
+      name: v.string(),
+      startMs: v.number(),
+      endMs: v.number(),
+      // Nobody else speaks between those times.
+      alone: v.boolean(),
+    }),
+  ),
   // Booked while it ran, on no call above, and without a recording of their own.
   booked: v.array(v.object({ meetingId: v.id("meetings"), label: v.string(), scheduledAt: v.number() })),
   // The bookings it could be, likeliest first. Empty once calls are linked.
@@ -301,10 +318,11 @@ const evidenceView = v.object({
       ...booking.fields,
       // It already has another recording.
       taken: v.boolean(),
-      likeness: v.union(v.literal("close"), v.literal("first"), v.null()),
-      // The guests whose name or email it is.
-      speakers: v.array(v.string()),
-      // Someone else was on at another time, so the whole recording can't be this meeting's.
+      likeness: v.union(v.literal("same"), v.literal("part"), v.null()),
+      // When the guests who look like them spoke, if nobody else did in between.
+      startMs: v.optional(v.number()),
+      endMs: v.optional(v.number()),
+      // Someone else is on it too, so the whole recording isn't known to be this meeting's.
       severalCalls: v.boolean(),
     }),
   ),
@@ -386,47 +404,42 @@ export function readEvidence(f: Facts, lines: TranscriptLine[]): DeskEvidence {
       if (!guest[at]) return;
       const outside = turns.filter((turn, line) => turn.speaker === at && turn.words > 0 && !covered.has(line));
       if (outside.reduce((n, turn) => n + turn.words, 0) < REAL_SPEECH_WORDS) return;
-      unclaimed.push({ name: nameOf(speaker), startMs: outside[0].atMs, endMs: outside[outside.length - 1].atMs });
+      unclaimed.push({
+        name: nameOf(speaker),
+        startMs: outside[0].atMs,
+        endMs: outside[outside.length - 1].atMs,
+        alone: spanAlone(lines, speakers, staff, [at]) !== null,
+      });
     });
 
-  // More than one call: by who spoke when, or because someone else was booked
-  // while it ran and has no other recording. Transcripts can name two callers
-  // "iPhone", or one after the closer, so neither is enough alone.
-  const several = (anchors: number[], leadId: Id<"leads"> | null) => {
-    const real = anchors.filter((at) => speakers[at].words >= REAL_SPEECH_WORDS);
-    const guests = speakers.filter((s, at) => guest[at] && s.words >= REAL_SPEECH_WORDS);
-    return (
-      (anchors.length > 0 && real.length === 0 && guests.length > 0) ||
-      hasSecondCaller({ anchors: real, speakers, staff }) ||
-      (leadId
-        ? f.booked.some((b) => b.leadId !== leadId && b.scheduledAt >= a.recordingStartAt)
-        : new Set(f.booked.map((b) => b.leadId)).size > 1)
-    );
-  };
+  // Guests who really spoke: who a recording is with, and whether it is one call.
+  const guests = speakers.flatMap((s, at) => (guest[at] && s.words >= REAL_SPEECH_WORDS ? [at] : []));
+  // More than one call, as far as anyone can tell: another guest, or someone
+  // else booked while it ran who has no other recording. Transcripts can name
+  // two callers "iPhone", or one after the closer, so neither is enough alone.
+  const several = (who: number[], leadId: Id<"leads"> | null) =>
+    f.shared ||
+    guests.filter((at) => !who.includes(at)).length > (who.length ? 0 : 1) ||
+    (leadId
+      ? f.booked.some((b) => b.leadId !== leadId && b.scheduledAt >= a.recordingStartAt)
+      : new Set(f.booked.map((b) => b.leadId)).size > 1);
 
   // Their name first, then Magnus's own suggestions, then whoever was booked nearest.
   const choicesFor = (): DeskEvidence["choices"] => {
-    const rank = { close: 0, first: 1, none: 2 };
+    const rank = { same: 0, part: 1, none: 2 };
     const distance = (m: { scheduledAt: number }) => Math.abs(m.scheduledAt - a.recordingStartAt);
     return f.around
       .map((meeting) => {
         const candidate = a.candidates.find((c) => c.meetingId === meeting.meetingId);
-        const anchors = candidate ? (byLead.get(candidate.leadId) ?? []) : [];
-        const people = candidate?.names ?? [meeting.label];
-        let best: "close" | "first" | null = anchors.length ? "close" : null;
-        const like = speakers.flatMap((speaker, at) => {
-          if (!guest[at] || speaker.words < REAL_SPEECH_WORDS) return [];
-          const found = people.map((name) => likeness(speaker.name, name)).filter((x) => x !== null);
-          const named = nameTokens(speaker.name).some(
-            (token) => token.length > 3 && candidate?.emails.some((email) => email.split("@")[0].includes(token)),
-          );
-          if (!found.length && !named) return [];
-          if (named || found.includes("close")) best = "close";
-          else best ??= "first";
-          return [at];
-        });
-        const who = [...new Set([...anchors, ...like])];
-        return { meeting, best: best as "close" | "first" | null, who, leadId: candidate?.leadId ?? null };
+        const person = candidate ?? { names: [meeting.label], emails: [] };
+        const like = guests.map((at) => ({ at, how: likeness(speakers[at], person) }));
+        const same = like.flatMap((l) => (l.how === "same" ? [l.at] : []));
+        return {
+          meeting,
+          same,
+          best: same.length ? ("same" as const) : like.some((l) => l.how === "part") ? ("part" as const) : null,
+          leadId: candidate?.leadId ?? null,
+        };
       })
       .filter(
         ({ meeting, best }) => best !== null || f.suggested.includes(meeting.meetingId) || distance(meeting) <= NEARBY_MS,
@@ -438,12 +451,12 @@ export function readEvidence(f: Facts, lines: TranscriptLine[]): DeskEvidence {
           distance(x.meeting) - distance(y.meeting),
       )
       .slice(0, MAX_CHOICES)
-      .map(({ meeting, best, who, leadId }) => ({
+      .map(({ meeting, best, same, leadId }) => ({
         ...meeting,
         taken: false,
         likeness: best,
-        speakers: who.map((at) => nameOf(speakers[at])),
-        severalCalls: f.shared || several(who, leadId),
+        ...(spanAlone(lines, speakers, staff, same) ?? {}),
+        severalCalls: several(same, leadId),
       }));
   };
 
@@ -467,13 +480,11 @@ export function readEvidence(f: Facts, lines: TranscriptLine[]): DeskEvidence {
     opening: lines.filter((l) => l.text.trim()).slice(0, OPENING_LINES).map(show),
     calls,
     unclaimed,
-    booked: calls.length
-      ? f.booked.flatMap(({ meetingId, label: name, scheduledAt }) =>
-          scheduledAt >= a.recordingStartAt ? [{ meetingId, label: name, scheduledAt }] : [],
-        )
-      : [],
+    booked: f.booked.flatMap(({ meetingId, label: name, scheduledAt }) =>
+      scheduledAt >= a.recordingStartAt ? [{ meetingId, label: name, scheduledAt }] : [],
+    ),
     choices: calls.length ? [] : choicesFor(),
-    severalCalls: f.shared || several([], null),
+    severalCalls: several([], null),
   };
 }
 

@@ -106,7 +106,7 @@ export type Done = {
   who: string;
   what: string;
   /** "Undo" for a decision that can be put back, "Change times" for a saved split. */
-  back: "undo" | "change" | null;
+  back: "undo" | "change";
 };
 
 /** What this visit decided, newest first, each with its way back. */
@@ -124,11 +124,9 @@ export function DoneNow({ rows, busy, onBack }: { rows: Done[]; busy: boolean; o
               </span>
               <span className="block truncate text-[13px] text-muted-foreground">{row.what}</span>
             </span>
-            {row.back ? (
-              <Button size="xs" variant="ghost" disabled={busy} onClick={() => onBack(row.id)}>
-                {row.back === "undo" ? "Undo" : "Change times"}
-              </Button>
-            ) : null}
+            <Button size="xs" variant="ghost" disabled={busy} onClick={() => onBack(row.id)}>
+              {row.back === "undo" ? "Undo" : "Change times"}
+            </Button>
           </li>
         ))}
       </ul>

@@ -459,14 +459,21 @@ function SplitForm({
         <Speakers
           speakers={detail.speakers}
           disabled={busy}
-          onAdd={(speaker) =>
+          onAdd={(speaker) => {
+            // Someone else on at the same time may be in between: then the times are theirs to set.
+            const alone = !detail.speakers.some(
+              (other) =>
+                other !== speaker && !other.staff && other.firstMs <= speaker.lastMs && other.lastMs >= speaker.firstMs,
+            );
             append({
               meetingId: "",
-              start: formatClock(speaker.firstMs),
-              end: formatClock(speaker.lastMs),
-              note: `This is when ${speaker.name} spoke. Choose their meeting.`,
-            })
-          }
+              start: alone ? formatClock(speaker.firstMs) : "",
+              end: alone ? formatClock(speaker.lastMs) : "",
+              note: alone
+                ? `This is when ${speaker.name} spoke. Choose their meeting.`
+                : `${speaker.name}'s call. Others speak in between, so set its start and end.`,
+            });
+          }}
         />
         {fields.length === 0 ? (
           <p className="border-b px-4 py-3 text-[13px] text-muted-foreground">No calls yet. Add the first one.</p>

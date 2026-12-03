@@ -12,12 +12,8 @@ export type Choice = DeskEvidence["choices"][number];
 export type NextAction =
   /** Every call's times are agreed, its person speaks in it, and nobody else is on the recording. */
   | { kind: "save_split" }
-  /** The calls are agreed, but someone else spoke outside them, or was booked while it ran. */
-  | {
-      kind: "add_call";
-      guest?: DeskEvidence["unclaimed"][number];
-      booking?: DeskEvidence["booked"][number];
-    }
+  /** The calls are agreed, but others spoke outside them, or were booked while it ran. */
+  | { kind: "add_call" }
   | { kind: "set_times" }
   | { kind: "assign"; meeting: Choice }
   /** Nothing is sure enough to offer: the person picks. */
@@ -37,22 +33,18 @@ export function nextAction(evidence: DeskEvidence, recordedAt: number): NextActi
   if (calls.length > 0) {
     if (!readable) return { kind: "choose" };
     if (!calls.every((call) => call.agreed && call.identified)) return { kind: "set_times" };
-    const guest = unclaimed[0];
-    // Which booking a guest was is a guess only when there is one to guess.
-    const booking = booked.length === 1 || !guest ? booked[0] : undefined;
-    if (!guest && !booking) return { kind: "save_split" };
-    return { kind: "add_call", guest, booking };
+    return { kind: unclaimed.length || booked.length ? "add_call" : "save_split" };
   }
   // Their bookings around that time. Counted before asking which is free: when
   // one person has two and one has a recording, the other isn't the answer.
   const theirs = choices.filter(
     (meeting) =>
-      meeting.likeness === "close" &&
+      meeting.likeness === "same" &&
       mayHaveHappened(meeting) &&
       Math.abs(meeting.scheduledAt - recordedAt) <= NEAR_MS,
   );
   if (theirs.length === 1 && !theirs[0].taken && !theirs[0].severalCalls) return { kind: "assign", meeting: theirs[0] };
-  return readable && evidence.severalCalls ? { kind: "set_times" } : { kind: "choose" };
+  return readable && evidence.shared ? { kind: "set_times" } : { kind: "choose" };
 }
 
 const GROUP_ORDER: DeskGroup[] = ["save_split", "set_times", "confirm_meeting", "find_meeting"];

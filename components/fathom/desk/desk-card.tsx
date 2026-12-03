@@ -52,6 +52,9 @@ type DeskCardProps = {
   evidenceError: string | undefined;
   action: NextAction | null;
   choices: Choice[];
+  /** The meeting they picked, when someone else is on the recording too. */
+  asked: Choice | null;
+  onAllOfIt: () => void;
   busy: boolean;
   error: string | undefined;
   onReload: () => void;
@@ -277,22 +280,22 @@ function Decision(props: Omit<DeskCardProps, "ref">) {
         </ul>
       ) : null}
 
-      {action?.kind === "add_call" ? (
-        <p className="text-sm text-warning-ink">
-          {action.guest ? (
-            <>
-              <span translate="no">{action.guest.name}</span> also spoke, from{" "}
-              <span className={FIGURE}>{clock(action.guest.startMs)}</span> to{" "}
-              <span className={FIGURE}>{clock(action.guest.endMs)}</span>, and isn&apos;t on any of these calls.{" "}
-            </>
-          ) : null}
-          {action.booking ? (
-            <>
-              <span translate="no">{action.booking.label}</span> was booked at{" "}
-              <span className={FIGURE}>{recordedText(action.booking.scheduledAt)}</span> and has no recording.
-            </>
-          ) : null}
-        </p>
+      {action?.kind === "add_call" && evidence ? (
+        <ul className="flex flex-col gap-1 text-sm text-warning-ink">
+          {evidence.unclaimed.map((guest) => (
+            <li key={guest.name}>
+              <span translate="no">{guest.name}</span> also spoke, from{" "}
+              <span className={FIGURE}>{clock(guest.startMs)}</span> to <span className={FIGURE}>{clock(guest.endMs)}</span>, and
+              isn&apos;t on any of these calls.
+            </li>
+          ))}
+          {evidence.booked.map((booking) => (
+            <li key={booking.meetingId}>
+              <span translate="no">{booking.label}</span> was booked at{" "}
+              <span className={FIGURE}>{recordedText(booking.scheduledAt)}</span> and has no recording.
+            </li>
+          ))}
+        </ul>
       ) : null}
 
       {!split && evidence ? (
@@ -316,6 +319,30 @@ function Decision(props: Omit<DeskCardProps, "ref">) {
             nobody by that name within a month.
           </p>
         )
+      ) : null}
+
+      {props.asked ? (
+        <div role="status" className="flex flex-col gap-2 rounded-lg border border-foreground px-3 py-2.5">
+          <p className="text-sm">
+            Someone else may be on this recording too. Is all of it{" "}
+            <span className="font-semibold" translate="no">
+              {props.asked.label}
+            </span>
+            &apos;s call?
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="outline" className="gap-2 bg-card" disabled={busy} onClick={props.onAllOfIt} aria-keyshortcuts="Y">
+              <KeyHint>Y</KeyHint>
+              Yes, all of it
+            </Button>
+            {readable ? (
+              <Button size="sm" variant="outline" className="gap-2 bg-card" disabled={busy} onClick={props.onSetTimes} aria-keyshortcuts="T">
+                <KeyHint>T</KeyHint>
+                No, set the times
+              </Button>
+            ) : null}
+          </div>
+        </div>
       ) : null}
 
       <div className="flex flex-wrap gap-2">
@@ -404,7 +431,7 @@ function consequence(action: NextAction): string {
     case "add_call":
       return "Without it, that part of the recording goes on no meeting.";
     case "set_times":
-      return "Several people were on at different times, so each meeting gets only its own part.";
+      return "Several calls are on here, so each meeting gets only its own part.";
     case "assign":
       return "The whole recording goes on this meeting.";
     case "choose":
@@ -446,7 +473,7 @@ function ChoiceRow({
           {bookingGap(meeting.scheduledAt, recordedAt)}
           {meeting.likeness ? (
             <span className="font-medium text-foreground">
-              {meeting.likeness === "close" ? " · name matches" : " · same first name"}
+              {meeting.likeness === "same" ? " · name matches" : " · part of the name matches"}
             </span>
           ) : null}
         </span>

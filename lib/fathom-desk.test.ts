@@ -9,8 +9,7 @@ const meeting = (over: Partial<DeskEvidence["choices"][number]> = {}): DeskEvide
   scheduledAt: 0,
   status: "held",
   taken: false,
-  likeness: "close",
-  speakers: ["Randy Y"],
+  likeness: "same",
   severalCalls: false,
   ...over,
 });
@@ -53,25 +52,21 @@ describe("what one press may do", () => {
     expect(next({ calls: [call({ agreed: false })] }).kind).toBe("set_times");
   });
 
-  it("asks about a guest or a booking the split leaves out, and pairs them only when there is one of each", () => {
-    const guest = { name: "iPhone", startMs: 1, endMs: 2 };
-    const omar = { meetingId: id("m2"), label: "Omar Haddad", scheduledAt: 1 };
-    expect(next({ calls: [call()], unclaimed: [guest] })).toEqual({ kind: "add_call", guest });
-    expect(next({ calls: [call()], booked: [omar] })).toEqual({ kind: "add_call", booking: omar });
-    expect(next({ calls: [call()], unclaimed: [guest], booked: [omar] })).toMatchObject({ guest, booking: omar });
-    expect(next({ calls: [call()], unclaimed: [guest], booked: [omar, { ...omar, label: "Lia" }] })).toEqual({
-      kind: "add_call",
-      guest,
-    });
+  it("asks about a guest or a booking the split leaves out", () => {
+    const unclaimed = [{ name: "iPhone", startMs: 1, endMs: 2, alone: true }];
+    const booked = [{ meetingId: id("m2"), label: "Omar Haddad", scheduledAt: 1 }];
+    expect(next({ calls: [call()], unclaimed }).kind).toBe("add_call");
+    expect(next({ calls: [call()], booked }).kind).toBe("add_call");
   });
 
   it("offers a meeting only when one nearby, free booking has the caller's name and nobody else was on", () => {
-    expect(next({ choices: [meeting(), meeting({ likeness: "first" }), meeting({ likeness: null })] }).kind).toBe("assign");
-    expect(next({ choices: [meeting({ likeness: "first" })] }).kind).toBe("choose");
+    expect(next({ choices: [meeting(), meeting({ likeness: "part" }), meeting({ likeness: null })] }).kind).toBe("assign");
+    expect(next({ choices: [meeting({ likeness: "part" })] }).kind).toBe("choose");
     expect(next({ choices: [meeting({ status: "canceled" })] }).kind).toBe("choose");
     expect(next({ choices: [meeting({ status: "no_show" })] }).kind).toBe("choose");
     expect(next({ choices: [meeting({ scheduledAt: 4 * 3_600_000 })] }).kind).toBe("choose");
-    expect(next({ choices: [meeting({ severalCalls: true })], severalCalls: true }).kind).toBe("set_times");
+    expect(next({ choices: [meeting({ severalCalls: true })] }).kind).toBe("choose");
+    expect(next({ choices: [meeting({ severalCalls: true })], shared: true }).kind).toBe("set_times");
   });
 
   it("never picks the free booking of a person who has two", () => {

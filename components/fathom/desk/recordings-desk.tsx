@@ -24,7 +24,6 @@ import {
   daysLeft,
   deskOrder,
   nextAction,
-  type DeskEvidence,
   type DeskGroup,
   type DeskRow,
   type Choice,
@@ -107,6 +106,9 @@ function Desk({ rows }: { rows: DeskRow[] }) {
   const action = evidence && row ? nextAction(evidence, row.recordedAt) : null;
 
   const [searching, setSearching] = useState(false);
+  // A meeting picked for a recording with someone else on it too: is all of it theirs?
+  const [asking, setAsking] = useState<{ id: string; meeting: Choice } | null>(null);
+  const asked = asking && asking.id === row?.recordingId ? asking.meeting : null;
   const [editing, setEditing] = useState<Editing | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -172,18 +174,24 @@ function Desk({ rows }: { rows: DeskRow[] }) {
     }
   }
 
-  function assign(meeting: Choice) {
+  /** Puts the whole recording on a meeting, once it is known to be one call or the person says so. */
+  function assign(meeting: Choice, allOfIt = false) {
     if (!row || !evidence) return;
-    // Someone else was on at another time: the whole recording can't be this meeting's.
-    if (meeting.severalCalls && evidence.transcript === "ready") {
-      setSearching(false);
-      setEditing({ row, seeds: [seedFor(meeting, evidence)], unlinked: true });
+    setSearching(false);
+    if (meeting.severalCalls && !allOfIt) {
+      setAsking({ id: row.recordingId, meeting });
       return;
     }
     void decide(
-      () => attach({ recordingId: row.recordingId, meetingId: meeting.meetingId, expectedRevision: evidence.partsRevision }),
+      () =>
+        attach({
+          recordingId: row.recordingId,
+          meetingId: meeting.meetingId,
+          expectedRevision: evidence.partsRevision,
+          ...(allOfIt ? { wholeRecording: true } : {}),
+        }),
       `Goes on ${meeting.label}'s meeting`,
-      evidence.shared ? null : "undo",
+      "undo",
     );
   }
 
@@ -217,19 +225,22 @@ function Desk({ rows }: { rows: DeskRow[] }) {
 
   function setTimes() {
     if (!row || !evidence || evidence.transcript !== "ready") return;
-    const seeds =
+    const seeds: SplitSeed[] =
       action?.kind === "add_call"
-        ? [
-            {
-              meetingId: action.booking?.meetingId,
-              startMs: action.guest?.startMs,
-              endMs: action.guest?.endMs,
-              note: action.guest
-                ? `This is when ${action.guest.name} spoke. Check the meeting.`
-                : `${action.booking?.label ?? "Someone else"} was booked then. Set the start and end.`,
-            },
-          ]
-        : evidence.choices.filter((m) => !m.taken && m.likeness === "close").map((m) => seedFor(m, evidence));
+        ? evidence.unclaimed.length
+          ? evidence.unclaimed.map((guest) => ({
+              ...(guest.alone ? { startMs: guest.startMs, endMs: guest.endMs } : {}),
+              note: guest.alone
+                ? `This is when ${guest.name} spoke. Choose their meeting.`
+                : `${guest.name}'s call. Others speak in between, so set its start and end.`,
+            }))
+          : evidence.booked.map((booking) => ({
+              meetingId: booking.meetingId,
+              note: `${booking.label} was booked then. Set the start and end, or remove this call.`,
+            }))
+        : asked
+          ? [seedFor(asked)]
+          : evidence.choices.filter((m) => !m.taken && m.likeness === "same").map(seedFor);
     setEditing({ row, seeds, unlinked: evidence.calls.length === 0 });
   }
 
@@ -248,7 +259,7 @@ function Desk({ rows }: { rows: DeskRow[] }) {
 
   async function takeBack(id: string | undefined) {
     const entry = done.find((item) => item.id === id);
-    if (!entry?.back || busy) return;
+    if (!entry || busy) return;
     if (entry.back === "change") {
       setEditing({ row: entry.row, unlinked: false, again: true });
       return;
@@ -266,7 +277,7 @@ function Desk({ rows }: { rows: DeskRow[] }) {
       setBusy(false);
     }
   }
-  const undoable = done[0]?.back ? done[0] : undefined;
+  const undoable = done[0]?.back === "undo" ? done[0] : undefined;
 
   const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -291,6 +302,7 @@ function Desk({ rows }: { rows: DeskRow[] }) {
       return handle(primary);
     }
     if (key === "t") return handle(setTimes);
+    if (key === "y" && asked) return handle(() => assign(asked, true));
     if (evidence.calls.length) return;
     if (key === "n") return handle(notSales);
     if (key === "m") return handle(() => setSearching(true));
@@ -432,6 +444,8 @@ function Desk({ rows }: { rows: DeskRow[] }) {
             evidenceError={evidenceError}
             action={action}
             choices={choices}
+            asked={asked}
+            onAllOfIt={() => asked && assign(asked, true)}
             busy={busy}
             error={error?.id === row.recordingId ? error.text : undefined}
             onReload={reload}
@@ -480,13 +494,15 @@ function Desk({ rows }: { rows: DeskRow[] }) {
           meetings={bookings?.meetings}
           capped={bookings?.capped ?? false}
           onPick={(meeting) =>
-            assign({
-              ...meeting,
-              taken: false,
-              likeness: null,
-              speakers: [],
-              severalCalls: evidence?.severalCalls ?? false,
-            })
+            assign(
+              choices.find((item) => item.meetingId === meeting.meetingId) ?? {
+                ...meeting,
+                taken: false,
+                likeness: null,
+                // Whoever was booked while it ran is someone else.
+                severalCalls: (evidence?.severalCalls ?? false) || (evidence?.booked.length ?? 0) > 0,
+              },
+            )
           }
           onClose={() => setSearching(false)}
         />
@@ -541,15 +557,11 @@ function closerCounts(rows: DeskRow[]) {
 }
 
 /** A call to start the times editor with: this meeting, over the time its person spoke. */
-function seedFor(meeting: Choice, evidence: DeskEvidence): SplitSeed {
-  const talk = evidence.speakers
-    .filter((speaker) => meeting.speakers.includes(speaker.name))
-    .flatMap((speaker) => speaker.talk);
+function seedFor(meeting: Choice): SplitSeed {
   return {
     meetingId: meeting.meetingId,
-    ...(talk.length
-      ? { startMs: Math.min(...talk.map((span) => span.startMs)), endMs: Math.max(...talk.map((span) => span.endMs)) }
-      : {}),
-    note: talk.length ? `This is when ${meeting.label} spoke.` : "Set the start and end.",
+    startMs: meeting.startMs,
+    endMs: meeting.endMs,
+    note: meeting.startMs === undefined ? "Set the start and end." : `This is when ${meeting.label} spoke.`,
   };
 }
