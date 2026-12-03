@@ -1,0 +1,275 @@
+import {
+  GUEST_GAP_MS,
+  nameRelation,
+  REAL_SPEECH_WORDS,
+  staffKind,
+  type Speaker,
+  type Staff,
+  type TranscriptTurn,
+} from "./evidence";
+
+/**
+ * Where the calls in a shared recording start and end. Pure.
+ *
+ * Code proposes the places a call could end (a change of guests, a long
+ * silence from the guests' side, another booking's start time). The three
+ * models only say yes or no to each place, so their answers compare exactly
+ * and transcript text can't move a cut anywhere code didn't offer. Code then
+ * checks every resulting range: it must hold one identified prospect and
+ * nobody else, or a person decides.
+ */
+export const MAX_CUT_CANDIDATES = 12;
+/** A silence from the guests' side this long is offered as a possible cut. */
+export const CANDIDATE_GAP_MS = 3 * 60_000;
+/** Two candidates closer than this are the same place. */
+const SAME_PLACE_MS = 2 * 60_000;
+
+export type CutCandidate = { line: number; atMs: number; reason: "guests_change" | "silence" | "booking" };
+export type PartAnchors<P extends string = string> = { part: P; anchors: number[] };
+export type PartRange<P extends string = string> = {
+  part: P;
+  startLine: number;
+  endLineExclusive: number;
+  startMs: number;
+  endMs: number;
+};
+export type SplitFailure =
+  | "too_many_candidates"
+  | "no_anchor"
+  | "anchors_overlap"
+  | "anchor_spans_cut"
+  | "speaker_spans_cut"
+  | "unanchored_guest_in_segment"
+  | "guest_gap"
+  | "two_parts_in_segment";
+
+const proven = (speaker: Speaker, staff: Staff) => {
+  const kind = staffKind(speaker, staff);
+  return kind === "recorder" || kind === "email";
+};
+/** Which speakers are guests: anyone not proven to be staff. */
+export function guestFlags(speakers: Speaker[], staff: Staff): boolean[] {
+  return speakers.map((s) => !proven(s, staff));
+}
+
+/**
+ * The speakers identified as each part's person, by email or by name. A
+ * speaker who fits two parts identifies neither.
+ */
+export function anchorsFor<P extends string>(
+  speakers: Speaker[],
+  staff: Staff,
+  parts: { part: P; names: string[]; emails: string[] }[],
+): PartAnchors<P>[] {
+  const fits = speakers.map((speaker) => {
+    if (speaker.words < REAL_SPEECH_WORDS || staffKind(speaker, staff) !== null) return [];
+    const email = speaker.email?.trim().toLowerCase();
+    return parts
+      .filter(
+        (p) =>
+          (email !== undefined && p.emails.includes(email)) ||
+          p.names.some((name) => nameRelation(speaker.name, name) !== null),
+      )
+      .map((p) => p.part);
+  });
+  return parts.map((p) => ({
+    part: p.part,
+    anchors: fits.flatMap((f, at) => (f.length === 1 && f[0] === p.part ? [at] : [])),
+  }));
+}
+
+/** The line after the longest pause between `from` and `to` (both line indexes). */
+function largestGapLine(turns: TranscriptTurn[], from: number, to: number): number {
+  let best = to;
+  let gap = -1;
+  for (let line = from + 1; line <= to; line++) {
+    const pause = turns[line].atMs - turns[line - 1].atMs;
+    if (pause > gap) {
+      gap = pause;
+      best = line;
+    }
+  }
+  return best;
+}
+
+/**
+ * The places a call could end, as "cut before this line", in line order.
+ * Null when there are more than a person or three models can judge.
+ */
+export function cutCandidates(a: {
+  turns: TranscriptTurn[];
+  guest: boolean[];
+  /** Other bookings' start times as offsets from the recording's start. */
+  bookingOffsetsMs: number[];
+}): CutCandidate[] | null {
+  const guestLines = a.turns.flatMap((turn, line) =>
+    a.guest[turn.speaker] && turn.words > 0 ? [line] : [],
+  );
+  const found: CutCandidate[] = [];
+  // Speakers whose spans overlap are one group; a new group may be a new call.
+  const span = new Map<number, { first: number; last: number }>();
+  for (const line of guestLines) {
+    const s = a.turns[line].speaker;
+    const entry = span.get(s);
+    if (entry) entry.last = line;
+    else span.set(s, { first: line, last: line });
+  }
+  const groups: { first: number; last: number }[] = [];
+  for (const s of [...span.values()].sort((x, y) => x.first - y.first)) {
+    const current = groups[groups.length - 1];
+    if (current && s.first <= current.last) current.last = Math.max(current.last, s.last);
+    else groups.push({ ...s });
+  }
+  for (let g = 1; g < groups.length; g++) {
+    const line = largestGapLine(a.turns, groups[g - 1].last, groups[g].first);
+    found.push({ line, atMs: a.turns[line].atMs, reason: "guests_change" });
+  }
+  for (let i = 1; i < guestLines.length; i++) {
+    const from = guestLines[i - 1];
+    const to = guestLines[i];
+    if (a.turns[to].atMs - a.turns[from].atMs < CANDIDATE_GAP_MS) continue;
+    const line = largestGapLine(a.turns, from, to);
+    found.push({ line, atMs: a.turns[line].atMs, reason: "silence" });
+  }
+  for (const offset of a.bookingOffsetsMs) {
+    const line = a.turns.findIndex((turn) => turn.atMs >= offset);
+    if (line > 0) found.push({ line, atMs: a.turns[line].atMs, reason: "booking" });
+  }
+  // One candidate per place: a change of guests beats a silence beats a booking time.
+  const rank = { guests_change: 0, silence: 1, booking: 2 };
+  const kept: CutCandidate[] = [];
+  for (const candidate of found.sort((x, y) => rank[x.reason] - rank[y.reason] || x.line - y.line))
+    if (!kept.some((k) => k.line === candidate.line || Math.abs(k.atMs - candidate.atMs) < SAME_PLACE_MS))
+      kept.push(candidate);
+  if (kept.length > MAX_CUT_CANDIDATES) return null;
+  return kept.sort((x, y) => x.line - y.line);
+}
+
+/** The segments that the chosen cuts make of `lineCount` lines. */
+export function segmentsFrom(cutLines: number[], lineCount: number) {
+  const cuts = [...new Set(cutLines)].filter((l) => l > 0 && l < lineCount).sort((x, y) => x - y);
+  const bounds = [0, ...cuts, lineCount];
+  return bounds.slice(1).map((end, i) => ({ startLine: bounds[i], endLineExclusive: end }));
+}
+
+/** How many segments hold real speech from a guest: what the count question asks. */
+export function guestSegmentCount(
+  segments: { startLine: number; endLineExclusive: number }[],
+  turns: TranscriptTurn[],
+  guest: boolean[],
+): number {
+  return segments.filter((seg) => {
+    let words = 0;
+    for (let line = seg.startLine; line < seg.endLineExclusive; line++)
+      if (guest[turns[line].speaker]) words += turns[line].words;
+    return words >= REAL_SPEECH_WORDS;
+  }).length;
+}
+
+/**
+ * The range each part may read, given the cuts the voters agreed on, or why
+ * no range can be trusted. A part's range runs from its person's first line
+ * to their last: what the closer says alone between two calls belongs to
+ * neither.
+ */
+export function rangesFor<P extends string>(a: {
+  cutLines: number[];
+  parts: PartAnchors<P>[];
+  turns: TranscriptTurn[];
+  guest: boolean[];
+  durationMs: number;
+}): { ok: true; ranges: PartRange<P>[] } | { ok: false; reason: SplitFailure } {
+  const segments = segmentsFrom(a.cutLines, a.turns.length);
+  const segmentOf = (line: number) =>
+    segments.findIndex((seg) => line >= seg.startLine && line < seg.endLineExclusive);
+  const linesOf = new Map<number, number[]>();
+  a.turns.forEach((turn, line) => {
+    if (turn.words === 0) return;
+    linesOf.set(turn.speaker, [...(linesOf.get(turn.speaker) ?? []), line]);
+  });
+  const wordsOf = (speaker: number) =>
+    (linesOf.get(speaker) ?? []).reduce((n, line) => n + a.turns[line].words, 0);
+  const anchorOwner = new Map<number, P>();
+  for (const part of a.parts)
+    for (const anchor of part.anchors) {
+      if (anchorOwner.has(anchor)) return { ok: false, reason: "anchors_overlap" };
+      anchorOwner.set(anchor, part.part);
+    }
+
+  const taken = new Set<number>();
+  const ranges: PartRange<P>[] = [];
+  for (const part of a.parts) {
+    const lines = part.anchors.flatMap((anchor) => linesOf.get(anchor) ?? []).sort((x, y) => x - y);
+    if (lines.length === 0) return { ok: false, reason: "no_anchor" };
+    const segment = segmentOf(lines[0]);
+    if (lines.some((line) => segmentOf(line) !== segment)) return { ok: false, reason: "anchor_spans_cut" };
+    if (taken.has(segment)) return { ok: false, reason: "two_parts_in_segment" };
+    taken.add(segment);
+    const { startLine, endLineExclusive } = segments[segment];
+    let lastGuestAt: number | undefined;
+    for (let line = startLine; line < endLineExclusive; line++) {
+      const turn = a.turns[line];
+      if (!a.guest[turn.speaker] || turn.words === 0) continue;
+      if (anchorOwner.get(turn.speaker) !== part.part) {
+        // Someone else spoke here. A few stray words are noise; a person is not.
+        if (wordsOf(turn.speaker) >= REAL_SPEECH_WORDS)
+          return { ok: false, reason: "unanchored_guest_in_segment" };
+        continue;
+      }
+      if (lastGuestAt !== undefined && turn.atMs - lastGuestAt >= GUEST_GAP_MS)
+        return { ok: false, reason: "guest_gap" };
+      lastGuestAt = turn.atMs;
+    }
+    const first = lines[0];
+    const end = lines[lines.length - 1] + 1;
+    ranges.push({
+      part: part.part,
+      startLine: first,
+      endLineExclusive: end,
+      startMs: a.turns[first].atMs,
+      endMs: end < a.turns.length ? a.turns[end].atMs : Math.max(a.durationMs, a.turns[end - 1].atMs),
+    });
+  }
+  // A guest with real speech on both sides of a cut makes every range next to it doubtful.
+  for (const [speaker, lines] of linesOf) {
+    if (!a.guest[speaker] || wordsOf(speaker) < REAL_SPEECH_WORDS) continue;
+    if (new Set(lines.map(segmentOf)).size > 1) return { ok: false, reason: "speaker_spans_cut" };
+  }
+  return { ok: true, ranges: ranges.sort((x, y) => x.startLine - y.startLine) };
+}
+
+export type Vote = { boundaries: number[]; missedBoundaryLine?: number };
+export type JevVote = {
+  /** Per candidate index: the answer and how sure. */
+  answers: { boundary: boolean; probability: number }[];
+  count: number;
+};
+export const JEV_MIN_PROBABILITY = 0.85;
+
+/**
+ * The cuts all three voters agree on, or null. GPT and Claude must give the
+ * same set and report no boundary code failed to offer; Jev must give the
+ * same answer to every candidate, sure enough, and the matching count.
+ */
+export function agreedCuts(a: {
+  candidates: CutCandidate[];
+  gpt: Vote;
+  claude: Vote;
+  jev: JevVote;
+  turns: TranscriptTurn[];
+  guest: boolean[];
+}): number[] | null {
+  const key = (vote: Vote) => [...new Set(vote.boundaries)].sort((x, y) => x - y).join(",");
+  const inRange = (vote: Vote) => vote.boundaries.every((i) => i >= 0 && i < a.candidates.length);
+  if (!inRange(a.gpt) || !inRange(a.claude) || key(a.gpt) !== key(a.claude)) return null;
+  if ((a.gpt.missedBoundaryLine ?? -1) >= 0 || (a.claude.missedBoundaryLine ?? -1) >= 0) return null;
+  if (a.jev.answers.length !== a.candidates.length) return null;
+  const yes = new Set(a.gpt.boundaries);
+  for (let i = 0; i < a.candidates.length; i++) {
+    const answer = a.jev.answers[i];
+    if (answer.boundary !== yes.has(i) || !(answer.probability >= JEV_MIN_PROBABILITY)) return null;
+  }
+  const cutLines = [...yes].map((i) => a.candidates[i].line);
+  const expected = Math.min(4, Math.max(1, guestSegmentCount(segmentsFrom(cutLines, a.turns.length), a.turns, a.guest)));
+  return a.jev.count === expected ? cutLines.sort((x, y) => x - y) : null;
+}

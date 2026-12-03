@@ -558,42 +558,52 @@ export async function loadMatchContext(
     .take(101);
   const candidates: MatchContext["candidates"] = [];
   for (const meeting of meetings.slice(0, 100)) {
-    const deal = await ctx.db.get("opportunities", meeting.opportunityId);
-    if (!deal || deal.tenantId !== a.tenantId) continue;
-    const lead = await ctx.db.get("leads", deal.leadId);
-    const identifiers = await ctx.db
-      .query("leadIdentifiers")
-      .withIndex("by_leadId", (q) => q.eq("leadId", deal.leadId))
-      .take(50);
-    const emails = [
-      lead?.email,
-      ...identifiers
-        .filter((i) => i.type === "email" && i.confidence !== "suggested")
-        .map((i) => i.value),
-    ].flatMap((raw) => {
-      const email = raw ? normalizeEmail(raw) : undefined;
-      return email && !isPlaceholderEmail(email) ? [email] : [];
-    });
-    candidates.push({
-      meetingId: meeting._id,
-      leadId: deal.leadId,
-      scheduledAt: meeting.scheduledAt,
-      names: [meeting.leadName, lead?.fullName].filter((n): n is string => Boolean(n)),
-      emails: [...new Set(emails)],
-    });
+    const candidate = await candidateFor(ctx, meeting);
+    if (candidate) candidates.push(candidate);
   }
+  return { candidates, overflow: meetings.length > 100, staff: await staffFor(ctx, user) };
+}
+
+/** A booking as evidence is compared with it: its person's names and confirmed emails. */
+export async function candidateFor(
+  ctx: QueryCtx,
+  meeting: Doc<"meetings">,
+): Promise<Candidate<Id<"meetings">, Id<"leads">> | null> {
+  const deal = await ctx.db.get("opportunities", meeting.opportunityId);
+  if (!deal || deal.tenantId !== meeting.tenantId) return null;
+  const lead = await ctx.db.get("leads", deal.leadId);
+  const identifiers = await ctx.db
+    .query("leadIdentifiers")
+    .withIndex("by_leadId", (q) => q.eq("leadId", deal.leadId))
+    .take(50);
+  const emails = [
+    lead?.email,
+    ...identifiers
+      .filter((i) => i.type === "email" && i.confidence !== "suggested")
+      .map((i) => i.value),
+  ].flatMap((raw) => {
+    const email = raw ? normalizeEmail(raw) : undefined;
+    return email && !isPlaceholderEmail(email) ? [email] : [];
+  });
+  return {
+    meetingId: meeting._id,
+    leadId: deal.leadId,
+    scheduledAt: meeting.scheduledAt,
+    names: [meeting.leadName, lead?.fullName].filter((n): n is string => Boolean(n)),
+    emails: [...new Set(emails)],
+  };
+}
+
+/** The recorder and the tenant's active users, for telling staff from guests. */
+export async function staffFor(ctx: QueryCtx, user: Doc<"users">): Promise<Staff> {
   const users = await ctx.db
     .query("users")
-    .withIndex("by_tenantId_and_isActive", (q) => q.eq("tenantId", a.tenantId).eq("isActive", true))
+    .withIndex("by_tenantId_and_isActive", (q) => q.eq("tenantId", user.tenantId).eq("isActive", true))
     .take(500);
   return {
-    candidates,
-    overflow: meetings.length > 100,
-    staff: {
-      recorderEmail: user.email,
-      recorderNames: user.fullName ? [user.fullName] : [],
-      users: users.map((u) => ({ email: u.email, ...(u.fullName ? { name: u.fullName } : {}) })),
-    },
+    recorderEmail: user.email,
+    recorderNames: user.fullName ? [user.fullName] : [],
+    users: users.map((u) => ({ email: u.email, ...(u.fullName ? { name: u.fullName } : {}) })),
   };
 }
 
