@@ -1,3 +1,4 @@
+import { sliceServed } from "../fathom/slices";
 import { v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import {
@@ -125,6 +126,10 @@ export async function queueRead(
   if (!recording || recording.matchStatus !== "matched" || !recording.meetingId)
     return null;
   const tenant = await ctx.db.get("tenants", recording.tenantId);
+  // One call cut from a longer recording is read only once its lines are
+  // verified to be that one prospect's.
+  if (recording.sourceRecordingId !== undefined && !sliceServed(recording, tenant))
+    return null;
   const settings = effectiveSettings(tenant);
   if (!settings) return null;
   const meeting = await ctx.db.get("meetings", recording.meetingId);

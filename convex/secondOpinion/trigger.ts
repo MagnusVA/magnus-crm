@@ -1,3 +1,4 @@
+import { sliceServed } from "../fathom/slices";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { internal } from "../_generated/api";
@@ -172,7 +173,13 @@ async function readableRecording(
     recording.matchStatus !== "matched" ||
     !recording.transcriptStorageId ||
     recording.transcriptDeletedAt !== undefined ||
-    recording.recordingStartAt + 90 * 86400_000 <= Date.now()
+    (recording.transcriptExpiresAt ?? recording.recordingStartAt + 90 * 86400_000) <= Date.now()
+  )
+    return null;
+  // One call cut from a longer recording: only its verified lines are read.
+  if (
+    recording.sourceRecordingId !== undefined &&
+    !sliceServed(recording, await ctx.db.get("tenants", meeting.tenantId))
   )
     return null;
   return recording;

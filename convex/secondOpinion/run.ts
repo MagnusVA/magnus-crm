@@ -148,7 +148,7 @@ export const begin = internalMutation({
           ? ("cap_reached" as const)
           : !recording?.transcriptStorageId ||
               recording.transcriptDeletedAt !== undefined ||
-              recording.recordingStartAt + 90 * 86400_000 <= Date.now()
+              (recording.transcriptExpiresAt ?? recording.recordingStartAt + 90 * 86400_000) <= Date.now()
             ? ("no_transcript" as const)
             : undefined;
     if (failure) {
@@ -189,6 +189,18 @@ export const save = internalMutation({
       !args.answers
     )
       return null;
+    // The answer is about the recording as it was read. If it left this
+    // meeting, or lost its lines, while Jev was reading, the answer goes.
+    const recording = await ctx.db.get("callRecordings", row.recordingId);
+    if (
+      !recording ||
+      recording.meetingId !== row.meetingId ||
+      recording.matchStatus !== "matched" ||
+      !recording.transcriptStorageId
+    ) {
+      await ctx.db.patch("secondOpinions", row._id, { status: "skipped", failure: "no_transcript" });
+      return null;
+    }
     const verdict = computeVerdict(row.record, args.answers, args.split);
     await ctx.db.patch("secondOpinions", row._id, {
       status: "answered",

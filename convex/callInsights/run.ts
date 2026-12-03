@@ -276,6 +276,8 @@ export const load = internalQuery({
       scanCapped ||= rows.length === SCAN;
       for (const row of rows) {
         if (row._id === recording._id) continue;
+        // The same Fathom recording: the source this call was cut from, and its other calls.
+        if (row.fathomRecordingId === recording.fathomRecordingId) continue;
         if (row.recordedByEmail.toLowerCase() !== recorderEmail) continue;
         if (!overlaps(row.recordingStartAt, row.recordingEndAt)) continue;
         otherRecordings.push({ hasLines: (row.transcriptLineCount ?? 0) > 0 });

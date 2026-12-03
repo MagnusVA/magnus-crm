@@ -6,6 +6,9 @@ import { emitDomainEvent } from "../lib/domainEvents";
 import { provenanceMetadata, WEB, type Provenance } from "../lib/outcomeCores";
 import { purgeInsightsWithTranscript } from "./maintenance";
 import { onRecordingMatched } from "./matchHooks";
+import { isPart, partReady, splitEpoch, splitMode } from "./slices";
+
+export { isPart, partReady, sliceServed, splitEpoch } from "./slices";
 
 /**
  * A recording's meetings (docs/plans/fathom-shared-recordings.md).
@@ -31,10 +34,6 @@ export type EvidenceProposal = {
   whole: boolean;
 };
 
-export const isPart = (row: Doc<"callRecordings">) => row.sourceRecordingId !== undefined;
-/** A part that has its verified lines. */
-export const partReady = (row: Doc<"callRecordings">) =>
-  row.sourceRecordingId !== undefined && row.slice !== undefined && row.transcriptStorageId !== undefined;
 
 /** The live parts of a source, in the order of their meetings' links. */
 export async function partsOf(ctx: QueryCtx | MutationCtx, sourceId: Id<"callRecordings">) {
@@ -176,17 +175,6 @@ export async function retirePart(ctx: MutationCtx, part: Doc<"callRecordings">, 
   await purgeInsightsWithTranscript(ctx, part._id);
 }
 
-const splitMode = (tenant: Doc<"tenants"> | null) => tenant?.fathomSplit?.mode ?? "manual";
-export const splitEpoch = (tenant: Doc<"tenants"> | null) => tenant?.fathomSplit?.epoch ?? 0;
-
-/** True when a part's lines may be read now: a person verified it, or the models did and that is switched on. */
-export function sliceServed(part: Doc<"callRecordings">, tenant: Doc<"tenants"> | null): boolean {
-  if (!partReady(part) || !part.slice) return false;
-  return (
-    part.slice.verifiedBy === "manual" ||
-    (splitMode(tenant) === "auto" && part.slice.epoch === splitEpoch(tenant))
-  );
-}
 
 /**
  * Asks for a source's split to be checked: by the three models when that is
