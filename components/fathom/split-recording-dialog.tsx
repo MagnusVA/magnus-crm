@@ -63,6 +63,8 @@ function leftOut(speakers: Detail["speakers"], calls: CallsForm["calls"]) {
   );
 }
 
+const CHANGED = "This recording changed since you opened it. Close this and open it again.";
+
 const CLOCK = "font-condensed text-[15px] tabular-nums";
 const CLOCK_HINT = "Use h:mm:ss, such as 0:42:10.";
 const SCROLL = "max-h-[min(60vh,34rem)] overflow-y-auto";
@@ -177,7 +179,7 @@ export default function SplitRecordingDialog({
         if (!current) return;
         // Matched or split since it was shown: its calls aren't the ones this was opened for.
         if (opened.partsRevision !== undefined && loaded.partsRevision !== opened.partsRevision)
-          setLoadError("This recording changed since you opened it. Close this and open it again.");
+          setLoadError(CHANGED);
         else setDetail(loaded);
       },
       (error: unknown) => {
@@ -273,17 +275,19 @@ export default function SplitRecordingDialog({
                   <p role="alert" className="min-w-0 flex-1 text-[13px] text-danger-ink">
                     {loadError}
                   </p>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() => {
-                      setLoadError(undefined);
-                      setAttempt((n) => n + 1);
-                    }}
-                  >
-                    Try again
-                  </Button>
+                  {loadError === CHANGED ? null : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setLoadError(undefined);
+                        setAttempt((n) => n + 1);
+                      }}
+                    >
+                      Try again
+                    </Button>
+                  )}
                 </div>
               ) : (
                 <div role="status" aria-label="Loading the recording's calls" className="flex flex-col gap-3 px-4 py-3">

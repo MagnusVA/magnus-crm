@@ -28,6 +28,7 @@ import {
   type DeskGroup,
   type DeskRow,
   type Choice,
+  type DeskEvidence,
 } from "@/lib/fathom-desk";
 import { cn } from "@/lib/utils";
 import { DeskCard, recordedText } from "./desk-card";
@@ -52,7 +53,8 @@ function useLane(lane: "split" | "unmatched") {
 }
 
 type Entry = Done & { row: DeskRow };
-type Editing = { row: DeskRow; seeds?: SplitSeed[]; unlinked: boolean; again?: boolean };
+/** `shown`: the linked calls the card had on screen, which a decision about the whole recording takes off. */
+type Editing = { row: DeskRow; seeds?: SplitSeed[]; shown?: DeskEvidence["calls"] };
 
 /**
  * The recordings waiting for a person, one open at a time with who spoke
@@ -243,7 +245,7 @@ function Desk({ rows }: { rows: DeskRow[] }) {
           meetingId: booking.meetingId,
           note: `${booking.label} was booked then. Set the start and end, or remove this call.`,
         });
-    setEditing({ row, seeds, unlinked: evidence.calls.length === 0 });
+    setEditing({ row, seeds, shown: evidence.calls });
   }
 
   function primary() {
@@ -263,7 +265,7 @@ function Desk({ rows }: { rows: DeskRow[] }) {
     const entry = done.find((item) => item.id === id);
     if (!entry || busy) return;
     if (entry.back === "change") {
-      setEditing({ row: entry.row, unlinked: false, again: true });
+      setEditing({ row: entry.row });
       return;
     }
     setBusy(true);
@@ -519,7 +521,7 @@ function Desk({ rows }: { rows: DeskRow[] }) {
             title: rowName(editing.row),
             recordedAt: editing.row.recordedAt,
             recordedByUserId: editing.row.recorder?.userId,
-            ...(editing.again ? {} : { partsRevision: editing.row.partsRevision }),
+            ...(editing.shown ? { partsRevision: editing.row.partsRevision, calls: editing.shown } : {}),
           }}
           seeds={editing.seeds}
           onOpenChange={(open) => {
@@ -527,7 +529,8 @@ function Desk({ rows }: { rows: DeskRow[] }) {
           }}
           onSaved={(outcome) => {
             // Changing one already decided: the list of decisions stays as it is.
-            if (!editing.again) settle(editing.row, OUTCOME[outcome], editing.unlinked && outcome !== "split" ? "undo" : "change");
+            if (editing.shown)
+              settle(editing.row, OUTCOME[outcome], editing.shown.length === 0 && outcome !== "split" ? "undo" : "change");
           }}
         />
       ) : null}
