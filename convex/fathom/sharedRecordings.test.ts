@@ -404,7 +404,7 @@ function gateway(answers: { gpt: number[]; claude: number[]; jev: number[]; jevC
     vi.fn(async (url: string, init: RequestInit) => {
       const body = String(init.body);
       sent.push({ url, body });
-      const places = (body.match(/C\d+: just before line/g) ?? []).length;
+      const places = (body.match(/C\d+: after line/g) ?? []).length;
       const vote = (yes: number[]) =>
         JSON.stringify({
           boundaries: Array.from({ length: places }, (_, i) => ({ place: i + 1, newConversation: yes.includes(i + 1) })),

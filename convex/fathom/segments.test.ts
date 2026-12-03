@@ -52,7 +52,9 @@ const ranges = (s: ReturnType<typeof setup>, cutLines: number[], parts = s.parts
 describe("cutCandidates", () => {
   it("offers the change of guests, placed at the longest pause between them", () => {
     const s = setup(twoCalls);
-    expect(s.candidates).toEqual([{ line: CUT, atMs: 44 * MIN, reason: "guests_change" }]);
+    expect(s.candidates).toEqual([
+      { line: CUT, atMs: 44 * MIN, reason: "guests_change", lastGuestLine: DANA_END - 1, nextGuestLine: RUI_FIRST },
+    ]);
   });
   it("offers a long silence from the guests' side and another booking's start time", () => {
     const lines = [...talk("iPhone", 0, 10), line("Casey Closer", 12), ...talk("iPhone", 20, 30)];
@@ -63,6 +65,8 @@ describe("cutCandidates", () => {
     ]);
     // A booking time next to another candidate is the same place.
     expect(setup(lines, [21 * MIN]).candidates.map((c) => c.reason)).toEqual(["silence"]);
+    // So is one anywhere in the same stretch where no guest speaks.
+    expect(setup(twoCalls, [40 * MIN]).candidates.map((c) => c.reason)).toEqual(["guests_change"]);
   });
   it("gives up when there are more places than can be judged", () => {
     const many = Array.from({ length: 40 }, (_, i) => line(`Guest ${i}`, i * 5));

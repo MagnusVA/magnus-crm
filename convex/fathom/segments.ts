@@ -24,7 +24,14 @@ export const CANDIDATE_GAP_MS = 3 * 60_000;
 /** Two candidates closer than this are the same place. */
 const SAME_PLACE_MS = 2 * 60_000;
 
-export type CutCandidate = { line: number; atMs: number; reason: "guests_change" | "silence" | "booking" };
+export type CutCandidate = {
+  line: number;
+  atMs: number;
+  reason: "guests_change" | "silence" | "booking";
+  /** The last line a guest speaks before the cut and the first after it; -1 when there is none. */
+  lastGuestLine: number;
+  nextGuestLine: number;
+};
 export type PartAnchors<P extends string = string> = { part: P; anchors: number[] };
 export type PartRange<P extends string = string> = {
   part: P;
@@ -105,7 +112,7 @@ export function cutCandidates(a: {
   const guestLines = a.turns.flatMap((turn, line) =>
     a.guest[turn.speaker] && turn.words > 0 ? [line] : [],
   );
-  const found: CutCandidate[] = [];
+  const found: Omit<CutCandidate, "lastGuestLine" | "nextGuestLine">[] = [];
   // Speakers whose spans overlap are one group; a new group may be a new call.
   const span = new Map<number, { first: number; last: number }>();
   for (const line of guestLines) {
@@ -137,12 +144,28 @@ export function cutCandidates(a: {
   }
   // One candidate per place: a change of guests beats a silence beats a booking time.
   const rank = { guests_change: 0, silence: 1, booking: 2 };
-  const kept: CutCandidate[] = [];
+  const kept: typeof found = [];
+  // Two cuts with no guest speech between them split the guests the same way: they are one place.
+  const samePlace = (x: number, y: number) =>
+    !guestLines.some((line) => line >= Math.min(x, y) && line < Math.max(x, y));
   for (const candidate of found.sort((x, y) => rank[x.reason] - rank[y.reason] || x.line - y.line))
-    if (!kept.some((k) => k.line === candidate.line || Math.abs(k.atMs - candidate.atMs) < SAME_PLACE_MS))
+    if (
+      !kept.some(
+        (k) =>
+          k.line === candidate.line ||
+          Math.abs(k.atMs - candidate.atMs) < SAME_PLACE_MS ||
+          samePlace(k.line, candidate.line),
+      )
+    )
       kept.push(candidate);
   if (kept.length > MAX_CUT_CANDIDATES) return null;
-  return kept.sort((x, y) => x.line - y.line);
+  return kept
+    .sort((x, y) => x.line - y.line)
+    .map((c) => ({
+      ...c,
+      lastGuestLine: guestLines.filter((line) => line < c.line).pop() ?? -1,
+      nextGuestLine: guestLines.find((line) => line >= c.line) ?? -1,
+    }));
 }
 
 /** The segments that the chosen cuts make of `lineCount` lines. */
@@ -262,6 +285,7 @@ export function agreedCuts(a: {
   const key = (vote: Vote) => [...new Set(vote.boundaries)].sort((x, y) => x - y).join(",");
   const inRange = (vote: Vote) => vote.boundaries.every((i) => i >= 0 && i < a.candidates.length);
   if (!inRange(a.gpt) || !inRange(a.claude) || key(a.gpt) !== key(a.claude)) return null;
+  // A change of people the voter saw somewhere code offered no place.
   if ((a.gpt.missedBoundaryLine ?? -1) >= 0 || (a.claude.missedBoundaryLine ?? -1) >= 0) return null;
   if (a.jev.answers.length !== a.candidates.length) return null;
   const yes = new Set(a.gpt.boundaries);
