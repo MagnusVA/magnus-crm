@@ -1,3 +1,5 @@
+import { timeoutSignal } from "../lib/timeoutSignal";
+
 export type MessagesCallResult =
   | {
       kind: "ok";
@@ -7,7 +9,9 @@ export type MessagesCallResult =
       outputTokens?: number;
       costUsd?: number;
     }
-  | { kind: "busy"; status: number; retryAfterSeconds?: number }
+  // `unknownCost`: the request may have reached the model (it timed out, or
+  // its answer couldn't be read), so a caller that budgets keeps its hold.
+  | { kind: "busy"; status: number; retryAfterSeconds?: number; unknownCost?: true }
   | { kind: "rejected"; status: number }
   | { kind: "refused"; costUsd?: number }
   | { kind: "format_changed"; costUsd?: number };
@@ -68,11 +72,16 @@ const number = (value: unknown): number | undefined =>
     ? value
     : undefined;
 
+/** A fetch stopped by its timeout: the request was sent, and may have been answered and billed. */
+export const timedOut = (error: unknown) =>
+  error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+
 async function callGateway(
   endpoint: "messages" | "responses",
   request: Record<string, unknown>,
   getToken: () => Promise<string>,
   fetchImpl: typeof fetch,
+  timeoutMs?: number,
 ): Promise<
   | { kind: "ok"; body: Record<string, unknown> }
   | Extract<MessagesCallResult, { kind: "busy" | "rejected" | "format_changed" }>
@@ -86,9 +95,10 @@ async function callGateway(
         authorization: `Bearer ${await getToken()}`,
       },
       body: JSON.stringify(request),
+      ...(timeoutMs ? { signal: timeoutSignal(timeoutMs) } : {}),
     });
-  } catch {
-    return { kind: "busy", status: 0 };
+  } catch (error) {
+    return { kind: "busy", status: 0, ...(timedOut(error) ? { unknownCost: true as const } : {}) };
   }
   if ([429, 502, 503, 529].includes(response.status)) {
     const header = response.headers.get("retry-after");
@@ -107,7 +117,7 @@ async function callGateway(
   try {
     text = await response.text();
   } catch {
-    return { kind: "busy", status: response.status };
+    return { kind: "busy", status: response.status, unknownCost: true };
   }
   let body: unknown;
   try {
@@ -123,8 +133,9 @@ export async function callMessages(
   request: Record<string, unknown>,
   getToken: () => Promise<string>,
   fetchImpl: typeof fetch = fetch,
+  timeoutMs?: number,
 ): Promise<MessagesCallResult> {
-  const result = await callGateway("messages", request, getToken, fetchImpl);
+  const result = await callGateway("messages", request, getToken, fetchImpl, timeoutMs);
   if (result.kind !== "ok") return result;
   const { body } = result;
   const usage = object(body.usage) ? body.usage : {};
@@ -155,8 +166,9 @@ export async function callResponses(
   request: Record<string, unknown>,
   getToken: () => Promise<string>,
   fetchImpl: typeof fetch = fetch,
+  timeoutMs?: number,
 ): Promise<MessagesCallResult> {
-  const result = await callGateway("responses", request, getToken, fetchImpl);
+  const result = await callGateway("responses", request, getToken, fetchImpl, timeoutMs);
   if (result.kind !== "ok") return result;
   const { body } = result;
   const usage = object(body.usage) ? body.usage : {};

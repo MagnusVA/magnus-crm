@@ -1,11 +1,10 @@
 import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
-import { onRecordingUnmatchedForInsights } from "../callInsights/trigger";
+import { headerFor, onRecordingUnmatchedForInsights } from "../callInsights/trigger";
 import { withdrawOpinions } from "../secondOpinion/trigger";
 import { emitDomainEvent } from "../lib/domainEvents";
 import { provenanceMetadata, WEB, type Provenance } from "../lib/outcomeCores";
-import { purgeInsightsWithTranscript } from "./maintenance";
 import { onRecordingMatched } from "./matchHooks";
 import { isPart, partReady, splitEpoch, splitMode } from "./slices";
 
@@ -26,10 +25,12 @@ export { isPart, partReady, sliceServed, splitEpoch } from "./slices";
 const TRANSCRIPT_DAYS = 90;
 export const MAX_SUGGESTED = 8;
 const MAX_REJECTED = 16;
+const MAX_JOBS_PER_REVISION = 10;
 
 type AutoMethod = "time_email" | "speaker_name";
 export type EvidenceProposal = {
-  links: { meetingId: Id<"meetings">; method: AutoMethod }[];
+  /** `leadId`: the person the evidence named, checked again against the meeting when it is applied. */
+  links: { meetingId: Id<"meetings">; method: AutoMethod; leadId?: Id<"leads"> }[];
   suggestions: Id<"meetings">[];
   /** The transcript shows one call with one identified person. */
   whole: boolean;
@@ -40,11 +41,20 @@ export type EvidenceProposal = {
 
 /** The live parts of a source, in the order of their meetings' links. */
 export async function partsOf(ctx: QueryCtx | MutationCtx, sourceId: Id<"callRecordings">) {
+  // Retired parts keep their source: only the live ones count against the limit.
   const rows = await ctx.db
     .query("callRecordings")
-    .withIndex("by_sourceRecordingId", (q) => q.eq("sourceRecordingId", sourceId))
+    .withIndex("by_sourceRecordingId_and_matchStatus", (q) =>
+      q.eq("sourceRecordingId", sourceId).eq("matchStatus", "matched"),
+    )
     .take(200);
-  return rows.filter((row) => row.matchStatus === "matched" && row.meetingId !== undefined);
+  return rows.filter((row) => row.meetingId !== undefined);
+}
+
+/** The person a meeting is with now. Evidence about someone else no longer points at it. */
+export async function leadOfMeeting(ctx: QueryCtx | MutationCtx, meeting: Doc<"meetings">) {
+  const deal = await ctx.db.get("opportunities", meeting.opportunityId);
+  return deal && deal.tenantId === meeting.tenantId ? deal.leadId : null;
 }
 
 async function occupant(ctx: QueryCtx | MutationCtx, meetingId: Id<"meetings">) {
@@ -177,7 +187,11 @@ export async function retirePart(ctx: MutationCtx, part: Doc<"callRecordings">, 
     transcriptDeletedAt: now,
     slice: undefined,
   });
-  await purgeInsightsWithTranscript(ctx, part._id);
+  // Scheduled here, not through the hook that swallows a failure: this row
+  // has no expiry left for a later sweep to find, so if the purge can't be
+  // queued the part isn't retired either.
+  if (await headerFor(ctx, part._id))
+    await ctx.scheduler.runAfter(0, internal.callInsights.maintenance.purgeRecording, { recordingId: part._id });
 }
 
 
@@ -204,24 +218,31 @@ export async function requestSplit(ctx: MutationCtx, sourceId: Id<"callRecording
     !manualExists &&
     waiting.length === parts.length &&
     source.transcriptStorageId !== undefined;
-  await ctx.db.patch("callRecordings", sourceId, {
-    ...(mode === "auto" && canRun
-      ? { reviewState: undefined, reviewReason: undefined }
-      : {
-          reviewState: "needs_review" as const,
-          reviewReason: manualExists ? ("manual_split_exists" as const) : ("split_needed" as const),
-        }),
-  });
-  if (!canRun) return;
   const revision = source.partsRevision ?? 0;
-  const jobs = await ctx.db
-    .query("fathomSplitJobs")
-    .withIndex("by_recordingId_and_partsRevision", (q) =>
-      q.eq("recordingId", sourceId).eq("partsRevision", revision),
-    )
-    .take(10);
+  const jobs = canRun
+    ? await ctx.db
+        .query("fathomSplitJobs")
+        .withIndex("by_recordingId_and_partsRevision", (q) =>
+          q.eq("recordingId", sourceId).eq("partsRevision", revision),
+        )
+        .take(MAX_JOBS_PER_REVISION)
+    : [];
   // One check per state of the recording, per mode: a trial run doesn't stand in for a real one.
-  if (jobs.some((job) => job.mode === mode && job.epoch === splitEpoch(tenant)) || jobs.length >= 10) return;
+  const mine = jobs.find((job) => job.mode === mode && job.epoch === splitEpoch(tenant));
+  const willRun = canRun && !mine && jobs.length < MAX_JOBS_PER_REVISION;
+  const pending = willRun || mine?.status === "queued" || mine?.status === "running";
+  // Out of review only while a check that will be used is on its way. A check
+  // that already ended without an answer keeps the reason it gave.
+  if (mode === "auto" && canRun && pending)
+    await ctx.db.patch("callRecordings", sourceId, { reviewState: undefined, reviewReason: undefined });
+  else if (canRun && mine && source.reviewState === "needs_review" && source.reviewReason !== undefined) {
+    // Already waiting for a person, for the reason that check gave.
+  } else
+    await ctx.db.patch("callRecordings", sourceId, {
+      reviewState: "needs_review",
+      reviewReason: manualExists ? "manual_split_exists" : "split_needed",
+    });
+  if (!willRun) return;
   const jobId = await ctx.db.insert("fathomSplitJobs", {
     tenantId: source.tenantId,
     recordingId: sourceId,
@@ -262,7 +283,10 @@ export async function applyEvidence(
   const suggestions: Id<"meetings">[] = [];
   for (const link of proposal.links) {
     if (rejected.has(link.meetingId) || links.some((l) => l.meetingId === link.meetingId)) continue;
-    if (!(await ownMeeting(ctx, recording, link.meetingId))) continue;
+    const meeting = await ownMeeting(ctx, recording, link.meetingId);
+    if (!meeting) continue;
+    // The meeting went to another person since the evidence was read: it names the old one.
+    if (link.leadId !== undefined && (await leadOfMeeting(ctx, meeting)) !== link.leadId) continue;
     // A meeting holds one recording: evidence for a taken meeting is only a hint.
     if (await occupant(ctx, link.meetingId)) suggestions.push(link.meetingId);
     else links.push(link);
@@ -363,6 +387,12 @@ function sliceFields(
   };
 }
 
+/** A source whose transcript is still there to cut from. */
+const readable = (source: Doc<"callRecordings">, now: number) =>
+  source.transcriptStorageId !== undefined &&
+  source.transcriptDeletedAt === undefined &&
+  (source.transcriptExpiresAt ?? source.recordingStartAt + TRANSCRIPT_DAYS * 86_400_000) > now;
+
 const overlaps = (ranges: { startLine: number; endLineExclusive: number }[]) => {
   const sorted = [...ranges].sort((a, b) => a.startLine - b.startLine);
   return sorted.some(
@@ -381,12 +411,15 @@ export async function installConsensus(
     sourceId: Id<"callRecordings">;
     expectedRevision: number;
     epoch: number;
-    ranges: (VerifiedRange & { partId: Id<"callRecordings"> })[];
+    /** `leadId`: the person whose lines the range holds. */
+    ranges: (VerifiedRange & { partId: Id<"callRecordings">; leadId: Id<"leads"> })[];
   },
   now: number,
 ): Promise<boolean> {
   const source = await ctx.db.get("callRecordings", args.sourceId);
   if (!source || isPart(source) || (source.partsRevision ?? 0) !== args.expectedRevision) return false;
+  // The transcript expired or was removed while the job ran: its copies aren't kept.
+  if (!readable(source, now)) return false;
   const tenant = await ctx.db.get("tenants", source.tenantId);
   if (splitMode(tenant) !== "auto" || splitEpoch(tenant) !== args.epoch) return false;
   const parts = await partsOf(ctx, args.sourceId);
@@ -396,8 +429,13 @@ export async function installConsensus(
     return false;
   const byId = new Map(parts.map((part) => [part._id, part]));
   if (args.ranges.some((r) => !byId.has(r.partId) || partReady(byId.get(r.partId)!))) return false;
+  // A meeting that moved to another person since the job read it would get the first person's lines.
   for (const range of args.ranges) {
-    const part = byId.get(range.partId)!;
+    const meeting = await ctx.db.get("meetings", byId.get(range.partId)!.meetingId!);
+    if (!meeting || (await leadOfMeeting(ctx, meeting)) !== range.leadId) return false;
+  }
+  for (const { leadId: _leadId, partId, ...range } of args.ranges) {
+    const part = byId.get(partId)!;
     await ctx.db.patch(
       "callRecordings",
       part._id,
@@ -431,6 +469,8 @@ export async function replaceParts(
   const source = await ctx.db.get("callRecordings", args.sourceId);
   if (!source || isPart(source)) return "invalid";
   if ((source.partsRevision ?? 0) !== args.expectedRevision) return "stale";
+  // Lines of a transcript that expired or was removed while the dialog was open aren't kept.
+  if (args.parts.length > 0 && !readable(source, now)) return "invalid";
   const lineCount = source.transcriptLineCount ?? 0;
   const meetingIds = args.parts.map((part) => part.meetingId);
   if (
@@ -442,7 +482,8 @@ export async function replaceParts(
   const old = await partsOf(ctx, args.sourceId);
   for (const meetingId of meetingIds) {
     const taken = await occupant(ctx, meetingId);
-    if (taken && taken.sourceRecordingId !== source._id) return "meeting_taken";
+    // The meeting's own recording is this one, as a part or as the whole: it stays this one's.
+    if (taken && taken._id !== source._id && taken.sourceRecordingId !== source._id) return "meeting_taken";
   }
   for (const part of old) await retirePart(ctx, part, now);
   if (source.meetingId) {

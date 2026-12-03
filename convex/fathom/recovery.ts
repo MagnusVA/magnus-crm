@@ -18,6 +18,7 @@ import {
 import { evidenceFor, loadMatchContext } from "./ingest";
 import { applyEvidence, demoteToShared, isPart } from "./parts";
 import { anchorsFor } from "./segments";
+import { FathomRetry } from "./client";
 import { grantFetch } from "./tokens";
 import { parseTranscript, type TranscriptLine } from "./validators";
 
@@ -34,6 +35,9 @@ import { parseTranscript, type TranscriptLine } from "./validators";
 const TRANSCRIPT_DAYS = 90;
 const PAGE = 5;
 const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
+const UNASSESSED_SCAN = 4_000;
+const MAX_FETCH_RETRIES = 5;
+const MAX_RETRY_WAIT_MS = 10 * 60_000;
 
 const stored = z.array(
   z.object({ speaker: z.string(), email: z.string().optional(), timestamp: z.string(), text: z.string() }),
@@ -92,7 +96,8 @@ export const legacyPage = internalQuery({
         recordingStartAt: row.recordingStartAt,
         recorderDisplayName: row.recorderDisplayName,
         recordedByEmail: row.recordedByEmail,
-        byTimeOnly: row.matchMethod === undefined || row.matchMethod === "time_only" || row.matchMethod === "time_url",
+        // A booking's own meeting link on the recording did tie it to that booking.
+        byTimeOnly: row.matchMethod === undefined || row.matchMethod === "time_only",
         leadId: match.candidates.find((c) => c.meetingId === row.meetingId)?.leadId ?? null,
         candidates: match.candidates,
         staff: match.staff,
@@ -192,34 +197,42 @@ export const assessLegacy = internalAction({
   },
 });
 
-/** Zero once every matched recording with a live transcript has been assessed. */
+/**
+ * How many matched recordings with a live transcript were never assessed:
+ * zero once the check has run. It reads the newest `UNASSESSED_SCAN`
+ * recordings; `complete` is false when there are more than that.
+ */
 export const unassessedCount = internalQuery({
   args: {},
-  returns: v.number(),
+  returns: v.object({ unassessed: v.number(), scanned: v.number(), complete: v.boolean() }),
   handler: async (ctx) => {
-    let count = 0;
     const now = Date.now();
-    for await (const row of ctx.db
+    const rows = await ctx.db
       .query("callRecordings")
-      .withIndex("by_transcriptDeletedAt_and_createdAt", (q) => q.eq("transcriptDeletedAt", undefined))) {
-      if (
-        row.scope === undefined &&
-        !isPart(row) &&
-        row.matchStatus === "matched" &&
-        row.transcriptStorageId &&
-        expiry(row) > now
-      )
-        count++;
-      if (count >= 1000) break;
-    }
-    return count;
+      .withIndex("by_transcriptDeletedAt_and_createdAt", (q) => q.eq("transcriptDeletedAt", undefined))
+      .order("desc")
+      .take(UNASSESSED_SCAN);
+    return {
+      unassessed: rows.filter(
+        (row) =>
+          row.scope === undefined &&
+          !isPart(row) &&
+          row.matchStatus === "matched" &&
+          row.transcriptStorageId &&
+          expiry(row) > now,
+      ).length,
+      scanned: rows.length,
+      complete: rows.length < UNASSESSED_SCAN,
+    };
   },
 });
 
+type RematchPage = { rows: RematchRow[]; grantId: Id<"fathomGrants"> | null; next: string | null };
 type RematchRow = {
   recordingId: Id<"callRecordings">;
-  createdAt: number;
   storageId: Id<"_storage"> | null;
+  /** No transcript was ever stored, so Fathom may have one by now. */
+  canFetch: boolean;
   fathomRecordingId: number;
   recordingStartAt: number;
   recordingEndAt: number;
@@ -230,20 +243,18 @@ type RematchRow = {
 
 /** A closer's stored recordings no person has decided on, newest first. */
 export const rematchPage = internalQuery({
-  args: { tenantId: v.id("tenants"), userId: v.id("users"), before: v.number() },
+  args: { tenantId: v.id("tenants"), userId: v.id("users"), cursor: v.union(v.string(), v.null()) },
   returns: v.any(),
-  handler: async (ctx, a): Promise<{ rows: RematchRow[]; grantId: Id<"fathomGrants"> | null; next: number | null }> => {
-    const page = await ctx.db
+  handler: async (ctx, a): Promise<RematchPage> => {
+    // A cursor, not a creation time: two rows can share one.
+    const result = await ctx.db
       .query("callRecordings")
       .withIndex("by_tenantId_and_recordedByUserId_and_matchStatus", (q) =>
-        q
-          .eq("tenantId", a.tenantId)
-          .eq("recordedByUserId", a.userId)
-          .eq("matchStatus", "unmatched")
-          .lt("_creationTime", a.before),
+        q.eq("tenantId", a.tenantId).eq("recordedByUserId", a.userId).eq("matchStatus", "unmatched"),
       )
       .order("desc")
-      .take(PAGE);
+      .paginate({ cursor: a.cursor, numItems: PAGE });
+    const page = result.page;
     const now = Date.now();
     const connection = await ctx.db
       .query("fathomCloserConnections")
@@ -254,8 +265,8 @@ export const rematchPage = internalQuery({
         .filter((row) => row.matchedByUserId === undefined && !isPart(row) && expiry(row) > now)
         .map((row) => ({
           recordingId: row._id,
-          createdAt: row._creationTime,
           storageId: row.transcriptDeletedAt === undefined ? (row.transcriptStorageId ?? null) : null,
+          canFetch: row.transcriptDeletedAt === undefined && !row.transcriptStorageId,
           fathomRecordingId: row.fathomRecordingId,
           recordingStartAt: row.recordingStartAt,
           recordingEndAt: row.recordingEndAt,
@@ -264,7 +275,7 @@ export const rematchPage = internalQuery({
           recorderDisplayName: row.recorderDisplayName,
         })),
       grantId: connection?.status === "active" ? (connection.currentGrantId ?? null) : null,
-      next: page.length === PAGE ? page[page.length - 1]._creationTime : null,
+      next: result.isDone ? null : result.continueCursor,
     };
   },
 });
@@ -308,6 +319,7 @@ export const applyRematch = internalMutation({
       v.object({
         meetingId: v.id("meetings"),
         method: v.union(v.literal("time_email"), v.literal("speaker_name")),
+        leadId: v.optional(v.id("leads")),
       }),
     ),
     suggestions: v.array(v.id("meetings")),
@@ -327,32 +339,36 @@ export const applyRematch = internalMutation({
 /**
  * Runs the matcher over a closer's stored unmatched recordings, fetching a
  * transcript Fathom has by now for one that came without. Evidence links a
- * recording; anything less leaves a suggestion.
+ * recording; anything less leaves a suggestion. A recording with no
+ * transcript to be had is still matched by who was invited.
  */
 export const rematch = internalAction({
   args: {
     tenantId: v.id("tenants"),
     userId: v.id("users"),
-    before: v.optional(v.number()),
+    cursor: v.optional(v.union(v.string(), v.null())),
     matched: v.optional(v.number()),
+    // How many times this page has waited for Fathom.
+    retries: v.optional(v.number()),
   },
   returns: v.null(),
   handler: async (ctx, a) => {
-    const page: { rows: RematchRow[]; grantId: Id<"fathomGrants"> | null; next: number | null } =
-      await ctx.runQuery(internal.fathom.recovery.rematchPage, {
-        tenantId: a.tenantId,
-        userId: a.userId,
-        before: a.before ?? Date.now() + 1,
-      });
+    const page: RematchPage = await ctx.runQuery(internal.fathom.recovery.rematchPage, {
+      tenantId: a.tenantId,
+      userId: a.userId,
+      cursor: a.cursor ?? null,
+    });
     let matched = a.matched ?? 0;
     for (const row of page.rows) {
-      let lines: TranscriptLine[] | null = null;
+      let lines: TranscriptLine[] = [];
       try {
         if (row.storageId) {
           const blob = await ctx.storage.get(row.storageId);
           const parsed = blob && blob.size <= MAX_SOURCE_BYTES ? stored.safeParse(JSON.parse(await blob.text())) : null;
-          lines = parsed?.success ? parsed.data : null;
-        } else if (page.grantId) {
+          // A file that can't be read says nothing about who spoke.
+          if (!parsed?.success) continue;
+          lines = parsed.data;
+        } else if (page.grantId && row.canFetch) {
           const response = await grantFetch(ctx, page.grantId, `/recordings/${row.fathomRecordingId}/transcript`, {}, { heavy: true });
           const body = z.object({ transcript: z.unknown() }).parse(await response.json());
           const fetched = parseTranscript(body.transcript ?? []);
@@ -363,15 +379,35 @@ export const rematch = internalAction({
               storageId,
               lineCount: fetched.length,
             });
-            if (installed) lines = fetched;
-            else await ctx.storage.delete(storageId);
+            if (!installed) {
+              // A person decided on it meanwhile.
+              await ctx.storage.delete(storageId);
+              continue;
+            }
+            lines = fetched;
           }
         }
-      } catch {
-        // A rate limit or an unreadable file: this recording waits for the next run.
-        lines = null;
+      } catch (error) {
+        // Fathom asked to wait: the same page runs again after the wait, so
+        // this recording isn't passed over. Recordings before it on the page
+        // are matched already or come out the same.
+        if (error instanceof FathomRetry && (a.retries ?? 0) < MAX_FETCH_RETRIES) {
+          await ctx.scheduler.runAfter(
+            Math.min(Math.max(error.delayMs, 1000), MAX_RETRY_WAIT_MS),
+            internal.fathom.recovery.rematch,
+            {
+              tenantId: a.tenantId,
+              userId: a.userId,
+              cursor: a.cursor ?? null,
+              matched,
+              retries: (a.retries ?? 0) + 1,
+            },
+          );
+          return null;
+        }
+        // Still failing, or a file that can't be parsed: it waits for the next run.
+        continue;
       }
-      if (!lines) continue;
       const context = await ctx.runQuery(internal.fathom.recovery.matchContextFor, {
         tenantId: a.tenantId,
         userId: a.userId,
@@ -390,7 +426,7 @@ export const rematch = internalAction({
       await ctx.scheduler.runAfter(1000, internal.fathom.recovery.rematch, {
         tenantId: a.tenantId,
         userId: a.userId,
-        before: page.next,
+        cursor: page.next,
         matched,
       });
     else log.info("fathom.rematch.finished", { tenantId: a.tenantId, userId: a.userId, matched });

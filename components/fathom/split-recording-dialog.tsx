@@ -41,6 +41,8 @@ type Recording = {
   recordedAt: number;
   recordedByUserId?: Id<"users">;
   calls?: Meeting[];
+  /** The state of its calls when the list showed them. */
+  partsRevision?: number;
 };
 
 const CLOCK = "font-condensed text-[15px] tabular-nums";
@@ -102,7 +104,8 @@ const callsSchema = (limitMs: number) =>
         if (start === null) issue("start", CLOCK_HINT);
         if (end === null) issue("end", CLOCK_HINT);
         else if (end > limitMs) issue("end", `The recording ends at ${formatClock(limitMs)}.`);
-        else if (start !== null && start >= end) issue("end", "The end must be after the start.");
+        // The same second is a call of one line.
+        else if (start !== null && start > end) issue("end", "The end can't be before the start.");
         if (start === null) return;
         const earlier = ranges.find(
           (other, at) =>
@@ -190,6 +193,7 @@ export default function SplitRecordingDialog({
         {view !== "split" ? (
           <WholeRecording
             recordingId={recordingId}
+            expectedRevision={detail?.partsRevision ?? recording.partsRevision}
             choice={view}
             meetings={meetings}
             listed={list?.meetings}
@@ -255,6 +259,7 @@ export default function SplitRecordingDialog({
 /** The whole recording is one meeting's, or no sales call at all. */
 function WholeRecording({
   recordingId,
+  expectedRevision,
   choice,
   meetings,
   listed,
@@ -266,6 +271,8 @@ function WholeRecording({
   onDone,
 }: {
   recordingId: Id<"callRecordings">;
+  /** The calls as the dialog showed them; absent while they haven't loaded. */
+  expectedRevision: number | undefined;
   choice: "one" | "none";
   meetings: Meeting[];
   listed: Meeting[] | undefined;
@@ -287,8 +294,8 @@ function WholeRecording({
     try {
       await attach(
         one
-          ? { recordingId, meetingId: meetingId as Id<"meetings">, wholeRecording: true }
-          : { recordingId, notASalesCall: true },
+          ? { recordingId, meetingId: meetingId as Id<"meetings">, wholeRecording: true, expectedRevision }
+          : { recordingId, notASalesCall: true, expectedRevision },
       );
       toast.success(one ? "Recording assigned" : "Marked not a sales call");
       onDone();
@@ -414,6 +421,7 @@ function SplitForm({
             recordingId={recordingId}
             reviewToken={detail.reviewToken}
             meetings={meetings}
+            disabled={busy}
             onEdit={recheck}
             onRemove={() => {
               remove(index);
@@ -426,6 +434,7 @@ function SplitForm({
             type="button"
             size="sm"
             variant="outline"
+            disabled={busy}
             onClick={() => append({ meetingId: "", start: "", end: "", note: "Set the start and end." })}
           >
             Add a call
@@ -487,6 +496,7 @@ function CallFields({
   recordingId,
   reviewToken,
   meetings,
+  disabled,
   onEdit,
   onRemove,
 }: {
@@ -497,6 +507,8 @@ function CallFields({
   /** From the dialog's own load: preview and save must work on what it showed. */
   reviewToken: string;
   meetings: Meeting[];
+  /** While the split is being saved: what is on screen is what was sent. */
+  disabled: boolean;
   onEdit: () => void;
   onRemove: () => void;
 }) {
@@ -524,7 +536,14 @@ function CallFields({
     <div role="group" aria-label={name} className="flex flex-col gap-2.5 border-b px-4 py-3">
       <div className="flex items-center justify-between gap-2">
         <p className="text-sm font-semibold">{name}</p>
-        <Button type="button" size="xs" variant="ghost" aria-label={`Remove ${name.toLowerCase()}`} onClick={onRemove}>
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          aria-label={`Remove ${name.toLowerCase()}`}
+          disabled={disabled}
+          onClick={onRemove}
+        >
           Remove
         </Button>
       </div>
@@ -542,6 +561,7 @@ function CallFields({
               meetings={meetings}
               label={`${name}'s meeting`}
               invalid={fieldState.invalid}
+              disabled={disabled}
             />
             <FieldError className={FIELD_ERROR} errors={[fieldState.error]} />
           </Field>
@@ -567,6 +587,7 @@ function CallFields({
                   }}
                   placeholder="0:00:00"
                   autoComplete="off"
+                  readOnly={disabled}
                   aria-invalid={fieldState.invalid || undefined}
                   className={CLOCK}
                 />
@@ -580,7 +601,7 @@ function CallFields({
           variant="outline"
           className="col-span-2 justify-self-start @md:col-span-1 @md:mt-[26px]"
           aria-label={`Check ${name.toLowerCase()}'s first and last lines`}
-          disabled={checking || startMs === null || endMs === null || startMs >= endMs}
+          disabled={checking || disabled || startMs === null || endMs === null || startMs > endMs}
           onClick={() => void check()}
         >
           {checking ? <Spinner data-icon="inline-start" /> : null}
@@ -641,15 +662,17 @@ function MeetingSelect({
   meetings,
   label,
   invalid,
+  disabled,
 }: {
   value: string;
   onChange: (meetingId: string) => void;
   meetings: Meeting[];
   label: string;
   invalid?: boolean;
+  disabled?: boolean;
 }) {
   return (
-    <Select value={value} onValueChange={onChange}>
+    <Select value={value} onValueChange={onChange} disabled={disabled}>
       <SelectTrigger aria-label={label} aria-invalid={invalid || undefined} className="w-full">
         <SelectValue placeholder="Choose a meeting" />
       </SelectTrigger>

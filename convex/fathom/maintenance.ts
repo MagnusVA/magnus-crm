@@ -15,7 +15,7 @@ import { timeoutSignal } from "../lib/timeoutSignal";
  * Call insights keeps the prospect's words only as long as the transcript.
  * A recording it never read has nothing to delete, so nothing is scheduled.
  */
-export async function purgeInsightsWithTranscript(ctx: MutationCtx, recordingId: Id<"callRecordings">) {
+async function purgeInsightsWithTranscript(ctx: MutationCtx, recordingId: Id<"callRecordings">) {
   try {
     if (!(await headerFor(ctx, recordingId))) return;
     await ctx.scheduler.runAfter(0, internal.callInsights.maintenance.purgeRecording, {

@@ -209,7 +209,9 @@ export function rangesFor<P extends string>(a: {
   const linesOf = new Map<number, number[]>();
   a.turns.forEach((turn, line) => {
     if (turn.words === 0) return;
-    linesOf.set(turn.speaker, [...(linesOf.get(turn.speaker) ?? []), line]);
+    const lines = linesOf.get(turn.speaker);
+    if (lines) lines.push(line);
+    else linesOf.set(turn.speaker, [line]);
   });
   const wordsOf = (speaker: number) =>
     (linesOf.get(speaker) ?? []).reduce((n, line) => n + a.turns[line].words, 0);

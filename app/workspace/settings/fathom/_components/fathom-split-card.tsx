@@ -44,7 +44,7 @@ export function FathomSplitCard() {
   async function save(next: SplitMode) {
     setBusy(true);
     try {
-      await setSplitMode({ mode: next });
+      await setSplitMode({ mode: next, expected: mode });
     } catch (error) {
       toast.error(getErrorMessage(error, "Couldn't change who checks the splits."));
     } finally {
@@ -62,7 +62,7 @@ export function FathomSplitCard() {
         confirmLabel: "Let the models split",
         pendingLabel: "Saving…",
         run: async () => {
-          await setSplitMode({ mode: next });
+          await setSplitMode({ mode: next, expected: mode });
         },
       });
     } else if (mode === "auto") {
@@ -74,7 +74,7 @@ export function FathomSplitCard() {
         pendingLabel: "Saving…",
         danger: true,
         run: async () => {
-          await setSplitMode({ mode: next });
+          await setSplitMode({ mode: next, expected: mode });
         },
       });
     } else void save(next);

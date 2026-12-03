@@ -3,7 +3,7 @@ import { v } from "convex/values";
 import { z } from "zod";
 import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
-import { internalAction, internalMutation } from "../_generated/server";
+import { internalAction, internalMutation, type MutationCtx } from "../_generated/server";
 import {
   buildMessagesRequest,
   buildResponsesRequest,
@@ -59,6 +59,8 @@ const TENANT_MONTH_CAP_MICRO_USD = 30_000_000;
 // The Decisions endpoint reports its cost afterwards; this is held until it does.
 const JEV_RESERVE_MICRO_USD = 150_000;
 const LEASE_MS = 9 * 60_000;
+// Well inside the lease, so a voter that hangs still leaves time to record the others.
+const VOTER_TIMEOUT_MS = 4 * 60_000;
 const MAX_ATTEMPTS = 3;
 const RETRY_MS = 90_000;
 
@@ -178,7 +180,14 @@ export const claim = internalMutation({
     if (!job || (job.status !== "queued" && !(job.status === "running" && (job.claim?.leaseUntil ?? 0) <= now)))
       return null;
     const stale = async (reason: string) => {
-      await ctx.db.patch("fathomSplitJobs", job._id, { status: "stale", reason, finishedAt: now, claim: undefined });
+      await dropStaged(ctx, job);
+      await ctx.db.patch("fathomSplitJobs", job._id, {
+        status: "stale",
+        reason,
+        finishedAt: now,
+        claim: undefined,
+        stagedStorageIds: undefined,
+      });
       return null;
     };
     const source = await ctx.db.get("callRecordings", job.recordingId);
@@ -208,6 +217,8 @@ export const claim = internalMutation({
       leadId: match.candidates.find((c) => c.meetingId === part.meetingId)?.leadId ?? null,
     }));
     const token = crypto.randomUUID();
+    // A worker that died left its part files behind.
+    await dropStaged(ctx, job);
     await ctx.db.patch("fathomSplitJobs", job._id, {
       status: "running",
       attempts: job.attempts + 1,
@@ -215,6 +226,7 @@ export const claim = internalMutation({
       // A worker that died may have paid for votes: this attempt asks again, and that cost stays counted.
       carriedMicroUsd: held(job),
       votes: [],
+      stagedStorageIds: undefined,
     });
     return {
       tenantId: source.tenantId,
@@ -240,17 +252,31 @@ export const claim = internalMutation({
   },
 });
 
+/** Deletes the part files a job's worker stored and never handed over. */
+async function dropStaged(ctx: MutationCtx, job: Doc<"fathomSplitJobs">) {
+  for (const id of job.stagedStorageIds ?? []) await ctx.storage.delete(id).catch(() => undefined);
+}
+
 /** What a job has cost or is holding: earlier attempts, plus this attempt's votes. */
 const held = (job: Doc<"fathomSplitJobs">) =>
   (job.carriedMicroUsd ?? 0) + job.votes.reduce((n, vote) => n + (vote.costMicroUsd ?? vote.reservedMicroUsd), 0);
 
-/** Holds a vote's worst-case cost against the recording's and the tenant's month caps. */
+/**
+ * Holds every vote's worst-case cost against the recording's and the tenant's
+ * month caps: all of them or none, since no voter is asked unless all are.
+ */
 export const reserve = internalMutation({
-  args: { jobId: v.id("fathomSplitJobs"), token: v.string(), voter, maxMicroUsd: v.number() },
+  args: {
+    jobId: v.id("fathomSplitJobs"),
+    token: v.string(),
+    holds: v.array(v.object({ voter, maxMicroUsd: v.number() })),
+  },
   returns: v.boolean(),
   handler: async (ctx, a) => {
     const job = await ctx.db.get("fathomSplitJobs", a.jobId);
     if (!job || job.status !== "running" || job.claim?.token !== a.token) return false;
+    const total = a.holds.reduce((n, hold) => n + hold.maxMicroUsd, 0);
+    const asked = new Set(a.holds.map((hold) => hold.voter));
     const monthStart = new Date();
     monthStart.setUTCDate(1);
     monthStart.setUTCHours(0, 0, 0, 0);
@@ -262,18 +288,18 @@ export const reserve = internalMutation({
       .take(1000);
     const sameRecording = month.filter((j) => j.recordingId === job.recordingId);
     const over =
-      month.reduce((n, j) => n + held(j), 0) + a.maxMicroUsd > TENANT_MONTH_CAP_MICRO_USD ||
-      sameRecording.reduce((n, j) => n + held(j), 0) + a.maxMicroUsd > RECORDING_CAP_MICRO_USD ||
+      month.reduce((n, j) => n + held(j), 0) + total > TENANT_MONTH_CAP_MICRO_USD ||
+      sameRecording.reduce((n, j) => n + held(j), 0) + total > RECORDING_CAP_MICRO_USD ||
       month.length >= 1000;
     await ctx.db.patch("fathomSplitJobs", job._id, {
       votes: [
-        ...job.votes.filter((vote) => vote.voter !== a.voter),
-        {
-          voter: a.voter,
+        ...job.votes.filter((vote) => !asked.has(vote.voter)),
+        ...a.holds.map((hold) => ({
+          voter: hold.voter,
           outcome: over ? ("over_budget" as const) : ("busy" as const),
           boundaries: [],
-          reservedMicroUsd: over ? 0 : a.maxMicroUsd,
-        },
+          reservedMicroUsd: over ? 0 : hold.maxMicroUsd,
+        })),
       ],
     });
     return !over;
@@ -290,6 +316,8 @@ export const recordVote = internalMutation({
     boundaries: v.array(v.number()),
     missedBoundaryTurn: v.optional(v.number()),
     costMicroUsd: v.optional(v.number()),
+    // The request may have reached the model and nobody knows what it cost.
+    unknownCost: v.optional(v.boolean()),
   },
   returns: v.null(),
   handler: async (ctx, a) => {
@@ -297,7 +325,8 @@ export const recordVote = internalMutation({
     if (!job || job.claim?.token !== a.token) return null;
     const reserved = job.votes.find((vote) => vote.voter === a.voter)?.reservedMicroUsd ?? 0;
     // A request that never reached the model costs nothing; any other keeps its hold unless the cost is known.
-    const cost = a.outcome === "busy" ? 0 : a.costMicroUsd;
+    const free = a.outcome === "busy" && !a.unknownCost;
+    const cost = free ? 0 : a.costMicroUsd;
     await ctx.db.patch("fathomSplitJobs", job._id, {
       votes: [
         ...job.votes.filter((vote) => vote.voter !== a.voter),
@@ -306,7 +335,7 @@ export const recordVote = internalMutation({
           outcome: a.outcome,
           boundaries: a.boundaries,
           ...(a.missedBoundaryTurn !== undefined ? { missedBoundaryTurn: a.missedBoundaryTurn } : {}),
-          reservedMicroUsd: a.outcome === "busy" ? 0 : reserved,
+          reservedMicroUsd: free ? 0 : reserved,
           ...(cost !== undefined ? { costMicroUsd: cost } : {}),
         },
       ],
@@ -315,9 +344,24 @@ export const recordVote = internalMutation({
   },
 });
 
+/** Notes the part files a worker stored, so they are deleted if it never hands them over. */
+export const stage = internalMutation({
+  args: { jobId: v.id("fathomSplitJobs"), token: v.string(), storageIds: v.array(v.id("_storage")) },
+  returns: v.boolean(),
+  handler: async (ctx, a) => {
+    const job = await ctx.db.get("fathomSplitJobs", a.jobId);
+    if (!job || job.status !== "running" || job.claim?.token !== a.token) return false;
+    await ctx.db.patch("fathomSplitJobs", job._id, {
+      stagedStorageIds: [...(job.stagedStorageIds ?? []), ...a.storageIds],
+    });
+    return true;
+  },
+});
+
 const rangeValidator = v.object({
   partId: v.id("callRecordings"),
   meetingId: v.id("meetings"),
+  leadId: v.id("leads"),
   startLine: v.number(),
   endLineExclusive: v.number(),
   startMs: v.number(),
@@ -329,8 +373,9 @@ const rangeValidator = v.object({
 
 /**
  * Ends the job. With agreed ranges in "auto" the parts get their lines; in
- * "shadow" the ranges stay on the job. Anything else asks a person. Returns
- * false when the files the action stored weren't used, so it deletes them.
+ * "shadow" the ranges stay on the job. Anything else asks a person. Part
+ * files that weren't used are deleted here; false also tells the action to
+ * delete its own, for a job this worker no longer holds.
  */
 export const finish = internalMutation({
   args: {
@@ -355,7 +400,9 @@ export const finish = internalMutation({
         carriedMicroUsd: spentMicroUsd,
         votes: [],
         reason: a.reason,
+        stagedStorageIds: undefined,
       });
+      await dropStaged(ctx, job);
       await ctx.scheduler.runAfter(RETRY_MS, internal.fathom.split.run, { jobId: job._id });
       return false;
     }
@@ -373,6 +420,7 @@ export const finish = internalMutation({
             r.storageId
               ? [{
                   partId: r.partId,
+                  leadId: r.leadId,
                   startLine: r.startLine,
                   endLineExclusive: r.endLineExclusive,
                   startMs: r.startMs,
@@ -388,7 +436,9 @@ export const finish = internalMutation({
       );
       if (!used) status = "stale";
     }
+    if (!used) await dropStaged(ctx, job);
     await ctx.db.patch("fathomSplitJobs", job._id, {
+      stagedStorageIds: undefined,
       status,
       reason: used || a.outcome === "agreed" ? (status === "stale" ? "parts_changed" : undefined) : a.reason,
       claim: undefined,
@@ -441,12 +491,14 @@ export const recover = internalMutation({
       for (const job of jobs) {
         if (status === "running" && (job.claim?.leaseUntil ?? 0) > now) continue;
         if (job.attempts >= MAX_ATTEMPTS) {
+          await dropStaged(ctx, job);
           await ctx.db.patch("fathomSplitJobs", job._id, {
             status: "failed",
             reason: "abandoned",
             claim: undefined,
             spentMicroUsd: held(job),
             finishedAt: now,
+            stagedStorageIds: undefined,
           });
           const source = await ctx.db.get("callRecordings", job.recordingId);
           if (source && (source.partsRevision ?? 0) === job.partsRevision)
@@ -515,15 +567,16 @@ export const run = internalAction({
 
       // All three are held for first, then asked at once: none sees another's answer.
       const voters = ["gpt", "claude", "jev"] as const;
-      for (const who of voters) {
-        const maxMicroUsd =
+      const holds = voters.map((who) => ({
+        voter: who,
+        maxMicroUsd:
           who === "jev"
             ? JEV_RESERVE_MICRO_USD
-            : maxCostMicroUsd(who === "gpt" ? GPT_MODEL : CLAUDE_MODEL, inputTokens, MAX_OUTPUT_TOKENS[who]);
-        if (!(await ctx.runMutation(internal.fathom.split.reserve, { ...ref, voter: who, maxMicroUsd })))
-          return void (await end("failed", "over_budget"));
-      }
-      const asked = await askVoters({ text, places: candidates.length, getToken });
+            : maxCostMicroUsd(who === "gpt" ? GPT_MODEL : CLAUDE_MODEL, inputTokens, MAX_OUTPUT_TOKENS[who]),
+      }));
+      if (!(await ctx.runMutation(internal.fathom.split.reserve, { ...ref, holds })))
+        return void (await end("failed", "over_budget"));
+      const asked = await askVoters({ text, places: candidates.length, getToken, timeoutMs: VOTER_TIMEOUT_MS });
       for (const who of voters) {
         const got = asked[who];
         await ctx.runMutation(internal.fathom.split.recordVote, {
@@ -535,6 +588,7 @@ export const run = internalAction({
             ? { missedBoundaryTurn: got.missedBoundaryLine }
             : {}),
           costMicroUsd: got.costMicroUsd,
+          ...(got.unknownCost ? { unknownCost: true } : {}),
         });
       }
       const failed = voters.find((who) => asked[who].outcome !== "ok");
@@ -558,7 +612,7 @@ export const run = internalAction({
         durationMs: c.recordingEndAt - c.recordingStartAt,
       });
       if (!checked.ok) return void (await end("disagreed", checked.reason));
-      const meetingOf = new Map(c.parts.map((p) => [p.partId, p.meetingId]));
+      const partOf = new Map(c.parts.map((p) => [p.partId, p]));
       const ranges: (typeof rangeValidator.type)[] = [];
       for (const range of checked.ranges) {
         let storageId: Id<"_storage"> | undefined;
@@ -569,10 +623,14 @@ export const run = internalAction({
             }),
           );
           stored.push(storageId);
+          // Noted at once: a worker that dies from here on leaves nothing behind.
+          if (!(await ctx.runMutation(internal.fathom.split.stage, { ...ref, storageIds: [storageId] })))
+            throw new Error("claim lost");
         }
         ranges.push({
           partId: range.part,
-          meetingId: meetingOf.get(range.part)!,
+          meetingId: partOf.get(range.part)!.meetingId,
+          leadId: partOf.get(range.part)!.leadId!,
           startLine: range.startLine,
           endLineExclusive: range.endLineExclusive,
           startMs: range.startMs,
@@ -596,6 +654,8 @@ export const run = internalAction({
 type Asked = Vote & {
   outcome: "ok" | "busy" | "refused" | "invalid";
   costMicroUsd?: number;
+  /** The request may have been answered and billed, and what it cost isn't known. */
+  unknownCost?: boolean;
 };
 
 /**
@@ -606,6 +666,7 @@ export async function askVoters(a: {
   text: string;
   places: number;
   getToken: () => Promise<string>;
+  timeoutMs?: number;
 }): Promise<{ gpt: Asked; claude: Asked; jev: Asked; jevVote?: JevVote }> {
   const request = { system: SYSTEM, user: a.text, schema: ANSWER_SCHEMA, effort: "high" as const };
   const model = async (who: "gpt" | "claude"): Promise<Asked> => {
@@ -614,14 +675,22 @@ export async function askVoters(a: {
         ? await callResponses(
             buildResponsesRequest({ ...request, model: GPT_MODEL, schemaName: "split_vote", maxOutputTokens: MAX_OUTPUT_TOKENS.gpt }),
             a.getToken,
+            fetch,
+            a.timeoutMs,
           )
-        : await callMessages(buildMessagesRequest({ ...request, model: CLAUDE_MODEL, maxTokens: MAX_OUTPUT_TOKENS.claude }), a.getToken);
+        : await callMessages(
+            buildMessagesRequest({ ...request, model: CLAUDE_MODEL, maxTokens: MAX_OUTPUT_TOKENS.claude }),
+            a.getToken,
+            fetch,
+            a.timeoutMs,
+          );
     const vote = result.kind === "ok" ? parseVote(result.text, a.places) : null;
     return {
       outcome: vote ? "ok" : result.kind === "busy" ? "busy" : result.kind === "refused" ? "refused" : "invalid",
       boundaries: vote?.boundaries ?? [],
       missedBoundaryLine: vote?.missedBoundaryLine,
       costMicroUsd: "costUsd" in result ? microUsd(result.costUsd) : undefined,
+      ...(result.kind === "busy" && result.unknownCost ? { unknownCost: true } : {}),
     };
   };
   const jev = async (): Promise<{ asked: Asked; vote?: JevVote }> => {
@@ -635,9 +704,17 @@ export async function askVoters(a: {
       },
       Object.fromEntries(Object.entries(questions).map(([k, q]) => [k, { options: Object.keys(q.criteria) }])),
       a.getToken,
+      fetch,
+      a.timeoutMs,
     );
     if (result.kind !== "ok")
-      return { asked: { outcome: result.kind === "busy" ? "busy" : "invalid", boundaries: [] } };
+      return {
+        asked: {
+          outcome: result.kind === "busy" ? "busy" : "invalid",
+          boundaries: [],
+          ...(result.kind === "busy" && result.unknownCost ? { unknownCost: true } : {}),
+        },
+      };
     const sure = (key: string) => {
       const answer = result.answers[key];
       return answer.probabilities?.[answer.choice] ?? answer.confidence ?? 0;

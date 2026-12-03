@@ -1,3 +1,5 @@
+import { timedOut } from "../callInsights/gateway";
+import { timeoutSignal } from "../lib/timeoutSignal";
 import { buildQuestions, type DecisionQuestion } from "./questions";
 import type { ChoiceAnswer, PartialAnswers } from "./verdict";
 
@@ -167,11 +169,13 @@ async function postDecisions(
   request: unknown,
   getToken: () => Promise<string>,
   fetchImpl: typeof fetch,
+  timeoutMs?: number,
 ): Promise<Response> {
   return fetchImpl(DECISIONS_URL, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${await getToken()}` },
     body: JSON.stringify(request),
+    ...(timeoutMs ? { signal: timeoutSignal(timeoutMs) } : {}),
   });
 }
 
@@ -210,7 +214,7 @@ export async function callDecisions(
 
 type GenericDecisionsCallResult =
   | ({ kind: "ok" } & ParsedGenericDecisions)
-  | { kind: "busy"; status: number; retryAfterSeconds?: number }
+  | { kind: "busy"; status: number; retryAfterSeconds?: number; unknownCost?: true }
   | { kind: "rejected"; status: number }
   | { kind: "format_changed" };
 
@@ -219,12 +223,13 @@ export async function callGenericDecisions(
   questions: ChoiceQuestions,
   getToken: () => Promise<string>,
   fetchImpl: typeof fetch = fetch,
+  timeoutMs?: number,
 ): Promise<GenericDecisionsCallResult> {
   let response: Response;
   try {
-    response = await postDecisions(request, getToken, fetchImpl);
-  } catch {
-    return { kind: "busy", status: 0 };
+    response = await postDecisions(request, getToken, fetchImpl, timeoutMs);
+  } catch (error) {
+    return { kind: "busy", status: 0, ...(timedOut(error) ? { unknownCost: true as const } : {}) };
   }
   if ([429, 502, 503, 529].includes(response.status)) {
     const header = response.headers.get("retry-after");
@@ -243,7 +248,7 @@ export async function callGenericDecisions(
   try {
     text = await response.text();
   } catch {
-    return { kind: "busy", status: response.status };
+    return { kind: "busy", status: response.status, unknownCost: true };
   }
   try {
     return { kind: "ok", ...parseGenericDecisions(JSON.parse(text), questions) };

@@ -220,7 +220,10 @@ export const settings = query({
     connectedCount: v.number(),
     waitingApprovalCount: v.number(),
     needsReconnectCount: v.number(),
-    unmatched: v.array(recordingView),
+    // "split": known to hold several calls, so it opens the split dialog and is never assigned whole.
+    unmatched: v.array(
+      v.object({ ...recordingView.fields, kind: v.union(v.literal("split"), v.literal("unmatched")) }),
+    ),
     capped: v.boolean(),
   }),
   handler: async (ctx) => {
@@ -244,7 +247,10 @@ export const settings = query({
         (c) => c.status === "active" && c.candidate && !c.candidateBlockedReason,
       ).length,
       needsReconnectCount: connections.filter((c) => c.status === "needs_reconnect").length,
-      unmatched: unmatched.rows.map((row) => toRecordingView(row)),
+      unmatched: unmatched.rows.map((row) => ({
+        ...toRecordingView(row),
+        kind: row.scope === "shared" ? ("split" as const) : ("unmatched" as const),
+      })),
       capped: closers.capped || unmatched.capped,
     };
   },

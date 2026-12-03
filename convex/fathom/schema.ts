@@ -378,7 +378,7 @@ export const fathomTables = {
       "createdAt",
     ])
     .index("by_meetingId", ["meetingId"])
-    .index("by_sourceRecordingId", ["sourceRecordingId"])
+    .index("by_sourceRecordingId_and_matchStatus", ["sourceRecordingId", "matchStatus"])
     .index("by_tenantId_and_slice_verifiedBy", ["tenantId", "slice.verifiedBy"])
     .index("by_tenantId_and_recordedByUserId_and_reviewState", [
       "tenantId",
@@ -446,6 +446,9 @@ export const fathomTables = {
     spentMicroUsd: v.number(),
     // What earlier attempts of this job cost: a retry asks every voter again.
     carriedMicroUsd: v.optional(v.number()),
+    // Part files a worker stored and hasn't handed over yet. If it dies, the
+    // recovery pass deletes them: nothing else knows they exist.
+    stagedStorageIds: v.optional(v.array(v.id("_storage"))),
     createdAt: v.number(),
     finishedAt: v.optional(v.number()),
   })

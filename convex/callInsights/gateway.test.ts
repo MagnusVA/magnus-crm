@@ -139,7 +139,15 @@ test("a network failure while reading the body is busy", async () => {
       getToken,
       vi.fn<typeof fetch>().mockResolvedValue(response),
     ),
-  ).toEqual({ kind: "busy", status: 200 });
+  ).toEqual({ kind: "busy", status: 200, unknownCost: true });
+});
+test("a request that times out is busy with an unknown cost, and one that never left is not", async () => {
+  const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(new DOMException("private", "TimeoutError"));
+  expect(await callMessages({}, getToken, fetchImpl, 5_000)).toEqual({ kind: "busy", status: 0, unknownCost: true });
+  expect(fetchImpl.mock.calls[0][1]?.signal).toBeInstanceOf(AbortSignal);
+  expect(
+    await callMessages({}, getToken, vi.fn<typeof fetch>().mockRejectedValue(new TypeError("private"))),
+  ).toEqual({ kind: "busy", status: 0 });
 });
 test("ignores invalid usage numbers and retry headers", async () => {
   expect(

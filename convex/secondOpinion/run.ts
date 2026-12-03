@@ -203,7 +203,14 @@ export const save = internalMutation({
       (recording.sourceRecordingId !== undefined &&
         !sliceServed(recording, await ctx.db.get("tenants", row.tenantId)))
     ) {
-      await ctx.db.patch("secondOpinions", row._id, { status: "skipped", failure: "no_transcript" });
+      // The model was still paid: its cost stays in the month's total.
+      await ctx.db.patch("secondOpinions", row._id, {
+        status: "skipped",
+        failure: "no_transcript",
+        ...(args.costUsd === undefined && row.costUsd === undefined
+          ? {}
+          : { costUsd: (row.costUsd ?? 0) + (args.costUsd ?? 0) }),
+      });
       return null;
     }
     const verdict = computeVerdict(row.record, args.answers, args.split);

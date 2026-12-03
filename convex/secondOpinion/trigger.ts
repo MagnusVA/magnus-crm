@@ -170,7 +170,8 @@ export async function withdrawOpinions(
   const rows = await ctx.db
     .query("secondOpinions")
     .withIndex("by_meetingId", (q) => q.eq("meetingId", args.meetingId))
-    .take(50);
+    .order("desc")
+    .take(100);
   for (const row of rows) {
     if (row.recordingId !== args.recordingId || row.review !== undefined) continue;
     if (row.status !== "queued" && row.status !== "answered") continue;
@@ -179,6 +180,8 @@ export async function withdrawOpinions(
       failure: "no_transcript",
       verdict: undefined,
       reviewState: undefined,
+      // Frees the meeting-and-recording key: if this recording comes back to the meeting, it is checked again.
+      inputKey: `${row.inputKey}:withdrawn:${row._id}`,
     });
   }
 }

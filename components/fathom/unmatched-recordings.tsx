@@ -17,7 +17,7 @@ const SplitDialog = dynamic(() => import("./split-recording-dialog"));
 type QueueItem = FunctionReturnType<typeof api.fathom.review.queue>["recordings"][number];
 /** A review queue row, or a plain recording without a meeting (the tenant-wide admin list). */
 type Recording = Pick<QueueItem, "recordingId" | "title" | "recordedAt" | "minutes" | "recordedByUserId"> &
-  Partial<Pick<QueueItem, "kind" | "calls" | "suggestions">>;
+  Partial<Pick<QueueItem, "kind" | "calls" | "suggestions" | "partsRevision">>;
 
 const LIST_COPY = {
   to_check: {
@@ -57,28 +57,36 @@ export function UnmatchedRecordingList({
   const attach = useMutation(api.fathom.recordings.attach);
   const copy = LIST_COPY[list];
   const [selected, setSelected] = useState<Recording>();
-  const [busy, setBusy] = useState<string>();
+  // Per recording: a second one started before the first finishes keeps the first disabled.
+  const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
+  const mark = (recordingId: string, on: boolean) =>
+    setBusy((current) => {
+      const next = new Set(current);
+      if (on) next.add(recordingId);
+      else next.delete(recordingId);
+      return next;
+    });
 
   async function ignore(recording: Recording) {
-    setBusy(recording.recordingId);
+    mark(recording.recordingId, true);
     try {
       await attach({ recordingId: recording.recordingId, notASalesCall: true });
     } catch (error) {
       toast.error(getErrorMessage(error, "Could not ignore recording."));
     } finally {
-      setBusy(undefined);
+      mark(recording.recordingId, false);
     }
   }
 
   async function confirm(recording: Recording, meetingId: Id<"meetings">) {
-    setBusy(recording.recordingId);
+    mark(recording.recordingId, true);
     try {
       await attach({ recordingId: recording.recordingId, meetingId });
       toast.success("Recording assigned");
     } catch (error) {
       toast.error(getErrorMessage(error, "Could not assign recording."));
     } finally {
-      setBusy(undefined);
+      mark(recording.recordingId, false);
     }
   }
 
@@ -115,7 +123,8 @@ export function UnmatchedRecordingList({
                     </span>{" "}
                     · <span className="font-condensed text-[14px] tabular-nums">{Math.round(recording.minutes)}</span>{" "}
                     min
-                    {split ? ` · holds ${plural(recording.calls?.length ?? 0, "call")}` : null}
+                    {split && recording.calls?.length ? ` · holds ${plural(recording.calls.length, "call")}` : null}
+                    {split && !recording.calls?.length ? " · holds several calls" : null}
                   </p>
                   {suggestion ? (
                     <p className="text-[13px] text-muted-foreground">
@@ -137,7 +146,7 @@ export function UnmatchedRecordingList({
                         size="xs"
                         variant="outline"
                         className="max-w-56"
-                        disabled={busy === recording.recordingId}
+                        disabled={busy.has(recording.recordingId)}
                         onClick={() => void confirm(recording, suggestion.meetingId)}
                       >
                         <span className="truncate">Confirm {suggestion.label}</span>
@@ -149,7 +158,7 @@ export function UnmatchedRecordingList({
                     <Button
                       size="xs"
                       variant="ghost"
-                      disabled={busy === recording.recordingId}
+                      disabled={busy.has(recording.recordingId)}
                       onClick={() => void ignore(recording)}
                     >
                       Not a sales call

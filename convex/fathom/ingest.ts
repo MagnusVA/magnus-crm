@@ -332,6 +332,8 @@ export const commit = internalMutation({
         v.object({
           meetingId: v.id("meetings"),
           method: v.union(v.literal("time_email"), v.literal("speaker_name")),
+          // The person the evidence named: the meeting may be someone else's by the time this runs.
+          leadId: v.optional(v.id("leads")),
         }),
       ),
       suggestions: v.array(v.id("meetings")),
@@ -520,6 +522,7 @@ export function evidenceFor(
   return {
     links: links.map((link) => ({
       meetingId: link.meetingId,
+      leadId: link.leadId,
       method: link.method === "speaker_name" ? ("speaker_name" as const) : ("time_email" as const),
     })),
     suggestions,

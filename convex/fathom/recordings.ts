@@ -60,7 +60,15 @@ export const recordingView = v.object({
   // change the split: the closer who recorded it, or an admin.
   sourceRecordingId: v.optional(v.id("callRecordings")),
 });
-export function toRecordingView(row: Doc<"callRecordings">, tenant: Doc<"tenants"> | null = null) {
+export function toRecordingView(
+  row: Doc<"callRecordings">,
+  tenant: Doc<"tenants"> | null = null,
+  viewer?: Pick<RecordingActor, "userId" | "role">,
+) {
+  // Only they can open the longer recording: `review.access` turns anyone else away.
+  const maySplit =
+    viewer !== undefined &&
+    (viewer.role === "tenant_master" || viewer.role === "tenant_admin" || row.recordedByUserId === viewer.userId);
   // A recording of several calls never shows its lines, its summary or its
   // action items whole: they name every prospect on it.
   const shared = !isPart(row) && row.scope === "shared";
@@ -81,7 +89,10 @@ export function toRecordingView(row: Doc<"callRecordings">, tenant: Doc<"tenants
     transcriptDeletedAt: row.transcriptDeletedAt,
     recordedByUserId: row.recordedByUserId,
     ...(isPart(row)
-      ? { part: served ? ("ready" as const) : ("waiting" as const), sourceRecordingId: row.sourceRecordingId }
+      ? {
+          part: served ? ("ready" as const) : ("waiting" as const),
+          ...(maySplit ? { sourceRecordingId: row.sourceRecordingId } : {}),
+        }
       : {}),
   };
 }
@@ -118,7 +129,7 @@ export async function getRecordingForMeeting(
     .withIndex("by_meetingId", (q) => q.eq("meetingId", meetingId))
     .first();
   return row && row.tenantId === actor.tenantId && row.matchStatus === "matched"
-    ? toRecordingView(row, await ctx.db.get("tenants", actor.tenantId))
+    ? toRecordingView(row, await ctx.db.get("tenants", actor.tenantId), actor)
     : null;
 }
 export const attachArgs = {
@@ -128,12 +139,16 @@ export const attachArgs = {
   // Only from the split dialog's "It's all one call": the person looked at
   // who spoke and says the whole recording is this one meeting.
   wholeRecording: v.optional(v.boolean()),
+  // From a dialog that showed the recording's calls: the decision is refused
+  // when they changed since, so it never removes a call the person didn't see.
+  expectedRevision: v.optional(v.number()),
 };
 export type AttachArgs = {
   recordingId: Id<"callRecordings">;
   meetingId?: Id<"meetings">;
   notASalesCall?: boolean;
   wholeRecording?: boolean;
+  expectedRevision?: number;
 };
 /**
  * Mutation core for the web UI and MCP. A closer may only resolve their own
@@ -193,6 +208,11 @@ export async function attachRecordingCore(
     await requestSplit(ctx, source._id, now);
     return null;
   }
+  if (args.expectedRevision !== undefined && (row.partsRevision ?? 0) !== args.expectedRevision)
+    throw rejectRequest(
+      "fathom.split_stale",
+      "This recording changed since you opened it. Close this and open it again.",
+    );
   const parts = await partsOf(ctx, row._id);
   if (args.notASalesCall) {
     for (const part of parts) await retirePart(ctx, part, now);

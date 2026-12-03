@@ -121,6 +121,10 @@ export function staffForRecording(
 }
 
 /** Speakers and their turns from transcript lines, in order of first appearance. */
+/** Lines with the same key are one speaker: the name without case or outer spaces, and the email. */
+export const speakerKey = (line: { speaker: string; email?: string }) =>
+  `${line.speaker.trim().toLowerCase()}|${emailKey(line.email)}`;
+
 export function summarizeSpeakers(
   lines: { speaker: string; email?: string; atMs: number; text: string }[],
 ): { speakers: Speaker[]; turns: TranscriptTurn[] } {
@@ -128,7 +132,7 @@ export function summarizeSpeakers(
   const index = new Map<string, number>();
   const turns: TranscriptTurn[] = [];
   for (const line of lines) {
-    const key = `${line.speaker.trim().toLowerCase()}|${emailKey(line.email)}`;
+    const key = speakerKey(line);
     let at = index.get(key);
     if (at === undefined) {
       at = speakers.length;

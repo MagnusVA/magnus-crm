@@ -19,6 +19,7 @@ import {
   leadsOf,
   staffForRecording,
   staffKind,
+  speakerKey,
   summarizeSpeakers,
   type Candidate,
   type Speaker,
@@ -367,8 +368,8 @@ function speakerSpans(a: Access, lines: TranscriptLine[], speakers: Speaker[], s
         staffKind(s, staff) !== "email" &&
         lines.some(
           (l) =>
-            l.speaker === s.name &&
-            (l.email ?? "") === (s.email ?? "") &&
+            // The same folding that made these lines one speaker.
+            speakerKey(l) === speakerKey({ speaker: s.name, email: s.email }) &&
             l.text.trim() !== "" &&
             lineMs(l.timestamp) > startMs &&
             lineMs(l.timestamp) < endMs,
@@ -605,13 +606,22 @@ export const splitSettings = query({
  * those splits off their meetings.
  */
 export const setSplitMode = mutation({
-  args: { mode: v.union(v.literal("manual"), v.literal("shadow"), v.literal("auto")) },
+  args: {
+    mode: v.union(v.literal("manual"), v.literal("shadow"), v.literal("auto")),
+    // The mode the admin was looking at: what leaving it does was confirmed for that mode only.
+    expected: v.optional(v.union(v.literal("manual"), v.literal("shadow"), v.literal("auto"))),
+  },
   returns: v.null(),
   handler: async (ctx, args) => {
     const actor = await requireTenantUser(ctx, ADMIN_ROLES);
     const tenant = await ctx.db.get("tenants", actor.tenantId);
     if (!tenant) return null;
     const previous = tenant.fathomSplit?.mode ?? "manual";
+    if (args.expected !== undefined && args.expected !== previous)
+      throw rejectRequest(
+        "fathom.split_mode_changed",
+        "Someone else changed this setting. Check what it says now and choose again.",
+      );
     if (previous === args.mode) return null;
     const leavingAuto = previous === "auto";
     await ctx.db.patch("tenants", tenant._id, {
