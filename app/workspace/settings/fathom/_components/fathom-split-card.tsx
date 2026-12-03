@@ -120,7 +120,14 @@ export function FathomSplitCard() {
             ) : null}
           </span>
         </Fact>
-        <Fact label="Cost" tip="What the models' checks cost in the last 30 days.">
+        <Fact
+          label="Cost"
+          tip={
+            trial.partial
+              ? "What the newest 500 checks cost. There were more than 500 in the last 30 days, so the full cost is higher."
+              : "What the models' checks cost in the last 30 days."
+          }
+        >
           <span className={FACT_FIGURE}>{usd.format(trial.spentUsd)}</span>
         </Fact>
       </Facts>

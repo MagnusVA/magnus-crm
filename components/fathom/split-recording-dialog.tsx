@@ -144,6 +144,9 @@ export default function SplitRecordingDialog({
   const [view, setView] = useState<"split" | "one" | "none">("split");
   const [busy, setBusy] = useState(false);
   const { recordingId } = recording;
+  // What the list or card showed when this opened. The caller's copy keeps
+  // updating, and a decision must be checked against what the person saw.
+  const [opened] = useState({ partsRevision: recording.partsRevision, calls: recording.calls });
 
   useEffect(() => {
     let current = true;
@@ -161,7 +164,7 @@ export default function SplitRecordingDialog({
   }, [loadDetail, recordingId, attempt]);
 
   // A call's own meeting stays a choice when the list leaves it out.
-  const own = detail?.calls ?? recording.calls ?? [];
+  const own = detail?.calls ?? opened.calls ?? [];
   const meetings: Meeting[] = [
     ...own.filter((call) => !list?.meetings.some((meeting) => meeting.meetingId === call.meetingId)),
     ...(list?.meetings ?? []),
@@ -193,12 +196,12 @@ export default function SplitRecordingDialog({
         {view !== "split" ? (
           <WholeRecording
             recordingId={recordingId}
-            expectedRevision={detail?.partsRevision ?? recording.partsRevision}
+            expectedRevision={detail?.partsRevision ?? opened.partsRevision}
             choice={view}
             meetings={meetings}
             listed={list?.meetings}
               capped={list?.capped ?? false}
-            callCount={own.length}
+            callCount={detail || opened.calls ? own.length : undefined}
             busy={busy}
             onBusy={setBusy}
             onBack={() => setView("split")}
@@ -277,7 +280,8 @@ function WholeRecording({
   meetings: Meeting[];
   listed: Meeting[] | undefined;
   capped: boolean;
-  callCount: number;
+  /** Undefined when the recording's calls couldn't be loaded. */
+  callCount: number | undefined;
   busy: boolean;
   onBusy: (busy: boolean) => void;
   onBack: () => void;
@@ -312,8 +316,10 @@ function WholeRecording({
       <DialogNote tone={one ? "muted" : "danger"}>
         {one
           ? "The whole recording goes to one meeting. Any other meeting it's on loses it."
-          : callCount > 0
-            ? `The recording comes off ${plural(callCount, "meeting")}, with any transcript already there.`
+          : callCount === undefined
+            ? "The recording comes off every meeting it is on, with any transcript already there."
+            : callCount > 0
+              ? `The recording comes off ${plural(callCount, "meeting")}, with any transcript already there.`
             : "The recording stays without a meeting."}
       </DialogNote>
       {one ? (
