@@ -31,7 +31,7 @@ export function ClosersCardSkeleton({ rows = 5 }: { rows?: number }) {
   );
 }
 
-/** Settings → Fathom while it loads: the band, the closers table, then recordings and the second opinion. */
+/** Settings → Fathom while it loads: the band, the closers table, then recordings, splitting and the second opinion. */
 export function FathomPageSkeleton() {
   return (
     <div className={SETTINGS_ROOT} role="status" aria-label="Loading Fathom settings">
@@ -39,7 +39,10 @@ export function FathomPageSkeleton() {
       <ClosersCardSkeleton />
       <div className="grid gap-3.5 @4xl:grid-cols-2 @4xl:items-start">
         <IntegrationCardSkeleton label="Loading recordings without a meeting" groups={[2]} />
-        <IntegrationCardSkeleton label="Loading second opinion" groups={[2]} />
+        <div className="flex min-w-0 flex-col gap-3.5">
+          <IntegrationCardSkeleton label="Loading recordings with several calls" groups={[3, 2]} />
+          <IntegrationCardSkeleton label="Loading second opinion" groups={[2]} />
+        </div>
       </div>
     </div>
   );

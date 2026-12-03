@@ -24,6 +24,7 @@ import {
   type ChipTone,
   type ConnectionView,
 } from "@/components/fathom/closer-fathom";
+import { UnmatchedRecordingList } from "@/components/fathom/unmatched-recordings";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
@@ -379,7 +380,7 @@ const MISS_REASON: Record<Miss["reason"], string> = {
   unknown_older: "No recording found · over 7 days, reason unknown",
 };
 
-/** Held calls without the closer's recording, their Fathom facts, and the admin's actions. */
+/** Held calls without the closer's recording, their Fathom facts, the admin's actions, and the recordings to check. */
 function MissesPanel({
   row,
   open,
@@ -398,7 +399,10 @@ function MissesPanel({
   const disconnect = useMutation(api.fathom.closerConnections.disconnectCloser);
   const resetAccount = useMutation(api.fathom.closerConnections.resetAccount);
   const importPast = useMutation(api.fathom.closerConnections.importPastRecordings);
+  const findMatches = useMutation(api.fathom.closerConnections.findMatchesAgain);
+  const queue = useQuery(api.fathom.review.queue, wanted ? { userId: row.userId } : "skip");
   const [importing, setImporting] = useState(false);
+  const [matching, setMatching] = useState(false);
   const connection = row.connection;
   const first = firstName(row.name);
   const missed = row.rate.held - row.rate.recorded;
@@ -413,6 +417,19 @@ function MissesPanel({
       toast.error(getErrorMessage(error, "Couldn't start the import."));
     } finally {
       setImporting(false);
+    }
+  }
+
+  async function matchAgain() {
+    if (!connection) return;
+    setMatching(true);
+    try {
+      await findMatches({ connectionId: connection.connectionId });
+      toast.success(`Looking again at ${first}'s recordings without a meeting.`);
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Couldn't look for matches."));
+    } finally {
+      setMatching(false);
     }
   }
 
@@ -485,6 +502,10 @@ function MissesPanel({
                 {connection.historyImporting ? "Importing past 90 days…" : "Sync past 90 days"}
               </Button>
             ) : null}
+            <Button type="button" size="sm" variant="outline" disabled={matching} onClick={() => void matchAgain()}>
+              {matching ? <Spinner data-icon="inline-start" /> : null}
+              Find matches again
+            </Button>
             {connection.provenBy === "admin" && connection.accountEmail ? (
               <Button
                 type="button"
@@ -537,6 +558,15 @@ function MissesPanel({
             </Button>
           </div>
         ) : null}
+      </div>
+      <div className="-mx-4 -mb-3 min-w-0 border-t border-border @3xl/closers:col-span-2">
+        {queue ? (
+          <UnmatchedRecordingList recordings={queue.recordings} capped={queue.capped} />
+        ) : (
+          <div className="px-4 py-2.5" role="status" aria-label="Loading recordings to check">
+            <Skeleton className="h-4 w-full max-w-md" />
+          </div>
+        )}
       </div>
     </div>
   );

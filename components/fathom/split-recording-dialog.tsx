@@ -1,0 +1,670 @@
+"use client";
+
+import { useEffect, useId, useState } from "react";
+import { useAction, useMutation, useQuery } from "convex/react";
+import type { FunctionReturnType } from "convex/server";
+import { standardSchemaResolver } from "@hookform/resolvers/standard-schema";
+import { Controller, useFieldArray, useForm, useWatch, type Control } from "react-hook-form";
+import { toast } from "sonner";
+import { z } from "zod";
+import { api } from "@/convex/_generated/api";
+import type { Id } from "@/convex/_generated/dataModel";
+import {
+  ACTION_FORM,
+  ActionDialogFooter,
+  ActionDialogHeader,
+  CancelButton,
+  DialogNote,
+  FIELD_ERROR,
+  SubmitButton,
+  SubmitError,
+} from "@/app/workspace/_components/action-dialog";
+import { LABEL, plural } from "@/app/workspace/team/_components/team-ui";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent } from "@/components/ui/dialog";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Spinner } from "@/components/ui/spinner";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { getErrorMessage } from "@/lib/errors";
+import { cn } from "@/lib/utils";
+import { dayTimeFormat } from "./closer-fathom";
+
+type Detail = FunctionReturnType<typeof api.fathom.review.detail>;
+type Preview = FunctionReturnType<typeof api.fathom.review.preview>;
+type Meeting = { meetingId: Id<"meetings">; label: string; scheduledAt: number };
+type Recording = {
+  recordingId: Id<"callRecordings">;
+  title: string;
+  recordedAt: number;
+  recordedByUserId?: Id<"users">;
+  calls?: Meeting[];
+};
+
+const CLOCK = "font-condensed text-[15px] tabular-nums";
+const CLOCK_HINT = "Use h:mm:ss, such as 0:42:10.";
+const SCROLL = "max-h-[min(60vh,34rem)] overflow-y-auto";
+
+/** 2530000 → "0:42:10". */
+function formatClock(ms: number): string {
+  const seconds = Math.floor(ms / 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${Math.floor(seconds / 3600)}:${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}`;
+}
+
+/** "0:42:10" or "42:10" → 2530000; null for anything else. */
+function parseClock(text: string): number | null {
+  const match = /^(?:(\d{1,2}):)?([0-5]?\d):([0-5]\d)$/.exec(text.trim());
+  return match ? (Number(match[1] ?? 0) * 3600 + Number(match[2]) * 60 + Number(match[3])) * 1000 : null;
+}
+
+/** The recording's end: its length, or its last line when that is later. */
+function lastMoment(detail: Detail): number {
+  return Math.max(detail.durationMs, ...detail.speakers.map((speaker) => speaker.lastMs));
+}
+
+/**
+ * The call's range as the two time fields. Saving takes the line at the end
+ * time too, but a saved or agreed range ends where the next call's first line
+ * starts, so the end goes back one second unless the recording ends there.
+ */
+function rangeFields(call: Detail["calls"][number], durationMs: number) {
+  if (call.proposedBy === "none" || call.startMs === undefined || call.endMs === undefined) return { start: "", end: "" };
+  const nextCallAt = call.proposedBy !== "speaker" && call.endMs < durationMs;
+  return { start: formatClock(call.startMs), end: formatClock(nextCallAt ? call.endMs - 1000 : call.endMs) };
+}
+
+function rangeNote(call: Detail["calls"][number]): string {
+  switch (call.proposedBy) {
+    case "saved":
+      return "These times are the ones saved now.";
+    case "models":
+      return "The three models agreed on these times.";
+    case "speaker":
+      return `This is when ${call.label} spoke. Include what the closer said before and after.`;
+    case "none":
+      return "Set the start and end.";
+  }
+}
+
+const callsSchema = (limitMs: number) =>
+  z
+    .object({
+      calls: z.array(z.object({ meetingId: z.string(), start: z.string(), end: z.string(), note: z.string() })),
+    })
+    .superRefine(({ calls }, ctx) => {
+      const ranges = calls.map((call) => ({ start: parseClock(call.start), end: parseClock(call.end) }));
+      calls.forEach((call, index) => {
+        const issue = (field: "meetingId" | "start" | "end", message: string) =>
+          ctx.addIssue({ code: "custom", path: ["calls", index, field], message });
+        if (!call.meetingId) issue("meetingId", "Choose a meeting.");
+        else if (calls.findIndex((other) => other.meetingId === call.meetingId) < index)
+          issue("meetingId", "Another call already has this meeting.");
+
+        const { start, end } = ranges[index];
+        if (start === null) issue("start", CLOCK_HINT);
+        if (end === null) issue("end", CLOCK_HINT);
+        else if (end > limitMs) issue("end", `The recording ends at ${formatClock(limitMs)}.`);
+        else if (start !== null && start >= end) issue("end", "The end must be after the start.");
+        if (start === null) return;
+        const earlier = ranges.find(
+          (other, at) =>
+            at !== index &&
+            other.start !== null &&
+            other.end !== null &&
+            (other.start < start || (other.start === start && at < index)) &&
+            start <= other.end,
+        );
+        if (earlier) issue("start", `Another call runs until ${formatClock(earlier.end!)}. Start after that.`);
+      });
+    });
+type CallsForm = z.infer<ReturnType<typeof callsSchema>>;
+
+/**
+ * Where each call starts and ends in a recording that holds several, and the
+ * meeting each belongs to. Transcript lines show only in a call's Check.
+ */
+export default function SplitRecordingDialog({
+  recording,
+  open,
+  onOpenChange,
+}: {
+  recording: Recording;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const loadDetail = useAction(api.fathom.review.detail);
+  const list = useQuery(
+    api.fathom.recordings.assignmentMeetings,
+    open ? { recordedAt: recording.recordedAt, userId: recording.recordedByUserId } : "skip",
+  );
+  const [detail, setDetail] = useState<Detail>();
+  const [loadError, setLoadError] = useState<string>();
+  const [attempt, setAttempt] = useState(0);
+  const [view, setView] = useState<"split" | "one" | "none">("split");
+  const [busy, setBusy] = useState(false);
+  const { recordingId } = recording;
+
+  useEffect(() => {
+    let current = true;
+    loadDetail({ recordingId }).then(
+      (loaded) => {
+        if (current) setDetail(loaded);
+      },
+      (error: unknown) => {
+        if (current) setLoadError(getErrorMessage(error, "Couldn't load this recording."));
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [loadDetail, recordingId, attempt]);
+
+  // A call's own meeting stays a choice when the list leaves it out.
+  const own = detail?.calls ?? recording.calls ?? [];
+  const meetings: Meeting[] = [
+    ...own.filter((call) => !list?.meetings.some((meeting) => meeting.meetingId === call.meetingId)),
+    ...(list?.meetings ?? []),
+  ];
+  const close = () => onOpenChange(false);
+  const wholeActions = (
+    <div className="flex flex-wrap gap-1">
+      <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setView("one")}>
+        It&apos;s all one call
+      </Button>
+      <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => setView("none")}>
+        Not a sales call
+      </Button>
+    </div>
+  );
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!busy) onOpenChange(next);
+      }}
+    >
+      <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-2xl" showCloseButton={!busy}>
+        <ActionDialogHeader
+          title={`Check the calls in “${recording.title}”`}
+          description={`Recorded ${dayTimeFormat.format(recording.recordedAt)}. Times count from the start of the recording.`}
+        />
+        {view !== "split" ? (
+          <WholeRecording
+            recordingId={recordingId}
+            choice={view}
+            meetings={meetings}
+            listed={list?.meetings}
+              capped={list?.capped ?? false}
+            callCount={own.length}
+            busy={busy}
+            onBusy={setBusy}
+            onBack={() => setView("split")}
+            onDone={close}
+          />
+        ) : null}
+        {/* Kept mounted, so Back returns to the times as they were typed. */}
+        <div hidden={view !== "split"}>
+          {detail ? (
+            <SplitForm
+              recordingId={recordingId}
+              detail={detail}
+              meetings={meetings}
+              listed={list?.meetings}
+              capped={list?.capped ?? false}
+              busy={busy}
+              onBusy={setBusy}
+              onDone={close}
+              aside={wholeActions}
+            />
+          ) : (
+            <>
+              {loadError ? (
+                <div className="flex flex-wrap items-center gap-3 px-4 py-3">
+                  <p role="alert" className="min-w-0 flex-1 text-[13px] text-danger-ink">
+                    {loadError}
+                  </p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setLoadError(undefined);
+                      setAttempt((n) => n + 1);
+                    }}
+                  >
+                    Try again
+                  </Button>
+                </div>
+              ) : (
+                <div role="status" aria-label="Loading the recording's calls" className="flex flex-col gap-3 px-4 py-3">
+                  <Skeleton className="h-4 w-40" />
+                  <Skeleton className="h-16 w-full" />
+                  <Skeleton className="h-24 w-full" />
+                </div>
+              )}
+              <ActionDialogFooter aside={wholeActions}>
+                <CancelButton onClick={close} disabled={busy} />
+              </ActionDialogFooter>
+            </>
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** The whole recording is one meeting's, or no sales call at all. */
+function WholeRecording({
+  recordingId,
+  choice,
+  meetings,
+  listed,
+  capped,
+  callCount,
+  busy,
+  onBusy,
+  onBack,
+  onDone,
+}: {
+  recordingId: Id<"callRecordings">;
+  choice: "one" | "none";
+  meetings: Meeting[];
+  listed: Meeting[] | undefined;
+  capped: boolean;
+  callCount: number;
+  busy: boolean;
+  onBusy: (busy: boolean) => void;
+  onBack: () => void;
+  onDone: () => void;
+}) {
+  const attach = useMutation(api.fathom.recordings.attach);
+  const [meetingId, setMeetingId] = useState("");
+  const [error, setError] = useState<string>();
+  const one = choice === "one";
+
+  async function save() {
+    onBusy(true);
+    setError(undefined);
+    try {
+      await attach(
+        one ? { recordingId, meetingId: meetingId as Id<"meetings"> } : { recordingId, notASalesCall: true },
+      );
+      toast.success(one ? "Recording assigned" : "Marked not a sales call");
+      onDone();
+    } catch (cause) {
+      setError(getErrorMessage(cause, "Couldn't save the recording."));
+    } finally {
+      onBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <SubmitError>{error}</SubmitError>
+      <DialogNote tone={one ? "muted" : "danger"}>
+        {one
+          ? "The whole recording goes to one meeting. Any other meeting it's on loses it."
+          : callCount > 0
+            ? `The recording comes off ${plural(callCount, "meeting")}, with any transcript already there.`
+            : "The recording stays without a meeting."}
+      </DialogNote>
+      {one ? (
+        <div className="flex flex-col gap-1.5 px-4 py-3">
+          <MeetingSelect value={meetingId} onChange={setMeetingId} meetings={meetings} label="Meeting" />
+          <MeetingsNote meetings={listed} capped={capped} />
+        </div>
+      ) : null}
+      <ActionDialogFooter>
+        <CancelButton onClick={onBack} disabled={busy}>
+          Back
+        </CancelButton>
+        <SubmitButton
+          type="button"
+          onClick={() => void save()}
+          pending={busy}
+          pendingLabel="Saving…"
+          disabled={one && !meetingId}
+          danger={!one}
+        >
+          {one ? "Assign recording" : "Not a sales call"}
+        </SubmitButton>
+      </ActionDialogFooter>
+    </>
+  );
+}
+
+function SplitForm({
+  recordingId,
+  detail,
+  meetings,
+  listed,
+  capped,
+  busy,
+  onBusy,
+  onDone,
+  aside,
+}: {
+  recordingId: Id<"callRecordings">;
+  detail: Detail;
+  meetings: Meeting[];
+  listed: Meeting[] | undefined;
+  capped: boolean;
+  busy: boolean;
+  onBusy: (busy: boolean) => void;
+  onDone: () => void;
+  aside: React.ReactNode;
+}) {
+  const saveSplit = useAction(api.fathom.review.saveSplit);
+  const [submitError, setSubmitError] = useState<string>();
+  const form = useForm({
+    resolver: standardSchemaResolver(callsSchema(lastMoment(detail))),
+    defaultValues: {
+      calls: detail.calls.map((call) => ({
+        meetingId: call.meetingId as string,
+        ...rangeFields(call, detail.durationMs),
+        note: rangeNote(call),
+      })),
+    },
+  });
+  const { fields, append, remove } = useFieldArray({ control: form.control, name: "calls" });
+  const { isSubmitted } = form.formState;
+  // One call's times decide another's error, so an edit checks them all again.
+  const recheck = () => {
+    if (isSubmitted) void form.trigger();
+  };
+
+  async function save(values: CallsForm) {
+    onBusy(true);
+    setSubmitError(undefined);
+    try {
+      await saveSplit({
+        recordingId,
+        expectedRevision: detail.partsRevision,
+        calls: values.calls.map((call) => ({
+          meetingId: call.meetingId as Id<"meetings">,
+          startMs: parseClock(call.start)!,
+          endMs: parseClock(call.end)!,
+        })),
+      });
+      toast.success("Calls saved");
+      onDone();
+    } catch (error) {
+      setSubmitError(getErrorMessage(error, "Couldn't save the calls."));
+    } finally {
+      onBusy(false);
+    }
+  }
+
+  return (
+    <form noValidate className={ACTION_FORM} onSubmit={form.handleSubmit(save)}>
+      <SubmitError>{submitError}</SubmitError>
+      <div className={SCROLL}>
+        <Speakers speakers={detail.speakers} />
+        {fields.length === 0 ? (
+          <p className="border-b px-4 py-3 text-[13px] text-muted-foreground">No calls yet. Add the first one.</p>
+        ) : null}
+        {fields.map((field, index) => (
+          <CallFields
+            key={field.id}
+            control={form.control}
+            index={index}
+            note={field.note}
+            recordingId={recordingId}
+            meetings={meetings}
+            onEdit={recheck}
+            onRemove={() => {
+              remove(index);
+              recheck();
+            }}
+          />
+        ))}
+        <div className="flex flex-col items-start gap-1.5 px-4 py-3">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => append({ meetingId: "", start: "", end: "", note: "Set the start and end." })}
+          >
+            Add a call
+          </Button>
+          <MeetingsNote meetings={listed} capped={capped} />
+        </div>
+      </div>
+      <ActionDialogFooter aside={aside}>
+        <CancelButton onClick={onDone} disabled={busy} />
+        <SubmitButton pending={busy} pendingLabel="Saving…" disabled={fields.length === 0}>
+          Save
+        </SubmitButton>
+      </ActionDialogFooter>
+    </form>
+  );
+}
+
+function Speakers({ speakers }: { speakers: Detail["speakers"] }) {
+  const head = cn(LABEL, "h-7 px-4");
+  return (
+    <div className="border-b pt-2.5 pb-1.5">
+      <p className="px-4 text-sm font-semibold">Who spoke</p>
+      {speakers.length === 0 ? (
+        <p className="px-4 py-1.5 text-[13px] text-muted-foreground">No one speaks in this recording&apos;s transcript.</p>
+      ) : (
+        <Table>
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead className={head}>Name</TableHead>
+              <TableHead className={head}>From–to</TableHead>
+              <TableHead className={cn(head, "text-right")}>Words</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {speakers.map((speaker, index) => (
+              <TableRow key={index} className={cn("hover:bg-transparent", speaker.staff && "text-muted-foreground")}>
+                <TableCell className="px-4 py-1 whitespace-normal">
+                  <span translate="no">{speaker.name}</span>
+                  {speaker.staff ? " · your team" : null}
+                </TableCell>
+                <TableCell className={cn(CLOCK, "px-4 py-1")}>
+                  {formatClock(speaker.firstMs)}–{formatClock(speaker.lastMs)}
+                </TableCell>
+                <TableCell className={cn(CLOCK, "px-4 py-1 text-right")}>{speaker.words.toLocaleString()}</TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      )}
+    </div>
+  );
+}
+
+/** One call: its meeting, its start and end, and the lines at each end of that range. */
+function CallFields({
+  control,
+  index,
+  note,
+  recordingId,
+  meetings,
+  onEdit,
+  onRemove,
+}: {
+  control: Control<CallsForm>;
+  index: number;
+  note: string;
+  recordingId: Id<"callRecordings">;
+  meetings: Meeting[];
+  onEdit: () => void;
+  onRemove: () => void;
+}) {
+  const id = useId();
+  const loadPreview = useAction(api.fathom.review.preview);
+  const [checking, setChecking] = useState(false);
+  const [preview, setPreview] = useState<{ startMs: number; endMs: number; lines: Preview }>();
+  const startMs = parseClock(useWatch({ control, name: `calls.${index}.start` }) ?? "");
+  const endMs = parseClock(useWatch({ control, name: `calls.${index}.end` }) ?? "");
+  const name = `Call ${index + 1}`;
+
+  async function check() {
+    if (startMs === null || endMs === null) return;
+    setChecking(true);
+    try {
+      setPreview({ startMs, endMs, lines: await loadPreview({ recordingId, startMs, endMs }) });
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Couldn't load these lines."));
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  return (
+    <div role="group" aria-label={name} className="flex flex-col gap-2.5 border-b px-4 py-3">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-sm font-semibold">{name}</p>
+        <Button type="button" size="xs" variant="ghost" aria-label={`Remove ${name.toLowerCase()}`} onClick={onRemove}>
+          Remove
+        </Button>
+      </div>
+      <Controller
+        control={control}
+        name={`calls.${index}.meetingId`}
+        render={({ field, fieldState }) => (
+          <Field data-invalid={fieldState.invalid || undefined} className="gap-1.5 data-[invalid=true]:text-foreground">
+            <MeetingSelect
+              value={field.value}
+              onChange={(value) => {
+                field.onChange(value);
+                onEdit();
+              }}
+              meetings={meetings}
+              label={`${name}'s meeting`}
+              invalid={fieldState.invalid}
+            />
+            <FieldError className={FIELD_ERROR} errors={[fieldState.error]} />
+          </Field>
+        )}
+      />
+      <div className="grid grid-cols-2 items-start gap-3 @md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+        {(["start", "end"] as const).map((edge) => (
+          <Controller
+            key={edge}
+            control={control}
+            name={`calls.${index}.${edge}`}
+            render={({ field, fieldState }) => (
+              <Field data-invalid={fieldState.invalid || undefined} className="gap-1.5 data-[invalid=true]:text-foreground">
+                <FieldLabel htmlFor={`${id}-${edge}`} className="text-[13px] font-normal text-muted-foreground">
+                  {edge === "start" ? "Starts at" : "Ends at"}
+                </FieldLabel>
+                <Input
+                  {...field}
+                  id={`${id}-${edge}`}
+                  onChange={(event) => {
+                    field.onChange(event);
+                    onEdit();
+                  }}
+                  placeholder="0:00:00"
+                  autoComplete="off"
+                  aria-invalid={fieldState.invalid || undefined}
+                  className={CLOCK}
+                />
+                <FieldError className={FIELD_ERROR} errors={[fieldState.error]} />
+              </Field>
+            )}
+          />
+        ))}
+        <Button
+          type="button"
+          variant="outline"
+          className="col-span-2 justify-self-start @md:col-span-1 @md:mt-[26px]"
+          aria-label={`Check ${name.toLowerCase()}'s first and last lines`}
+          disabled={checking || startMs === null || endMs === null || startMs >= endMs}
+          onClick={() => void check()}
+        >
+          {checking ? <Spinner data-icon="inline-start" /> : null}
+          Check
+        </Button>
+      </div>
+      <p className="text-[13px] leading-[1.45] text-muted-foreground">{note}</p>
+      {/* Only for the times it was read for: an edit hides it until the next check. */}
+      {preview && preview.startMs === startMs && preview.endMs === endMs ? <PreviewLines lines={preview.lines} /> : null}
+    </div>
+  );
+}
+
+function PreviewLines({ lines }: { lines: Preview }) {
+  if (lines.lineCount === 0)
+    return (
+      <p role="status" className="text-[13px] text-warning-ink">
+        No one speaks between these times.
+      </p>
+    );
+  return (
+    <div role="status" className="flex flex-col gap-2 rounded-lg bg-muted/50 px-3 py-2.5">
+      <PreviewGroup label={lines.last.length ? "First lines" : "All lines"} lines={lines.first} />
+      {lines.last.length ? <PreviewGroup label="Last lines" lines={lines.last} /> : null}
+    </div>
+  );
+}
+
+function PreviewGroup({ label, lines }: { label: string; lines: Preview["first"] }) {
+  return (
+    <div>
+      <p className={cn(LABEL, "mb-1")}>{label}</p>
+      <ul className="flex flex-col gap-1 text-[13px] leading-[1.45]">
+        {lines.map((line, index) => (
+          <li key={index} className="break-words">
+            <span className="font-condensed text-[14px] text-muted-foreground tabular-nums">{line.at}</span>{" "}
+            <span className="font-medium" translate="no">
+              {line.speaker}:
+            </span>{" "}
+            {line.text}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function MeetingSelect({
+  value,
+  onChange,
+  meetings,
+  label,
+  invalid,
+}: {
+  value: string;
+  onChange: (meetingId: string) => void;
+  meetings: Meeting[];
+  label: string;
+  invalid?: boolean;
+}) {
+  return (
+    <Select value={value} onValueChange={onChange}>
+      <SelectTrigger aria-label={label} aria-invalid={invalid || undefined} className="w-full">
+        <SelectValue placeholder="Choose a meeting" />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectGroup>
+          {meetings.map((meeting) => (
+            <SelectItem key={meeting.meetingId} value={meeting.meetingId}>
+              {meeting.label} · {dayTimeFormat.format(meeting.scheduledAt)}
+            </SelectItem>
+          ))}
+        </SelectGroup>
+      </SelectContent>
+    </Select>
+  );
+}
+
+/** Says when there are no meetings to choose, or only some. */
+function MeetingsNote({ meetings, capped }: { meetings: Meeting[] | undefined; capped: boolean }) {
+  if (meetings?.length !== 0 && !capped) return null;
+  return (
+    <p className="text-[13px] text-muted-foreground">
+      {capped
+        ? "Showing the most recent meetings in this period. The list is partial."
+        : "No meetings within 30 days of this recording."}
+    </p>
+  );
+}
