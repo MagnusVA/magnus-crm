@@ -422,7 +422,6 @@ export const fathomTables = {
           v.literal("busy"),
           v.literal("refused"),
           v.literal("invalid"),
-          v.literal("over_budget"),
         ),
         // Indexes of the cut candidates this voter called a boundary.
         boundaries: v.array(v.number()),

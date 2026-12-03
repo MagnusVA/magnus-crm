@@ -615,26 +615,6 @@ describe("what a person is shown and allowed", () => {
     expect(after.reviewToken).not.toBe(before.reviewToken);
   });
 
-  it("counts a check's own earlier spend even when it began before the 30 days counted", async () => {
-    const f = await fixture("auto");
-    gateway({ gpt: [1], claude: [1], jev: [1] });
-    await ingest(f);
-    const queued = await job(f);
-    // Created before the window, and holding most of what one recording may cost.
-    await f.t.run((ctx) =>
-      ctx.db.patch("fathomSplitJobs", queued._id, { createdAt: NOW - 40 * 24 * 60 * MIN, carriedMicroUsd: 900_000 }),
-    );
-    const claimed = await f.t.mutation(internal.fathom.split.claim, { jobId: queued._id });
-    expect(claimed).not.toBeNull();
-    expect(
-      await f.t.mutation(internal.fathom.split.reserve, {
-        jobId: queued._id,
-        token: claimed!.token,
-        holds: [{ voter: "gpt", maxMicroUsd: 200_000 }],
-      }),
-    ).toBe(false);
-  });
-
   it("tells two guests who joined under one name apart, without showing their emails", async () => {
     const f = await fixture();
     const alex = (email: string, min: number, text: string) => ({
@@ -1088,29 +1068,16 @@ describe("the three-model split check", () => {
     expect(retrying.carriedMicroUsd).toBeGreaterThan(30_000);
   });
 
-  it("holds all three votes or none", async () => {
+  it("refuses no check for what it costs", async () => {
     const f = await fixture("auto");
     gateway({ gpt: [1], claude: [1], jev: [1] });
     await ingest(f);
     const queued = await job(f);
-    const claimed = await f.t.mutation(internal.fathom.split.claim, { jobId: queued._id });
-    expect(claimed).not.toBeNull();
-    // Together they pass the $1 a recording may cost; the first two alone would not.
-    const held = await f.t.mutation(internal.fathom.split.reserve, {
-      jobId: queued._id,
-      token: claimed!.token,
-      holds: [
-        { voter: "gpt", maxMicroUsd: 600_000 },
-        { voter: "claude", maxMicroUsd: 300_000 },
-        { voter: "jev", maxMicroUsd: 150_000 },
-      ],
-    });
-    expect(held).toBe(false);
-    expect((await job(f)).votes).toMatchObject([
-      { voter: "gpt", outcome: "over_budget", reservedMicroUsd: 0 },
-      { voter: "claude", outcome: "over_budget", reservedMicroUsd: 0 },
-      { voter: "jev", outcome: "over_budget", reservedMicroUsd: 0 },
-    ]);
+    // Earlier attempts already cost far more than any check does.
+    await f.t.run((ctx) => ctx.db.patch("fathomSplitJobs", queued._id, { carriedMicroUsd: 500_000_000 }));
+    const done = await runSplit(f);
+    expect(done).toMatchObject({ status: "agreed" });
+    expect(done.spentMicroUsd).toBeGreaterThan(500_000_000);
   });
 
   it("deletes the part files of a worker that died", async () => {

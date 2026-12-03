@@ -53,14 +53,8 @@ const MAX_INPUT_TOKENS = 80_000;
 const MAX_OUTPUT_TOKENS = { gpt: 16_000, claude: 4_000 } as const;
 const TURN_WORDS = 40;
 const FULL_TEXT_LINES = 6;
-const RECORDING_CAP_MICRO_USD = 1_000_000;
-// A tenant's checks in any 30 days. A two-hour recording costs about $0.30 to check.
-const TENANT_MONTH_CAP_MICRO_USD = 30_000_000;
 // The Decisions endpoint reports its cost afterwards; this is held until it does.
 const JEV_RESERVE_MICRO_USD = 150_000;
-const BUDGET_WINDOW_MS = 30 * 86_400_000;
-const MAX_WINDOW_JOBS = 1000;
-const MAX_RECORDING_JOBS = 200;
 const LEASE_MS = 9 * 60_000;
 // Well inside the lease, so a voter that hangs still leaves time to record the others.
 const VOTER_TIMEOUT_MS = 4 * 60_000;
@@ -273,8 +267,10 @@ const held = (job: Doc<"fathomSplitJobs">) =>
   (job.carriedMicroUsd ?? 0) + job.votes.reduce((n, vote) => n + (vote.costMicroUsd ?? vote.reservedMicroUsd), 0);
 
 /**
- * Holds every vote's worst-case cost against the recording's and the tenant's
- * month caps: all of them or none, since no voter is asked unless all are.
+ * Notes every vote's worst-case cost before any voter is asked, so a check
+ * whose worker dies, or whose answer never comes back, still counts what it
+ * may have been billed. Nothing limits what a tenant's checks cost: a two-hour
+ * recording costs about $0.30 to check.
  */
 export const reserve = internalMutation({
   args: {
@@ -286,40 +282,19 @@ export const reserve = internalMutation({
   handler: async (ctx, a) => {
     const job = await ctx.db.get("fathomSplitJobs", a.jobId);
     if (!job || job.status !== "running" || job.claim?.token !== a.token) return false;
-    const total = a.holds.reduce((n, hold) => n + hold.maxMicroUsd, 0);
     const asked = new Set(a.holds.map((hold) => hold.voter));
-    // The last 30 days, not the calendar month: a job lives minutes, so every
-    // job that holds anything is inside the window, and no date resets it.
-    const month = await ctx.db
-      .query("fathomSplitJobs")
-      .withIndex("by_tenantId_and_createdAt", (q) =>
-        q.eq("tenantId", job.tenantId).gte("createdAt", Date.now() - BUDGET_WINDOW_MS),
-      )
-      .take(MAX_WINDOW_JOBS);
-    const counted = month.some((j) => j._id === job._id) ? month : [...month, job];
-    // A recording's cap is for the recording, whenever its checks ran.
-    const sameRecording = await ctx.db
-      .query("fathomSplitJobs")
-      .withIndex("by_recordingId_and_partsRevision", (q) => q.eq("recordingId", job.recordingId))
-      .take(MAX_RECORDING_JOBS);
-    const over =
-      counted.reduce((n, j) => n + held(j), 0) + total > TENANT_MONTH_CAP_MICRO_USD ||
-      sameRecording.reduce((n, j) => n + held(j), 0) + total > RECORDING_CAP_MICRO_USD ||
-      // More jobs than were read: the sums are incomplete, so nothing more is spent.
-      month.length >= MAX_WINDOW_JOBS ||
-      sameRecording.length >= MAX_RECORDING_JOBS;
     await ctx.db.patch("fathomSplitJobs", job._id, {
       votes: [
         ...job.votes.filter((vote) => !asked.has(vote.voter)),
         ...a.holds.map((hold) => ({
           voter: hold.voter,
-          outcome: over ? ("over_budget" as const) : ("busy" as const),
+          outcome: "busy" as const,
           boundaries: [],
-          reservedMicroUsd: over ? 0 : hold.maxMicroUsd,
+          reservedMicroUsd: hold.maxMicroUsd,
         })),
       ],
     });
-    return !over;
+    return true;
   },
 });
 
@@ -582,7 +557,7 @@ export const run = internalAction({
       if (inputTokens > MAX_INPUT_TOKENS) return void (await end("disagreed", "too_long"));
       const getToken = () => getServiceToken("ai-gateway");
 
-      // All three are held for first, then asked at once: none sees another's answer.
+      // All three are noted first, then asked at once: none sees another's answer.
       const voters = ["gpt", "claude", "jev"] as const;
       const holds = voters.map((who) => ({
         voter: who,
@@ -591,8 +566,8 @@ export const run = internalAction({
             ? JEV_RESERVE_MICRO_USD
             : maxCostMicroUsd(who === "gpt" ? GPT_MODEL : CLAUDE_MODEL, inputTokens, MAX_OUTPUT_TOKENS[who]),
       }));
-      if (!(await ctx.runMutation(internal.fathom.split.reserve, { ...ref, holds })))
-        return void (await end("failed", "over_budget"));
+      // Another worker has the job now.
+      if (!(await ctx.runMutation(internal.fathom.split.reserve, { ...ref, holds }))) return null;
       const asked = await askVoters({ text, places: candidates.length, getToken, timeoutMs: VOTER_TIMEOUT_MS });
       for (const who of voters) {
         const got = asked[who];
