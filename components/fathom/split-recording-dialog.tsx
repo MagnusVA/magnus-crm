@@ -50,6 +50,19 @@ export type SplitOutcome = "split" | "one" | "none";
 /** A call to start the form with: who spoke when, before anyone has chosen its meeting. */
 export type SplitSeed = { meetingId?: string; startMs?: number; endMs?: number; note: string };
 
+/** Fewer words than this is noise ("hello?"), not someone on a call. */
+const REAL_SPEECH_WORDS = 10;
+
+/** Guests who spoke, but not during any of these calls. */
+function leftOut(speakers: Detail["speakers"], calls: CallsForm["calls"]) {
+  return speakers.filter(
+    (speaker) =>
+      !speaker.staff &&
+      speaker.words >= REAL_SPEECH_WORDS &&
+      !calls.some((call) => parseClock(call.start)! <= speaker.lastMs && parseClock(call.end)! >= speaker.firstMs),
+  );
+}
+
 const CLOCK = "font-condensed text-[15px] tabular-nums";
 const CLOCK_HINT = "Use h:mm:ss, such as 0:42:10.";
 const SCROLL = "max-h-[min(60vh,34rem)] overflow-y-auto";
@@ -424,12 +437,22 @@ function SplitForm({
   });
   const { fields, append, remove } = useFieldArray({ control: form.control, name: "calls" });
   const { isSubmitted } = form.formState;
+  // Who a save would leave on no meeting: said once, then the next press means it.
+  const [leaving, setLeaving] = useState<string>();
   // One call's times decide another's error, so an edit checks them all again.
   const recheck = () => {
+    setLeaving(undefined);
     if (isSubmitted) void form.trigger();
   };
 
   async function save(values: CallsForm) {
+    const out = leftOut(detail.speakers, values.calls)
+      .map((speaker) => speaker.name)
+      .join(", ");
+    if (out && out !== leaving) {
+      setLeaving(out);
+      return;
+    }
     onBusy(true);
     setSubmitError(undefined);
     try {
@@ -504,10 +527,15 @@ function SplitForm({
           <MeetingsNote meetings={listed} capped={capped} />
         </div>
       </div>
+      {leaving ? (
+        <p role="alert" className="border-t px-4 py-2.5 text-sm text-warning-ink">
+          <span translate="no">{leaving}</span> also spoke, outside these calls. Add their call, or save without it.
+        </p>
+      ) : null}
       <ActionDialogFooter aside={aside}>
         <CancelButton onClick={onCancel} disabled={busy} />
         <SubmitButton pending={busy} pendingLabel="Saving…" disabled={fields.length === 0}>
-          Save
+          {leaving ? "Save without them" : "Save"}
         </SubmitButton>
       </ActionDialogFooter>
     </form>

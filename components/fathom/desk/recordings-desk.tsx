@@ -234,11 +234,8 @@ function Desk({ rows }: { rows: DeskRow[] }) {
         ? `This is when ${guest.name} spoke. Check the meeting.`
         : `${guest.name}'s call. Others speak in between, so set its start and end.`,
     }));
-    const nameless = seeds.filter((seed) => !seed.meetingId);
-    if (asked && !seeds.some((seed) => seed.meetingId === asked.meetingId)) {
-      if (nameless.length === 1) nameless[0].meetingId = asked.meetingId;
-      else seeds.push({ meetingId: asked.meetingId, note: "Set the start and end." });
-    }
+    if (asked && !seeds.some((seed) => seed.meetingId === asked.meetingId))
+      seeds.push({ meetingId: asked.meetingId, note: "Set the start and end." });
     for (const booking of evidence.booked)
       if (!seeds.some((seed) => seed.meetingId === booking.meetingId))
         seeds.push({
@@ -301,7 +298,7 @@ function Desk({ rows }: { rows: DeskRow[] }) {
     // Nothing is decided before who spoke is on screen, or by a key meant for the last one.
     if (!evidence || event.timeStamp - shownAt.current < SETTLE_MS) return;
     // While the card asks whose call it all is, only an answer or another meeting counts.
-    if (asked && !/^[yt1-5]$/.test(key)) return;
+    if (asked && !/^[ytm1-5]$/.test(key)) return;
     if (key === "enter") {
       const control = target?.closest("button, a, [role='button'], [role='tab'], [role='combobox']");
       if (control && !control.hasAttribute("data-desk-primary")) return;

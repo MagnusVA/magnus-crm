@@ -414,12 +414,14 @@ export function readEvidence(f: Facts, lines: TranscriptLine[]): DeskEvidence {
 
   // Guests who really spoke: who a recording is with, and whether it is one call.
   const guests = speakers.flatMap((s, at) => (guest[at] && s.words >= REAL_SPEECH_WORDS ? [at] : []));
-  // More than one call, as far as anyone can tell: another guest, or someone
-  // else booked while it ran who has no other recording. Transcripts can name
-  // two callers "iPhone", or one after the closer, so neither is enough alone.
+  // Not known to be one call with this person: another guest, a guest who is
+  // somebody else booked around then, or someone booked while it ran who has no
+  // other recording. Transcripts can name two callers "iPhone", or one after
+  // the closer, so none of these is enough alone.
   const several = (leadId: Id<"leads"> | null) =>
     f.shared ||
     guests.length > 1 ||
+    [...byLead].some(([lead, anchors]) => lead !== leadId && anchors.some((at) => guests.includes(at))) ||
     (leadId
       ? f.booked.some((b) => b.leadId !== leadId && b.scheduledAt >= a.recordingStartAt)
       : new Set(f.booked.map((b) => b.leadId)).size > 1);

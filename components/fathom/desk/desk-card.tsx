@@ -86,7 +86,13 @@ export function DeskCard({ ref, ...props }: DeskCardProps) {
       <header className="flex flex-wrap items-start gap-x-4 gap-y-1.5 border-b border-border px-4 py-3 @2xl/card:px-5">
         <div className="min-w-0 flex-1 basis-64">
           <h2 id="desk-card-title" tabIndex={-1} className="text-xl leading-tight font-semibold text-balance outline-none">
-            {title(row, evidence, action)}
+            {props.asked ? (
+              <>
+                Is all of it <span translate="no">{props.asked.label}</span>&apos;s call?
+              </>
+            ) : (
+              title(row, evidence, action)
+            )}
           </h2>
           <p className="mt-1 flex flex-wrap items-baseline gap-x-1.5 text-[13px] text-muted-foreground">
             <span className={cn(FIGURE, "text-foreground")}>{recordedText(row.recordedAt)}</span>·
@@ -323,13 +329,7 @@ function Decision(props: Omit<DeskCardProps, "ref">) {
 
       {props.asked ? (
         <div role="status" className="flex flex-col gap-2 rounded-lg border border-foreground px-3 py-2.5">
-          <p className="text-sm">
-            Someone else may be on this recording too. Is all of it{" "}
-            <span className="font-semibold" translate="no">
-              {props.asked.label}
-            </span>
-            &apos;s call?
-          </p>
+          <p className="text-sm">Someone else may be on this recording too.</p>
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant="outline" className="gap-2 bg-card" disabled={busy} onClick={props.onAllOfIt} aria-keyshortcuts="Y">
               <KeyHint>Y</KeyHint>
