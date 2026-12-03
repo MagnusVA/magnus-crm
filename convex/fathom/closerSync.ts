@@ -25,7 +25,7 @@ import {
 /**
  * Keeps each closer's grant in step with Fathom. Every 30 minutes the sweep
  * opens a `live` slot per active grant (the watermark minus six hours to
- * now); a `history` slot (30 days) opens on connect and again after an admin
+ * now); a `history` slot (90 days) opens on connect and again after an admin
  * approves a login. A slot is listed page by page; each page's new recordings
  * become receipts that ingest.ts processes. A worker holds a slot by its
  * `holder` and a lease; a checkpoint that finds another holder, another

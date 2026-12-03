@@ -13,6 +13,7 @@ import { useCoverageNow } from "@/components/fathom/closer-fathom";
 import { usePageTitle } from "@/hooks/use-page-title";
 import { FathomClosersCard, type FathomCoverage } from "./fathom-closers-card";
 import { FathomPageBand } from "./fathom-page-band";
+import { FathomSplitCard } from "./fathom-split-card";
 import { ClosersCardSkeleton, FathomPageSkeleton } from "./fathom-page-skeleton";
 
 type FathomSettings = FunctionReturnType<typeof api.fathom.closerConnections.settings>;
@@ -20,7 +21,8 @@ type FathomSettings = FunctionReturnType<typeof api.fathom.closerConnections.set
 /**
  * Settings → Fathom (docs/reviews/fathom-closer-oauth.html, Screens): the
  * band totals the floor, the closers table leads, then recordings without a
- * meeting and the second opinion. Each card fails in place.
+ * meeting, how recordings with several calls are split, and the second
+ * opinion. Each card fails in place.
  */
 export function FathomPageClient() {
   usePageTitle("Fathom");
@@ -48,14 +50,19 @@ export function FathomPageClient() {
       <div className="grid gap-3.5 @4xl:grid-cols-2 @4xl:items-start">
         <SectionErrorBoundary sectionName="Recordings without a meeting">
           <section aria-label="Recordings without a meeting" className={CARD}>
-            <UnmatchedRecordingList recordings={settings.unmatched} capped={settings.capped} />
+            <UnmatchedRecordingList recordings={settings.unmatched} capped={settings.capped} list="unmatched" />
           </section>
         </SectionErrorBoundary>
-        <SectionErrorBoundary sectionName="Second opinion">
-          <section aria-label="Second opinion" className={CARD}>
-            <SecondOpinionSettingsRow fathomConnected={settings.connectedCount > 0} />
-          </section>
-        </SectionErrorBoundary>
+        <div className="flex min-w-0 flex-col gap-3.5">
+          <SectionErrorBoundary sectionName="Recordings with several calls">
+            <FathomSplitCard />
+          </SectionErrorBoundary>
+          <SectionErrorBoundary sectionName="Second opinion">
+            <section aria-label="Second opinion" className={CARD}>
+              <SecondOpinionSettingsRow fathomConnected={settings.connectedCount > 0} />
+            </section>
+          </SectionErrorBoundary>
+        </div>
       </div>
     </div>
   );

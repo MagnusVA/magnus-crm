@@ -1,3 +1,4 @@
+import { sliceServed } from "../fathom/slices";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { internal } from "../_generated/api";
@@ -157,6 +158,34 @@ async function insertCheck(
   return id;
 }
 
+/**
+ * A recording left this meeting, or lost the lines it was read from: its
+ * opinions that nobody has acted on stop counting. One a person already
+ * reviewed keeps its review as history.
+ */
+export async function withdrawOpinions(
+  ctx: MutationCtx,
+  args: { meetingId: Id<"meetings">; recordingId: Id<"callRecordings"> },
+): Promise<void> {
+  const rows = await ctx.db
+    .query("secondOpinions")
+    .withIndex("by_meetingId", (q) => q.eq("meetingId", args.meetingId))
+    .order("desc")
+    .take(100);
+  for (const row of rows) {
+    if (row.recordingId !== args.recordingId || row.review !== undefined) continue;
+    if (row.status !== "queued" && row.status !== "answered") continue;
+    await ctx.db.patch("secondOpinions", row._id, {
+      status: "skipped",
+      failure: "no_transcript",
+      verdict: undefined,
+      reviewState: undefined,
+      // Frees the meeting-and-recording key: if this recording comes back to the meeting, it is checked again.
+      inputKey: `${row.inputKey}:withdrawn:${row._id}`,
+    });
+  }
+}
+
 /** The matched recording a check can read, or null. */
 async function readableRecording(
   ctx: MutationCtx,
@@ -172,7 +201,13 @@ async function readableRecording(
     recording.matchStatus !== "matched" ||
     !recording.transcriptStorageId ||
     recording.transcriptDeletedAt !== undefined ||
-    recording.recordingStartAt + 90 * 86400_000 <= Date.now()
+    (recording.transcriptExpiresAt ?? recording.recordingStartAt + 90 * 86400_000) <= Date.now()
+  )
+    return null;
+  // One call cut from a longer recording: only its verified lines are read.
+  if (
+    recording.sourceRecordingId !== undefined &&
+    !sliceServed(recording, await ctx.db.get("tenants", meeting.tenantId))
   )
     return null;
   return recording;

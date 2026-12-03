@@ -1,3 +1,4 @@
+import { sliceServed } from "../fathom/slices";
 import type { Doc } from "../_generated/dataModel";
 import type { QueryCtx, MutationCtx } from "../_generated/server";
 import type { TenantUserResult } from "../requireTenantUser";
@@ -70,6 +71,8 @@ export async function visibleHeader(
     recording.tenantId === viewer.tenant._id &&
     recording.matchStatus === "matched" &&
     recording.meetingId === meeting._id &&
+    // A call cut from a longer recording shows nothing once its lines stop being served.
+    (recording.sourceRecordingId === undefined || sliceServed(recording, viewer.tenant)) &&
     !(await isOtherProspectsCall(ctx, meeting, recording))
   );
 }

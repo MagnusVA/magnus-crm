@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getServiceToken } from "convex/server";
 import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
-import { onRecordingMatched } from "../fathom/recordings";
+import { onRecordingMatched } from "../fathom/matchHooks";
 import {
   callInsightsHarness,
   decisionsAnswer,

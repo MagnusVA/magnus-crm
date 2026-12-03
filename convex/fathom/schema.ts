@@ -260,8 +260,16 @@ export const fathomTables = {
       "receivedAt",
     ]),
 
-  // One Fathom recording. It keeps only its meeting: the deal and the person
-  // come from the meeting, so a merge or a deal move needs nothing here.
+  // One Fathom recording, or one prospect's part of one. It keeps only its
+  // meeting: the deal and the person come from the meeting, so a merge or a
+  // deal move needs nothing here.
+  //
+  // A closer who stays in one Zoom room records several prospects in one
+  // file. Such a recording is the "source": it has no `meetingId`, and each
+  // meeting it belongs to gets a "part" row (`sourceRecordingId` set) that
+  // holds only that prospect's lines once the split is verified. Everything
+  // that reads a recording by meeting therefore reads one prospect, or
+  // nothing (docs/plans/fathom-shared-recordings.md).
   callRecordings: defineTable({
     tenantId: v.id("tenants"),
     // Team-key recordings only; PR 2 removes it once no row has it.
@@ -310,6 +318,7 @@ export const fathomTables = {
         v.literal("time_email"),
         v.literal("time_url"),
         v.literal("time_only"),
+        v.literal("speaker_name"),
         v.literal("manual"),
       ),
     ),
@@ -317,6 +326,46 @@ export const fathomTables = {
     createdAt: v.number(),
     matchedAt: v.optional(v.number()),
     matchedByUserId: v.optional(v.id("users")),
+    // A part row: the source it was cut from. A part never has a summary or
+    // action items, and has a transcript only after its range is verified.
+    sourceRecordingId: v.optional(v.id("callRecordings")),
+    // The part's verified range of the source transcript. Half-open in lines;
+    // the times are offsets from the source's start.
+    slice: v.optional(
+      v.object({
+        startLine: v.number(),
+        endLineExclusive: v.number(),
+        startMs: v.number(),
+        endMs: v.number(),
+        // Lines inside the range that were left out: a stray word from someone else.
+        omitLines: v.optional(v.array(v.number())),
+        verifiedBy: v.union(v.literal("consensus"), v.literal("manual")),
+        verifiedByUserId: v.optional(v.id("users")),
+        // The tenant's split epoch when the models agreed. A consensus slice
+        // from an older epoch is never read.
+        epoch: v.optional(v.number()),
+      }),
+    ),
+    // A source row: "shared" once it has, or may have, more than one call.
+    // Sticky: nothing reads a shared source's transcript by meeting again.
+    scope: v.optional(v.union(v.literal("single"), v.literal("shared"))),
+    // Bumped by every change to a source's parts; the lock a review dialog
+    // and a split job check before writing.
+    partsRevision: v.optional(v.number()),
+    // Set while a person needs to check where this source's calls start and end.
+    reviewState: v.optional(v.literal("needs_review")),
+    reviewReason: v.optional(
+      v.union(
+        v.literal("split_needed"),
+        v.literal("split_disagreed"),
+        v.literal("split_failed"),
+        v.literal("manual_split_exists"),
+      ),
+    ),
+    // Meetings time alone points to; a person confirms or ignores them.
+    suggestedMeetingIds: v.optional(v.array(v.id("meetings"))),
+    // Meetings a person removed or refused; automation never links them again.
+    rejectedMeetingIds: v.optional(v.array(v.id("meetings"))),
   })
     .index("by_tenantId_and_recordedByUserId_and_matchStatus", [
       "tenantId",
@@ -329,6 +378,13 @@ export const fathomTables = {
       "createdAt",
     ])
     .index("by_meetingId", ["meetingId"])
+    .index("by_sourceRecordingId_and_matchStatus", ["sourceRecordingId", "matchStatus"])
+    .index("by_tenantId_and_slice_verifiedBy", ["tenantId", "slice.verifiedBy"])
+    .index("by_tenantId_and_recordedByUserId_and_reviewState", [
+      "tenantId",
+      "recordedByUserId",
+      "reviewState",
+    ])
     .index("by_tenantId_and_fathomRecordingId", [
       "tenantId",
       "fathomRecordingId",
@@ -338,4 +394,64 @@ export const fathomTables = {
       "transcriptDeletedAt",
       "createdAt",
     ]),
+
+  // One check of where the calls in a shared recording start and end. Three
+  // models vote; rows hold ids, numbers and enums only, never transcript text.
+  fathomSplitJobs: defineTable({
+    tenantId: v.id("tenants"),
+    recordingId: v.id("callRecordings"),
+    partsRevision: v.number(),
+    epoch: v.number(),
+    mode: v.union(v.literal("shadow"), v.literal("auto")),
+    status: v.union(
+      v.literal("queued"),
+      v.literal("running"),
+      v.literal("agreed"),
+      v.literal("disagreed"),
+      v.literal("failed"),
+      v.literal("stale"),
+    ),
+    reason: v.optional(v.string()),
+    claim: v.optional(v.object({ token: v.string(), leaseUntil: v.number() })),
+    attempts: v.number(),
+    votes: v.array(
+      v.object({
+        voter: v.union(v.literal("gpt"), v.literal("claude"), v.literal("jev")),
+        outcome: v.union(
+          v.literal("ok"),
+          v.literal("busy"),
+          v.literal("refused"),
+          v.literal("invalid"),
+        ),
+        // Indexes of the cut candidates this voter called a boundary.
+        boundaries: v.array(v.number()),
+        missedBoundaryTurn: v.optional(v.number()),
+        reservedMicroUsd: v.number(),
+        costMicroUsd: v.optional(v.number()),
+      }),
+    ),
+    // What the three agreed on, kept for the shadow report: per part, the
+    // meeting and its line range.
+    result: v.optional(
+      v.array(
+        v.object({
+          meetingId: v.id("meetings"),
+          startLine: v.number(),
+          endLineExclusive: v.number(),
+          omitLines: v.optional(v.array(v.number())),
+        }),
+      ),
+    ),
+    spentMicroUsd: v.number(),
+    // What earlier attempts of this job cost: a retry asks every voter again.
+    carriedMicroUsd: v.optional(v.number()),
+    // Part files a worker stored and hasn't handed over yet. If it dies, the
+    // recovery pass deletes them: nothing else knows they exist.
+    stagedStorageIds: v.optional(v.array(v.id("_storage"))),
+    createdAt: v.number(),
+    finishedAt: v.optional(v.number()),
+  })
+    .index("by_recordingId_and_partsRevision", ["recordingId", "partsRevision"])
+    .index("by_tenantId_and_createdAt", ["tenantId", "createdAt"])
+    .index("by_status_and_createdAt", ["status", "createdAt"]),
 };

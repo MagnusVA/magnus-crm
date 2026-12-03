@@ -235,7 +235,7 @@ export const completeRefresh = internalMutation({
           lastErrorCode: undefined,
         });
         // Deliveries were turned away and receipts fenced while paused: list
-        // the last 30 days again to bring those recordings back.
+        // the last 90 days again to bring those recordings back.
         const fresh = (await ctx.db.get("fathomGrants", grant._id))!;
         await ctx.db.patch(
           "fathomGrants",

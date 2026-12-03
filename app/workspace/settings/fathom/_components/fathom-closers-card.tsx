@@ -24,6 +24,7 @@ import {
   type ChipTone,
   type ConnectionView,
 } from "@/components/fathom/closer-fathom";
+import { UnmatchedRecordingList } from "@/components/fathom/unmatched-recordings";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
@@ -304,7 +305,7 @@ function ApprovalPanel({ row, connection, now }: { row: CloserRow; connection: C
       const pins = { connectionId: connection.connectionId, grantId: connection.grantId, email: candidate.email };
       if (kind === "approve") {
         await approve(pins);
-        toast.success(`Approved. ${first}'s last 30 days under this login are importing.`);
+        toast.success(`Approved. ${first}'s last 90 days under this login are importing.`);
       } else {
         await reject(pins);
         toast.success(`Rejected. ${first} can reconnect with the right Fathom login.`);
@@ -355,7 +356,7 @@ function ApprovalPanel({ row, connection, now }: { row: CloserRow; connection: C
         </div>
         {blocked ? null : (
           <NoteLine className="mt-2.5">
-            Approving imports {first}&apos;s last 30 days recorded under this login. Until then only calls recorded as{" "}
+            Approving imports {first}&apos;s last 90 days recorded under this login. Until then only calls recorded as{" "}
             {first}&apos;s Magnus email count, which is why the rate is provisional.
           </NoteLine>
         )}
@@ -379,7 +380,7 @@ const MISS_REASON: Record<Miss["reason"], string> = {
   unknown_older: "No recording found · over 7 days, reason unknown",
 };
 
-/** Held calls without the closer's recording, their Fathom facts, and the admin's actions. */
+/** Held calls without the closer's recording, their Fathom facts, the admin's actions, and the recordings to check. */
 function MissesPanel({
   row,
   open,
@@ -397,9 +398,40 @@ function MissesPanel({
   const misses = useQuery(api.fathom.coverage.misses, wanted ? { userId: row.userId, now } : "skip");
   const disconnect = useMutation(api.fathom.closerConnections.disconnectCloser);
   const resetAccount = useMutation(api.fathom.closerConnections.resetAccount);
+  const importPast = useMutation(api.fathom.closerConnections.importPastRecordings);
+  const findMatches = useMutation(api.fathom.closerConnections.findMatchesAgain);
+  const queue = useQuery(api.fathom.review.queue, wanted ? { userId: row.userId } : "skip");
+  const [importing, setImporting] = useState(false);
+  const [matching, setMatching] = useState(false);
   const connection = row.connection;
   const first = firstName(row.name);
   const missed = row.rate.held - row.rate.recorded;
+
+  async function syncPast() {
+    if (!connection?.grantId) return;
+    setImporting(true);
+    try {
+      await importPast({ connectionId: connection.connectionId, grantId: connection.grantId });
+      toast.success(`Importing ${first}'s last 90 days. Calls already in Magnus are skipped.`);
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Couldn't start the import."));
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  async function matchAgain() {
+    if (!connection) return;
+    setMatching(true);
+    try {
+      await findMatches({ connectionId: connection.connectionId });
+      toast.success(`Looking again at ${first}'s recordings without a meeting.`);
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Couldn't look for matches."));
+    } finally {
+      setMatching(false);
+    }
+  }
 
   return (
     <div className="grid gap-x-8 gap-y-4 @3xl/closers:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
@@ -458,6 +490,22 @@ function MissesPanel({
         </dl>
         {connection && (connection.status === "active" || connection.status === "needs_reconnect") ? (
           <div className="mt-2.5 flex flex-wrap gap-2">
+            {connection.status === "active" && connection.grantId ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={importing || connection.historyImporting}
+                onClick={() => void syncPast()}
+              >
+                {importing || connection.historyImporting ? <Spinner data-icon="inline-start" /> : null}
+                {connection.historyImporting ? "Importing past 90 days…" : "Sync past 90 days"}
+              </Button>
+            ) : null}
+            <Button type="button" size="sm" variant="outline" disabled={matching} onClick={() => void matchAgain()}>
+              {matching ? <Spinner data-icon="inline-start" /> : null}
+              Find matches again
+            </Button>
             {connection.provenBy === "admin" && connection.accountEmail ? (
               <Button
                 type="button"
@@ -495,7 +543,7 @@ function MissesPanel({
                 onConfirm({
                   title: `Disconnect ${row.name}'s Fathom?`,
                   description: `Magnus stops reading ${first}'s recordings. Recordings already in Magnus stay.`,
-                  note: `${first} can connect again from Profile; their last 30 days are imported again.`,
+                  note: `${first} can connect again from Profile; their last 90 days are imported again.`,
                   confirmLabel: "Disconnect",
                   pendingLabel: "Disconnecting…",
                   danger: true,
@@ -510,6 +558,15 @@ function MissesPanel({
             </Button>
           </div>
         ) : null}
+      </div>
+      <div className="-mx-4 -mb-3 min-w-0 border-t border-border @3xl/closers:col-span-2">
+        {queue ? (
+          <UnmatchedRecordingList recordings={queue.recordings} capped={queue.capped} />
+        ) : (
+          <div className="px-4 py-2.5" role="status" aria-label="Loading recordings to check">
+            <Skeleton className="h-4 w-full max-w-md" />
+          </div>
+        )}
       </div>
     </div>
   );

@@ -274,6 +274,7 @@ async function meeting(
     at?: number;
     userId?: Id<"users">;
     email?: string;
+    name?: string;
     joinUrl?: string;
     status?: Doc<"meetings">["status"];
   } = {},
@@ -317,8 +318,24 @@ async function meeting(
       status: args.status ?? "scheduled",
       createdAt: Date.now(),
       meetingJoinUrl: args.joinUrl,
+      ...(args.name ? { leadName: args.name } : {}),
     });
   });
+}
+/** A transcript where the closer and one named guest each say a real sentence. */
+function spoken(guest: string, guestAt = "00:00:20") {
+  return [
+    {
+      speaker: { display_name: "Closer", matched_calendar_invitee_email: "closer@example.com" },
+      timestamp: "00:00:01",
+      text: "Thanks for joining today, tell me a little about your business.",
+    },
+    {
+      speaker: { display_name: guest },
+      timestamp: guestAt,
+      text: "Sure, we coach about twenty clients a month and want to double that.",
+    },
+  ];
 }
 async function recordings(f: Fixture) {
   return f.t.run((ctx) =>
@@ -482,17 +499,18 @@ describe("Fathom webhook", () => {
   });
 });
 describe("Fathom matching", () => {
-  it("matches one candidate by time, emits once and leaves meeting attendance unchanged", async () => {
+  it("matches the invited prospect's booking, emits once and leaves meeting attendance unchanged", async () => {
     const f = await fixture(),
-      meetingId = await meeting(f);
+      meetingId = await meeting(f, { email: "prospect@example.com" });
     await ingest(f);
     await ingest(f, payload(), "message-two");
     const rows = await recordings(f);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({
       meetingId,
-      matchMethod: "time_only",
+      matchMethod: "time_email",
       matchStatus: "matched",
+      scope: "single",
     });
     const m = await f.t.run((ctx) => ctx.db.get("meetings", meetingId));
     expect(m?.status).toBe("scheduled");
@@ -525,52 +543,82 @@ describe("Fathom matching", () => {
       lines: [{ speaker: "Prospect", text: "Hi" }],
     });
   });
-  it.each(["email", "url", "tie", "none", "placeholder", "invalid_url"])(
-    "handles several candidates or none: %s",
+
+  it("never matches on time alone: the nearby booking is only suggested", async () => {
+    const f = await fixture(),
+      meetingId = await meeting(f);
+    await ingest(f);
+    const [row, ...rest] = await recordings(f);
+    expect(rest).toEqual([]);
+    expect(row).toMatchObject({ matchStatus: "unmatched", suggestedMeetingIds: [meetingId] });
+    expect(row.meetingId).toBeUndefined();
+    expect(await f.closer.query(api.fathom.recordings.forMeeting, { meetingId })).toBeNull();
+  });
+
+  it("matches by the name the prospect spoke under", async () => {
+    const f = await fixture();
+    const meetingId = await meeting(f, { name: "Dana Whitfield" });
+    await ingest(f, payload({ calendar_invitees: [{ email: "closer@example.com", is_external: false }], transcript: spoken("Dana Whitfield") }));
+    expect(await recordings(f)).toMatchObject([
+      { meetingId, matchMethod: "speaker_name", matchStatus: "matched", scope: "single" },
+    ]);
+  });
+
+  it.each(["tie", "none", "placeholder"])(
+    "leaves the recording unmatched without one clear person: %s",
     async (mode) => {
       const f = await fixture();
-      let expected;
       if (mode !== "none") {
-        expected = await meeting(f, {
-          email:
-            mode === "placeholder" ? "email@gmail.com" : "prospect@example.com",
-          joinUrl: "https://zoom.us/j/123",
-        });
-        await meeting(f, {
-          email: mode === "tie" ? "prospect@example.com" : undefined,
-        });
+        const email = mode === "placeholder" ? "email@gmail.com" : "prospect@example.com";
+        await meeting(f, { email });
+        await meeting(f, { email: mode === "tie" ? email : undefined });
       }
       await ingest(
         f,
         payload({
           calendar_invitees: [
-            {
-              email:
-                mode === "placeholder"
-                  ? "email@gmail.com"
-                  : mode === "url" || mode === "invalid_url"
-                    ? "unknown@example.com"
-                    : "prospect@example.com",
-              is_external: true,
-            },
+            { email: mode === "placeholder" ? "email@gmail.com" : "prospect@example.com", is_external: true },
           ],
-          meeting_url:
-            mode === "url"
-              ? "https://zoom.us/j/123?pwd=secret"
-              : mode === "invalid_url"
-                ? "invalid"
-                : null,
         }),
       );
-      const [row] = await recordings(f);
-      if (mode === "email" || mode === "url")
-        expect(row).toMatchObject({
-          meetingId: expected,
-          matchMethod: `time_${mode}`,
-        });
-      else expect(row.matchStatus).toBe("unmatched");
+      const rows = await recordings(f);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].matchStatus).toBe("unmatched");
     },
   );
+
+  it("holds a recording with another booking inside it as a source with a waiting part", async () => {
+    const f = await fixture();
+    const start = Date.now() - 3600_000;
+    const meetingId = await meeting(f, { email: "prospect@example.com", at: start });
+    const laterId = await meeting(f, { at: start + 30 * 60_000 });
+    await ingest(f);
+    const rows = await recordings(f);
+    const source = rows.find((row) => !row.sourceRecordingId)!;
+    const parts = rows.filter((row) => row.sourceRecordingId);
+    expect(source).toMatchObject({
+      matchStatus: "matched",
+      scope: "shared",
+      reviewState: "needs_review",
+      reviewReason: "split_needed",
+      suggestedMeetingIds: [laterId],
+    });
+    expect(source.meetingId).toBeUndefined();
+    expect(parts).toMatchObject([
+      { meetingId, sourceRecordingId: source._id, matchStatus: "matched", matchMethod: "time_email" },
+    ]);
+    expect(parts[0].transcriptStorageId).toBeUndefined();
+    expect(parts[0].summaryMarkdown).toBeUndefined();
+    // The meeting has a recording, with nothing of it readable yet.
+    expect(await f.closer.query(api.fathom.recordings.forMeeting, { meetingId })).toMatchObject({
+      part: "waiting",
+      transcriptPageCount: 0,
+      actionItems: [],
+    });
+    expect(await f.t.run((ctx) => readTranscriptPage(ctx, parts[0]._id, 1, 100))).toMatchObject({ lines: [] });
+    // Nor is the source's transcript: it holds more than one call.
+    expect(await f.t.run((ctx) => readTranscriptPage(ctx, source._id, 1, 100))).toMatchObject({ lines: [] });
+  });
 });
 describe("Fathom assignment and retention", () => {
   it("enforces closer ownership and lets admins reassign, without recording attendance", async () => {
@@ -686,7 +734,7 @@ async function classify(f: Fixture, eventId: Id<"fathomWebhookEvents">, data: Re
     eventId,
     recorderEmail: fields.recordedByEmail,
     recorderName: fields.recorderDisplayName,
-    hasExternalInvitee: fields.hasExternalInvitee,
+    onlyInternal: fields.onlyInternal,
     recordingStartAt: fields.recordingStartAt,
     recordingEndAt: fields.recordingEndAt,
     title: fields.title,
@@ -748,6 +796,65 @@ describe("Per-closer Fathom ingestion", () => {
     }]);
     await expectMatchHooksOnce(f, meetingId, rows[0]._id);
     expect(f.fetch).not.toHaveBeenCalled();
+  });
+
+  it("drops what Fathom marks internal and keeps a call from the closer's own Zoom room", async () => {
+    const f = await fixture();
+    const start = Date.now() - 3600_000;
+    const meetingId = await meeting(f, { at: start + 10 * 60_000, status: "held" });
+    // Fathom's verdict stands even with a meeting at that time.
+    const dropped = await ingest(f, payload({
+      calendar_invitees_domains_type: "only_internal",
+      calendar_invitees: [],
+    }), "internal");
+    expect(await f.t.run((ctx) => ctx.db.get("fathomWebhookEvents", dropped.event._id))).toMatchObject({
+      status: "dropped",
+      droppedRecordedByEmail: "closer@example.com",
+    });
+    expect(await recordings(f)).toEqual([]);
+
+    // An "Impromptu Zoom Meeting": external by Fathom's flag, only the closer invited.
+    const kept = await ingest(f, payload({
+      recording_id: 43,
+      calendar_invitees: [{ email: "closer@example.com", is_external: false }],
+    }), "impromptu");
+    expect((await f.t.run((ctx) => ctx.db.get("fathomWebhookEvents", kept.event._id)))?.status).toBe("processed");
+    expect(await recordings(f)).toMatchObject([
+      { fathomRecordingId: 43, matchStatus: "unmatched", suggestedMeetingIds: [meetingId] },
+    ]);
+  });
+
+  it("drops a call where only proven team members spoke, and keeps one with only the closer", async () => {
+    const f = await fixture();
+    const staffLine = (name: string, email: string, text: string) => ({
+      speaker: { display_name: name, matched_calendar_invitee_email: email }, timestamp: "00:00:05", text,
+    });
+    const invitees = { calendar_invitees: [{ email: "closer@example.com", is_external: false }] };
+    const team = await ingest(f, payload({
+      ...invitees,
+      transcript: [
+        staffLine("Closer", "closer@example.com", "Let us go through the numbers for this week."),
+        staffLine("Admin", "admin@example.com", "Sure, I have them ready."),
+      ],
+    }), "team");
+    expect(await f.t.run((ctx) => ctx.db.get("fathomWebhookEvents", team.event._id))).toMatchObject({
+      status: "dropped",
+    });
+    // Fathom sometimes puts a whole sales call under the recorder's name.
+    await ingest(f, payload({
+      ...invitees,
+      recording_id: 44,
+      transcript: [staffLine("Closer", "closer@example.com", "Thanks for joining, tell me about your business.")],
+    }), "alone");
+    expect((await recordings(f)).map((row) => row.fathomRecordingId)).toEqual([44]);
+  });
+
+  it("still matches a canceled booking when the prospect's email points to it", async () => {
+    const f = await fixture();
+    const canceledId = await meeting(f, { status: "canceled", email: "prospect@example.com" });
+    await meeting(f, { at: Date.now() - 3600_000 - 10 * 60_000, status: "scheduled" });
+    await ingest(f);
+    expect(await recordings(f)).toMatchObject([{ meetingId: canceledId, matchMethod: "time_email" }]);
   });
 
   it("ingests a sync recording but waits for a webhook to prove the Magnus email", async () => {
@@ -967,6 +1074,7 @@ describe("Per-closer Fathom ingestion", () => {
       eventId,
       data: recordingFields(meetingSchema.parse(data)),
       transcriptLineCount: 0,
+      evidence: { links: [], suggestions: [], whole: false, several: false, staffOnly: false },
     })).toBe(false);
     await expectDiscarded(f, receipt);
     expect(await recordings(f)).toEqual([]);
@@ -1072,6 +1180,7 @@ describe("Per-closer Fathom ingestion", () => {
       eventId: inFlight.event._id,
       data: recordingFields(meetingSchema.parse(data)),
       transcriptLineCount: 0,
+      evidence: { links: [], suggestions: [], whole: false, several: false, staffOnly: false },
     })).toBe(false);
     for (const { event } of [waiting, inFlight]) {
       const failed = await f.t.run((ctx) => ctx.db.get("fathomWebhookEvents", event._id));

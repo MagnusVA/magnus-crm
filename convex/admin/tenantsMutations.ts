@@ -45,6 +45,7 @@ const TENANT_INDEX_BY_TABLE = {
   tenantFathomConnections: "by_tenantId",
   fathomOrgMembers: "by_tenantId_and_email",
   fathomWebhookEvents: "by_tenantId_and_webhookMessageId",
+  fathomSplitJobs: "by_tenantId_and_createdAt",
   fathomOAuthStates: "by_tenantId",
   fathomGrants: "by_tenantId_and_provenEmail_and_state",
   fathomCloserConnections: "by_tenantId_and_userId",

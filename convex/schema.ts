@@ -172,6 +172,19 @@ export default defineSchema({
     // Call insights: Claude's reading of recorded calls. Unset means off.
     // Its own key, so Second opinion's settings dialog never overwrites it.
     callInsights: v.optional(callInsightsSettingsValidator),
+    // How shared Fathom recordings are split (convex/fathom/split.ts). Unset
+    // means "manual": no model is called and a person verifies each split.
+    // "shadow" runs the three models and keeps their answer without using
+    // it; "auto" uses an answer all three agree on. The epoch is bumped
+    // whenever "auto" is left, so old automatic splits are never read again.
+    fathomSplit: v.optional(
+      v.object({
+        mode: v.union(v.literal("manual"), v.literal("shadow"), v.literal("auto")),
+        epoch: v.number(),
+        changedAt: v.number(),
+        changedByUserId: v.id("users"),
+      }),
+    ),
   })
     .index("by_contactEmail", ["contactEmail"])
     .index("by_workosOrgId", ["workosOrgId"])

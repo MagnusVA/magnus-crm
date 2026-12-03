@@ -1,3 +1,5 @@
+import { timedOut } from "../callInsights/gateway";
+import { timeoutSignal } from "../lib/timeoutSignal";
 import { buildQuestions, type DecisionQuestion } from "./questions";
 import type { ChoiceAnswer, PartialAnswers } from "./verdict";
 
@@ -12,7 +14,12 @@ export const JEV_MODEL = "typesafe/jev-1.13";
 
 export type DecisionsRequest = {
   model: string;
-  provider: { zdr: true; data_collection: "deny" };
+  provider: {
+    zdr: true;
+    data_collection: "deny";
+    require_parameters?: boolean;
+    max_price?: unknown;
+  };
   state: unknown;
   questions: Record<string, DecisionQuestion>;
 };
@@ -106,14 +113,49 @@ export function parseDecisionsResponse(
       parsed[name] = parseChoice(answers[name], name, Object.keys(question.criteria));
   }
   if (request.questions.claim) parsed.claim = parseNoul(answers.claim);
-  const usage = (json.usage ?? {}) as Record<string, unknown>;
-  const num = (n: unknown) => (typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : undefined);
   return {
     id: typeof json.id === "string" ? json.id : undefined,
     answers: parsed,
+    ...parseDecisionsUsage(json.usage),
+  };
+}
+
+function parseDecisionsUsage(raw: unknown) {
+  const usage = (raw ?? {}) as Record<string, unknown>;
+  const num = (n: unknown) => (typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : undefined);
+  return {
     inputTokens: num(usage.input_tokens),
     outputTokens: num(usage.output_tokens),
     costUsd: num(usage.cost),
+  };
+}
+
+type ChoiceQuestions = Record<string, { options: readonly string[] }>;
+
+type ParsedGenericDecisions = Omit<ParsedDecisions, "answers"> & {
+  answers: Record<string, ChoiceAnswer>;
+};
+
+export function parseGenericDecisions(
+  body: unknown,
+  questions: ChoiceQuestions,
+): ParsedGenericDecisions {
+  if (!body || typeof body !== "object" || Array.isArray(body))
+    throw new FormatChangedError("body is not an object");
+  const json = body as Record<string, unknown>;
+  if (!json.answers || typeof json.answers !== "object" || Array.isArray(json.answers))
+    throw new FormatChangedError("answers is missing");
+  const answers = json.answers as Record<string, unknown>;
+  const parsed = Object.fromEntries(
+    Object.entries(questions).map(([key, { options }]) => [
+      key,
+      parseChoice(Object.hasOwn(answers, key) ? answers[key] : undefined, key, options),
+    ]),
+  );
+  return {
+    id: typeof json.id === "string" ? json.id : undefined,
+    answers: parsed,
+    ...parseDecisionsUsage(json.usage),
   };
 }
 
@@ -122,6 +164,20 @@ export type DecisionsCallResult =
   | { kind: "retryable"; status: number; detail: string }
   | { kind: "rejected"; status: number; detail: string }
   | { kind: "format_changed"; detail: string };
+
+async function postDecisions(
+  request: unknown,
+  getToken: () => Promise<string>,
+  fetchImpl: typeof fetch,
+  timeoutMs?: number,
+): Promise<Response> {
+  return fetchImpl(DECISIONS_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${await getToken()}` },
+    body: JSON.stringify(request),
+    ...(timeoutMs ? { signal: timeoutSignal(timeoutMs) } : {}),
+  });
+}
 
 /**
  * One call to Decisions. A fresh token per request, as the docs ask; it is
@@ -135,11 +191,7 @@ export async function callDecisions(
 ): Promise<DecisionsCallResult> {
   let response: Response;
   try {
-    response = await fetchImpl(DECISIONS_URL, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${await getToken()}` },
-      body: JSON.stringify(request),
-    });
+    response = await postDecisions(request, getToken, fetchImpl);
   } catch (err) {
     return { kind: "retryable", status: 0, detail: err instanceof Error ? err.message : String(err) };
   }
@@ -157,5 +209,50 @@ export async function callDecisions(
     return { kind: "ok", parsed: parseDecisionsResponse(JSON.parse(text), request) };
   } catch (err) {
     return { kind: "format_changed", detail: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+type GenericDecisionsCallResult =
+  | ({ kind: "ok" } & ParsedGenericDecisions)
+  | { kind: "busy"; status: number; retryAfterSeconds?: number; unknownCost?: true }
+  | { kind: "rejected"; status: number }
+  | { kind: "format_changed" };
+
+export async function callGenericDecisions(
+  request: unknown,
+  questions: ChoiceQuestions,
+  getToken: () => Promise<string>,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs?: number,
+): Promise<GenericDecisionsCallResult> {
+  let response: Response;
+  try {
+    response = await postDecisions(request, getToken, fetchImpl, timeoutMs);
+  } catch (error) {
+    return { kind: "busy", status: 0, ...(timedOut(error) ? { unknownCost: true as const } : {}) };
+  }
+  if ([429, 502, 503, 529].includes(response.status)) {
+    const header = response.headers.get("retry-after");
+    const seconds = header === null ? undefined : Number(header);
+    return {
+      kind: "busy",
+      status: response.status,
+      ...(seconds !== undefined && Number.isFinite(seconds) && seconds >= 0
+        ? { retryAfterSeconds: seconds }
+        : {}),
+    };
+  }
+  if (response.status !== 200)
+    return { kind: "rejected", status: response.status };
+  let text: string;
+  try {
+    text = await response.text();
+  } catch {
+    return { kind: "busy", status: response.status, unknownCost: true };
+  }
+  try {
+    return { kind: "ok", ...parseGenericDecisions(JSON.parse(text), questions) };
+  } catch {
+    return { kind: "format_changed" };
   }
 }

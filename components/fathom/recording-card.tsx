@@ -28,6 +28,7 @@ import { RecordingSummary } from "./recording-summary";
 
 const AssignDialog = dynamic(() => import("./assign-recording-dialog"));
 const RecordingDialog = dynamic(() => import("./recording-dialog"));
+const SplitDialog = dynamic(() => import("./split-recording-dialog"));
 
 /** Shows the summary's top in the card and says when more sits below. */
 function useClipped(content: string | undefined) {
@@ -57,12 +58,18 @@ export function RecordingCard(props: {
   const { role } = useRole();
   const [assigning, setAssigning] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [splitting, setSplitting] = useState(false);
   const [previewRef, previewClipped] = useClipped(recording?.summary);
   if (recording === undefined)
     return (
       <Skeleton className="h-28" aria-label="Loading recording" role="status" />
     );
   if (!recording) return <FathomLinkField {...props} savedAt={props.savedAt} />;
+  // One call of a longer recording: no summary of its own, and its meeting
+  // changes in the split dialog, not by reassigning. "waiting" also covers a
+  // checked call whose transcript has since been removed.
+  const part = recording.part;
+  const waiting = part === "waiting" && !recording.transcriptDeletedAt;
   return (
     <Card>
       <CardHeader>
@@ -71,22 +78,24 @@ export function RecordingCard(props: {
           {new Date(recording.recordedAt).toLocaleString()} ·{" "}
           {Math.round(recording.minutes)} min
         </p>
-        <CardAction>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className="-mr-2 text-muted-foreground"
-                onClick={() => setExpanded(true)}
-                aria-label="Open recording summary in a larger view"
-              >
-                <MaximizeIcon className="size-3.5" aria-hidden />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent side="left">Open larger view</TooltipContent>
-          </Tooltip>
-        </CardAction>
+        {!part && (
+          <CardAction>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="-mr-2 text-muted-foreground"
+                  onClick={() => setExpanded(true)}
+                  aria-label="Open recording summary in a larger view"
+                >
+                  <MaximizeIcon className="size-3.5" aria-hidden />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="left">Open larger view</TooltipContent>
+            </Tooltip>
+          </CardAction>
+        )}
       </CardHeader>
       <CardContent className="space-y-4">
         <p className="text-sm font-medium">{recording.title}</p>
@@ -123,25 +132,54 @@ export function RecordingCard(props: {
             </ul>
           </div>
         )}
-        <p className="text-xs text-muted-foreground">
-          {recording.transcriptDeletedAt
-            ? "Transcript removed after 90 days."
-            : `${recording.transcriptPageCount} transcript pages`}{" "}
-          · Recording does not record attendance. Record the call&apos;s result
-          separately.
-        </p>
+        {waiting ? (
+          <p className="text-sm text-muted-foreground">
+            This meeting has a recording from a longer session. Its transcript
+            appears once the call&apos;s start and end are checked.
+          </p>
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            {part && "Part of a longer recording · "}
+            {recording.transcriptDeletedAt
+              ? "Transcript removed after 90 days."
+              : `${recording.transcriptPageCount} transcript pages`}{" "}
+            · Recording does not record attendance. Record the call&apos;s
+            result separately.
+          </p>
+        )}
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" asChild>
-            <a href={recording.url} target="_blank" rel="noopener noreferrer">
-              Open in Fathom
-            </a>
-          </Button>
-          {(role === "tenant_admin" || role === "tenant_master") && (
+          {recording.url ? (
+            <Button variant="outline" asChild>
+              <a href={recording.url} target="_blank" rel="noopener noreferrer">
+                Open in Fathom
+              </a>
+            </Button>
+          ) : null}
+          {/* The server lets in only the closer who recorded it and admins. */}
+          {recording.sourceRecordingId ? (
+            <Button variant="ghost" onClick={() => setSplitting(true)}>
+              {waiting ? "Check this call's start and end" : "Change the split"}
+            </Button>
+          ) : null}
+          {!part && (role === "tenant_admin" || role === "tenant_master") && (
             <Button variant="ghost" onClick={() => setAssigning(true)}>
               Wrong meeting? Reassign
             </Button>
           )}
         </div>
+        {splitting && recording.sourceRecordingId ? (
+          <SplitDialog
+            recording={{
+              recordingId: recording.sourceRecordingId,
+              title: recording.title,
+              recordedAt: recording.recordedAt,
+              recordedByUserId: recording.recordedByUserId,
+              partsRevision: recording.sourcePartsRevision,
+            }}
+            open={splitting}
+            onOpenChange={setSplitting}
+          />
+        ) : null}
         {expanded && (
           <RecordingDialog
             recording={recording}

@@ -242,6 +242,8 @@ export async function buildCloserDaySummary(
       meeting.status === "held" &&
       matched.some(
         (recording) =>
+          // A call still waiting for its split carries the whole session's end, not its own.
+          !(recording.sourceRecordingId !== undefined && recording.slice === undefined) &&
           recording.recordingEndAt >
           meeting.scheduledAt + (meeting.durationMinutes + 10) * 60_000,
       )

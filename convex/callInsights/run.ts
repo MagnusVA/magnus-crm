@@ -1,3 +1,4 @@
+import { sliceServed } from "../fathom/slices";
 import { v, type ObjectType } from "convex/values";
 import { getServiceToken } from "convex/server";
 import type { Doc } from "../_generated/dataModel";
@@ -186,7 +187,9 @@ export const load = internalQuery({
       return { skip: "no_transcript" as const };
     if (
       recording.matchStatus !== "matched" ||
-      recording.meetingId !== run.meetingId
+      recording.meetingId !== run.meetingId ||
+      // A call cut from a longer recording, whose lines are no longer served.
+      (recording.sourceRecordingId !== undefined && !sliceServed(recording, tenant))
     )
       return { skip: "recording_moved" as const };
     const meeting = await ctx.db.get("meetings", run.meetingId);
@@ -276,6 +279,8 @@ export const load = internalQuery({
       scanCapped ||= rows.length === SCAN;
       for (const row of rows) {
         if (row._id === recording._id) continue;
+        // The same Fathom recording: the source this call was cut from, and its other calls.
+        if (row.fathomRecordingId === recording.fathomRecordingId) continue;
         if (row.recordedByEmail.toLowerCase() !== recorderEmail) continue;
         if (!overlaps(row.recordingStartAt, row.recordingEndAt)) continue;
         otherRecordings.push({ hasLines: (row.transcriptLineCount ?? 0) > 0 });

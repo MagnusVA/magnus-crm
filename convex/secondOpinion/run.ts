@@ -1,3 +1,4 @@
+import { sliceServed } from "../fathom/slices";
 import { v } from "convex/values";
 import { getServiceToken } from "convex/server";
 import { z } from "zod";
@@ -5,8 +6,10 @@ import {
   internalAction,
   internalMutation,
   internalQuery,
+  type MutationCtx,
 } from "../_generated/server";
 import { internal } from "../_generated/api";
+import type { Doc } from "../_generated/dataModel";
 import schema from "../schema";
 import { log, reportError } from "../lib/observability/log";
 import { buildDecisionsRequest, callDecisions, type DecisionsCallResult } from "./jev";
@@ -74,7 +77,9 @@ export const load = internalQuery({
       meeting.tenantId !== row.tenantId ||
       recording.tenantId !== row.tenantId ||
       recording.meetingId !== meeting._id ||
-      recording.matchStatus !== "matched"
+      recording.matchStatus !== "matched" ||
+      // A call cut from a longer recording, whose lines are no longer served.
+      (recording.sourceRecordingId !== undefined && !sliceServed(recording, tenant))
     )
       return null;
     const recorder = recording.recordedByUserId
@@ -148,7 +153,7 @@ export const begin = internalMutation({
           ? ("cap_reached" as const)
           : !recording?.transcriptStorageId ||
               recording.transcriptDeletedAt !== undefined ||
-              recording.recordingStartAt + 90 * 86400_000 <= Date.now()
+              (recording.transcriptExpiresAt ?? recording.recordingStartAt + 90 * 86400_000) <= Date.now()
             ? ("no_transcript" as const)
             : undefined;
     if (failure) {
@@ -164,6 +169,21 @@ export const begin = internalMutation({
     return true;
   },
 });
+
+/**
+ * A check withdrawn while the model was working (its recording left the
+ * meeting): the answer is dropped, and what the attempt cost still counts
+ * toward the month. Each attempt reports once, so the cost is added once.
+ */
+async function settleWithdrawn(
+  ctx: MutationCtx,
+  row: Doc<"secondOpinions">,
+  attempt: number,
+  costUsd: number | undefined,
+) {
+  if (row.status !== "skipped" || row.failure !== "no_transcript" || row.attempts !== attempt || !costUsd) return;
+  await ctx.db.patch("secondOpinions", row._id, { costUsd: (row.costUsd ?? 0) + costUsd });
+}
 
 export const save = internalMutation({
   args: {
@@ -182,6 +202,7 @@ export const save = internalMutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     const row = await ctx.db.get("secondOpinions", args.secondOpinionId);
+    if (row) await settleWithdrawn(ctx, row, args.attempt, args.costUsd);
     if (
       !row ||
       row.status !== "queued" ||
@@ -189,6 +210,27 @@ export const save = internalMutation({
       !args.answers
     )
       return null;
+    // The answer is about the recording as it was read. If it left this
+    // meeting, or lost its lines, while Jev was reading, the answer goes.
+    const recording = await ctx.db.get("callRecordings", row.recordingId);
+    if (
+      !recording ||
+      recording.meetingId !== row.meetingId ||
+      recording.matchStatus !== "matched" ||
+      !recording.transcriptStorageId ||
+      (recording.sourceRecordingId !== undefined &&
+        !sliceServed(recording, await ctx.db.get("tenants", row.tenantId)))
+    ) {
+      // The model was still paid: its cost stays in the month's total.
+      await ctx.db.patch("secondOpinions", row._id, {
+        status: "skipped",
+        failure: "no_transcript",
+        ...(args.costUsd === undefined && row.costUsd === undefined
+          ? {}
+          : { costUsd: (row.costUsd ?? 0) + (args.costUsd ?? 0) }),
+      });
+      return null;
+    }
     const verdict = computeVerdict(row.record, args.answers, args.split);
     await ctx.db.patch("secondOpinions", row._id, {
       status: "answered",
@@ -235,6 +277,7 @@ export const fail = internalMutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     const row = await ctx.db.get("secondOpinions", args.secondOpinionId);
+    if (row) await settleWithdrawn(ctx, row, args.attempt, args.spentUsd);
     if (!row || row.status !== "queued" || row.attempts !== args.attempt)
       return null;
     if (args.spentUsd)

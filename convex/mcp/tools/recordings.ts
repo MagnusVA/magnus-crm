@@ -58,7 +58,12 @@ export const authorizeRecording = internalQuery({
     else if (me.role === "closer" && row.recordedByUserId !== me.userId) {
       throw rejectRequest("recording.not_found", "That recording isn't one of yours.");
     }
-    return { recording: toRecordingView(row), timeZone: me.timeZone, savedFathomLink: null };
+    // With the tenant, as the meeting path has it: a call the models split shows as ready when it is served.
+    return {
+      recording: toRecordingView(row, await ctx.db.get("tenants", me.tenantId), me),
+      timeZone: me.timeZone,
+      savedFathomLink: null,
+    };
   },
 });
 

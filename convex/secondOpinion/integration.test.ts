@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getServiceToken } from "convex/server";
 import { api, internal } from "../_generated/api";
-import { onRecordingMatched } from "../fathom/recordings";
+import { onRecordingMatched } from "../fathom/matchHooks";
 import {
   secondOpinionHarness,
   decisionsResponse,
