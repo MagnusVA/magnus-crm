@@ -267,12 +267,44 @@ export type JevVote = {
   answers: { boundary: boolean; probability: number }[];
   count: number;
 };
+/** How sure Jev must be for its disagreement on one place to stop a split. */
 export const JEV_MIN_PROBABILITY = 0.85;
 
 /**
- * The cuts all three voters agree on, or null. GPT and Claude must give the
- * same set and report no boundary code failed to offer; Jev must give the
- * same answer to every candidate, sure enough, and the matching count.
+ * A voter may name the line where the new person's conversation gets going
+ * instead of saying yes to the place just before it: someone who joins,
+ * waits, and is greeted a minute later. When everyone who speaks between an
+ * offered place and that line first spoke after the place, the people on
+ * each side are the same either way, so the line means "yes" to that place.
+ */
+export function normalizeVote(vote: Vote, candidates: CutCandidate[], turns: TranscriptTurn[], guest: boolean[]): Vote {
+  const missed = vote.missedBoundaryLine ?? -1;
+  if (missed < 0 || missed >= turns.length) return vote;
+  const firstLine = new Map<number, number>();
+  turns.forEach((turn, line) => {
+    if (guest[turn.speaker] && turn.words > 0 && !firstLine.has(turn.speaker)) firstLine.set(turn.speaker, line);
+  });
+  // The nearest place before the line, with only newly arrived guests in between.
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const cut = candidates[i].line;
+    if (cut > missed) continue;
+    let onlyNewcomers = true;
+    for (let line = cut; line < missed && onlyNewcomers; line++) {
+      const turn = turns[line];
+      if (guest[turn.speaker] && turn.words > 0 && (firstLine.get(turn.speaker) ?? 0) < cut) onlyNewcomers = false;
+    }
+    if (!onlyNewcomers) return vote;
+    return { boundaries: [...new Set([...vote.boundaries, i])], missedBoundaryLine: -1 };
+  }
+  return vote;
+}
+
+/**
+ * The cuts the three voters agree on, or null. GPT and Claude must give the
+ * same set and report no change of people code failed to offer. Jev must
+ * count the same number of conversations and must not contradict any place
+ * it is sure about; a place Jev is unsure of doesn't count against two
+ * voters who agree.
  */
 export function agreedCuts(a: {
   candidates: CutCandidate[];
@@ -284,14 +316,16 @@ export function agreedCuts(a: {
 }): number[] | null {
   const key = (vote: Vote) => [...new Set(vote.boundaries)].sort((x, y) => x - y).join(",");
   const inRange = (vote: Vote) => vote.boundaries.every((i) => i >= 0 && i < a.candidates.length);
-  if (!inRange(a.gpt) || !inRange(a.claude) || key(a.gpt) !== key(a.claude)) return null;
+  const gpt = normalizeVote(a.gpt, a.candidates, a.turns, a.guest);
+  const claude = normalizeVote(a.claude, a.candidates, a.turns, a.guest);
+  if (!inRange(gpt) || !inRange(claude) || key(gpt) !== key(claude)) return null;
   // A change of people the voter saw somewhere code offered no place.
-  if ((a.gpt.missedBoundaryLine ?? -1) >= 0 || (a.claude.missedBoundaryLine ?? -1) >= 0) return null;
+  if ((gpt.missedBoundaryLine ?? -1) >= 0 || (claude.missedBoundaryLine ?? -1) >= 0) return null;
   if (a.jev.answers.length !== a.candidates.length) return null;
-  const yes = new Set(a.gpt.boundaries);
+  const yes = new Set(gpt.boundaries);
   for (let i = 0; i < a.candidates.length; i++) {
     const answer = a.jev.answers[i];
-    if (answer.boundary !== yes.has(i) || !(answer.probability >= JEV_MIN_PROBABILITY)) return null;
+    if (answer.boundary !== yes.has(i) && answer.probability >= JEV_MIN_PROBABILITY) return null;
   }
   const cutLines = [...yes].map((i) => a.candidates[i].line);
   const expected = Math.min(4, Math.max(1, guestSegmentCount(segmentsFrom(cutLines, a.turns.length), a.turns, a.guest)));

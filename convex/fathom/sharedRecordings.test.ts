@@ -482,7 +482,7 @@ describe("the three-model split check", () => {
 
   it.each([
     ["Claude disagrees", { gpt: [1], claude: [], jev: [1] }, "votes_differ"],
-    ["Jev isn't sure", { gpt: [1], claude: [1], jev: [1], jevSure: 0.6 }, "votes_differ"],
+    ["Jev counts three conversations", { gpt: [1], claude: [1], jev: [1], jevCount: 3 }, "votes_differ"],
     ["they agree it is one call", { gpt: [], claude: [], jev: [], jevCount: 1 }, "unanchored_guest_in_segment"],
   ] as const)("asks a person when %s", async (_name, answers, reason) => {
     const f = await fixture("auto");

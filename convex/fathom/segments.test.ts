@@ -132,11 +132,21 @@ describe("agreedCuts", () => {
   it.each([
     ["GPT and Claude differ", { claude: { boundaries: [] } }],
     ["a voter saw a boundary code didn't offer", { gpt: { boundaries: [0], missedBoundaryLine: 7 } }],
-    ["Jev answers the other way", { jev: { answers: [{ boundary: false, probability: 0.95 }], count: 1 } }],
-    ["Jev isn't sure enough", { jev: { answers: [{ boundary: true, probability: 0.7 }], count: 2 } }],
+    ["Jev is sure of the other answer", { jev: { answers: [{ boundary: false, probability: 0.95 }], count: 2 } }],
     ["Jev counts a different number of calls", { jev: { answers: [{ boundary: true, probability: 0.95 }], count: 3 } }],
     ["a vote names a candidate that doesn't exist", { gpt: { boundaries: [4] }, claude: { boundaries: [4] } }],
   ])("returns nothing when %s", (_name, change) => {
     expect(agreedCuts({ ...base, ...change })).toBeNull();
+  });
+  it("doesn't let a place Jev is unsure of outweigh two voters who agree, when Jev's count matches", () => {
+    expect(agreedCuts({ ...base, jev: { answers: [{ boundary: false, probability: 0.6 }], count: 2 } })).toEqual([CUT]);
+    expect(agreedCuts({ ...base, jev: { answers: [{ boundary: false, probability: 0.6 }], count: 1 } })).toBeNull();
+  });
+  it("reads a line just after a place, with only the newcomer speaking in between, as yes to that place", () => {
+    const late = { boundaries: [], missedBoundaryLine: RUI_FIRST + 4 };
+    expect(agreedCuts({ ...base, gpt: late, claude: { ...late, missedBoundaryLine: RUI_FIRST + 5 } })).toEqual([CUT]);
+    // A line inside the first person's conversation is a different place.
+    const early = { boundaries: [0], missedBoundaryLine: 6 };
+    expect(agreedCuts({ ...base, gpt: early, claude: early })).toBeNull();
   });
 });

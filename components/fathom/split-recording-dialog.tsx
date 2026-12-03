@@ -83,7 +83,7 @@ function rangeNote(call: Detail["calls"][number]): string {
     case "models":
       return "The three models agreed on these times.";
     case "speaker":
-      return `This is when ${call.label} spoke. Include what the closer said before and after.`;
+      return `This is when ${call.label} spoke. Widen it only to take in what the closer said to them.`;
     case "none":
       return "Set the start and end.";
   }

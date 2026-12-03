@@ -47,7 +47,8 @@ const MAX_OUTPUT_TOKENS = { gpt: 16_000, claude: 4_000 } as const;
 const TURN_WORDS = 40;
 const FULL_TEXT_LINES = 6;
 const RECORDING_CAP_MICRO_USD = 1_000_000;
-const TENANT_MONTH_CAP_MICRO_USD = 5_000_000;
+// A two-hour recording costs about $0.30 to check.
+const TENANT_MONTH_CAP_MICRO_USD = 30_000_000;
 // The Decisions endpoint reports its cost afterwards; this is held until it does.
 const JEV_RESERVE_MICRO_USD = 150_000;
 const LEASE_MS = 9 * 60_000;
