@@ -174,6 +174,7 @@ export function RecordingCard(props: {
               title: recording.title,
               recordedAt: recording.recordedAt,
               recordedByUserId: recording.recordedByUserId,
+              partsRevision: recording.sourcePartsRevision,
             }}
             open={splitting}
             onOpenChange={setSplitting}

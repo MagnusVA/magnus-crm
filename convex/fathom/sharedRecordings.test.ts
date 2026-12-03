@@ -570,8 +570,10 @@ describe("what a person is shown and allowed", () => {
     const theirs = await f.other.query(api.fathom.recordings.forMeeting, { meetingId: f.danaId });
     expect(theirs).toMatchObject({ part: "waiting" });
     expect(theirs?.sourceRecordingId).toBeUndefined();
+    // With the state of its calls, so a decision from the card is checked even if the recording can't be loaded.
     expect(await f.admin.query(api.fathom.recordings.forMeeting, { meetingId: f.danaId })).toMatchObject({
       sourceRecordingId: source._id,
+      sourcePartsRevision: source.partsRevision,
     });
   });
 
@@ -593,16 +595,37 @@ describe("what a person is shown and allowed", () => {
     expect((await state(f)).dana).toBeDefined();
   });
 
-  it("counts a check that began last month against this month's budget", async () => {
+  it("shows the trial's answer even when an older check from another mode sits before it", async () => {
+    const f = await fixture("shadow");
+    gateway({ gpt: [1], claude: [1], jev: [1] });
+    await ingest(f);
+    const { source } = await state(f);
+    // The first job was queued while the mode was automatic and went stale; the trial's job came after.
+    await f.t.run(async (ctx) => {
+      const first = (await ctx.db.query("fathomSplitJobs").take(1))[0];
+      await ctx.db.patch("fathomSplitJobs", first._id, { status: "stale", mode: "auto" });
+      await requestSplit(ctx, source._id, NOW);
+    });
+    const jobs = await f.t.run((ctx) => ctx.db.query("fathomSplitJobs").take(5));
+    expect(jobs.map((j) => [j.mode, j.status])).toEqual([["auto", "stale"], ["shadow", "queued"]]);
+    const before = await f.closer.action(api.fathom.review.detail, { recordingId: source._id });
+    await f.t.action(internal.fathom.split.run, { jobId: jobs[1]._id });
+    const after = await f.closer.action(api.fathom.review.detail, { recordingId: source._id });
+    expect(after.calls.map((c) => c.proposedBy)).toEqual(["models", "models"]);
+    expect(after.reviewToken).not.toBe(before.reviewToken);
+  });
+
+  it("counts a check's own earlier spend even when it began before the 30 days counted", async () => {
     const f = await fixture("auto");
     gateway({ gpt: [1], claude: [1], jev: [1] });
     await ingest(f);
     const queued = await job(f);
-    // Created before the month began, and holding most of what one recording may cost.
+    // Created before the window, and holding most of what one recording may cost.
     await f.t.run((ctx) =>
-      ctx.db.patch("fathomSplitJobs", queued._id, { createdAt: Date.parse("2026-10-31T23:59:00Z"), carriedMicroUsd: 900_000 }),
+      ctx.db.patch("fathomSplitJobs", queued._id, { createdAt: NOW - 40 * 24 * 60 * MIN, carriedMicroUsd: 900_000 }),
     );
     const claimed = await f.t.mutation(internal.fathom.split.claim, { jobId: queued._id });
+    expect(claimed).not.toBeNull();
     expect(
       await f.t.mutation(internal.fathom.split.reserve, {
         jobId: queued._id,
@@ -1008,6 +1031,7 @@ describe("the three-model split check", () => {
     await ingest(f);
     const queued = await job(f);
     const claimed = await f.t.mutation(internal.fathom.split.claim, { jobId: queued._id });
+    expect(claimed).not.toBeNull();
     // Together they pass the $1 a recording may cost; the first two alone would not.
     const held = await f.t.mutation(internal.fathom.split.reserve, {
       jobId: queued._id,

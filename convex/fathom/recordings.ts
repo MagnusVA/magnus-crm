@@ -59,11 +59,15 @@ export const recordingView = v.object({
   // The longer recording a part was cut from, for whoever may open it to
   // change the split: the closer who recorded it, or an admin.
   sourceRecordingId: v.optional(v.id("callRecordings")),
+  // The state of that recording's calls, so a decision made from the meeting
+  // card is checked against it even when the recording itself can't be loaded.
+  sourcePartsRevision: v.optional(v.number()),
 });
 export function toRecordingView(
   row: Doc<"callRecordings">,
   tenant: Doc<"tenants"> | null = null,
   viewer?: Pick<RecordingActor, "userId" | "role">,
+  source: Doc<"callRecordings"> | null = null,
 ) {
   // Only they can open the longer recording: `review.access` turns anyone else away.
   const maySplit =
@@ -92,6 +96,7 @@ export function toRecordingView(
       ? {
           part: served ? ("ready" as const) : ("waiting" as const),
           ...(maySplit ? { sourceRecordingId: row.sourceRecordingId } : {}),
+          ...(maySplit && source ? { sourcePartsRevision: source.partsRevision ?? 0 } : {}),
         }
       : {}),
   };
@@ -128,9 +133,13 @@ export async function getRecordingForMeeting(
     .query("callRecordings")
     .withIndex("by_meetingId", (q) => q.eq("meetingId", meetingId))
     .first();
-  return row && row.tenantId === actor.tenantId && row.matchStatus === "matched"
-    ? toRecordingView(row, await ctx.db.get("tenants", actor.tenantId), actor)
-    : null;
+  if (!row || row.tenantId !== actor.tenantId || row.matchStatus !== "matched") return null;
+  return toRecordingView(
+    row,
+    await ctx.db.get("tenants", actor.tenantId),
+    actor,
+    row.sourceRecordingId ? await ctx.db.get("callRecordings", row.sourceRecordingId) : null,
+  );
 }
 export const attachArgs = {
   recordingId: v.id("callRecordings"),

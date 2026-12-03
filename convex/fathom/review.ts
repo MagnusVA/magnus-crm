@@ -223,13 +223,16 @@ export const access = internalQuery({
 
 /** Names what a dialog showed: the state of the recording's calls, and the trial answer on record for them. */
 async function reviewTokenOf(ctx: QueryCtx | MutationCtx, row: Doc<"callRecordings">) {
-  const job = await ctx.db
+  // The newest answer for this state of the recording: an older job from another mode may sit before it.
+  const jobs = await ctx.db
     .query("fathomSplitJobs")
     .withIndex("by_recordingId_and_partsRevision", (q) =>
       q.eq("recordingId", row._id).eq("partsRevision", row.partsRevision ?? 0),
     )
-    .first();
-  return { job, token: `${row.partsRevision ?? 0}:${job?.status === "agreed" ? job._id : "-"}` };
+    .order("desc")
+    .take(10);
+  const job = jobs.find((j) => j.status === "agreed");
+  return { job, token: `${row.partsRevision ?? 0}:${job?._id ?? "-"}` };
 }
 
 const staleDialog = () =>
@@ -378,9 +381,10 @@ function speakerSpans(a: Access, lines: TranscriptLine[], speakers: Speaker[], s
             // The same folding that made these lines one speaker.
             speakerKey(l) === speakerKey({ speaker: s.name, email: s.email }) &&
             l.text.trim() !== "" &&
-            // Inclusive, as a save is: a line in the same second as the span's first or last is inside it.
-            lineMs(l.timestamp) >= startMs &&
-            lineMs(l.timestamp) <= endMs,
+            // Whole seconds and inclusive, as a save is: a line in the same
+            // second as the span's first or last line is inside it.
+            second(lineMs(l.timestamp)) >= second(startMs) &&
+            second(lineMs(l.timestamp)) <= second(endMs),
         ),
     );
     if (!intruder) spans.set(part, { startMs, endMs });
@@ -437,18 +441,20 @@ function sameSeconds(
   range: { startLine: number; endLineExclusive: number },
   times: { startMs: number; endMs: number },
 ) {
-  const second = (ms: number) => Math.floor(ms / 1000);
   return (
     second(lineMs(lines[range.startLine].timestamp)) === second(times.startMs) &&
     second(lineMs(lines[range.endLineExclusive - 1].timestamp)) === second(times.endMs)
   );
 }
 
-/** The lines from the first at or after `startMs` to the last at or before `endMs`. */
+/** The dialog works in whole seconds: suggestions, preview and save all compare these. */
+const second = (ms: number) => Math.floor(ms / 1000);
+
+/** The lines from the first in or after `startMs`'s second to the last in or before `endMs`'s second. */
 function lineRange(lines: TranscriptLine[], startMs: number, endMs: number) {
-  let startLine = lines.findIndex((l) => lineMs(l.timestamp) >= startMs);
+  let startLine = lines.findIndex((l) => second(lineMs(l.timestamp)) >= second(startMs));
   if (startLine < 0) startLine = lines.length;
-  let endLineExclusive = lines.findIndex((l) => lineMs(l.timestamp) > endMs);
+  let endLineExclusive = lines.findIndex((l) => second(lineMs(l.timestamp)) > second(endMs));
   if (endLineExclusive < 0) endLineExclusive = lines.length;
   return { startLine, endLineExclusive: Math.max(startLine, endLineExclusive) };
 }

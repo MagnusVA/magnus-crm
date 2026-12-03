@@ -54,10 +54,13 @@ const MAX_OUTPUT_TOKENS = { gpt: 16_000, claude: 4_000 } as const;
 const TURN_WORDS = 40;
 const FULL_TEXT_LINES = 6;
 const RECORDING_CAP_MICRO_USD = 1_000_000;
-// A two-hour recording costs about $0.30 to check.
+// A tenant's checks in any 30 days. A two-hour recording costs about $0.30 to check.
 const TENANT_MONTH_CAP_MICRO_USD = 30_000_000;
 // The Decisions endpoint reports its cost afterwards; this is held until it does.
 const JEV_RESERVE_MICRO_USD = 150_000;
+const BUDGET_WINDOW_MS = 30 * 86_400_000;
+const MAX_WINDOW_JOBS = 1000;
+const MAX_RECORDING_JOBS = 200;
 const LEASE_MS = 9 * 60_000;
 // Well inside the lease, so a voter that hangs still leaves time to record the others.
 const VOTER_TIMEOUT_MS = 4 * 60_000;
@@ -285,26 +288,26 @@ export const reserve = internalMutation({
     if (!job || job.status !== "running" || job.claim?.token !== a.token) return false;
     const total = a.holds.reduce((n, hold) => n + hold.maxMicroUsd, 0);
     const asked = new Set(a.holds.map((hold) => hold.voter));
-    const monthStart = new Date();
-    monthStart.setUTCDate(1);
-    monthStart.setUTCHours(0, 0, 0, 0);
+    // The last 30 days, not the calendar month: a job lives minutes, so every
+    // job that holds anything is inside the window, and no date resets it.
     const month = await ctx.db
       .query("fathomSplitJobs")
       .withIndex("by_tenantId_and_createdAt", (q) =>
-        q.eq("tenantId", job.tenantId).gte("createdAt", monthStart.getTime()),
+        q.eq("tenantId", job.tenantId).gte("createdAt", Date.now() - BUDGET_WINDOW_MS),
       )
-      .take(1000);
-    // A job created last month that is still running counts in this one: what it holds is spent now.
+      .take(MAX_WINDOW_JOBS);
     const counted = month.some((j) => j._id === job._id) ? month : [...month, job];
-    // A recording's cap is for the recording, whichever month its checks ran in.
+    // A recording's cap is for the recording, whenever its checks ran.
     const sameRecording = await ctx.db
       .query("fathomSplitJobs")
       .withIndex("by_recordingId_and_partsRevision", (q) => q.eq("recordingId", job.recordingId))
-      .take(200);
+      .take(MAX_RECORDING_JOBS);
     const over =
       counted.reduce((n, j) => n + held(j), 0) + total > TENANT_MONTH_CAP_MICRO_USD ||
       sameRecording.reduce((n, j) => n + held(j), 0) + total > RECORDING_CAP_MICRO_USD ||
-      month.length >= 1000;
+      // More jobs than were read: the sums are incomplete, so nothing more is spent.
+      month.length >= MAX_WINDOW_JOBS ||
+      sameRecording.length >= MAX_RECORDING_JOBS;
     await ctx.db.patch("fathomSplitJobs", job._id, {
       votes: [
         ...job.votes.filter((vote) => !asked.has(vote.voter)),

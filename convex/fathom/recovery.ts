@@ -3,6 +3,7 @@ import { z } from "zod";
 import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import { internalAction, internalMutation, internalQuery } from "../_generated/server";
+import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
 import { log } from "../lib/observability/log";
 import {
   hasSecondCaller,
@@ -35,7 +36,6 @@ import { parseTranscript, type TranscriptLine } from "./validators";
 const TRANSCRIPT_DAYS = 90;
 const PAGE = 5;
 const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
-// Rows carry a summary and action items: this many stay well inside what one query may read.
 const UNASSESSED_SCAN = 1_000;
 const MAX_FETCH_RETRIES = 5;
 const MAX_RETRY_WAIT_MS = 10 * 60_000;
@@ -201,19 +201,24 @@ export const assessLegacy = internalAction({
 
 /**
  * How many matched recordings with a live transcript were never assessed:
- * zero once the check has run. It reads the newest `UNASSESSED_SCAN`
- * recordings; `complete` is false when there are more than that.
+ * zero once the check has run. It reads the newest recordings, up to
+ * `UNASSESSED_SCAN` or what one query may read; `complete` is false when
+ * there are more than it read.
  */
 export const unassessedCount = internalQuery({
   args: {},
   returns: v.object({ unassessed: v.number(), scanned: v.number(), complete: v.boolean() }),
   handler: async (ctx) => {
     const now = Date.now();
-    const rows = await ctx.db
-      .query("callRecordings")
-      .withIndex("by_transcriptDeletedAt_and_createdAt", (q) => q.eq("transcriptDeletedAt", undefined))
-      .order("desc")
-      .take(UNASSESSED_SCAN);
+    // Stops at the row limit or before the transaction's own read limits, whichever comes first.
+    const { rows, capped } = await readLiveQueryRows(
+      ctx.db
+        .query("callRecordings")
+        .withIndex("by_transcriptDeletedAt_and_createdAt", (q) => q.eq("transcriptDeletedAt", undefined))
+        .order("desc"),
+      UNASSESSED_SCAN,
+      createLiveReadState(ctx),
+    );
     return {
       unassessed: rows.filter(
         (row) =>
@@ -224,7 +229,7 @@ export const unassessedCount = internalQuery({
           expiry(row) > now,
       ).length,
       scanned: rows.length,
-      complete: rows.length < UNASSESSED_SCAN,
+      complete: !capped,
     };
   },
 });
