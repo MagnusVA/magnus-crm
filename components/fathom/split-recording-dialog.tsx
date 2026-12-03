@@ -381,6 +381,7 @@ function SplitForm({
       await saveSplit({
         recordingId,
         expectedRevision: detail.partsRevision,
+        reviewToken: detail.reviewToken,
         calls: values.calls.map((call) => ({
           meetingId: call.meetingId as Id<"meetings">,
           startMs: parseClock(call.start)!,
@@ -411,6 +412,7 @@ function SplitForm({
             index={index}
             note={field.note}
             recordingId={recordingId}
+            reviewToken={detail.reviewToken}
             meetings={meetings}
             onEdit={recheck}
             onRemove={() => {
@@ -483,6 +485,7 @@ function CallFields({
   index,
   note,
   recordingId,
+  reviewToken,
   meetings,
   onEdit,
   onRemove,
@@ -491,6 +494,8 @@ function CallFields({
   index: number;
   note: string;
   recordingId: Id<"callRecordings">;
+  /** From the dialog's own load: preview and save must work on what it showed. */
+  reviewToken: string;
   meetings: Meeting[];
   onEdit: () => void;
   onRemove: () => void;
@@ -507,7 +512,7 @@ function CallFields({
     if (startMs === null || endMs === null) return;
     setChecking(true);
     try {
-      setPreview({ startMs, endMs, lines: await loadPreview({ recordingId, startMs, endMs }) });
+      setPreview({ startMs, endMs, lines: await loadPreview({ recordingId, startMs, endMs, reviewToken }) });
     } catch (error) {
       toast.error(getErrorMessage(error, "Couldn't load these lines."));
     } finally {

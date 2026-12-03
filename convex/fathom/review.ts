@@ -159,6 +159,8 @@ type Access = {
     omitLines?: number[];
   })[];
   shadow: { meetingId: Id<"meetings">; startLine: number; endLineExclusive: number; omitLines?: number[] }[];
+  /** Changes whenever what the dialog would show changes: the parts, or a trial answer arriving. */
+  reviewToken: string;
 };
 
 /** Lets in the closer who recorded it, or an admin of its tenant. */
@@ -217,9 +219,13 @@ export const access = internalQuery({
       candidates,
       calls,
       shadow: job?.status === "agreed" ? (job.result ?? []) : [],
+      reviewToken: `${row.partsRevision ?? 0}:${job?.status === "agreed" ? job._id : "-"}`,
     };
   },
 });
+
+const staleDialog = () =>
+  rejectRequest("fathom.split_stale", "This recording changed since you opened it. Close this and open it again.");
 
 const storedLines = z.array(
   z.object({ speaker: z.string(), email: z.string().optional(), timestamp: z.string(), text: z.string() }),
@@ -254,6 +260,8 @@ export const detail = action({
   args: { recordingId: v.id("callRecordings") },
   returns: v.object({
     partsRevision: v.number(),
+    // Sent back with preview and save, so both work on what this answer showed.
+    reviewToken: v.string(),
     durationMs: v.number(),
     speakers: v.array(
       v.object({
@@ -287,6 +295,7 @@ export const detail = action({
     const spans = speakerSpans(a, lines, speakers, staff);
     return {
       partsRevision: a.partsRevision,
+      reviewToken: a.reviewToken,
       durationMs: a.durationMs,
       speakers: speakers
         .filter((s) => s.words > 0)
@@ -372,7 +381,12 @@ function speakerSpans(a: Access, lines: TranscriptLine[], speakers: Speaker[], s
 
 /** The first and last lines of a range, so a person can see a cut is in the right place. */
 export const preview = action({
-  args: { recordingId: v.id("callRecordings"), startMs: v.number(), endMs: v.number() },
+  args: {
+    recordingId: v.id("callRecordings"),
+    startMs: v.number(),
+    endMs: v.number(),
+    reviewToken: v.optional(v.string()),
+  },
   returns: v.object({
     first: v.array(v.object({ at: v.string(), speaker: v.string(), text: v.string() })),
     last: v.array(v.object({ at: v.string(), speaker: v.string(), text: v.string() })),
@@ -383,6 +397,7 @@ export const preview = action({
   handler: async (ctx, args) => {
     await requireTenantUserFromAction(ctx, [...ROLES]);
     const a: Access = await ctx.runQuery(internal.fathom.review.access, { recordingId: args.recordingId });
+    if (args.reviewToken !== undefined && args.reviewToken !== a.reviewToken) throw staleDialog();
     const lines = await sourceLines(ctx, a);
     // A range on record, shown at its own times, is previewed exactly as it would be saved.
     const shown = rangeOnRecord(a, lines, args);
@@ -437,6 +452,7 @@ export const saveSplit = action({
   args: {
     recordingId: v.id("callRecordings"),
     expectedRevision: v.number(),
+    reviewToken: v.optional(v.string()),
     calls: v.array(v.object({ meetingId: v.id("meetings"), startMs: v.number(), endMs: v.number() })),
   },
   returns: v.null(),
@@ -445,8 +461,12 @@ export const saveSplit = action({
     if (args.calls.length > MAX_CALLS)
       throw rejectRequest("fathom.split_invalid", `A recording can be split into at most ${MAX_CALLS} calls.`);
     const a: Access = await ctx.runQuery(internal.fathom.review.access, { recordingId: args.recordingId });
-    if (a.partsRevision !== args.expectedRevision)
-      throw rejectRequest("fathom.split_stale", "This recording changed since you opened it. Close this and open it again.");
+    // The parts changed, or a trial answer arrived: the ranges on record aren't the ones this dialog showed.
+    if (
+      a.partsRevision !== args.expectedRevision ||
+      (args.reviewToken !== undefined && args.reviewToken !== a.reviewToken)
+    )
+      throw staleDialog();
     const lines = await sourceLines(ctx, a);
     const stored: Id<"_storage">[] = [];
     let outcome: string;

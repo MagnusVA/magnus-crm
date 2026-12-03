@@ -671,7 +671,19 @@ describe("the three-model split check", () => {
     const f = await fixture("shadow");
     gateway({ gpt: [1], claude: [1], jev: [1] });
     await ingest(f);
+    // A dialog opened before the models answered:
+    const early = await proposed(f);
     const done = await runSplit(f);
+    // It can't preview or save against ranges it never showed.
+    const stale = { recordingId: early.source._id, reviewToken: early.detail.reviewToken };
+    expect(
+      await f.closer.action(api.fathom.review.preview, { ...stale, startMs: 0, endMs: MIN }).then(() => "ok", getErrorCode),
+    ).toBe("fathom.split_stale");
+    expect(
+      await f.closer
+        .action(api.fathom.review.saveSplit, { ...stale, expectedRevision: early.detail.partsRevision, calls: early.calls })
+        .then(() => "saved", getErrorCode),
+    ).toBe("fathom.split_stale");
     expect(done).toMatchObject({ status: "agreed", mode: "shadow" });
     expect(done.result?.map((r) => r.meetingId)).toEqual([f.danaId, f.ruiId]);
     const after = await state(f);
