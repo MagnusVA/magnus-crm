@@ -1171,6 +1171,24 @@ describe("the three-model split check", () => {
     expect(await job(f)).toMatchObject({ status: "running", carriedMicroUsd: 70_000, votes: [] });
   });
 
+  it("counts what a worker that died had paid for when the check no longer applies", async () => {
+    const f = await fixture("auto");
+    gateway({ gpt: [1], claude: [1], jev: [1] });
+    await ingest(f);
+    const queued = await job(f);
+    // The worker died after one answer, and the calls changed before the next attempt.
+    await f.t.run((ctx) =>
+      ctx.db.patch("fathomSplitJobs", queued._id, {
+        status: "running",
+        claim: { token: "dead", leaseUntil: NOW - 1 },
+        partsRevision: queued.partsRevision + 1,
+        votes: [{ voter: "gpt", outcome: "ok", boundaries: [0], reservedMicroUsd: 90_000, costMicroUsd: 70_000 }],
+      }),
+    );
+    expect(await f.t.mutation(internal.fathom.split.claim, { jobId: queued._id })).toBeNull();
+    expect(await job(f)).toMatchObject({ status: "stale", reason: "parts_changed", spentMicroUsd: 70_000 });
+  });
+
   it("leaves a split a person made alone", async () => {
     const f = await fixture("auto");
     const sent = gateway({ gpt: [1], claude: [1], jev: [1] });

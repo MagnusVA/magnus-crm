@@ -183,6 +183,8 @@ export const claim = internalMutation({
         reason,
         finishedAt: now,
         claim: undefined,
+        // A worker that died may have paid for votes this job never recorded as spent.
+        spentMicroUsd: held(job),
         stagedStorageIds: undefined,
       });
       // The recording was taken out of review for this check. Nothing will
