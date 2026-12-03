@@ -25,7 +25,7 @@ A closer who starts every call from a personal Zoom room gets recordings Fathom 
 - **Never a link.** Time alone; a person with two candidate bookings; a meeting that already has a recording; a meeting a person took off this recording. These are stored as `suggestedMeetingIds` for a person to confirm with one click.
 - Speaker names are compared inside the action and never stored, logged or scheduled.
 
-Replayed over the 123 labeled recordings: 65 of 85 real bookings linked, none wrong, no real call dropped.
+Replayed over the 123 labeled recordings: 65 of 85 real bookings linked, none wrong, no real call dropped; the other 20 are suggestions or need a person. 42 of the 66 recordings that hold one booking count as one call straight away.
 
 ## One call or several
 
