@@ -4,7 +4,7 @@ import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import { internalAction, internalMutation, internalQuery } from "../_generated/server";
 import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
-import { log } from "../lib/observability/log";
+import { log, reportError } from "../lib/observability/log";
 import {
   hasSecondCaller,
   leadsOf,
@@ -426,12 +426,20 @@ export const rematch = internalAction({
           return null;
         }
         // Still failing, or a file that can't be parsed: it waits for the next run.
-        log.warn("fathom.rematch.skipped", {
-          tenantId: a.tenantId,
-          userId: a.userId,
-          recordingId: row.recordingId,
-          reason: error instanceof FathomRetry ? "fathom_busy" : "unreadable",
-        });
+        // A new error with a fixed message: the caught one can quote transcript text.
+        const busy = error instanceof FathomRetry;
+        reportError(
+          "fathom.rematch.skipped",
+          new Error(busy ? "Fathom asked to wait more times than a rematch allows" : "A recording's transcript could not be read"),
+          {
+            severity: "warning",
+            integration: "fathom",
+            fingerprint: `fathom.rematch.skipped:${busy ? "fathom_busy" : "unreadable"}`,
+            tenantId: a.tenantId,
+            userId: a.userId,
+            recordingId: row.recordingId,
+          },
+        );
         continue;
       }
       const context = await ctx.runQuery(internal.fathom.recovery.matchContextFor, {
