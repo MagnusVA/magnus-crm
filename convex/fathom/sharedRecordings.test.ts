@@ -752,6 +752,18 @@ describe("the three-model split check", () => {
     expect(saved.dana!.slice).toMatchObject({ verifiedBy: "manual", omitLines: [5] });
     expect(await text(f, saved.dana!._id)).not.toContain("STRAY-ONLY");
     expect(await text(f, saved.dana!._id)).toContain("DANA-ONLY");
+    // The same times given to another meeting are the same lines, with the same word left out:
+    // what the preview showed is what gets saved.
+    const samId = await meeting(f, "Sam Okafor", START + 85 * MIN);
+    const again = await proposed(f, f.admin);
+    await f.admin.action(api.fathom.review.saveSplit, {
+      recordingId: source._id,
+      expectedRevision: again.detail.partsRevision,
+      calls: [{ ...again.calls[0], meetingId: samId }, again.calls[1]],
+    });
+    const moved = (await state(f)).all.find((r) => r.meetingId === samId)!;
+    expect(moved.slice).toMatchObject({ omitLines: [5] });
+    expect(await text(f, moved._id)).not.toContain("STRAY-ONLY");
   });
 
   it("sends a recording to a person when a meeting is added to calls the models already split", async () => {

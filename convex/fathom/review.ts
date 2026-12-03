@@ -385,7 +385,7 @@ export const preview = action({
     const a: Access = await ctx.runQuery(internal.fathom.review.access, { recordingId: args.recordingId });
     const lines = await sourceLines(ctx, a);
     // A range on record, shown at its own times, is previewed exactly as it would be saved.
-    const shown = [...knownRanges(a, lines).values()].find((r) => sameSeconds(lines, r, args));
+    const shown = rangeOnRecord(a, lines, args);
     const range = shown ?? lineRange(lines, args.startMs, args.endMs);
     const omit = new Set(shown?.omitLines ?? []);
     const inside = lines.slice(range.startLine, range.endLineExclusive).filter((_, i) => !omit.has(range.startLine + i));
@@ -401,6 +401,11 @@ export const preview = action({
     };
   },
 });
+
+/** The range on record that the dialog shows at exactly these times, if any. Preview and save both use it. */
+function rangeOnRecord(a: Access, lines: TranscriptLine[], times: { startMs: number; endMs: number }) {
+  return [...knownRanges(a, lines).values()].find((r) => sameSeconds(lines, r, times));
+}
 
 /** Times in the dialog are whole seconds: true when a range's first and last line fall in those seconds. */
 function sameSeconds(
@@ -447,13 +452,12 @@ export const saveSplit = action({
     let outcome: string;
     try {
       const parts = [];
-      const known = knownRanges(a, lines);
       for (const call of args.calls) {
-        // Times are whole seconds. A range left as it was shown keeps its exact
-        // lines, and the lines that were left out of it stay out.
-        const shown = known.get(call.meetingId);
-        const unchanged = shown !== undefined && sameSeconds(lines, shown, call);
-        const range: { startLine: number; endLineExclusive: number; omitLines?: number[] } = unchanged
+        // Times are whole seconds. A range left at the times it was shown with
+        // keeps its exact lines, and the lines left out of it stay out, whichever
+        // meeting the person gives it to: the same lookup the preview uses.
+        const shown = rangeOnRecord(a, lines, call);
+        const range: { startLine: number; endLineExclusive: number; omitLines?: number[] } = shown
           ? { startLine: shown.startLine, endLineExclusive: shown.endLineExclusive, omitLines: shown.omitLines }
           : lineRange(lines, call.startMs, call.endMs);
         if (range.endLineExclusive <= range.startLine)
