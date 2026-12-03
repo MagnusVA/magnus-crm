@@ -289,6 +289,8 @@ export const detail = action({
         firstMs: v.number(),
         lastMs: v.number(),
         words: v.number(),
+        // Nobody else speaks between their first line and their last.
+        alone: v.boolean(),
       }),
     ),
     calls: v.array(
@@ -318,14 +320,15 @@ export const detail = action({
       reviewToken: a.reviewToken,
       durationMs: a.durationMs,
       speakers: speakers
-        .filter((s) => s.words > 0)
-        .map((s) => ({
+        .map((s, at) => ({
           name: label({ speaker: s.name, email: s.email }),
           staff: staffKind(s, staff) !== null,
           firstMs: s.firstMs,
           lastMs: s.lastMs,
           words: s.words,
-        })),
+          alone: spanAlone(lines, speakers, staff, [at]) !== null,
+        }))
+        .filter((s) => s.words > 0),
       calls: a.calls.map((call): DetailCall => {
         const base = { meetingId: call.meetingId, label: call.label, scheduledAt: call.scheduledAt, state: call.state };
         const range = known.get(call.meetingId);

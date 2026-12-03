@@ -1341,8 +1341,11 @@ describe("the Recordings desk", () => {
     await f.t.run((ctx) => ctx.db.patch("callRecordings", source._id, { scope: undefined }));
     const choice = (await open(f, source._id)).choices.find((c) => c.meetingId === f.danaId)!;
     expect(choice).toMatchObject({ likeness: "same", severalCalls: true });
-    // No times are guessed across someone else's words.
-    expect(choice.startMs).toBeUndefined();
+    // Both guests get a row in the editor; no times are guessed across someone else's words.
+    expect((await open(f, source._id)).unclaimed).toMatchObject([
+      { name: "Dana Whitfield", alone: false, meetingId: f.danaId },
+      { name: "Galaxy S21", alone: false },
+    ]);
   });
 
   it("finds the caller among the closer's other days, by name before time", async () => {
@@ -1352,7 +1355,7 @@ describe("the Recordings desk", () => {
     await ingest(f, payload({ transcript: [closerLine(0), ...talk("Jo Martin", 1, 29, DANA)] }));
     const [row] = await rows(f);
     expect((await open(f, row._id)).choices).toMatchObject([
-      { meetingId: jo, likeness: "same", startMs: MIN, endMs: 29 * MIN },
+      { meetingId: jo, likeness: "same" },
       { label: "Dana Whitfield", likeness: null },
       { label: "Rui Almeida", likeness: null },
     ]);

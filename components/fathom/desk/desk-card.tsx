@@ -345,40 +345,44 @@ function Decision(props: Omit<DeskCardProps, "ref">) {
         </div>
       ) : null}
 
-      <div className="flex flex-wrap gap-2">
-        {action && action.kind !== "choose" ? (
-          <Button
-            size="lg"
-            className={PRIMARY}
-            disabled={busy}
-            onClick={props.onPrimary}
-            aria-keyshortcuts="Enter"
-            data-desk-primary=""
-          >
-            {busy ? <Spinner /> : <KeyHint tone="lime">↵</KeyHint>}
-            <span className="truncate">{primaryLabel(action, evidence)}</span>
-          </Button>
-        ) : null}
-        {action?.kind === "add_call" && evidence ? (
-          <Button size="lg" variant="outline" className="h-9 max-w-full bg-card px-3.5" disabled={busy} onClick={props.onSaveAnyway}>
-            No, save without it
-          </Button>
-        ) : null}
-        {!split ? (
-          <Button
-            size="lg"
-            variant="outline"
-            className="h-9 gap-2 bg-card px-3.5"
-            disabled={busy || !ready}
-            onClick={props.onNotSales}
-            aria-keyshortcuts="N"
-          >
-            <KeyHint>N</KeyHint>
-            Not a sales call
-          </Button>
-        ) : null}
-      </div>
-      {action ? <p className="text-[13px] leading-[1.45] text-muted-foreground">{consequence(action)}</p> : null}
+      {props.asked ? null : (
+        <div className="flex flex-wrap gap-2">
+          {action && action.kind !== "choose" ? (
+            <Button
+              size="lg"
+              className={PRIMARY}
+              disabled={busy}
+              onClick={props.onPrimary}
+              aria-keyshortcuts="Enter"
+              data-desk-primary=""
+            >
+              {busy ? <Spinner /> : <KeyHint tone="lime">↵</KeyHint>}
+              <span className="truncate">{primaryLabel(action, evidence)}</span>
+            </Button>
+          ) : null}
+          {action?.kind === "add_call" && evidence ? (
+            <Button size="lg" variant="outline" className="h-9 max-w-full bg-card px-3.5" disabled={busy} onClick={props.onSaveAnyway}>
+              No, save without it
+            </Button>
+          ) : null}
+          {!split ? (
+            <Button
+              size="lg"
+              variant="outline"
+              className="h-9 gap-2 bg-card px-3.5"
+              disabled={busy || !ready}
+              onClick={props.onNotSales}
+              aria-keyshortcuts="N"
+            >
+              <KeyHint>N</KeyHint>
+              Not a sales call
+            </Button>
+          ) : null}
+        </div>
+      )}
+      {action && !props.asked ? (
+        <p className="text-[13px] leading-[1.45] text-muted-foreground">{consequence(action)}</p>
+      ) : null}
       {props.error ? (
         <p role="alert" className="text-sm text-danger-ink">
           {props.error}
@@ -487,4 +491,3 @@ function ChoiceRow({
     </button>
   );
 }
-

@@ -254,11 +254,7 @@ export function likeness(
   if (email && person.emails.length) return person.emails.includes(email) ? "same" : null;
   const tokens = nameTokens(speaker.name);
   if (!tokens.length) return null;
-  if (
-    person.names.some((name) => nameRelation(speaker.name, name)) ||
-    person.emails.some((own) => tokens.every((token) => own.split("@")[0].includes(token)))
-  )
-    return "same";
+  if (person.names.some((name) => nameRelation(speaker.name, name))) return "same";
   return person.names.some((name) => nameTokens(name).some((token) => tokens.includes(token))) ? "part" : null;
 }
 
@@ -300,7 +296,7 @@ const evidenceView = v.object({
       last: v.array(shownLine),
     }),
   ),
-  // Guests who really spoke outside every call above, and when.
+  // Guests who really spoke outside every call above, and when. All of them while no call is linked.
   unclaimed: v.array(
     v.object({
       name: v.string(),
@@ -308,6 +304,8 @@ const evidenceView = v.object({
       endMs: v.number(),
       // Nobody else speaks between those times.
       alone: v.boolean(),
+      // The one unrecorded booking in their name.
+      meetingId: v.optional(v.id("meetings")),
     }),
   ),
   // Booked while it ran, on no call above, and without a recording of their own.
@@ -319,9 +317,6 @@ const evidenceView = v.object({
       // It already has another recording.
       taken: v.boolean(),
       likeness: v.union(v.literal("same"), v.literal("part"), v.null()),
-      // When the guests who look like them spoke, if nobody else did in between.
-      startMs: v.optional(v.number()),
-      endMs: v.optional(v.number()),
       // Someone else is on it too, so the whole recording isn't known to be this meeting's.
       severalCalls: v.boolean(),
     }),
@@ -399,12 +394,17 @@ export function readEvidence(f: Facts, lines: TranscriptLine[]): DeskEvidence {
 
   const unclaimed: DeskEvidence["unclaimed"] = [];
   // Until every call has its times, nobody is known to be outside them.
-  if (calls.length && calls.every((call) => call.agreed))
+  if (calls.every((call) => call.agreed))
     speakers.forEach((speaker, at) => {
       if (!guest[at]) return;
       const outside = turns.filter((turn, line) => turn.speaker === at && turn.words > 0 && !covered.has(line));
       if (outside.reduce((n, turn) => n + turn.words, 0) < REAL_SPEECH_WORDS) return;
+      const theirs = f.booked.filter((b) => {
+        const person = a.candidates.find((c) => c.meetingId === b.meetingId);
+        return person !== undefined && likeness(speaker, person) === "same";
+      });
       unclaimed.push({
+        ...(theirs.length === 1 ? { meetingId: theirs[0].meetingId } : {}),
         name: nameOf(speaker),
         startMs: outside[0].atMs,
         endMs: outside[outside.length - 1].atMs,
@@ -417,9 +417,9 @@ export function readEvidence(f: Facts, lines: TranscriptLine[]): DeskEvidence {
   // More than one call, as far as anyone can tell: another guest, or someone
   // else booked while it ran who has no other recording. Transcripts can name
   // two callers "iPhone", or one after the closer, so neither is enough alone.
-  const several = (who: number[], leadId: Id<"leads"> | null) =>
+  const several = (leadId: Id<"leads"> | null) =>
     f.shared ||
-    guests.filter((at) => !who.includes(at)).length > (who.length ? 0 : 1) ||
+    guests.length > 1 ||
     (leadId
       ? f.booked.some((b) => b.leadId !== leadId && b.scheduledAt >= a.recordingStartAt)
       : new Set(f.booked.map((b) => b.leadId)).size > 1);
@@ -432,14 +432,9 @@ export function readEvidence(f: Facts, lines: TranscriptLine[]): DeskEvidence {
       .map((meeting) => {
         const candidate = a.candidates.find((c) => c.meetingId === meeting.meetingId);
         const person = candidate ?? { names: [meeting.label], emails: [] };
-        const like = guests.map((at) => ({ at, how: likeness(speakers[at], person) }));
-        const same = like.flatMap((l) => (l.how === "same" ? [l.at] : []));
-        return {
-          meeting,
-          same,
-          best: same.length ? ("same" as const) : like.some((l) => l.how === "part") ? ("part" as const) : null,
-          leadId: candidate?.leadId ?? null,
-        };
+        const like = guests.map((at) => likeness(speakers[at], person));
+        const best = like.find((how) => how === "same") ?? like.find((how) => how === "part") ?? null;
+        return { meeting, best, leadId: candidate?.leadId ?? null };
       })
       .filter(
         ({ meeting, best }) => best !== null || f.suggested.includes(meeting.meetingId) || distance(meeting) <= NEARBY_MS,
@@ -451,13 +446,7 @@ export function readEvidence(f: Facts, lines: TranscriptLine[]): DeskEvidence {
           distance(x.meeting) - distance(y.meeting),
       )
       .slice(0, MAX_CHOICES)
-      .map(({ meeting, best, same, leadId }) => ({
-        ...meeting,
-        taken: false,
-        likeness: best,
-        ...(spanAlone(lines, speakers, staff, same) ?? {}),
-        severalCalls: several(same, leadId),
-      }));
+      .map(({ meeting, best, leadId }) => ({ ...meeting, taken: false, likeness: best, severalCalls: several(leadId) }));
   };
 
   return {
@@ -484,7 +473,7 @@ export function readEvidence(f: Facts, lines: TranscriptLine[]): DeskEvidence {
       scheduledAt >= a.recordingStartAt ? [{ meetingId, label: name, scheduledAt }] : [],
     ),
     choices: calls.length ? [] : choicesFor(),
-    severalCalls: several([], null),
+    severalCalls: several(null),
   };
 }
 

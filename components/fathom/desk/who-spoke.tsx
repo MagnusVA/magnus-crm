@@ -12,7 +12,8 @@ const percent = (ms: number, of: number) => `${Math.min(100, Math.max(0, (ms / M
  */
 export function WhoSpoke({ evidence }: { evidence: DeskEvidence }) {
   const { durationMs, calls } = evidence;
-  const left = new Set(evidence.unclaimed.map((guest) => guest.name));
+  // Only once calls are linked is anyone left out of them.
+  const left = new Set(calls.length ? evidence.unclaimed.map((guest) => guest.name) : []);
   const first = (speaker: DeskEvidence["speakers"][number]) => speaker.talk[0]?.startMs ?? 0;
   const speakers = [...evidence.speakers].sort((a, b) => Number(b.guest) - Number(a.guest) || first(a) - first(b));
   const ranges = calls.flatMap((call) =>

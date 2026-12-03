@@ -460,11 +460,7 @@ function SplitForm({
           speakers={detail.speakers}
           disabled={busy}
           onAdd={(speaker) => {
-            // Someone else on at the same time may be in between: then the times are theirs to set.
-            const alone = !detail.speakers.some(
-              (other) =>
-                other !== speaker && !other.staff && other.firstMs <= speaker.lastMs && other.lastMs >= speaker.firstMs,
-            );
+            const { alone } = speaker;
             append({
               meetingId: "",
               start: alone ? formatClock(speaker.firstMs) : "",

@@ -107,8 +107,9 @@ function Desk({ rows }: { rows: DeskRow[] }) {
 
   const [searching, setSearching] = useState(false);
   // A meeting picked for a recording with someone else on it too: is all of it theirs?
-  const [asking, setAsking] = useState<{ id: string; meeting: Choice } | null>(null);
-  const asked = asking && asking.id === row?.recordingId ? asking.meeting : null;
+  // The question is about the recording as it was then: a change takes it back.
+  const [asking, setAsking] = useState<{ id: string; revision: number; meeting: Choice } | null>(null);
+  const asked = asking && asking.id === row?.recordingId && asking.revision === row.partsRevision ? asking.meeting : null;
   const [editing, setEditing] = useState<Editing | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -179,7 +180,7 @@ function Desk({ rows }: { rows: DeskRow[] }) {
     if (!row || !evidence) return;
     setSearching(false);
     if (meeting.severalCalls && !allOfIt) {
-      setAsking({ id: row.recordingId, meeting });
+      setAsking({ id: row.recordingId, revision: row.partsRevision, meeting });
       return;
     }
     void decide(
@@ -225,22 +226,25 @@ function Desk({ rows }: { rows: DeskRow[] }) {
 
   function setTimes() {
     if (!row || !evidence || evidence.transcript !== "ready") return;
-    const seeds: SplitSeed[] =
-      action?.kind === "add_call"
-        ? evidence.unclaimed.length
-          ? evidence.unclaimed.map((guest) => ({
-              ...(guest.alone ? { startMs: guest.startMs, endMs: guest.endMs } : {}),
-              note: guest.alone
-                ? `This is when ${guest.name} spoke. Choose their meeting.`
-                : `${guest.name}'s call. Others speak in between, so set its start and end.`,
-            }))
-          : evidence.booked.map((booking) => ({
-              meetingId: booking.meetingId,
-              note: `${booking.label} was booked then. Set the start and end, or remove this call.`,
-            }))
-        : asked
-          ? [seedFor(asked)]
-          : evidence.choices.filter((m) => !m.taken && m.likeness === "same").map(seedFor);
+    // A row for everyone the calls leave out: each gets a meeting and times, or is removed on purpose.
+    const seeds: SplitSeed[] = evidence.unclaimed.map((guest) => ({
+      meetingId: guest.meetingId,
+      ...(guest.alone ? { startMs: guest.startMs, endMs: guest.endMs } : {}),
+      note: guest.alone
+        ? `This is when ${guest.name} spoke. Check the meeting.`
+        : `${guest.name}'s call. Others speak in between, so set its start and end.`,
+    }));
+    const nameless = seeds.filter((seed) => !seed.meetingId);
+    if (asked && !seeds.some((seed) => seed.meetingId === asked.meetingId)) {
+      if (nameless.length === 1) nameless[0].meetingId = asked.meetingId;
+      else seeds.push({ meetingId: asked.meetingId, note: "Set the start and end." });
+    }
+    for (const booking of evidence.booked)
+      if (!seeds.some((seed) => seed.meetingId === booking.meetingId))
+        seeds.push({
+          meetingId: booking.meetingId,
+          note: `${booking.label} was booked then. Set the start and end, or remove this call.`,
+        });
     setEditing({ row, seeds, unlinked: evidence.calls.length === 0 });
   }
 
@@ -296,6 +300,8 @@ function Desk({ rows }: { rows: DeskRow[] }) {
     if (key === "s") return handle(postpone);
     // Nothing is decided before who spoke is on screen, or by a key meant for the last one.
     if (!evidence || event.timeStamp - shownAt.current < SETTLE_MS) return;
+    // While the card asks whose call it all is, only an answer or another meeting counts.
+    if (asked && !/^[yt1-5]$/.test(key)) return;
     if (key === "enter") {
       const control = target?.closest("button, a, [role='button'], [role='tab'], [role='combobox']");
       if (control && !control.hasAttribute("data-desk-primary")) return;
@@ -554,14 +560,4 @@ function closerCounts(rows: DeskRow[]) {
     counts.set(recorder.userId, entry);
   }
   return [...counts.values()].sort((a, b) => b.count - a.count);
-}
-
-/** A call to start the times editor with: this meeting, over the time its person spoke. */
-function seedFor(meeting: Choice): SplitSeed {
-  return {
-    meetingId: meeting.meetingId,
-    startMs: meeting.startMs,
-    endMs: meeting.endMs,
-    note: meeting.startMs === undefined ? "Set the start and end." : `This is when ${meeting.label} spoke.`,
-  };
 }
