@@ -234,7 +234,7 @@ describe("closerConnections.mine", () => {
     await f.t.run((ctx) => ctx.db.patch("fathomGrants", grantId, {
       historyDoneAt: undefined,
       history: {
-        fromMs: NOW - 30 * DAY, toMs: NOW, emails: ["closer@example.com"], epoch: 1, startedAt: NOW,
+        fromMs: NOW - 90 * DAY, toMs: NOW, emails: ["closer@example.com"], epoch: 1, startedAt: NOW,
       },
     }));
 
@@ -491,7 +491,7 @@ describe("closerConnections.approveCandidate", () => {
       provenAt: approvedAt,
       historyEpoch: 2,
       history: {
-        fromMs: approvedAt - 30 * DAY,
+        fromMs: approvedAt - 90 * DAY,
         toMs: approvedAt,
         emails: ["closer@example.com", ALT],
         epoch: 2,
@@ -605,7 +605,7 @@ describe("closerConnections.importPastRecordings", () => {
     expect((await grantDoc(f, grantId))!.history).toBeUndefined();
   });
 
-  it("reopens the 30-day import under a new epoch, so a dropped recording is listed again", async () => {
+  it("reopens the 90-day import under a new epoch, so a dropped recording is listed again", async () => {
     const f = await fixture();
     const { connectionId, grantId } = await seedConnection(f, f.closerId);
     await historyReceipt(f, grantId, 1, "dropped");
@@ -616,7 +616,7 @@ describe("closerConnections.importPastRecordings", () => {
     const grant = await grantDoc(f, grantId);
     expect(grant).toMatchObject({
       historyEpoch: 2,
-      history: { fromMs: at - 30 * DAY, toMs: at, emails: ["closer@example.com"], epoch: 2, startedAt: at },
+      history: { fromMs: at - 90 * DAY, toMs: at, emails: ["closer@example.com"], epoch: 2, startedAt: at },
     });
     expect(grant!.historyDoneAt).toBeUndefined();
     expect(
@@ -639,7 +639,7 @@ describe("closerConnections.importPastRecordings", () => {
     await f.t.run(async (ctx) => {
       for (const e of await ctx.db.query("fathomWebhookEvents").take(10)) await ctx.db.delete("fathomWebhookEvents", e._id);
       await ctx.db.patch("fathomGrants", grantId, {
-        history: { fromMs: NOW - 30 * DAY, toMs: NOW, emails: ["closer@example.com"], epoch: 1, startedAt: NOW },
+        history: { fromMs: NOW - 90 * DAY, toMs: NOW, emails: ["closer@example.com"], epoch: 1, startedAt: NOW },
       });
     });
     expect(await codeOf(f.admin.mutation(api.fathom.closerConnections.importPastRecordings, { connectionId, grantId })))

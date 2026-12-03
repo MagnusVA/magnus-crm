@@ -304,7 +304,7 @@ function ApprovalPanel({ row, connection, now }: { row: CloserRow; connection: C
       const pins = { connectionId: connection.connectionId, grantId: connection.grantId, email: candidate.email };
       if (kind === "approve") {
         await approve(pins);
-        toast.success(`Approved. ${first}'s last 30 days under this login are importing.`);
+        toast.success(`Approved. ${first}'s last 90 days under this login are importing.`);
       } else {
         await reject(pins);
         toast.success(`Rejected. ${first} can reconnect with the right Fathom login.`);
@@ -355,7 +355,7 @@ function ApprovalPanel({ row, connection, now }: { row: CloserRow; connection: C
         </div>
         {blocked ? null : (
           <NoteLine className="mt-2.5">
-            Approving imports {first}&apos;s last 30 days recorded under this login. Until then only calls recorded as{" "}
+            Approving imports {first}&apos;s last 90 days recorded under this login. Until then only calls recorded as{" "}
             {first}&apos;s Magnus email count, which is why the rate is provisional.
           </NoteLine>
         )}
@@ -408,7 +408,7 @@ function MissesPanel({
     setImporting(true);
     try {
       await importPast({ connectionId: connection.connectionId, grantId: connection.grantId });
-      toast.success(`Importing ${first}'s last 30 days. Calls already in Magnus are skipped.`);
+      toast.success(`Importing ${first}'s last 90 days. Calls already in Magnus are skipped.`);
     } catch (error) {
       toast.error(getErrorMessage(error, "Couldn't start the import."));
     } finally {
@@ -482,7 +482,7 @@ function MissesPanel({
                 onClick={() => void syncPast()}
               >
                 {importing || connection.historyImporting ? <Spinner data-icon="inline-start" /> : null}
-                {connection.historyImporting ? "Importing past 30 days…" : "Sync past 30 days"}
+                {connection.historyImporting ? "Importing past 90 days…" : "Sync past 90 days"}
               </Button>
             ) : null}
             {connection.provenBy === "admin" && connection.accountEmail ? (
@@ -522,7 +522,7 @@ function MissesPanel({
                 onConfirm({
                   title: `Disconnect ${row.name}'s Fathom?`,
                   description: `Magnus stops reading ${first}'s recordings. Recordings already in Magnus stay.`,
-                  note: `${first} can connect again from Profile; their last 30 days are imported again.`,
+                  note: `${first} can connect again from Profile; their last 90 days are imported again.`,
                   confirmLabel: "Disconnect",
                   pendingLabel: "Disconnecting…",
                   danger: true,

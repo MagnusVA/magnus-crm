@@ -359,7 +359,7 @@ export const approveCandidate = mutation({
 });
 
 /**
- * An admin imports a closer's last 30 days again, for calls missed or dropped
+ * An admin imports a closer's last 90 days again, for calls missed or dropped
  * the first time. A new import epoch gives every listed recording a new
  * receipt id; recordings already in Magnus are skipped. Pinned to the grant
  * the admin saw, and refused while an import is still unfinished.
@@ -391,6 +391,30 @@ export const importPastRecordings = mutation({
     await ctx.db.patch("fathomGrants", grant._id, reopenedHistory(grant, await listingEmails(ctx, grant), now));
     await ctx.scheduler.runAfter(0, internal.fathom.closerSync.kickGrant, { grantId: grant._id });
     log.info("fathom.history.reimport_started", {
+      tenantId: actor.tenantId,
+      connectionId: connection._id,
+      actorUserId: actor.userId,
+    });
+    return null;
+  },
+});
+
+/**
+ * An admin asks Magnus to look again at a closer's stored recordings that have
+ * no meeting: the matcher runs over each, and a recording Fathom had no
+ * transcript for is fetched again. Recordings a person decided on are left.
+ */
+export const findMatchesAgain = mutation({
+  args: { connectionId: v.id("fathomCloserConnections") },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const actor = await requireTenantUser(ctx, ADMIN_ROLES);
+    const connection = await adminConnection(ctx, actor.tenantId, args.connectionId);
+    await ctx.scheduler.runAfter(0, internal.fathom.recovery.rematch, {
+      tenantId: actor.tenantId,
+      userId: connection.userId,
+    });
+    log.info("fathom.rematch.started", {
       tenantId: actor.tenantId,
       connectionId: connection._id,
       actorUserId: actor.userId,

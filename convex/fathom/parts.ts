@@ -216,13 +216,14 @@ export async function requestSplit(ctx: MutationCtx, sourceId: Id<"callRecording
   });
   if (!canRun) return;
   const revision = source.partsRevision ?? 0;
-  const existing = await ctx.db
+  const jobs = await ctx.db
     .query("fathomSplitJobs")
     .withIndex("by_recordingId_and_partsRevision", (q) =>
       q.eq("recordingId", sourceId).eq("partsRevision", revision),
     )
-    .first();
-  if (existing) return;
+    .take(10);
+  // One check per state of the recording, per mode: a trial run doesn't stand in for a real one.
+  if (jobs.some((job) => job.mode === mode && job.epoch === splitEpoch(tenant)) || jobs.length >= 10) return;
   const jobId = await ctx.db.insert("fathomSplitJobs", {
     tenantId: source.tenantId,
     recordingId: sourceId,

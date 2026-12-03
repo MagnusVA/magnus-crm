@@ -377,6 +377,7 @@ export const fathomTables = {
     ])
     .index("by_meetingId", ["meetingId"])
     .index("by_sourceRecordingId", ["sourceRecordingId"])
+    .index("by_tenantId_and_slice_verifiedBy", ["tenantId", "slice.verifiedBy"])
     .index("by_tenantId_and_recordedByUserId_and_reviewState", [
       "tenantId",
       "recordedByUserId",

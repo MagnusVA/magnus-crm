@@ -293,7 +293,7 @@ describe("Fathom closer sync pages", () => {
     expect(await f.storage()).toEqual([]);
   });
 
-  it("kicks 30 days of history on activation and closes it at the end of the last page", async () => {
+  it("kicks 90 days of history on activation and closes it at the end of the last page", async () => {
     const f = await fixture();
     const activation = await activate(f, 1, "new-history");
     expect(activation.ok).toBe(true);
@@ -304,7 +304,7 @@ describe("Fathom closer sync pages", () => {
     expect((await read()).history?.holder).toBeUndefined();
     await f.t.mutation(SYNC.kickGrant, { grantId });
     const grant = await read();
-    const window = { fromMs: NOW - 30 * DAY, toMs: NOW, emails: [EMAIL] };
+    const window = { fromMs: NOW - 90 * DAY, toMs: NOW, emails: [EMAIL] };
     expect(grant.history).toMatchObject({ ...window, epoch: 1, holder: expect.any(String) });
     expect(grant.live).toBeUndefined();
     const args = { ...slotRef(grantId, "history", grant.history!), attempt: 0 };
@@ -323,7 +323,7 @@ describe("Fathom closer sync pages", () => {
     expect((await f.storage()).map((blob) => blob._id)).toEqual([event.payloadStorageId]);
   });
 
-  it("reopens 30 days of history when a refresh recovers a grant from Reconnect", async () => {
+  it("reopens 90 days of history when a refresh recovers a grant from Reconnect", async () => {
     const f = await fixture({ historyEpoch: 4, historyDoneAt: NOW - DAY });
     await f.t.mutation(GRANTS.refreshFailed, {
       grantId: f.grantId, holder: "refresh", expectedVersion: 1, reason: "unclear",
@@ -343,7 +343,7 @@ describe("Fathom closer sync pages", () => {
     const recovered = await f.grant();
     expect(recovered).toMatchObject({
       historyEpoch: 5,
-      history: { fromMs: NOW - 30 * DAY, toMs: NOW, emails: [EMAIL], epoch: 5 },
+      history: { fromMs: NOW - 90 * DAY, toMs: NOW, emails: [EMAIL], epoch: 5 },
     });
     expect(recovered.historyDoneAt).toBeUndefined();
     expect(await f.jobs(getFunctionName(SYNC.kickGrant))).toMatchObject([

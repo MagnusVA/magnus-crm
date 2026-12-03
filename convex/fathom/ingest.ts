@@ -424,7 +424,7 @@ export const commit = internalMutation({
 /**
  * A processing attempt failed. Rate limits and outages retry within the
  * receipt's 7-day life; other errors retry up to eight times; a lost
- * authorization doesn't retry (reconnecting re-imports 30 days). The
+ * authorization doesn't retry (reconnecting re-imports 90 days). The
  * retry's job id is kept so the sweep never schedules a second copy.
  */
 export const fail = internalMutation({
@@ -471,7 +471,7 @@ const lineMs = (timestamp: string) =>
   timestamp.split(":").reduce((n, part) => n * 60 + Number(part), 0) * 1000;
 
 /** The evidence for a new recording, from its transcript and the closer's bookings around it. */
-export async function evidenceFor(
+export function evidenceFor(
   context: MatchContext,
   recording: { recordingStartAt: number; recordingEndAt: number; inviteeEmails: string[]; recorderDisplayName?: string },
   lines: TranscriptLine[],

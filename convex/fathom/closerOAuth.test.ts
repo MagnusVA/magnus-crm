@@ -316,7 +316,7 @@ describe("closerOAuth.complete", () => {
       liveWatermark: NOW,
       historyEpoch: 1,
       accessExpiresAt: NOW + 3600 * 1000,
-      history: { fromMs: NOW - 30 * DAY, toMs: NOW, emails: ["closer@example.com"], epoch: 1 },
+      history: { fromMs: NOW - 90 * DAY, toMs: NOW, emails: ["closer@example.com"], epoch: 1 },
     });
     const aad = (field: "access" | "refresh" | "webhookSecret") =>
       grantAad(f.tenantId, grant.grantKey, field);

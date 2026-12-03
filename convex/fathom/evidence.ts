@@ -221,6 +221,28 @@ export function matchEvidence<M extends string, L extends string>(a: {
   return { links, suggestions };
 }
 
+/**
+ * Whether a transcript shows a second caller: a guest who isn't the booked
+ * person and spoke outside the time that person was on, or two unknown guests
+ * one after the other. Used on recordings matched before this rule existed,
+ * where the question is "is there proof of two calls", not "is one proven".
+ */
+export function hasSecondCaller(a: { anchors: number[]; speakers: Speaker[]; staff: Staff }): boolean {
+  const margin = 2 * 60_000;
+  const guests = a.speakers.flatMap((s, at) =>
+    s.words >= REAL_SPEECH_WORDS && !proven(staffKind(s, a.staff)) ? [{ at, s }] : [],
+  );
+  const anchors = guests.filter((g) => a.anchors.includes(g.at));
+  const others = guests.filter((g) => !a.anchors.includes(g.at));
+  if (anchors.length > 0) {
+    const first = Math.min(...anchors.map((g) => g.s.firstMs)) - margin;
+    const last = Math.max(...anchors.map((g) => g.s.lastMs)) + margin;
+    return others.some((g) => g.s.firstMs < first || g.s.lastMs > last);
+  }
+  const ordered = [...others].sort((x, y) => x.s.firstMs - y.s.firstMs);
+  return ordered.some((g, i) => i > 0 && g.s.firstMs > ordered[i - 1].s.lastMs + margin);
+}
+
 export type WholeVerdict =
   | { whole: true }
   | {

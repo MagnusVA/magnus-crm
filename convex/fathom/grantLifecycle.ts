@@ -21,8 +21,11 @@ export async function liveGrant(ctx: QueryCtx | MutationCtx, grantId: Id<"fathom
   return { grant, connection, user };
 }
 
-/** How far back a history import reads, on connect and after an approval. */
-export const HISTORY_DAYS = 30;
+/**
+ * How far back a history import reads, on connect, after an approval and when
+ * an admin asks again: as long as a transcript is kept.
+ */
+export const HISTORY_DAYS = 90;
 export const historyWindowStart = (now: number) => now - HISTORY_DAYS * 86_400_000;
 
 const MAX_PREVIOUS_EMAILS = 5;

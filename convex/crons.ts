@@ -119,6 +119,8 @@ crons.cron("mcp-prune", "20 7 * * *", internal.mcp.access.pruneDaily, {});
 // cleaned up; raw events, held payloads and old transcripts go daily.
 crons.interval("fathom-closer-sync", { minutes: 30 }, internal.fathom.closerSync.sweep, {});
 crons.cron("fathom-retention", "41 7 * * *", internal.fathom.maintenance.purge, {});
+// A split check whose worker died is picked up again, or handed to a person.
+crons.interval("fathom-split-recover", { minutes: 30 }, internal.fathom.split.recover, {});
 
 crons.interval("second-opinion-day-close", { hours: 1 }, internal.secondOpinion.sweep.run, {});
 
