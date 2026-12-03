@@ -286,9 +286,11 @@ export const reserve = internalMutation({
         q.eq("tenantId", job.tenantId).gte("createdAt", monthStart.getTime()),
       )
       .take(1000);
-    const sameRecording = month.filter((j) => j.recordingId === job.recordingId);
+    // A job created last month that is still running counts in this one: what it holds is spent now.
+    const counted = month.some((j) => j._id === job._id) ? month : [...month, job];
+    const sameRecording = counted.filter((j) => j.recordingId === job.recordingId);
     const over =
-      month.reduce((n, j) => n + held(j), 0) + total > TENANT_MONTH_CAP_MICRO_USD ||
+      counted.reduce((n, j) => n + held(j), 0) + total > TENANT_MONTH_CAP_MICRO_USD ||
       sameRecording.reduce((n, j) => n + held(j), 0) + total > RECORDING_CAP_MICRO_USD ||
       month.length >= 1000;
     await ctx.db.patch("fathomSplitJobs", job._id, {

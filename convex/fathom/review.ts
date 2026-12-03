@@ -8,6 +8,7 @@ import {
   internalQuery,
   mutation,
   query,
+  type MutationCtx,
   type QueryCtx,
 } from "../_generated/server";
 import { rejectRequest } from "../lib/observability/errors";
@@ -199,12 +200,7 @@ export const access = internalQuery({
           : {}),
       });
     }
-    const job = await ctx.db
-      .query("fathomSplitJobs")
-      .withIndex("by_recordingId_and_partsRevision", (q) =>
-        q.eq("recordingId", row._id).eq("partsRevision", row.partsRevision ?? 0),
-      )
-      .first();
+    const { job, token } = await reviewTokenOf(ctx, row);
     const expired = (row.transcriptExpiresAt ?? row.recordingStartAt + 90 * 86_400_000) <= Date.now();
     return {
       tenantId: row.tenantId,
@@ -220,10 +216,21 @@ export const access = internalQuery({
       candidates,
       calls,
       shadow: job?.status === "agreed" ? (job.result ?? []) : [],
-      reviewToken: `${row.partsRevision ?? 0}:${job?.status === "agreed" ? job._id : "-"}`,
+      reviewToken: token,
     };
   },
 });
+
+/** Names what a dialog showed: the state of the recording's calls, and the trial answer on record for them. */
+async function reviewTokenOf(ctx: QueryCtx | MutationCtx, row: Doc<"callRecordings">) {
+  const job = await ctx.db
+    .query("fathomSplitJobs")
+    .withIndex("by_recordingId_and_partsRevision", (q) =>
+      q.eq("recordingId", row._id).eq("partsRevision", row.partsRevision ?? 0),
+    )
+    .first();
+  return { job, token: `${row.partsRevision ?? 0}:${job?.status === "agreed" ? job._id : "-"}` };
+}
 
 const staleDialog = () =>
   rejectRequest("fathom.split_stale", "This recording changed since you opened it. Close this and open it again.");
@@ -506,6 +513,7 @@ export const saveSplit = action({
       outcome = await ctx.runMutation(internal.fathom.review.applySplit, {
         recordingId: args.recordingId,
         expectedRevision: args.expectedRevision,
+        reviewToken: args.reviewToken,
         parts,
       });
     } catch (error) {
@@ -526,6 +534,7 @@ export const applySplit = internalMutation({
   args: {
     recordingId: v.id("callRecordings"),
     expectedRevision: v.number(),
+    reviewToken: v.optional(v.string()),
     parts: v.array(
       v.object({
         meetingId: v.id("meetings"),
@@ -549,6 +558,8 @@ export const applySplit = internalMutation({
       (actor.role === "closer" && row.recordedByUserId !== actor.userId)
     )
       throw rejectRequest("fathom.recording_forbidden", "You cannot change this recording.");
+    // A trial answer that arrived while the lines were being stored: the dialog never showed it.
+    if (args.reviewToken !== undefined && (await reviewTokenOf(ctx, row)).token !== args.reviewToken) return "stale";
     for (const part of args.parts) {
       const meeting = await ctx.db.get("meetings", part.meetingId);
       // Every call goes to a meeting of the closer who recorded it.
@@ -570,22 +581,33 @@ export const applySplit = internalMutation({
   },
 });
 
+const TRIAL_JOBS = 500;
+
 /** How shared recordings are split, and what the trial run found. Admins only. */
 export const splitSettings = query({
   args: {},
   returns: v.object({
     mode: v.union(v.literal("manual"), v.literal("shadow"), v.literal("auto")),
     waiting: v.number(),
-    trial: v.object({ agreed: v.number(), disagreed: v.number(), failed: v.number(), spentUsd: v.number() }),
+    // `partial`: more checks than are counted here, so these are the newest 500.
+    trial: v.object({
+      agreed: v.number(),
+      disagreed: v.number(),
+      failed: v.number(),
+      spentUsd: v.number(),
+      partial: v.boolean(),
+    }),
   }),
   handler: async (ctx) => {
     const actor = await requireTenantUser(ctx, ADMIN_ROLES);
     const tenant = await ctx.db.get("tenants", actor.tenantId);
     const since = Date.now() - 30 * 86_400_000;
-    const jobs = await ctx.db
+    const read = await ctx.db
       .query("fathomSplitJobs")
       .withIndex("by_tenantId_and_createdAt", (q) => q.eq("tenantId", actor.tenantId).gte("createdAt", since))
-      .take(500);
+      .order("desc")
+      .take(TRIAL_JOBS + 1);
+    const jobs = read.slice(0, TRIAL_JOBS);
     const count = (status: string) => jobs.filter((j) => j.status === status).length;
     return {
       mode: tenant?.fathomSplit?.mode ?? "manual",
@@ -595,6 +617,7 @@ export const splitSettings = query({
         disagreed: count("disagreed"),
         failed: count("failed"),
         spentUsd: jobs.reduce((n, j) => n + j.spentMicroUsd, 0) / 1_000_000,
+        partial: read.length > TRIAL_JOBS,
       },
     };
   },

@@ -575,6 +575,43 @@ describe("what a person is shown and allowed", () => {
     });
   });
 
+  it("doesn't save over a trial answer that arrived while the lines were being stored", async () => {
+    const f = await fixture("shadow");
+    gateway({ gpt: [1], claude: [1], jev: [1] });
+    await ingest(f);
+    const { source, detail } = await proposed(f);
+    const save = () =>
+      f.closer.mutation(internal.fathom.review.applySplit, {
+        recordingId: source._id,
+        expectedRevision: detail.partsRevision,
+        reviewToken: detail.reviewToken,
+        parts: [],
+      });
+    // The trial's answer lands after the dialog loaded: its ranges weren't the ones shown.
+    expect(await runSplit(f)).toMatchObject({ status: "agreed" });
+    expect(await save()).toBe("stale");
+    expect((await state(f)).dana).toBeDefined();
+  });
+
+  it("counts a check that began last month against this month's budget", async () => {
+    const f = await fixture("auto");
+    gateway({ gpt: [1], claude: [1], jev: [1] });
+    await ingest(f);
+    const queued = await job(f);
+    // Created before the month began, and holding most of what one recording may cost.
+    await f.t.run((ctx) =>
+      ctx.db.patch("fathomSplitJobs", queued._id, { createdAt: Date.parse("2026-10-31T23:59:00Z"), carriedMicroUsd: 900_000 }),
+    );
+    const claimed = await f.t.mutation(internal.fathom.split.claim, { jobId: queued._id });
+    expect(
+      await f.t.mutation(internal.fathom.split.reserve, {
+        jobId: queued._id,
+        token: claimed!.token,
+        holds: [{ voter: "gpt", maxMicroUsd: 200_000 }],
+      }),
+    ).toBe(false);
+  });
+
   it("refuses a mode change from a card that shows another mode", async () => {
     const f = await fixture("auto");
     await expect(
@@ -920,7 +957,7 @@ describe("the three-model split check", () => {
     // Together they pass the $1 a recording may cost; the first two alone would not.
     const held = await f.t.mutation(internal.fathom.split.reserve, {
       jobId: queued._id,
-      token: claimed.token,
+      token: claimed!.token,
       holds: [
         { voter: "gpt", maxMicroUsd: 600_000 },
         { voter: "claude", maxMicroUsd: 300_000 },
