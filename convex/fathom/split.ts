@@ -14,7 +14,14 @@ import {
 } from "../callInsights/gateway";
 import { log } from "../lib/observability/log";
 import { callGenericDecisions, JEV_MODEL } from "../secondOpinion/jev";
-import { leadsOf, staffKind, summarizeSpeakers, type Candidate, type Staff } from "./evidence";
+import {
+  leadsOf,
+  staffForRecording,
+  staffKind,
+  summarizeSpeakers,
+  type Candidate,
+  type Staff,
+} from "./evidence";
 import { loadMatchContext } from "./ingest";
 import { installConsensus, isPart, partReady, partsOf, splitEpoch } from "./parts";
 import {
@@ -151,6 +158,7 @@ type Context = {
   recordingStartAt: number;
   recordingEndAt: number;
   recorderDisplayName?: string;
+  recordedByEmail: string;
   parts: { partId: Id<"callRecordings">; meetingId: Id<"meetings">; leadId: Id<"leads"> | null }[];
   /** Everyone booked around the recording: a speaker who could be another of them identifies nobody. */
   candidates: Candidate<Id<"meetings">, Id<"leads">>[];
@@ -204,6 +212,9 @@ export const claim = internalMutation({
       status: "running",
       attempts: job.attempts + 1,
       claim: { token, leaseUntil: now + LEASE_MS },
+      // A worker that died may have paid for votes: this attempt asks again, and that cost stays counted.
+      carriedMicroUsd: held(job),
+      votes: [],
     });
     return {
       tenantId: source.tenantId,
@@ -215,6 +226,7 @@ export const claim = internalMutation({
       recordingStartAt: source.recordingStartAt,
       recordingEndAt: source.recordingEndAt,
       recorderDisplayName: source.recorderDisplayName,
+      recordedByEmail: source.recordedByEmail,
       parts: context,
       candidates: match.candidates,
       // Every booking's start is offered as a place a call may begin.
@@ -310,6 +322,7 @@ const rangeValidator = v.object({
   endLineExclusive: v.number(),
   startMs: v.number(),
   endMs: v.number(),
+  omitLines: v.array(v.number()),
   lineCount: v.number(),
   storageId: v.optional(v.id("_storage")),
 });
@@ -364,6 +377,7 @@ export const finish = internalMutation({
                   endLineExclusive: r.endLineExclusive,
                   startMs: r.startMs,
                   endMs: r.endMs,
+                  omitLines: r.omitLines,
                   storageId: r.storageId,
                   lineCount: r.lineCount,
                 }]
@@ -381,7 +395,14 @@ export const finish = internalMutation({
       spentMicroUsd,
       finishedAt: now,
       ...(a.outcome === "agreed"
-        ? { result: ranges.map((r) => ({ meetingId: r.meetingId, startLine: r.startLine, endLineExclusive: r.endLineExclusive })) }
+        ? {
+            result: ranges.map((r) => ({
+              meetingId: r.meetingId,
+              startLine: r.startLine,
+              endLineExclusive: r.endLineExclusive,
+              ...(r.omitLines.length ? { omitLines: r.omitLines } : {}),
+            })),
+          }
         : {}),
     });
     // A person looks whenever the answer wasn't used.
@@ -461,10 +482,7 @@ export const run = internalAction({
       if (blob.size > MAX_SOURCE_BYTES) return void (await end("failed", "too_large"));
       const lines = parseStored(JSON.parse(await blob.text()));
       if (lines.length === 0 || lines.length > MAX_SOURCE_LINES) return void (await end("failed", "too_large"));
-      const staff: Staff = {
-        ...c.staff,
-        recorderNames: [...c.staff.recorderNames, ...(c.recorderDisplayName ? [c.recorderDisplayName] : [])],
-      };
+      const staff = staffForRecording(c.staff, c);
       const timed = lines.map((line) => ({ ...line, atMs: lineMs(line.timestamp) }));
       const { speakers, turns } = summarizeSpeakers(timed);
       const guest = guestFlags(speakers, staff);
@@ -559,6 +577,7 @@ export const run = internalAction({
           endLineExclusive: range.endLineExclusive,
           startMs: range.startMs,
           endMs: range.endMs,
+          omitLines: range.omitLines,
           lineCount: range.endLineExclusive - range.startLine - range.omitLines.length,
           ...(storageId ? { storageId } : {}),
         });

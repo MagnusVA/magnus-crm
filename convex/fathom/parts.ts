@@ -197,8 +197,13 @@ export async function requestSplit(ctx: MutationCtx, sourceId: Id<"callRecording
   const tenant = await ctx.db.get("tenants", source.tenantId);
   const mode = splitMode(tenant);
   const manualExists = parts.some((part) => part.slice?.verifiedBy === "manual");
+  // The models split a recording as a whole: one that already has a checked
+  // call and gains another goes to a person.
   const canRun =
-    mode !== "manual" && !manualExists && source.transcriptStorageId !== undefined;
+    mode !== "manual" &&
+    !manualExists &&
+    waiting.length === parts.length &&
+    source.transcriptStorageId !== undefined;
   await ctx.db.patch("callRecordings", sourceId, {
     ...(mode === "auto" && canRun
       ? { reviewState: undefined, reviewReason: undefined }
@@ -272,9 +277,12 @@ export async function applyEvidence(
   if (links.length === 0) {
     // Several groups of guests and nobody identified: a person splits it, and
     // attaching it to one meeting never makes the whole of it that meeting's.
+    // The same when its evidence named a meeting that is already taken: the
+    // recording still isn't known to be one call.
+    const severalCalls = proposal.several || (proposal.links.length > 0 && !proposal.whole);
     await ctx.db.patch("callRecordings", recordingId, {
       suggestedMeetingIds,
-      ...(proposal.several ? { scope: "shared" as const } : {}),
+      ...(severalCalls ? { scope: "shared" as const } : {}),
     });
     return "unmatched";
   }
@@ -320,6 +328,8 @@ export type VerifiedRange = {
   endLineExclusive: number;
   startMs: number;
   endMs: number;
+  /** Lines inside the range left out of the part: a stray word from someone else. */
+  omitLines?: number[];
   storageId: Id<"_storage">;
   lineCount: number;
 };
@@ -345,6 +355,7 @@ function sliceFields(
       endLineExclusive: range.endLineExclusive,
       startMs: range.startMs,
       endMs: range.endMs,
+      ...(range.omitLines?.length ? { omitLines: range.omitLines } : {}),
       verifiedBy: verified.by,
       ...(verified.userId ? { verifiedByUserId: verified.userId } : {}),
       ...(verified.epoch !== undefined ? { epoch: verified.epoch } : {}),

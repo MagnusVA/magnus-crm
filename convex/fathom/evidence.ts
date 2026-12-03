@@ -38,6 +38,8 @@ export type Candidate<M extends string = string, L extends string = string> = {
 };
 export type Staff = {
   recorderEmail: string;
+  /** The recorder's Fathom login when it isn't their Magnus email. */
+  recorderOtherEmails?: string[];
   recorderNames: string[];
   /** Active users of the tenant. */
   users: { email: string; name?: string }[];
@@ -88,7 +90,8 @@ const emailKey = (raw: string | undefined) => (raw ? (normalizeEmail(raw) ?? "")
  */
 export function staffKind(speaker: Speaker, staff: Staff): "recorder" | "email" | "name" | null {
   const email = emailKey(speaker.email);
-  if (email && email === emailKey(staff.recorderEmail)) return "recorder";
+  if (email && [staff.recorderEmail, ...(staff.recorderOtherEmails ?? [])].some((e) => emailKey(e) === email))
+    return "recorder";
   if (email && staff.users.some((u) => emailKey(u.email) === email)) return "email";
   if (email) return null;
   const lower = speaker.name.trim().toLowerCase();
@@ -98,6 +101,24 @@ export function staffKind(speaker: Speaker, staff: Staff): "recorder" | "email" 
   return named.some((n) => subsetEither(tokens, nameTokens(n))) ? "name" : null;
 }
 const proven = (kind: ReturnType<typeof staffKind>) => kind === "recorder" || kind === "email";
+
+/** The staff list for one recording: its recorder under the login and name Fathom has for them. */
+export function staffForRecording(
+  staff: Staff,
+  recording: { recordedByEmail?: string; recorderDisplayName?: string },
+): Staff {
+  return {
+    ...staff,
+    recorderOtherEmails: [
+      ...(staff.recorderOtherEmails ?? []),
+      ...(recording.recordedByEmail ? [recording.recordedByEmail] : []),
+    ],
+    recorderNames: [
+      ...staff.recorderNames,
+      ...(recording.recorderDisplayName ? [recording.recorderDisplayName] : []),
+    ],
+  };
+}
 
 /** Speakers and their turns from transcript lines, in order of first appearance. */
 export function summarizeSpeakers(
@@ -219,7 +240,9 @@ export function matchEvidence<M extends string, L extends string>(a: {
   const byLead = new Map<L, Candidate<M, L>[]>();
   for (const c of a.candidates) byLead.set(c.leadId, [...(byLead.get(c.leadId) ?? []), c]);
   const staffEmails = new Set(
-    [a.staff.recorderEmail, ...a.staff.users.map((u) => u.email)].map(emailKey).filter(Boolean),
+    [a.staff.recorderEmail, ...(a.staff.recorderOtherEmails ?? []), ...a.staff.users.map((u) => u.email)]
+      .map(emailKey)
+      .filter(Boolean),
   );
   const usable = (raw: string | undefined) => {
     const email = emailKey(raw);

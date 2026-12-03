@@ -337,6 +337,8 @@ export const fathomTables = {
         endLineExclusive: v.number(),
         startMs: v.number(),
         endMs: v.number(),
+        // Lines inside the range that were left out: a stray word from someone else.
+        omitLines: v.optional(v.array(v.number())),
         verifiedBy: v.union(v.literal("consensus"), v.literal("manual")),
         verifiedByUserId: v.optional(v.id("users")),
         // The tenant's split epoch when the models agreed. A consensus slice
@@ -437,6 +439,7 @@ export const fathomTables = {
           meetingId: v.id("meetings"),
           startLine: v.number(),
           endLineExclusive: v.number(),
+          omitLines: v.optional(v.array(v.number())),
         }),
       ),
     ),

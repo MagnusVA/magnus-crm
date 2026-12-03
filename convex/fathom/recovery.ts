@@ -9,6 +9,7 @@ import {
   leadsOf,
   nameTokens,
   REAL_SPEECH_WORDS,
+  staffForRecording,
   staffKind,
   summarizeSpeakers,
   type Candidate,
@@ -48,6 +49,7 @@ type LegacyRow = {
   storageId: Id<"_storage">;
   recordingStartAt: number;
   recorderDisplayName?: string;
+  recordedByEmail: string;
   /** Matched by time alone: nothing tied the recording to this meeting's person. */
   byTimeOnly: boolean;
   leadId: Id<"leads"> | null;
@@ -89,6 +91,7 @@ export const legacyPage = internalQuery({
         storageId: row.transcriptStorageId,
         recordingStartAt: row.recordingStartAt,
         recorderDisplayName: row.recorderDisplayName,
+        recordedByEmail: row.recordedByEmail,
         byTimeOnly: row.matchMethod === undefined || row.matchMethod === "time_only" || row.matchMethod === "time_url",
         leadId: match.candidates.find((c) => c.meetingId === row.meetingId)?.leadId ?? null,
         candidates: match.candidates,
@@ -147,27 +150,26 @@ export const assessLegacy = internalAction({
         totals.skipped++;
         continue;
       }
-      const staff: Staff = {
-        ...row.staff,
-        recorderNames: [...row.staff.recorderNames, ...(row.recorderDisplayName ? [row.recorderDisplayName] : [])],
-      };
+      const staff = staffForRecording(row.staff, row);
       const { speakers } = summarizeSpeakers(parsed.data.map((l) => ({ ...l, atMs: lineMs(l.timestamp) })));
-      const anchors = row.leadId
-        ? anchorsFor({
-            recordingStartAt: row.recordingStartAt,
-            speakers,
-            staff,
-            parts: [{ part: "call", leadId: row.leadId }],
-            leads: leadsOf(row.candidates),
-          })[0].anchors
-        : [];
-      // Matched by time alone, and the one who spoke gave a full name that isn't this meeting's person.
+      // Who each speaker is, among everyone booked around the recording.
+      const identified = anchorsFor({
+        recordingStartAt: row.recordingStartAt,
+        speakers,
+        staff,
+        parts: leadsOf(row.candidates).map((lead) => ({ part: lead.leadId, leadId: lead.leadId })),
+        leads: leadsOf(row.candidates),
+      });
+      const anchors = identified.find((p) => p.part === row.leadId)?.anchors ?? [];
+      // A speaker identified as another booked person; or, on a match by time
+      // alone, one who gave a full name that isn't this meeting's person.
       const someoneElse =
-        row.byTimeOnly &&
-        anchors.length === 0 &&
-        speakers.some(
-          (s) => s.words >= REAL_SPEECH_WORDS && staffKind(s, staff) === null && nameTokens(s.name).length >= 2,
-        );
+        identified.some((p) => p.part !== row.leadId && p.anchors.length > 0) ||
+        (row.byTimeOnly &&
+          anchors.length === 0 &&
+          speakers.some(
+            (sp) => sp.words >= REAL_SPEECH_WORDS && staffKind(sp, staff) === null && nameTokens(sp.name).length >= 2,
+          ));
       if (someoneElse || hasSecondCaller({ anchors, speakers, staff })) {
         shared.push({ recordingId: row.recordingId, meetingId: row.meetingId });
         totals.shared++;
@@ -222,6 +224,7 @@ type RematchRow = {
   recordingStartAt: number;
   recordingEndAt: number;
   inviteeEmails: string[];
+  recordedByEmail: string;
   recorderDisplayName?: string;
 };
 
@@ -257,6 +260,7 @@ export const rematchPage = internalQuery({
           recordingStartAt: row.recordingStartAt,
           recordingEndAt: row.recordingEndAt,
           inviteeEmails: row.inviteeEmails,
+          recordedByEmail: row.recordedByEmail,
           recorderDisplayName: row.recorderDisplayName,
         })),
       grantId: connection?.status === "active" ? (connection.currentGrantId ?? null) : null,

@@ -27,6 +27,7 @@ import {
   isStaffOnly,
   matchEvidence,
   REAL_SPEECH_WORDS,
+  staffForRecording,
   summarizeSpeakers,
   type Candidate,
   type Staff,
@@ -482,19 +483,19 @@ const lineMs = (timestamp: string) =>
 /** The evidence for a new recording, from its transcript and the closer's bookings around it. */
 export function evidenceFor(
   context: MatchContext,
-  recording: { recordingStartAt: number; recordingEndAt: number; inviteeEmails: string[]; recorderDisplayName?: string },
+  recording: {
+    recordingStartAt: number;
+    recordingEndAt: number;
+    inviteeEmails: string[];
+    recordedByEmail?: string;
+    recorderDisplayName?: string;
+  },
   lines: TranscriptLine[],
 ) {
   const { speakers, turns } = summarizeSpeakers(
     lines.map((line) => ({ ...line, atMs: lineMs(line.timestamp) })),
   );
-  const staff: Staff = {
-    ...context.staff,
-    recorderNames: [
-      ...context.staff.recorderNames,
-      ...(recording.recorderDisplayName ? [recording.recorderDisplayName] : []),
-    ],
-  };
+  const staff = staffForRecording(context.staff, recording);
   const { links, suggestions } = matchEvidence({
     recordingStartAt: recording.recordingStartAt,
     inviteeEmails: recording.inviteeEmails,
@@ -523,9 +524,7 @@ export function evidenceFor(
     })),
     suggestions,
     whole,
-    several:
-      links.length === 0 &&
-      (
+    several: (
         cutCandidates({
           turns,
           // People, not a stray word from an unnamed device.

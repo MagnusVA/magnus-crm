@@ -5,6 +5,7 @@ import {
   matchEvidence,
   nameRelation,
   nameTokens,
+  staffForRecording,
   staffKind,
   summarizeSpeakers,
   type Candidate,
@@ -85,6 +86,11 @@ describe("staffKind", () => {
     expect(isStaffOnly([closer, speaker("Morgan Lee")], staff)).toBe(false);
     expect(isStaffOnly([closer, speaker("iPhone")], staff)).toBe(false);
     expect(isStaffOnly([], staff)).toBe(false);
+    // So is the recorder under their Magnus email and the Fathom login the recording was made with.
+    const fathomLogin = staffForRecording(staff, { recordedByEmail: "casey@personal.test" });
+    const alt = speaker("Casey", 0, 5, { email: "casey@personal.test" });
+    expect(staffKind(alt, fathomLogin)).toBe("recorder");
+    expect(isStaffOnly([closer, alt], fathomLogin)).toBe(false);
     // The recorder under two labels is one person, not a team call.
     expect(isStaffOnly([closer, speaker("Casey Closer")], staff)).toBe(false);
     // The recorder's name with someone else's email is someone else.

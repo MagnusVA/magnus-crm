@@ -15,7 +15,15 @@ import { log } from "../lib/observability/log";
 import { PERMISSIONS } from "../lib/permissions";
 import { requireTenantUser } from "../requireTenantUser";
 import { requireTenantUserFromAction } from "../requireTenantUserFromAction";
-import { leadsOf, staffKind, summarizeSpeakers, type Candidate, type Speaker, type Staff } from "./evidence";
+import {
+  leadsOf,
+  staffForRecording,
+  staffKind,
+  summarizeSpeakers,
+  type Candidate,
+  type Speaker,
+  type Staff,
+} from "./evidence";
 import { loadMatchContext } from "./ingest";
 import { isPart, partReady, partsOf, replaceParts, requestSplit, resetPart, splitEpoch } from "./parts";
 import { anchorsFor } from "./segments";
@@ -140,11 +148,17 @@ type Access = {
   recordingStartAt: number;
   durationMs: number;
   recorderDisplayName?: string;
+  recordedByEmail: string;
   staff: Staff;
   /** Everyone booked around the recording, for telling who a speaker is. */
   candidates: Candidate<Id<"meetings">, Id<"leads">>[];
-  calls: (typeof callView.type & { leadId: Id<"leads"> | null; startLine?: number; endLineExclusive?: number })[];
-  shadow: { meetingId: Id<"meetings">; startLine: number; endLineExclusive: number }[];
+  calls: (typeof callView.type & {
+    leadId: Id<"leads"> | null;
+    startLine?: number;
+    endLineExclusive?: number;
+    omitLines?: number[];
+  })[];
+  shadow: { meetingId: Id<"meetings">; startLine: number; endLineExclusive: number; omitLines?: number[] }[];
 };
 
 /** Lets in the closer who recorded it, or an admin of its tenant. */
@@ -173,7 +187,13 @@ export const access = internalQuery({
       calls.push({
         ...call,
         leadId: candidates.find((c) => c.meetingId === call.meetingId)?.leadId ?? null,
-        ...(part?.slice ? { startLine: part.slice.startLine, endLineExclusive: part.slice.endLineExclusive } : {}),
+        ...(part?.slice
+          ? {
+              startLine: part.slice.startLine,
+              endLineExclusive: part.slice.endLineExclusive,
+              omitLines: part.slice.omitLines,
+            }
+          : {}),
       });
     }
     const job = await ctx.db
@@ -192,6 +212,7 @@ export const access = internalQuery({
       recordingStartAt: row.recordingStartAt,
       durationMs: Math.max(0, row.recordingEndAt - row.recordingStartAt),
       recorderDisplayName: row.recorderDisplayName,
+      recordedByEmail: row.recordedByEmail,
       staff: match?.staff ?? { recorderEmail: recorder.email, recorderNames: [], users: [] },
       candidates,
       calls,
@@ -260,10 +281,7 @@ export const detail = action({
     await requireTenantUserFromAction(ctx, [...ROLES]);
     const a: Access = await ctx.runQuery(internal.fathom.review.access, args);
     const lines = await sourceLines(ctx, a);
-    const staff: Staff = {
-      ...a.staff,
-      recorderNames: [...a.staff.recorderNames, ...(a.recorderDisplayName ? [a.recorderDisplayName] : [])],
-    };
+    const staff = staffForRecording(a.staff, a);
     const { speakers } = summarizeSpeakers(lines.map((l) => ({ ...l, atMs: lineMs(l.timestamp) })));
     const known = knownRanges(a, lines);
     const spans = speakerSpans(a, lines, speakers, staff);
@@ -299,13 +317,16 @@ export const detail = action({
 
 /** The line ranges already on record for a recording's calls: saved by a person, or agreed by the models. */
 function knownRanges(a: Access, lines: TranscriptLine[]) {
-  const known = new Map<Id<"meetings">, { startLine: number; endLineExclusive: number; by: "saved" | "models" }>();
+  const known = new Map<
+    Id<"meetings">,
+    { startLine: number; endLineExclusive: number; omitLines?: number[]; by: "saved" | "models" }
+  >();
   const valid = (r: { startLine: number; endLineExclusive: number }) =>
     r.startLine >= 0 && r.endLineExclusive <= lines.length && r.startLine < r.endLineExclusive;
   for (const r of a.shadow) if (valid(r)) known.set(r.meetingId, { ...r, by: "models" });
   for (const call of a.calls)
     if (call.startLine !== undefined && call.endLineExclusive !== undefined) {
-      const r = { startLine: call.startLine, endLineExclusive: call.endLineExclusive };
+      const r = { startLine: call.startLine, endLineExclusive: call.endLineExclusive, omitLines: call.omitLines };
       if (valid(r)) known.set(call.meetingId, { ...r, by: "saved" });
     }
   return known;
@@ -363,8 +384,11 @@ export const preview = action({
     await requireTenantUserFromAction(ctx, [...ROLES]);
     const a: Access = await ctx.runQuery(internal.fathom.review.access, { recordingId: args.recordingId });
     const lines = await sourceLines(ctx, a);
-    const range = lineRange(lines, args.startMs, args.endMs);
-    const inside = lines.slice(range.startLine, range.endLineExclusive);
+    // A range on record, shown at its own times, is previewed exactly as it would be saved.
+    const shown = [...knownRanges(a, lines).values()].find((r) => sameSeconds(lines, r, args));
+    const range = shown ?? lineRange(lines, args.startMs, args.endMs);
+    const omit = new Set(shown?.omitLines ?? []);
+    const inside = lines.slice(range.startLine, range.endLineExclusive).filter((_, i) => !omit.has(range.startLine + i));
     const show = (line: TranscriptLine) => ({ at: line.timestamp, speaker: line.speaker, text: line.text.slice(0, 240) });
     const words = new Map<string, number>();
     for (const line of inside)
@@ -377,6 +401,19 @@ export const preview = action({
     };
   },
 });
+
+/** Times in the dialog are whole seconds: true when a range's first and last line fall in those seconds. */
+function sameSeconds(
+  lines: TranscriptLine[],
+  range: { startLine: number; endLineExclusive: number },
+  times: { startMs: number; endMs: number },
+) {
+  const second = (ms: number) => Math.floor(ms / 1000);
+  return (
+    second(lineMs(lines[range.startLine].timestamp)) === second(times.startMs) &&
+    second(lineMs(lines[range.endLineExclusive - 1].timestamp)) === second(times.endMs)
+  );
+}
 
 /** The lines from the first at or after `startMs` to the last at or before `endMs`. */
 function lineRange(lines: TranscriptLine[], startMs: number, endMs: number) {
@@ -411,36 +448,34 @@ export const saveSplit = action({
     try {
       const parts = [];
       const known = knownRanges(a, lines);
-      const second = (ms: number) => Math.floor(ms / 1000);
       for (const call of args.calls) {
         // Times are whole seconds. A range left as it was shown keeps its exact
-        // lines, so two lines in the same second don't change sides.
+        // lines, and the lines that were left out of it stay out.
         const shown = known.get(call.meetingId);
-        const unchanged =
-          shown !== undefined &&
-          second(lineMs(lines[shown.startLine].timestamp)) === second(call.startMs) &&
-          second(lineMs(lines[shown.endLineExclusive - 1].timestamp)) === second(call.endMs);
-        const range = unchanged
-          ? { startLine: shown.startLine, endLineExclusive: shown.endLineExclusive }
+        const unchanged = shown !== undefined && sameSeconds(lines, shown, call);
+        const range: { startLine: number; endLineExclusive: number; omitLines?: number[] } = unchanged
+          ? { startLine: shown.startLine, endLineExclusive: shown.endLineExclusive, omitLines: shown.omitLines }
           : lineRange(lines, call.startMs, call.endMs);
         if (range.endLineExclusive <= range.startLine)
           throw rejectRequest("fathom.split_invalid", "One of the calls has no lines between its start and end.");
         const storageId = await ctx.storage.store(
-          new Blob([JSON.stringify(sliceLines(lines, range.startLine, range.endLineExclusive))], {
+          new Blob([JSON.stringify(sliceLines(lines, range.startLine, range.endLineExclusive, range.omitLines))], {
             type: "application/json",
           }),
         );
         stored.push(storageId);
         parts.push({
           meetingId: call.meetingId,
-          ...range,
+          startLine: range.startLine,
+          endLineExclusive: range.endLineExclusive,
+          ...(range.omitLines?.length ? { omitLines: range.omitLines } : {}),
           startMs: lineMs(lines[range.startLine].timestamp),
           endMs:
             range.endLineExclusive < lines.length
               ? lineMs(lines[range.endLineExclusive].timestamp)
               : Math.max(a.durationMs, lineMs(lines[lines.length - 1].timestamp)),
           storageId,
-          lineCount: range.endLineExclusive - range.startLine,
+          lineCount: range.endLineExclusive - range.startLine - (range.omitLines?.length ?? 0),
         });
       }
       outcome = await ctx.runMutation(internal.fathom.review.applySplit, {
@@ -473,6 +508,7 @@ export const applySplit = internalMutation({
         endLineExclusive: v.number(),
         startMs: v.number(),
         endMs: v.number(),
+        omitLines: v.optional(v.array(v.number())),
         storageId: v.id("_storage"),
         lineCount: v.number(),
       }),

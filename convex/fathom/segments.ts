@@ -75,7 +75,9 @@ export function anchorsFor<P extends string, L extends string>(a: {
   leads: Lead<L>[];
 }): PartAnchors<P>[] {
   const staffEmails = new Set(
-    [a.staff.recorderEmail, ...a.staff.users.map((u) => u.email)].map((e) => e.trim().toLowerCase()),
+    [a.staff.recorderEmail, ...(a.staff.recorderOtherEmails ?? []), ...a.staff.users.map((u) => u.email)].map(
+      (e) => e.trim().toLowerCase(),
+    ),
   );
   const who = identifySpeakers({ ...a, staffEmails });
   return a.parts.map((p) => ({

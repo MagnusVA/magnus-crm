@@ -205,7 +205,8 @@ export async function attachRecordingCore(
       reviewState: undefined,
       reviewReason: undefined,
       suggestedMeetingIds: undefined,
-      ...(parts.length ? { partsRevision: (row.partsRevision ?? 0) + 1 } : {}),
+      // Every decision about the whole recording moves it on, so a dialog opened before it can't save over it.
+      partsRevision: (row.partsRevision ?? 0) + 1,
       ...(row.meetingId ? { rejectedMeetingIds: withRejected(row, row.meetingId) } : {}),
     });
     // Call insights stops counting the call. Non-throwing: for a recording
@@ -253,7 +254,7 @@ export async function attachRecordingCore(
     reviewReason: undefined,
     suggestedMeetingIds: undefined,
     rejectedMeetingIds,
-    ...(parts.length ? { partsRevision: (row.partsRevision ?? 0) + 1 } : {}),
+    partsRevision: (row.partsRevision ?? 0) + 1,
   });
   await recordMatch(ctx, {
     tenantId: actor.tenantId,
