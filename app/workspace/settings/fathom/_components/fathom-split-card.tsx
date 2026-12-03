@@ -108,7 +108,7 @@ export function FathomSplitCard() {
       <Facts>
         <Fact
           label={trial.partial ? "Last 30 days, partial" : "Last 30 days"}
-          tip="Recordings the three models checked, and whether they agreed on every call's start and end. When there are too many checks to read at once (more than 500), only the newest are counted and this says partial."
+          tip="Recordings the three models checked, and whether they agreed on every call's start and end. When there are too many checks to read at once, only the newest are counted and this says partial."
         >
           <span className="text-[13px] text-muted-foreground">
             <Count n={trial.agreed} /> agreed · <Count n={trial.disagreed} /> disagreed · <Count n={trial.failed} /> failed

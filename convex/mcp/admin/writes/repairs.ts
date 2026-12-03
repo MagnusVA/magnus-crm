@@ -42,7 +42,12 @@ async function pins(ctx: MutationCtx, actor: AdminActor, { action: a }: RepairAr
     case "attach_recording": {
       const r = await ctx.db.get("callRecordings", a.recordingId);
       if (!r || r.tenantId !== actor.tenantId) return { recording: "missing" };
-      const out: Pins = { "recording.matchStatus": r.matchStatus, "recording.meetingId": r.meetingId ?? null };
+      const out: Pins = {
+        "recording.matchStatus": r.matchStatus,
+        "recording.meetingId": r.meetingId ?? null,
+        // The calls it holds: "not a sales call" takes it off every one of them.
+        "recording.partsRevision": r.partsRevision ?? 0,
+      };
       if (a.meetingId) {
         const taken = await ctx.db
           .query("callRecordings")

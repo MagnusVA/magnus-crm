@@ -441,7 +441,8 @@ export const preview = action({
  * The emails stay unshown.
  */
 function speakerLabels(lines: TranscriptLine[]) {
-  const fold = (name: string) => name.trim().toLowerCase();
+  // As the screen shows it: runs of spaces look like one.
+  const fold = (name: string) => name.trim().replace(/\s+/g, " ").toLowerCase();
   const spelling = new Map<string, string>();
   const keysByName = new Map<string, string[]>();
   for (const line of lines) {
