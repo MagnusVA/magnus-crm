@@ -5,6 +5,7 @@ import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useAction, useMutation, usePaginatedQuery, useQuery } from "convex/react";
+import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { KeyHint } from "@/app/workspace/booking/_components/event-types/key-hint";
@@ -273,7 +274,7 @@ function Desk({ rows }: { rows: DeskRow[] }) {
       setTab("all");
       setReturning(entry.row.recordingId);
     } catch (cause) {
-      if (row) setError({ id: row.recordingId, text: getErrorMessage(cause, "Couldn't put it back.") });
+      toast.error(getErrorMessage(cause, "Couldn't put it back."));
     } finally {
       setBusy(false);
     }
@@ -518,6 +519,7 @@ function Desk({ rows }: { rows: DeskRow[] }) {
             title: rowName(editing.row),
             recordedAt: editing.row.recordedAt,
             recordedByUserId: editing.row.recorder?.userId,
+            ...(editing.again ? {} : { partsRevision: editing.row.partsRevision }),
           }}
           seeds={editing.seeds}
           onOpenChange={(open) => {

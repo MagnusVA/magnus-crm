@@ -53,13 +53,13 @@ export type SplitSeed = { meetingId?: string; startMs?: number; endMs?: number; 
 /** Fewer words than this is noise ("hello?"), not someone on a call. */
 const REAL_SPEECH_WORDS = 10;
 
-/** Guests who spoke, but not during any of these calls. */
+/** Guests who spoke, and not wholly within one of these calls. */
 function leftOut(speakers: Detail["speakers"], calls: CallsForm["calls"]) {
   return speakers.filter(
     (speaker) =>
       !speaker.staff &&
       speaker.words >= REAL_SPEECH_WORDS &&
-      !calls.some((call) => parseClock(call.start)! <= speaker.lastMs && parseClock(call.end)! >= speaker.firstMs),
+      !calls.some((call) => parseClock(call.start)! <= speaker.firstMs && parseClock(call.end)! >= speaker.lastMs),
   );
 }
 
@@ -174,7 +174,11 @@ export default function SplitRecordingDialog({
     let current = true;
     loadDetail({ recordingId }).then(
       (loaded) => {
-        if (current) setDetail(loaded);
+        if (!current) return;
+        // Matched or split since it was shown: its calls aren't the ones this was opened for.
+        if (opened.partsRevision !== undefined && loaded.partsRevision !== opened.partsRevision)
+          setLoadError("This recording changed since you opened it. Close this and open it again.");
+        else setDetail(loaded);
       },
       (error: unknown) => {
         if (current) setLoadError(getErrorMessage(error, "Couldn't load this recording."));
@@ -183,7 +187,7 @@ export default function SplitRecordingDialog({
     return () => {
       current = false;
     };
-  }, [loadDetail, recordingId, attempt]);
+  }, [loadDetail, recordingId, attempt, opened.partsRevision]);
 
   // A call's own meeting stays a choice when the list leaves it out.
   const own = detail?.calls ?? opened.calls ?? [];
