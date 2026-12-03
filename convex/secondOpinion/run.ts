@@ -6,8 +6,10 @@ import {
   internalAction,
   internalMutation,
   internalQuery,
+  type MutationCtx,
 } from "../_generated/server";
 import { internal } from "../_generated/api";
+import type { Doc } from "../_generated/dataModel";
 import schema from "../schema";
 import { log, reportError } from "../lib/observability/log";
 import { buildDecisionsRequest, callDecisions, type DecisionsCallResult } from "./jev";
@@ -168,6 +170,21 @@ export const begin = internalMutation({
   },
 });
 
+/**
+ * A check withdrawn while the model was working (its recording left the
+ * meeting): the answer is dropped, and what the attempt cost still counts
+ * toward the month. Each attempt reports once, so the cost is added once.
+ */
+async function settleWithdrawn(
+  ctx: MutationCtx,
+  row: Doc<"secondOpinions">,
+  attempt: number,
+  costUsd: number | undefined,
+) {
+  if (row.status !== "skipped" || row.failure !== "no_transcript" || row.attempts !== attempt || !costUsd) return;
+  await ctx.db.patch("secondOpinions", row._id, { costUsd: (row.costUsd ?? 0) + costUsd });
+}
+
 export const save = internalMutation({
   args: {
     ...idArgs,
@@ -185,6 +202,7 @@ export const save = internalMutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     const row = await ctx.db.get("secondOpinions", args.secondOpinionId);
+    if (row) await settleWithdrawn(ctx, row, args.attempt, args.costUsd);
     if (
       !row ||
       row.status !== "queued" ||
@@ -259,6 +277,7 @@ export const fail = internalMutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     const row = await ctx.db.get("secondOpinions", args.secondOpinionId);
+    if (row) await settleWithdrawn(ctx, row, args.attempt, args.spentUsd);
     if (!row || row.status !== "queued" || row.attempts !== args.attempt)
       return null;
     if (args.spentUsd)

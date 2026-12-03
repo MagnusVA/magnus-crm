@@ -23,7 +23,7 @@ import {
   type Staff,
 } from "./evidence";
 import { loadMatchContext } from "./ingest";
-import { installConsensus, isPart, partReady, partsOf, splitEpoch } from "./parts";
+import { installConsensus, isPart, partReady, partsOf, requestSplit, splitEpoch } from "./parts";
 import {
   agreedCuts,
   anchorsFor,
@@ -188,6 +188,11 @@ export const claim = internalMutation({
         claim: undefined,
         stagedStorageIds: undefined,
       });
+      // The recording was taken out of review for this check. Nothing will
+      // answer now, so it is asked for again: a new check, or a person.
+      const current = await ctx.db.get("callRecordings", job.recordingId);
+      if (current && !isPart(current) && (current.partsRevision ?? 0) === job.partsRevision)
+        await requestSplit(ctx, current._id, now);
       return null;
     };
     const source = await ctx.db.get("callRecordings", job.recordingId);
@@ -288,7 +293,11 @@ export const reserve = internalMutation({
       .take(1000);
     // A job created last month that is still running counts in this one: what it holds is spent now.
     const counted = month.some((j) => j._id === job._id) ? month : [...month, job];
-    const sameRecording = counted.filter((j) => j.recordingId === job.recordingId);
+    // A recording's cap is for the recording, whichever month its checks ran in.
+    const sameRecording = await ctx.db
+      .query("fathomSplitJobs")
+      .withIndex("by_recordingId_and_partsRevision", (q) => q.eq("recordingId", job.recordingId))
+      .take(200);
     const over =
       counted.reduce((n, j) => n + held(j), 0) + total > TENANT_MONTH_CAP_MICRO_USD ||
       sameRecording.reduce((n, j) => n + held(j), 0) + total > RECORDING_CAP_MICRO_USD ||

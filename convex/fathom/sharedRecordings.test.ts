@@ -485,7 +485,7 @@ describe("what a person is shown and allowed", () => {
     expect(await f.closer.query(api.fathom.review.queue, {})).toMatchObject({ recordings: [{ kind: "split", calls: [] }] });
     // The admins' tenant-wide list opens the split dialog for it too.
     expect((await f.admin.query(api.fathom.closerConnections.settings, {})).unmatched).toMatchObject([
-      { recordingId: row._id, kind: "split" },
+      { recordingId: row._id, kind: "split", partsRevision: row.partsRevision ?? 0 },
     ]);
     // Assigning it gives that meeting a waiting part, not the whole recording.
     await f.closer.mutation(api.fathom.recordings.attach, { recordingId: row._id, meetingId: f.danaId });
@@ -612,6 +612,39 @@ describe("what a person is shown and allowed", () => {
     ).toBe(false);
   });
 
+  it("suggests no range when someone else speaks in the same second as the call's only line", async () => {
+    const f = await fixture();
+    await ingest(
+      f,
+      payload({
+        transcript: [
+          closerLine(0),
+          guestLine("Dana Whitfield", 10, `${DANA}, and that is where we are today.`),
+          guestLine("Evelyn Vega", 10, "Sorry, wrong room, I was looking for somebody else entirely today."),
+          closerLine(44),
+          ...talk("Rui Almeida", 45, 79, RUI),
+        ],
+      }),
+    );
+    const { detail } = await proposed(f);
+    const dana = detail.calls.find((c) => c.meetingId === f.danaId);
+    expect(dana).toMatchObject({ proposedBy: "none" });
+    expect(dana?.startMs).toBeUndefined();
+  });
+
+  it("asks a person when a check can no longer run on a recording it took out of review", async () => {
+    const f = await fixture("auto");
+    gateway({ gpt: [1], claude: [1], jev: [1] });
+    await ingest(f);
+    const { source } = await state(f);
+    expect(source.reviewState).toBeUndefined();
+    // Its transcript is removed before the worker starts.
+    await f.t.run((ctx) => ctx.db.patch("callRecordings", source._id, { transcriptStorageId: undefined }));
+    expect(await f.t.mutation(internal.fathom.split.claim, { jobId: (await job(f))._id })).toBeNull();
+    expect(await job(f)).toMatchObject({ status: "stale", reason: "source_gone" });
+    expect((await state(f)).source).toMatchObject({ reviewState: "needs_review", reviewReason: "split_needed" });
+  });
+
   it("refuses a mode change from a card that shows another mode", async () => {
     const f = await fixture("auto");
     await expect(
@@ -674,7 +707,28 @@ describe("what a person is shown and allowed", () => {
         createdAt: NOW,
       } as never),
     );
+    // A second check of the same lines is with the model when they come off.
+    const inFlightId = await f.t.run(async (ctx) => {
+      const { _id, _creationTime, ...first } = (await ctx.db.get("secondOpinions", opinionId))!;
+      return ctx.db.insert("secondOpinions", {
+        ...first,
+        inputKey: `${first.inputKey}:rerun:1`,
+        status: "queued",
+        verdict: undefined,
+        reviewState: undefined,
+      });
+    });
     await f.closer.mutation(api.fathom.recordings.attach, { recordingId: saved.dana!._id, notASalesCall: true });
+    // Its answer is dropped when it arrives, and what it cost still counts.
+    await f.t.mutation(internal.secondOpinion.run.fail, {
+      secondOpinionId: inFlightId,
+      attempt: 1,
+      failure: "upstream_error",
+      retryable: true,
+      spentUsd: 0.02,
+    });
+    expect(await f.t.run((ctx) => ctx.db.get("secondOpinions", inFlightId))).toMatchObject({ status: "skipped", costUsd: 0.02 });
+    expect(await scheduled(f, "secondOpinion/run:run")).toEqual([]);
     // Skipped, and its key freed: the same recording back on the meeting would be checked again.
     expect(await f.t.run((ctx) => ctx.db.get("secondOpinions", opinionId))).toMatchObject({
       status: "skipped",
@@ -1157,6 +1211,12 @@ describe("recordings stored before these rules", () => {
     const all = await rows(f);
     expect(all.find((r) => r._id === wrongId)).toMatchObject({ scope: "shared", reviewState: "needs_review" });
     expect(await text(f, wrongId)).toBe("");
+    // A match by meeting link is no better: a closer who stays in one room has the same link on every call.
+    const h = await fixture();
+    const linkId = await legacy(h, [closerLine(0), ...talk("Evelyn Vega", 1, 29, RUI)], 1);
+    await h.t.run((ctx) => ctx.db.patch("callRecordings", linkId, { matchMethod: "time_url" }));
+    await h.t.action(internal.fathom.recovery.assessLegacy, { dryRun: false });
+    expect((await rows(h)).find((r) => r._id === linkId)).toMatchObject({ scope: "shared", reviewState: "needs_review" });
     // An unnamed device on a time-only match stays as it was: nothing says it is someone else.
     const g = await fixture();
     const deviceId = await legacy(g, [closerLine(0), ...talk("iPhone", 1, 29, DANA)], 1);
@@ -1233,6 +1293,19 @@ describe("recordings stored before these rules", () => {
           scope: undefined,
         });
     });
+    // A decision read from no transcript isn't about the one the recording has by now.
+    const [stored] = await rows(f);
+    expect(
+      await f.t.mutation(internal.fathom.recovery.applyRematch, {
+        recordingId: stored._id,
+        links: [{ meetingId: f.danaId, method: "time_email" }],
+        suggestions: [],
+        whole: true,
+        several: false,
+        transcriptStorageId: null,
+      }),
+    ).toBe("untouched");
+    expect((await rows(f))[0]).toMatchObject({ matchStatus: "unmatched" });
     await f.t.action(internal.fathom.recovery.rematch, { tenantId: f.tenantId, userId: f.closerId });
     expect(await rows(f)).toMatchObject([{ meetingId: f.danaId, matchMethod: "speaker_name", scope: "single" }]);
 

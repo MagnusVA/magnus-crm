@@ -331,7 +331,8 @@ function WholeRecording({
           onClick={() => void save()}
           pending={busy}
           pendingLabel="Saving…"
-          disabled={one && !meetingId}
+          // Without the calls it showed, the decision could remove one nobody saw.
+          disabled={expectedRevision === undefined || (one && !meetingId)}
           danger={!one}
         >
           {one ? "Assign recording" : "Not a sales call"}

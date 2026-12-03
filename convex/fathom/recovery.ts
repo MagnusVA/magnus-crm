@@ -35,7 +35,8 @@ import { parseTranscript, type TranscriptLine } from "./validators";
 const TRANSCRIPT_DAYS = 90;
 const PAGE = 5;
 const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
-const UNASSESSED_SCAN = 4_000;
+// Rows carry a summary and action items: this many stay well inside what one query may read.
+const UNASSESSED_SCAN = 1_000;
 const MAX_FETCH_RETRIES = 5;
 const MAX_RETRY_WAIT_MS = 10 * 60_000;
 
@@ -96,8 +97,9 @@ export const legacyPage = internalQuery({
         recordingStartAt: row.recordingStartAt,
         recorderDisplayName: row.recorderDisplayName,
         recordedByEmail: row.recordedByEmail,
-        // A booking's own meeting link on the recording did tie it to that booking.
-        byTimeOnly: row.matchMethod === undefined || row.matchMethod === "time_only",
+        // A meeting link doesn't name a person either: a closer who takes every
+        // call in one room has the same link on all of them.
+        byTimeOnly: row.matchMethod === undefined || row.matchMethod === "time_only" || row.matchMethod === "time_url",
         leadId: match.candidates.find((c) => c.meetingId === row.meetingId)?.leadId ?? null,
         candidates: match.candidates,
         staff: match.staff,
@@ -325,15 +327,23 @@ export const applyRematch = internalMutation({
     suggestions: v.array(v.id("meetings")),
     whole: v.boolean(),
     several: v.boolean(),
+    // The transcript the evidence was read from; null when there was none.
+    transcriptStorageId: v.union(v.id("_storage"), v.null()),
   },
   returns: v.string(),
-  handler: async (ctx, a) =>
-    applyEvidence(
+  handler: async (ctx, a) => {
+    // "One call" was decided from that transcript. If the recording has
+    // another by now (a second run fetched one), the decision isn't about it.
+    const row = await ctx.db.get("callRecordings", a.recordingId);
+    const current = row && row.transcriptDeletedAt === undefined ? (row.transcriptStorageId ?? null) : null;
+    if (!row || current !== a.transcriptStorageId) return "untouched";
+    return applyEvidence(
       ctx,
       a.recordingId,
       { links: a.links, suggestions: a.suggestions, whole: a.whole, several: a.several },
       Date.now(),
-    ),
+    );
+  },
 });
 
 /**
@@ -361,6 +371,7 @@ export const rematch = internalAction({
     let matched = a.matched ?? 0;
     for (const row of page.rows) {
       let lines: TranscriptLine[] = [];
+      let readFrom = row.storageId;
       try {
         if (row.storageId) {
           const blob = await ctx.storage.get(row.storageId);
@@ -385,6 +396,7 @@ export const rematch = internalAction({
               continue;
             }
             lines = fetched;
+            readFrom = storageId;
           }
         }
       } catch (error) {
@@ -419,6 +431,7 @@ export const rematch = internalAction({
       const outcome: string = await ctx.runMutation(internal.fathom.recovery.applyRematch, {
         recordingId: row.recordingId,
         ...evidence,
+        transcriptStorageId: readFrom,
       });
       if (outcome === "single" || outcome === "shared") matched++;
     }

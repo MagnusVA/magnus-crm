@@ -378,8 +378,9 @@ function speakerSpans(a: Access, lines: TranscriptLine[], speakers: Speaker[], s
             // The same folding that made these lines one speaker.
             speakerKey(l) === speakerKey({ speaker: s.name, email: s.email }) &&
             l.text.trim() !== "" &&
-            lineMs(l.timestamp) > startMs &&
-            lineMs(l.timestamp) < endMs,
+            // Inclusive, as a save is: a line in the same second as the span's first or last is inside it.
+            lineMs(l.timestamp) >= startMs &&
+            lineMs(l.timestamp) <= endMs,
         ),
     );
     if (!intruder) spans.set(part, { startMs, endMs });
