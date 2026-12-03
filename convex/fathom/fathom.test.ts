@@ -1074,7 +1074,7 @@ describe("Per-closer Fathom ingestion", () => {
       eventId,
       data: recordingFields(meetingSchema.parse(data)),
       transcriptLineCount: 0,
-      evidence: { links: [], suggestions: [], whole: false, staffOnly: false },
+      evidence: { links: [], suggestions: [], whole: false, several: false, staffOnly: false },
     })).toBe(false);
     await expectDiscarded(f, receipt);
     expect(await recordings(f)).toEqual([]);
@@ -1180,7 +1180,7 @@ describe("Per-closer Fathom ingestion", () => {
       eventId: inFlight.event._id,
       data: recordingFields(meetingSchema.parse(data)),
       transcriptLineCount: 0,
-      evidence: { links: [], suggestions: [], whole: false, staffOnly: false },
+      evidence: { links: [], suggestions: [], whole: false, several: false, staffOnly: false },
     })).toBe(false);
     for (const { event } of [waiting, inFlight]) {
       const failed = await f.t.run((ctx) => ctx.db.get("fathomWebhookEvents", event._id));

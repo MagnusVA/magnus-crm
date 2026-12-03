@@ -158,6 +158,31 @@ async function insertCheck(
   return id;
 }
 
+/**
+ * A recording left this meeting, or lost the lines it was read from: its
+ * opinions that nobody has acted on stop counting. One a person already
+ * reviewed keeps its review as history.
+ */
+export async function withdrawOpinions(
+  ctx: MutationCtx,
+  args: { meetingId: Id<"meetings">; recordingId: Id<"callRecordings"> },
+): Promise<void> {
+  const rows = await ctx.db
+    .query("secondOpinions")
+    .withIndex("by_meetingId", (q) => q.eq("meetingId", args.meetingId))
+    .take(50);
+  for (const row of rows) {
+    if (row.recordingId !== args.recordingId || row.review !== undefined) continue;
+    if (row.status !== "queued" && row.status !== "answered") continue;
+    await ctx.db.patch("secondOpinions", row._id, {
+      status: "skipped",
+      failure: "no_transcript",
+      verdict: undefined,
+      reviewState: undefined,
+    });
+  }
+}
+
 /** The matched recording a check can read, or null. */
 async function readableRecording(
   ctx: MutationCtx,

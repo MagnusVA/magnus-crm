@@ -14,8 +14,8 @@ import {
 } from "../callInsights/gateway";
 import { log } from "../lib/observability/log";
 import { callGenericDecisions, JEV_MODEL } from "../secondOpinion/jev";
-import { staffKind, summarizeSpeakers, type Staff } from "./evidence";
-import { candidateFor, staffFor } from "./ingest";
+import { leadsOf, staffKind, summarizeSpeakers, type Candidate, type Staff } from "./evidence";
+import { loadMatchContext } from "./ingest";
 import { installConsensus, isPart, partReady, partsOf, splitEpoch } from "./parts";
 import {
   agreedCuts,
@@ -151,7 +151,9 @@ type Context = {
   recordingStartAt: number;
   recordingEndAt: number;
   recorderDisplayName?: string;
-  parts: { partId: Id<"callRecordings">; meetingId: Id<"meetings">; names: string[]; emails: string[] }[];
+  parts: { partId: Id<"callRecordings">; meetingId: Id<"meetings">; leadId: Id<"leads"> | null }[];
+  /** Everyone booked around the recording: a speaker who could be another of them identifies nobody. */
+  candidates: Candidate<Id<"meetings">, Id<"leads">>[];
   bookingOffsetsMs: number[];
   staff: Staff;
   token: string;
@@ -185,27 +187,18 @@ export const claim = internalMutation({
     // The ranges already verified stay as they are; a hand-made split is a person's to change.
     if (parts.length === 0 || parts.length !== all.length || all.some((p) => p.slice?.verifiedBy === "manual"))
       return stale("nothing_to_split");
-    const during = await ctx.db
-      .query("meetings")
-      .withIndex("by_tenantId_and_assignedCloserId_and_scheduledAt", (q) =>
-        q
-          .eq("tenantId", source.tenantId)
-          .eq("assignedCloserId", user._id)
-          .gte("scheduledAt", source.recordingStartAt)
-          .lte("scheduledAt", source.recordingEndAt),
-      )
-      .take(30);
-    const context: Context["parts"] = [];
-    for (const part of parts) {
-      const meeting = await ctx.db.get("meetings", part.meetingId!);
-      const candidate = meeting ? await candidateFor(ctx, meeting) : null;
-      context.push({
-        partId: part._id,
-        meetingId: part.meetingId!,
-        names: candidate?.names ?? [],
-        emails: candidate?.emails ?? [],
-      });
-    }
+    const match = await loadMatchContext(ctx, {
+      tenantId: source.tenantId,
+      userId: user._id,
+      recordingStartAt: source.recordingStartAt,
+      recordingEndAt: source.recordingEndAt,
+    });
+    if (!match || match.overflow) return stale("source_gone");
+    const context: Context["parts"] = parts.map((part) => ({
+      partId: part._id,
+      meetingId: part.meetingId!,
+      leadId: match.candidates.find((c) => c.meetingId === part.meetingId)?.leadId ?? null,
+    }));
     const token = crypto.randomUUID();
     await ctx.db.patch("fathomSplitJobs", job._id, {
       status: "running",
@@ -223,19 +216,21 @@ export const claim = internalMutation({
       recordingEndAt: source.recordingEndAt,
       recorderDisplayName: source.recorderDisplayName,
       parts: context,
+      candidates: match.candidates,
       // Every booking's start is offered as a place a call may begin.
-      bookingOffsetsMs: during
-        .filter((m) => m.scheduledAt > source.recordingStartAt)
+      bookingOffsetsMs: match.candidates
+        .filter((m) => m.scheduledAt > source.recordingStartAt && m.scheduledAt < source.recordingEndAt)
         .map((m) => m.scheduledAt - source.recordingStartAt),
-      staff: await staffFor(ctx, user),
+      staff: match.staff,
       token,
       votes: job.votes,
     };
   },
 });
 
+/** What a job has cost or is holding: earlier attempts, plus this attempt's votes. */
 const held = (job: Doc<"fathomSplitJobs">) =>
-  job.votes.reduce((n, vote) => n + (vote.costMicroUsd ?? vote.reservedMicroUsd), 0);
+  (job.carriedMicroUsd ?? 0) + job.votes.reduce((n, vote) => n + (vote.costMicroUsd ?? vote.reservedMicroUsd), 0);
 
 /** Holds a vote's worst-case cost against the recording's and the tenant's month caps. */
 export const reserve = internalMutation({
@@ -315,6 +310,7 @@ const rangeValidator = v.object({
   endLineExclusive: v.number(),
   startMs: v.number(),
   endMs: v.number(),
+  lineCount: v.number(),
   storageId: v.optional(v.id("_storage")),
 });
 
@@ -338,7 +334,15 @@ export const finish = internalMutation({
     const now = Date.now();
     const spentMicroUsd = held(job);
     if (a.outcome === "retry" && job.attempts < MAX_ATTEMPTS) {
-      await ctx.db.patch("fathomSplitJobs", job._id, { status: "queued", claim: undefined, spentMicroUsd, reason: a.reason });
+      // The next attempt asks everyone again; what this one cost stays counted.
+      await ctx.db.patch("fathomSplitJobs", job._id, {
+        status: "queued",
+        claim: undefined,
+        spentMicroUsd,
+        carriedMicroUsd: spentMicroUsd,
+        votes: [],
+        reason: a.reason,
+      });
       await ctx.scheduler.runAfter(RETRY_MS, internal.fathom.split.run, { jobId: job._id });
       return false;
     }
@@ -361,7 +365,7 @@ export const finish = internalMutation({
                   startMs: r.startMs,
                   endMs: r.endMs,
                   storageId: r.storageId,
-                  lineCount: r.endLineExclusive - r.startLine,
+                  lineCount: r.lineCount,
                 }]
               : [],
           ),
@@ -464,7 +468,15 @@ export const run = internalAction({
       const timed = lines.map((line) => ({ ...line, atMs: lineMs(line.timestamp) }));
       const { speakers, turns } = summarizeSpeakers(timed);
       const guest = guestFlags(speakers, staff);
-      const parts = anchorsFor(speakers, staff, c.parts.map((p) => ({ part: p.partId, names: p.names, emails: p.emails })));
+      // A part whose meeting has no person to compare with can't be identified.
+      if (c.parts.some((p) => p.leadId === null)) return void (await end("disagreed", "no_anchor"));
+      const parts = anchorsFor({
+        recordingStartAt: c.recordingStartAt,
+        speakers,
+        staff,
+        parts: c.parts.map((p) => ({ part: p.partId, leadId: p.leadId! })),
+        leads: leadsOf(c.candidates),
+      });
       // Nothing a model says can stand in for knowing who a part's person is.
       if (parts.some((p) => p.anchors.length === 0)) return void (await end("disagreed", "no_anchor"));
       const candidates = cutCandidates({ turns, guest, bookingOffsetsMs: c.bookingOffsetsMs });
@@ -534,7 +546,7 @@ export const run = internalAction({
         let storageId: Id<"_storage"> | undefined;
         if (c.mode === "auto") {
           storageId = await ctx.storage.store(
-            new Blob([JSON.stringify(sliceLines(lines, range.startLine, range.endLineExclusive))], {
+            new Blob([JSON.stringify(sliceLines(lines, range.startLine, range.endLineExclusive, range.omitLines))], {
               type: "application/json",
             }),
           );
@@ -547,6 +559,7 @@ export const run = internalAction({
           endLineExclusive: range.endLineExclusive,
           startMs: range.startMs,
           endMs: range.endMs,
+          lineCount: range.endLineExclusive - range.startLine - range.omitLines.length,
           ...(storageId ? { storageId } : {}),
         });
       }
@@ -639,13 +652,18 @@ function parseStored(json: unknown): TranscriptLine[] {
   return parsed.success ? parsed.data : [];
 }
 
-/** A part's lines, with its clock starting at zero. */
-export function sliceLines(lines: TranscriptLine[], startLine: number, endLineExclusive: number): TranscriptLine[] {
+/** A part's lines, with its clock starting at zero and any line that isn't this call's left out. */
+export function sliceLines(
+  lines: TranscriptLine[],
+  startLine: number,
+  endLineExclusive: number,
+  omitLines: number[] = [],
+): TranscriptLine[] {
   const base = lineMs(lines[startLine]?.timestamp ?? "0");
-  return lines.slice(startLine, endLineExclusive).map((line) => ({
-    ...line,
-    timestamp: clock(lineMs(line.timestamp) - base),
-  }));
+  const omit = new Set(omitLines);
+  return lines.slice(startLine, endLineExclusive).flatMap((line, i) =>
+    omit.has(startLine + i) ? [] : [{ ...line, timestamp: clock(lineMs(line.timestamp) - base) }],
+  );
 }
 
 function parseVote(text: string, places: number): Vote | null {

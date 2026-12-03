@@ -26,11 +26,13 @@ import {
   CANDIDATE_BEFORE_MS,
   isStaffOnly,
   matchEvidence,
+  REAL_SPEECH_WORDS,
   summarizeSpeakers,
   type Candidate,
   type Staff,
 } from "./evidence";
 import { applyEvidence } from "./parts";
+import { cutCandidates, guestFlags } from "./segments";
 import { FathomRetry } from "./client";
 import { FathomAuthLost, grantFetch } from "./tokens";
 import { normalizeRecorderEmail, recorderVerdict } from "./ownership";
@@ -333,6 +335,8 @@ export const commit = internalMutation({
       ),
       suggestions: v.array(v.id("meetings")),
       whole: v.boolean(),
+      // No link, and more than one group of guests one after another.
+      several: v.boolean(),
       // Two or more proven team members spoke and nobody else did.
       staffOnly: v.boolean(),
     }),
@@ -408,7 +412,12 @@ export const commit = internalMutation({
     const outcome = await applyEvidence(
       ctx,
       recordingId,
-      { links: a.evidence.links, suggestions: a.evidence.suggestions, whole: a.evidence.whole },
+      {
+        links: a.evidence.links,
+        suggestions: a.evidence.suggestions,
+        whole: a.evidence.whole,
+        several: a.evidence.several,
+      },
       now,
     );
     log.info("fathom.recording.processed", {
@@ -514,6 +523,18 @@ export function evidenceFor(
     })),
     suggestions,
     whole,
+    several:
+      links.length === 0 &&
+      (
+        cutCandidates({
+          turns,
+          // People, not a stray word from an unnamed device.
+          guest: guestFlags(speakers, staff).map((g, i) => g && speakers[i].words >= REAL_SPEECH_WORDS),
+          bookingOffsetsMs: [],
+        }) ?? [{ reason: "guests_change" }]
+      ).some(
+        (c) => c.reason === "guests_change",
+      ),
     staffOnly: isStaffOnly(speakers, staff),
   };
 }
@@ -529,7 +550,7 @@ async function gatherEvidence(
     recordingStartAt: fields.recordingStartAt,
     recordingEndAt: fields.recordingEndAt,
   });
-  if (!context) return { links: [], suggestions: [], whole: false, staffOnly: false };
+  if (!context) return { links: [], suggestions: [], whole: false, several: false, staffOnly: false };
   return evidenceFor(context, fields, lines);
 }
 
@@ -692,7 +713,7 @@ export const process = internalAction({
       // Who spoke decides which meetings this is. The names stay in this
       // action: only meeting ids and verdicts go to the mutation.
       const evidence = already
-        ? { links: [], suggestions: [], whole: false, staffOnly: false }
+        ? { links: [], suggestions: [], whole: false, several: false, staffOnly: false }
         : await gatherEvidence(ctx, e._id, fields, lines);
       const used = await ctx.runMutation(internal.fathom.ingest.commit, {
         eventId: e._id,

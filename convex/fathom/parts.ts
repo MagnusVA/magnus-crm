@@ -2,6 +2,7 @@ import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { onRecordingUnmatchedForInsights } from "../callInsights/trigger";
+import { withdrawOpinions } from "../secondOpinion/trigger";
 import { emitDomainEvent } from "../lib/domainEvents";
 import { provenanceMetadata, WEB, type Provenance } from "../lib/outcomeCores";
 import { purgeInsightsWithTranscript } from "./maintenance";
@@ -32,6 +33,8 @@ export type EvidenceProposal = {
   suggestions: Id<"meetings">[];
   /** The transcript shows one call with one identified person. */
   whole: boolean;
+  /** The transcript shows more than one group of guests, one after another. */
+  several?: boolean;
 };
 
 
@@ -142,8 +145,9 @@ async function insertPart(
     recordedByEmail: source.recordedByEmail,
     recorderDisplayName: source.recorderDisplayName,
     fathomRecordingId: source.fathomRecordingId,
-    url: source.url,
-    shareUrl: source.shareUrl,
+    // No link to the video: it shows every call in the source.
+    url: "",
+    shareUrl: "",
     title: source.title,
     recordingStartAt: source.recordingStartAt,
     recordingEndAt: source.recordingEndAt,
@@ -163,6 +167,7 @@ async function insertPart(
 export async function retirePart(ctx: MutationCtx, part: Doc<"callRecordings">, now: number) {
   if (!isPart(part)) throw new Error("Only a part can be retired");
   await onRecordingUnmatchedForInsights(ctx, { recordingId: part._id });
+  if (part.meetingId) await withdrawOpinions(ctx, { meetingId: part.meetingId, recordingId: part._id });
   if (part.transcriptStorageId) await ctx.storage.delete(part.transcriptStorageId);
   await ctx.db.patch("callRecordings", part._id, {
     meetingId: undefined,
@@ -265,7 +270,12 @@ export async function applyEvidence(
   const suggestedMeetingIds = suggestions.length ? suggestions.slice(0, MAX_SUGGESTED) : undefined;
 
   if (links.length === 0) {
-    await ctx.db.patch("callRecordings", recordingId, { suggestedMeetingIds });
+    // Several groups of guests and nobody identified: a person splits it, and
+    // attaching it to one meeting never makes the whole of it that meeting's.
+    await ctx.db.patch("callRecordings", recordingId, {
+      suggestedMeetingIds,
+      ...(proposal.several ? { scope: "shared" as const } : {}),
+    });
     return "unmatched";
   }
   const single =
@@ -424,7 +434,10 @@ export async function replaceParts(
     if (taken && taken.sourceRecordingId !== source._id) return "meeting_taken";
   }
   for (const part of old) await retirePart(ctx, part, now);
-  if (source.meetingId) await onRecordingUnmatchedForInsights(ctx, { recordingId: source._id });
+  if (source.meetingId) {
+    await onRecordingUnmatchedForInsights(ctx, { recordingId: source._id });
+    await withdrawOpinions(ctx, { meetingId: source.meetingId, recordingId: source._id });
+  }
   const dropped = [source.meetingId, ...old.map((part) => part.meetingId)].filter(
     (id): id is Id<"meetings"> => id !== undefined && !meetingIds.includes(id),
   );
@@ -474,6 +487,7 @@ export async function demoteToShared(ctx: MutationCtx, recordingId: Id<"callReco
   if (!recording || isPart(recording) || !recording.meetingId || recording.matchStatus !== "matched")
     return false;
   await onRecordingUnmatchedForInsights(ctx, { recordingId });
+  await withdrawOpinions(ctx, { meetingId: recording.meetingId, recordingId });
   await insertPart(
     ctx,
     recording,
@@ -493,6 +507,62 @@ export async function demoteToShared(ctx: MutationCtx, recordingId: Id<"callReco
   });
   await requestSplit(ctx, recordingId, now);
   return true;
+}
+
+/**
+ * Adds a meeting to a source as a waiting part: a person says this recording
+ * holds that meeting's call, and its start and end still need checking.
+ */
+export async function addWaitingPart(
+  ctx: MutationCtx,
+  source: Doc<"callRecordings">,
+  link: { meetingId: Id<"meetings">; userId: Id<"users">; provenance?: Provenance },
+  now: number,
+) {
+  const partId = await insertPart(
+    ctx,
+    source,
+    { meetingId: link.meetingId, method: "manual", matchedByUserId: link.userId },
+    now,
+  );
+  await ctx.db.patch("callRecordings", source._id, {
+    matchStatus: "matched",
+    matchedAt: now,
+    scope: "shared",
+    partsRevision: (source.partsRevision ?? 0) + 1,
+    suggestedMeetingIds: (source.suggestedMeetingIds ?? []).filter((id) => id !== link.meetingId),
+  });
+  await emitMatched(ctx, {
+    tenantId: source.tenantId,
+    meetingId: link.meetingId,
+    recordingId: partId,
+    actorUserId: link.userId,
+    provenance: link.provenance,
+  });
+  await requestSplit(ctx, source._id, now);
+}
+
+/**
+ * Takes a verified part's lines back and leaves its meeting a fresh waiting
+ * part. A new row, so nothing read from the old lines can be shown, reused or
+ * mistaken for a reading of the next split.
+ */
+export async function resetPart(ctx: MutationCtx, part: Doc<"callRecordings">, now: number) {
+  const source = part.sourceRecordingId ? await ctx.db.get("callRecordings", part.sourceRecordingId) : null;
+  const meetingId = part.meetingId;
+  await retirePart(ctx, part, now);
+  if (!source || !meetingId) return;
+  await insertPart(
+    ctx,
+    source,
+    {
+      meetingId,
+      method: part.matchMethod ?? "manual",
+      matchedByUserId: part.matchedByUserId,
+      matchedAt: part.matchedAt,
+    },
+    now,
+  );
 }
 
 /** Remembers that a person took this meeting off the recording. */

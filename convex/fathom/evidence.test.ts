@@ -75,6 +75,7 @@ describe("staffKind", () => {
     expect(staffKind(speaker("M. Lee", 0, 5, { email: "Manager@team.test" }), staff)).toBe("email");
     expect(staffKind(speaker("Morgan Lee"), staff)).toBe("name");
     expect(staffKind(speaker("Dana Whitfield"), staff)).toBeNull();
+    expect(staffKind(speaker("Casey Closer", 0, 5, { email: "dana@client.test" }), staff)).toBeNull();
   });
   it("drops a call only when two or more proven staff spoke and nobody else", () => {
     // Fathom can put a whole sales call under the recorder's name.
@@ -84,6 +85,10 @@ describe("staffKind", () => {
     expect(isStaffOnly([closer, speaker("Morgan Lee")], staff)).toBe(false);
     expect(isStaffOnly([closer, speaker("iPhone")], staff)).toBe(false);
     expect(isStaffOnly([], staff)).toBe(false);
+    // The recorder under two labels is one person, not a team call.
+    expect(isStaffOnly([closer, speaker("Casey Closer")], staff)).toBe(false);
+    // The recorder's name with someone else's email is someone else.
+    expect(isStaffOnly([closer, speaker("Casey Closer", 0, 5, { email: "dana@client.test" })], staff)).toBe(false);
   });
 });
 
@@ -217,12 +222,19 @@ describe("assessWhole", () => {
       whole: false,
       reason: "unidentified_guest",
     });
+    // The one guest carries an email, and it isn't the invited person's (or they would be identified).
+    const emailed = unnamed.map((l) => (l.speaker === "iPhone" ? { ...l, email: "someone@else.test" } : l));
+    expect(assess(emailed, [], { method: "invitee_email" })).toEqual({
+      whole: false,
+      reason: "unidentified_guest",
+    });
   });
   it("fails on any other guest, even one who speaks inside the prospect's span", () => {
     const withGuest = [...call.slice(0, 2), line("iPhone", 3), ...call.slice(2)];
     expect(assess(withGuest, ["Dana Whitfield"])).toEqual({ whole: false, reason: "unidentified_guest" });
+    // Even a couple of words: they are someone else's, and the whole transcript would carry them.
     const quiet = [...call.slice(0, 2), line("iPhone", 3, "hello there"), ...call.slice(2)];
-    expect(assess(quiet, ["Dana Whitfield"])).toEqual({ whole: true });
+    expect(assess(quiet, ["Dana Whitfield"])).toEqual({ whole: false, reason: "unidentified_guest" });
   });
   it("fails when a team member is known only by name", () => {
     const withManager = [...call, line("Morgan Lee", 9)];

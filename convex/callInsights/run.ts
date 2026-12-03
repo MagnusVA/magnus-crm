@@ -1,3 +1,4 @@
+import { sliceServed } from "../fathom/slices";
 import { v, type ObjectType } from "convex/values";
 import { getServiceToken } from "convex/server";
 import type { Doc } from "../_generated/dataModel";
@@ -186,7 +187,9 @@ export const load = internalQuery({
       return { skip: "no_transcript" as const };
     if (
       recording.matchStatus !== "matched" ||
-      recording.meetingId !== run.meetingId
+      recording.meetingId !== run.meetingId ||
+      // A call cut from a longer recording, whose lines are no longer served.
+      (recording.sourceRecordingId !== undefined && !sliceServed(recording, tenant))
     )
       return { skip: "recording_moved" as const };
     const meeting = await ctx.db.get("meetings", run.meetingId);

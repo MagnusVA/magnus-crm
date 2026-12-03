@@ -441,6 +441,8 @@ export const fathomTables = {
       ),
     ),
     spentMicroUsd: v.number(),
+    // What earlier attempts of this job cost: a retry asks every voter again.
+    carriedMicroUsd: v.optional(v.number()),
     createdAt: v.number(),
     finishedAt: v.optional(v.number()),
   })

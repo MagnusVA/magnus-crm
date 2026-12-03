@@ -127,7 +127,11 @@ async function meetingExtras(ctx: QueryCtx, me: McpUser, meeting: Doc<"meetings"
     recording: recording
       ? {
           recordingId: recording._id,
-          minutes: Math.round((recording.recordingEndAt - recording.recordingStartAt) / 60_000),
+          // A call still waiting for its split has no length of its own yet.
+          minutes:
+            recording.sourceRecordingId !== undefined && recording.slice === undefined
+              ? 0
+              : Math.round((recording.recordingEndAt - recording.recordingStartAt) / 60_000),
           hasSummary: Boolean(recording.summaryMarkdown),
         }
       : null,

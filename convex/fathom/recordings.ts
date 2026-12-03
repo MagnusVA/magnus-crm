@@ -15,6 +15,7 @@ import { readLiveQueryRows } from "../lib/liveQueryBounds";
 import { actionItem } from "./validators";
 import { onRecordingUnmatchedForInsights } from "../callInsights/trigger";
 import {
+  addWaitingPart,
   isPart,
   partsOf,
   recordMatch,
@@ -24,8 +25,6 @@ import {
   withRejected,
 } from "./parts";
 
-export { recordMatch } from "./parts";
-export { onRecordingMatched } from "./matchHooks";
 
 export type RecordingActor = {
   tenantId: Id<"tenants">;
@@ -57,6 +56,9 @@ export const recordingView = v.object({
   // until its start and end are checked: the meeting has a recording, but
   // nothing of it can be read yet.
   part: v.optional(v.union(v.literal("waiting"), v.literal("ready"))),
+  // The longer recording a part was cut from, for whoever may open it to
+  // change the split: the closer who recorded it, or an admin.
+  sourceRecordingId: v.optional(v.id("callRecordings")),
 });
 export function toRecordingView(row: Doc<"callRecordings">, tenant: Doc<"tenants"> | null = null) {
   // A recording of several calls never shows its lines, its summary or its
@@ -78,7 +80,9 @@ export function toRecordingView(row: Doc<"callRecordings">, tenant: Doc<"tenants
       : 0,
     transcriptDeletedAt: row.transcriptDeletedAt,
     recordedByUserId: row.recordedByUserId,
-    ...(isPart(row) ? { part: served ? ("ready" as const) : ("waiting" as const) } : {}),
+    ...(isPart(row)
+      ? { part: served ? ("ready" as const) : ("waiting" as const), sourceRecordingId: row.sourceRecordingId }
+      : {}),
   };
 }
 export type RecordingView = ReturnType<typeof toRecordingView>;
@@ -121,11 +125,15 @@ export const attachArgs = {
   recordingId: v.id("callRecordings"),
   meetingId: v.optional(v.id("meetings")),
   notASalesCall: v.optional(v.boolean()),
+  // Only from the split dialog's "It's all one call": the person looked at
+  // who spoke and says the whole recording is this one meeting.
+  wholeRecording: v.optional(v.boolean()),
 };
 export type AttachArgs = {
   recordingId: Id<"callRecordings">;
   meetingId?: Id<"meetings">;
   notASalesCall?: boolean;
+  wholeRecording?: boolean;
 };
 /**
  * Mutation core for the web UI and MCP. A closer may only resolve their own
@@ -217,6 +225,15 @@ export async function attachRecordingCore(
       "This meeting already has a recording. Reassign it first.",
     );
   if (row.meetingId === meetingId && row.matchStatus === "matched") return null;
+  // A recording that holds several calls gains this meeting as one of them,
+  // waiting for its start and end. Only "It's all one call" makes the whole
+  // of such a recording one meeting's.
+  if (row.scope === "shared" && !args.wholeRecording) {
+    if (parts.some((part) => part.meetingId === meetingId)) return null;
+    await ctx.db.patch("callRecordings", row._id, { matchedByUserId: actor.userId });
+    await addWaitingPart(ctx, row, { meetingId, userId: actor.userId, provenance }, now);
+    return null;
+  }
   // A person says the whole recording is this one meeting: any parts go, and
   // the recording itself carries the meeting again.
   let rejectedMeetingIds = row.rejectedMeetingIds;

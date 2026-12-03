@@ -1,3 +1,4 @@
+import { sliceServed } from "../fathom/slices";
 import { v } from "convex/values";
 import { getServiceToken } from "convex/server";
 import { z } from "zod";
@@ -74,7 +75,9 @@ export const load = internalQuery({
       meeting.tenantId !== row.tenantId ||
       recording.tenantId !== row.tenantId ||
       recording.meetingId !== meeting._id ||
-      recording.matchStatus !== "matched"
+      recording.matchStatus !== "matched" ||
+      // A call cut from a longer recording, whose lines are no longer served.
+      (recording.sourceRecordingId !== undefined && !sliceServed(recording, tenant))
     )
       return null;
     const recorder = recording.recordedByUserId
@@ -196,7 +199,9 @@ export const save = internalMutation({
       !recording ||
       recording.meetingId !== row.meetingId ||
       recording.matchStatus !== "matched" ||
-      !recording.transcriptStorageId
+      !recording.transcriptStorageId ||
+      (recording.sourceRecordingId !== undefined &&
+        !sliceServed(recording, await ctx.db.get("tenants", row.tenantId)))
     ) {
       await ctx.db.patch("secondOpinions", row._id, { status: "skipped", failure: "no_transcript" });
       return null;

@@ -28,6 +28,7 @@ import { RecordingSummary } from "./recording-summary";
 
 const AssignDialog = dynamic(() => import("./assign-recording-dialog"));
 const RecordingDialog = dynamic(() => import("./recording-dialog"));
+const SplitDialog = dynamic(() => import("./split-recording-dialog"));
 
 /** Shows the summary's top in the card and says when more sits below. */
 function useClipped(content: string | undefined) {
@@ -57,6 +58,7 @@ export function RecordingCard(props: {
   const { role } = useRole();
   const [assigning, setAssigning] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [splitting, setSplitting] = useState(false);
   const [previewRef, previewClipped] = useClipped(recording?.summary);
   if (recording === undefined)
     return (
@@ -146,17 +148,37 @@ export function RecordingCard(props: {
           </p>
         )}
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" asChild>
-            <a href={recording.url} target="_blank" rel="noopener noreferrer">
-              Open in Fathom
-            </a>
-          </Button>
+          {recording.url ? (
+            <Button variant="outline" asChild>
+              <a href={recording.url} target="_blank" rel="noopener noreferrer">
+                Open in Fathom
+              </a>
+            </Button>
+          ) : null}
+          {/* The server lets in only the closer who recorded it and admins. */}
+          {recording.sourceRecordingId ? (
+            <Button variant="ghost" onClick={() => setSplitting(true)}>
+              {waiting ? "Check this call's start and end" : "Change the split"}
+            </Button>
+          ) : null}
           {!part && (role === "tenant_admin" || role === "tenant_master") && (
             <Button variant="ghost" onClick={() => setAssigning(true)}>
               Wrong meeting? Reassign
             </Button>
           )}
         </div>
+        {splitting && recording.sourceRecordingId ? (
+          <SplitDialog
+            recording={{
+              recordingId: recording.sourceRecordingId,
+              title: recording.title,
+              recordedAt: recording.recordedAt,
+              recordedByUserId: recording.recordedByUserId,
+            }}
+            open={splitting}
+            onOpenChange={setSplitting}
+          />
+        ) : null}
         {expanded && (
           <RecordingDialog
             recording={recording}

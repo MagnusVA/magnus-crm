@@ -39,10 +39,19 @@ const RUI_FIRST = DANA_END + 2;
 function setup(lines: ReturnType<typeof line>[], bookingOffsetsMs: number[] = []) {
   const { speakers, turns } = summarizeSpeakers(lines);
   const guest = guestFlags(speakers, staff);
-  const parts = anchorsFor<string>(speakers, staff, [
-    { part: "dana", names: ["Dana Whitfield"], emails: [] },
-    { part: "rui", names: ["Rui Almeida"], emails: [] },
-  ]);
+  const parts = anchorsFor<string, string>({
+    recordingStartAt: 0,
+    speakers,
+    staff,
+    parts: [
+      { part: "dana", leadId: "dana" },
+      { part: "rui", leadId: "rui" },
+    ],
+    leads: [
+      { leadId: "dana", names: ["Dana Whitfield"], emails: [], scheduledAt: [0] },
+      { leadId: "rui", names: ["Rui Almeida"], emails: [], scheduledAt: [45 * MIN] },
+    ],
+  });
   const candidates = cutCandidates({ turns, guest, bookingOffsetsMs });
   return { speakers, turns, guest, parts, candidates: candidates as CutCandidate[] };
 }
@@ -81,8 +90,15 @@ describe("rangesFor", () => {
     expect(ranges(s, [CUT])).toEqual({
       ok: true,
       ranges: [
-        { part: "dana", startLine: DANA_FIRST, endLineExclusive: DANA_END, startMs: 1 * MIN, endMs: 31 * MIN },
-        { part: "rui", startLine: RUI_FIRST, endLineExclusive: twoCalls.length, startMs: 45 * MIN, endMs: 90 * MIN },
+        { part: "dana", startLine: DANA_FIRST, endLineExclusive: DANA_END, startMs: 1 * MIN, endMs: 31 * MIN, omitLines: [] },
+        {
+          part: "rui",
+          startLine: RUI_FIRST,
+          endLineExclusive: twoCalls.length,
+          startMs: 45 * MIN,
+          endMs: 90 * MIN,
+          omitLines: [],
+        },
       ],
     });
   });
@@ -95,9 +111,25 @@ describe("rangesFor", () => {
     const s = setup([...twoCalls.slice(0, 5), line("iPhone", 4.5), ...twoCalls.slice(5)]);
     expect(ranges(s, [CUT + 1])).toEqual({ ok: false, reason: "unanchored_guest_in_segment" });
   });
-  it("lets a guest's few stray words pass", () => {
+  it("leaves a stray word from someone else out of the part it falls in", () => {
     const s = setup([...twoCalls.slice(0, 5), line("iPhone", 4.5, "hello there"), ...twoCalls.slice(5)]);
-    expect(ranges(s, [CUT + 1])).toMatchObject({ ok: true });
+    const result = ranges(s, [CUT + 1]);
+    expect(result).toMatchObject({ ok: true, ranges: [{ part: "dana", omitLines: [5] }, { part: "rui", omitLines: [] }] });
+  });
+  it("doesn't identify a speaker who could be another booked person", () => {
+    const { speakers } = summarizeSpeakers(twoCalls.map((l) => (l.speaker === "Dana Whitfield" ? { ...l, speaker: "Dana" } : l)));
+    const anchors = anchorsFor<string, string>({
+      recordingStartAt: 0,
+      speakers,
+      staff,
+      parts: [{ part: "dana", leadId: "dana" }],
+      leads: [
+        { leadId: "dana", names: ["Dana Whitfield"], emails: [], scheduledAt: [0] },
+        // Booked around the same time, with no part of her own.
+        { leadId: "other", names: ["Dana Brooks"], emails: [], scheduledAt: [10 * MIN] },
+      ],
+    });
+    expect(anchors).toEqual([{ part: "dana", anchors: [] }]);
   });
   it("refuses a cut through one person's speech", () => {
     const s = setup(twoCalls);
@@ -148,5 +180,8 @@ describe("agreedCuts", () => {
     // A line inside the first person's conversation is a different place.
     const early = { boundaries: [0], missedBoundaryLine: 6 };
     expect(agreedCuts({ ...base, gpt: early, claude: early })).toBeNull();
+    // So is one long after the newcomer started: a boundary nobody offered.
+    const far = { boundaries: [], missedBoundaryLine: RUI_FIRST + 20 };
+    expect(agreedCuts({ ...base, gpt: far, claude: far })).toBeNull();
   });
 });

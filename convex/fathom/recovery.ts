@@ -4,8 +4,17 @@ import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import { internalAction, internalMutation, internalQuery } from "../_generated/server";
 import { log } from "../lib/observability/log";
-import { hasSecondCaller, summarizeSpeakers, type Staff } from "./evidence";
-import { candidateFor, evidenceFor, loadMatchContext, staffFor } from "./ingest";
+import {
+  hasSecondCaller,
+  leadsOf,
+  nameTokens,
+  REAL_SPEECH_WORDS,
+  staffKind,
+  summarizeSpeakers,
+  type Candidate,
+  type Staff,
+} from "./evidence";
+import { evidenceFor, loadMatchContext } from "./ingest";
 import { applyEvidence, demoteToShared, isPart } from "./parts";
 import { anchorsFor } from "./segments";
 import { grantFetch } from "./tokens";
@@ -35,53 +44,58 @@ const expiry = (row: { transcriptExpiresAt?: number; recordingStartAt: number })
 
 type LegacyRow = {
   recordingId: Id<"callRecordings">;
-  createdAt: number;
   meetingId: Id<"meetings">;
-  storageId: Id<"_storage"> | null;
+  storageId: Id<"_storage">;
+  recordingStartAt: number;
   recorderDisplayName?: string;
-  names: string[];
-  emails: string[];
-  staff: Staff | null;
+  /** Matched by time alone: nothing tied the recording to this meeting's person. */
+  byTimeOnly: boolean;
+  leadId: Id<"leads"> | null;
+  candidates: Candidate<Id<"meetings">, Id<"leads">>[];
+  staff: Staff;
 };
+type LegacyPage = { rows: LegacyRow[]; skipped: Id<"callRecordings">[]; cursor: string | null };
 
-/** The next recordings never assessed, oldest first, with what the check needs. */
+/** The next recordings never assessed, with what the check needs. */
 export const legacyPage = internalQuery({
-  args: { after: v.number() },
+  args: { cursor: v.union(v.string(), v.null()) },
   returns: v.any(),
-  handler: async (ctx, a): Promise<{ rows: LegacyRow[]; skipped: Id<"callRecordings">[]; next: number | null }> => {
+  handler: async (ctx, a): Promise<LegacyPage> => {
     const page = await ctx.db
       .query("callRecordings")
-      .withIndex("by_transcriptDeletedAt_and_createdAt", (q) =>
-        q.eq("transcriptDeletedAt", undefined).gt("createdAt", a.after),
-      )
-      .take(PAGE * 4);
+      .withIndex("by_transcriptDeletedAt_and_createdAt", (q) => q.eq("transcriptDeletedAt", undefined))
+      .paginate({ cursor: a.cursor, numItems: PAGE });
     const rows: LegacyRow[] = [];
     const skipped: Id<"callRecordings">[] = [];
     const now = Date.now();
-    for (const row of page) {
+    for (const row of page.page) {
       if (row.scope !== undefined || isPart(row) || row.matchStatus !== "matched" || !row.meetingId) continue;
-      const meeting = await ctx.db.get("meetings", row.meetingId);
-      const recorder = row.recordedByUserId ? await ctx.db.get("users", row.recordedByUserId) : null;
+      const match = row.recordedByUserId
+        ? await loadMatchContext(ctx, {
+            tenantId: row.tenantId,
+            userId: row.recordedByUserId,
+            recordingStartAt: row.recordingStartAt,
+            recordingEndAt: row.recordingEndAt,
+          })
+        : null;
       // A person's choice stands; a recording with nothing left to read has nothing to split.
-      if (row.matchMethod === "manual" || !row.transcriptStorageId || expiry(row) <= now || !meeting || !recorder) {
+      if (row.matchMethod === "manual" || !row.transcriptStorageId || expiry(row) <= now || !match) {
         skipped.push(row._id);
         continue;
       }
-      const candidate = await candidateFor(ctx, meeting);
       rows.push({
         recordingId: row._id,
-        createdAt: row.createdAt,
         meetingId: row.meetingId,
         storageId: row.transcriptStorageId,
+        recordingStartAt: row.recordingStartAt,
         recorderDisplayName: row.recorderDisplayName,
-        names: candidate?.names ?? [],
-        emails: candidate?.emails ?? [],
-        staff: await staffFor(ctx, recorder),
+        byTimeOnly: row.matchMethod === undefined || row.matchMethod === "time_only" || row.matchMethod === "time_url",
+        leadId: match.candidates.find((c) => c.meetingId === row.meetingId)?.leadId ?? null,
+        candidates: match.candidates,
+        staff: match.staff,
       });
-      if (rows.length === PAGE) break;
     }
-    const last = rows.length === PAGE ? rows[rows.length - 1].createdAt : page[page.length - 1]?.createdAt;
-    return { rows, skipped, next: page.length === PAGE * 4 || rows.length === PAGE ? (last ?? null) : null };
+    return { rows, skipped, cursor: page.isDone ? null : page.continueCursor };
   },
 });
 
@@ -114,21 +128,21 @@ export const settleLegacy = internalMutation({
 export const assessLegacy = internalAction({
   args: {
     dryRun: v.boolean(),
-    after: v.optional(v.number()),
+    cursor: v.optional(v.union(v.string(), v.null())),
     totals: v.optional(v.object({ single: v.number(), shared: v.number(), skipped: v.number() })),
   },
   returns: v.object({ single: v.number(), shared: v.number(), skipped: v.number(), done: v.boolean() }),
   handler: async (ctx, a) => {
     const totals = a.totals ?? { single: 0, shared: 0, skipped: 0 };
-    const page: { rows: LegacyRow[]; skipped: Id<"callRecordings">[]; next: number | null } =
-      await ctx.runQuery(internal.fathom.recovery.legacyPage, { after: a.after ?? 0 });
+    const page: LegacyPage = await ctx.runQuery(internal.fathom.recovery.legacyPage, { cursor: a.cursor ?? null });
     const single = [...page.skipped];
     const shared: { recordingId: Id<"callRecordings">; meetingId: Id<"meetings"> }[] = [];
     totals.skipped += page.skipped.length;
     for (const row of page.rows) {
-      const blob = row.storageId ? await ctx.storage.get(row.storageId) : null;
+      const blob = await ctx.storage.get(row.storageId);
       const parsed = blob && blob.size <= MAX_SOURCE_BYTES ? stored.safeParse(JSON.parse(await blob.text())) : null;
-      if (!parsed?.success || !row.staff) {
+      if (!parsed?.success) {
+        // Nothing readable: nothing a reader could be shown either.
         single.push(row.recordingId);
         totals.skipped++;
         continue;
@@ -138,8 +152,23 @@ export const assessLegacy = internalAction({
         recorderNames: [...row.staff.recorderNames, ...(row.recorderDisplayName ? [row.recorderDisplayName] : [])],
       };
       const { speakers } = summarizeSpeakers(parsed.data.map((l) => ({ ...l, atMs: lineMs(l.timestamp) })));
-      const [{ anchors }] = anchorsFor(speakers, staff, [{ part: "call", names: row.names, emails: row.emails }]);
-      if (hasSecondCaller({ anchors, speakers, staff })) {
+      const anchors = row.leadId
+        ? anchorsFor({
+            recordingStartAt: row.recordingStartAt,
+            speakers,
+            staff,
+            parts: [{ part: "call", leadId: row.leadId }],
+            leads: leadsOf(row.candidates),
+          })[0].anchors
+        : [];
+      // Matched by time alone, and the one who spoke gave a full name that isn't this meeting's person.
+      const someoneElse =
+        row.byTimeOnly &&
+        anchors.length === 0 &&
+        speakers.some(
+          (s) => s.words >= REAL_SPEECH_WORDS && staffKind(s, staff) === null && nameTokens(s.name).length >= 2,
+        );
+      if (someoneElse || hasSecondCaller({ anchors, speakers, staff })) {
         shared.push({ recordingId: row.recordingId, meetingId: row.meetingId });
         totals.shared++;
       } else {
@@ -148,10 +177,10 @@ export const assessLegacy = internalAction({
       }
     }
     if (!a.dryRun) await ctx.runMutation(internal.fathom.recovery.settleLegacy, { single, shared });
-    if (page.next !== null) {
+    if (page.cursor !== null) {
       await ctx.scheduler.runAfter(500, internal.fathom.recovery.assessLegacy, {
         dryRun: a.dryRun,
-        after: page.next,
+        cursor: page.cursor,
         totals,
       });
       return { ...totals, done: false };
@@ -248,7 +277,16 @@ export const installTranscript = internalMutation({
   returns: v.boolean(),
   handler: async (ctx, a) => {
     const row = await ctx.db.get("callRecordings", a.recordingId);
-    if (!row || row.transcriptStorageId || row.transcriptDeletedAt !== undefined || expiry(row) <= Date.now())
+    // Only a recording nobody has decided on: a person may have assigned it while Fathom answered.
+    if (
+      !row ||
+      isPart(row) ||
+      row.matchStatus !== "unmatched" ||
+      row.matchedByUserId !== undefined ||
+      row.transcriptStorageId ||
+      row.transcriptDeletedAt !== undefined ||
+      expiry(row) <= Date.now()
+    )
       return false;
     await ctx.db.patch("callRecordings", row._id, {
       transcriptStorageId: a.storageId,
@@ -270,10 +308,16 @@ export const applyRematch = internalMutation({
     ),
     suggestions: v.array(v.id("meetings")),
     whole: v.boolean(),
+    several: v.boolean(),
   },
   returns: v.string(),
   handler: async (ctx, a) =>
-    applyEvidence(ctx, a.recordingId, { links: a.links, suggestions: a.suggestions, whole: a.whole }, Date.now()),
+    applyEvidence(
+      ctx,
+      a.recordingId,
+      { links: a.links, suggestions: a.suggestions, whole: a.whole, several: a.several },
+      Date.now(),
+    ),
 });
 
 /**

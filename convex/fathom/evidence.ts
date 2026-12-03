@@ -83,17 +83,16 @@ const emailKey = (raw: string | undefined) => (raw ? (normalizeEmail(raw) ?? "")
 
 /**
  * How a speaker is known to be staff. Only "recorder" and "email" are proof:
- * a display name alone can belong to a prospect with the same name.
+ * a display name alone can belong to a prospect with the same name, and a
+ * speaker whose email is somebody else's is that somebody, whatever the name.
  */
 export function staffKind(speaker: Speaker, staff: Staff): "recorder" | "email" | "name" | null {
   const email = emailKey(speaker.email);
-  const lower = speaker.name.trim().toLowerCase();
-  if (
-    (email && email === emailKey(staff.recorderEmail)) ||
-    staff.recorderNames.some((n) => n.trim().toLowerCase() === lower && lower !== "")
-  )
-    return "recorder";
+  if (email && email === emailKey(staff.recorderEmail)) return "recorder";
   if (email && staff.users.some((u) => emailKey(u.email) === email)) return "email";
+  if (email) return null;
+  const lower = speaker.name.trim().toLowerCase();
+  if (lower !== "" && staff.recorderNames.some((n) => n.trim().toLowerCase() === lower)) return "recorder";
   const tokens = nameTokens(speaker.name);
   const named = [...staff.recorderNames, ...staff.users.map((u) => u.name)];
   return named.some((n) => subsetEither(tokens, nameTokens(n))) ? "name" : null;
@@ -132,13 +131,76 @@ export function summarizeSpeakers(
 }
 
 /**
- * True when two or more proven staff spoke and nobody else did. A transcript
- * with only the recorder is not proof: Fathom sometimes puts a whole sales
- * call under the recorder's name.
+ * True when two or more proven staff spoke and nobody else did. People are
+ * counted, not labels: the recorder under two labels is one person, and a
+ * transcript with only the recorder is not proof, because Fathom sometimes
+ * puts a whole sales call under the recorder's name.
  */
 export function isStaffOnly(speakers: Speaker[], staff: Staff): boolean {
   const spoke = speakers.filter((s) => s.words > 0);
-  return spoke.length >= 2 && spoke.every((s) => proven(staffKind(s, staff)));
+  const people = new Set<string>();
+  for (const speaker of spoke) {
+    const kind = staffKind(speaker, staff);
+    if (!proven(kind)) return false;
+    people.add(kind === "recorder" ? "recorder" : emailKey(speaker.email));
+  }
+  return people.size >= 2;
+}
+
+export type Lead<L extends string = string> = { leadId: L; names: string[]; emails: string[]; scheduledAt: number[] };
+
+/**
+ * Who each speaker is, among the people booked around the recording: the
+ * lead a speaker's email belongs to, else the one lead their name fits. A
+ * first name alone also needs the speaker to start within 30 minutes of one
+ * of that person's bookings. A speaker who fits two people identifies neither.
+ * Used for matching and again for splitting, over the same set of people.
+ */
+export function identifySpeakers<L extends string>(a: {
+  recordingStartAt: number;
+  speakers: Speaker[];
+  leads: Lead<L>[];
+  staff: Staff;
+  staffEmails: Set<string>;
+}): ({ leadId: L; by: "speaker_email" | "speaker_name" } | null)[] {
+  return a.speakers.map((speaker) => {
+    if (speaker.words === 0 || staffKind(speaker, a.staff) !== null) return null;
+    const email = emailKey(speaker.email);
+    if (email && !isPlaceholderEmail(email) && !a.staffEmails.has(email)) {
+      const owners = a.leads.filter((lead) => lead.emails.includes(email));
+      // An email is the person however little they said.
+      if (owners.length === 1) return { leadId: owners[0].leadId, by: "speaker_email" as const };
+      // An email that is nobody's here, or two people's, says this isn't a name to guess from.
+      return null;
+    }
+    // A name is only evidence from someone who really spoke.
+    if (speaker.words < REAL_SPEECH_WORDS) return null;
+    const named = a.leads.flatMap((lead) => {
+      const relations = lead.names.map((name) => nameRelation(speaker.name, name));
+      return relations.some(Boolean) ? [{ lead, full: relations.includes("full") }] : [];
+    });
+    if (named.length !== 1) return null;
+    const [{ lead, full }] = named;
+    const spokeAt = a.recordingStartAt + speaker.firstMs;
+    // A first name alone needs the clock to agree; a full name stands by itself.
+    if (!full && !lead.scheduledAt.some((at) => Math.abs(at - spokeAt) <= NEAR_BOOKING_MS)) return null;
+    return { leadId: lead.leadId, by: "speaker_name" as const };
+  });
+}
+
+/** The people behind a set of bookings: one entry per person, with all their bookings' times. */
+export function leadsOf<L extends string>(
+  candidates: { leadId: L; names: string[]; emails: string[]; scheduledAt: number }[],
+): Lead<L>[] {
+  const byLead = new Map<L, Lead<L>>();
+  for (const c of candidates) {
+    const lead = byLead.get(c.leadId) ?? { leadId: c.leadId, names: [], emails: [], scheduledAt: [] };
+    lead.names.push(...c.names);
+    lead.emails.push(...c.emails);
+    lead.scheduledAt.push(c.scheduledAt);
+    byLead.set(c.leadId, lead);
+  }
+  return [...byLead.values()];
 }
 
 /**
@@ -180,25 +242,14 @@ export function matchEvidence<M extends string, L extends string>(a: {
     const leads = email ? leadsWithEmail(email) : [];
     if (leads.length === 1) add(leads[0], "invitee_email");
   }
-  a.speakers.forEach((speaker, at) => {
-    if (speaker.words < REAL_SPEECH_WORDS || staffKind(speaker, a.staff) !== null) return;
-    const email = usable(speaker.email);
-    const byEmail = email ? leadsWithEmail(email) : [];
-    if (byEmail.length === 1) return add(byEmail[0], "speaker_email", at);
-    if (byEmail.length > 1) return;
-    const named: { leadId: L; full: boolean }[] = [];
-    for (const [leadId, cs] of byLead) {
-      const relations = cs.flatMap((c) => c.names.map((n) => nameRelation(speaker.name, n)));
-      if (relations.some(Boolean)) named.push({ leadId, full: relations.includes("full") });
-    }
-    if (named.length !== 1) return;
-    const [{ leadId, full }] = named;
-    const spokeAt = a.recordingStartAt + speaker.firstMs;
-    const nearBooking = (byLead.get(leadId) ?? []).some(
-      (c) => Math.abs(c.scheduledAt - spokeAt) <= NEAR_BOOKING_MS,
-    );
-    // A first name alone needs the clock to agree; a full name stands by itself.
-    if (full || nearBooking) add(leadId, "speaker_name", at);
+  identifySpeakers({
+    recordingStartAt: a.recordingStartAt,
+    speakers: a.speakers,
+    leads: leadsOf(a.candidates),
+    staff: a.staff,
+    staffEmails,
+  }).forEach((who, at) => {
+    if (who) add(who.leadId, who.by, at);
   });
 
   const links: EvidenceLink<M, L>[] = [];
@@ -239,8 +290,9 @@ export function hasSecondCaller(a: { anchors: number[]; speakers: Speaker[]; sta
     const last = Math.max(...anchors.map((g) => g.s.lastMs)) + margin;
     return others.some((g) => g.s.firstMs < first || g.s.lastMs > last);
   }
-  const ordered = [...others].sort((x, y) => x.s.firstMs - y.s.firstMs);
-  return ordered.some((g, i) => i > 0 && g.s.firstMs > ordered[i - 1].s.lastMs + margin);
+  // Nobody is identified: the first guest to speak stands in for the booked person.
+  const [first, ...rest] = [...others].sort((x, y) => x.s.firstMs - y.s.firstMs);
+  return first !== undefined && rest.some((g) => g.s.lastMs > first.s.lastMs + margin);
 }
 
 export type WholeVerdict =
@@ -266,15 +318,16 @@ export function assessWhole(a: {
   if (a.links.length !== 1) return { whole: false, reason: "not_one_link" };
   const anchors = new Set(a.links[0].anchors);
   const guest = a.speakers.map((s) => !proven(staffKind(s, a.staff)));
-  const unidentified = a.speakers.filter(
-    (s, at) => guest[at] && s.words >= REAL_SPEECH_WORDS && !anchors.has(at),
-  ).length;
+  // Anyone who isn't proven staff or the identified person: even a few words of theirs are someone else's.
+  const others = a.speakers.filter((s, at) => guest[at] && s.words > 0 && !anchors.has(at));
   if (anchors.size === 0) {
     // The calendar event named this prospect, so the one guest who spoke (or
-    // nobody: a no-show) is them. Any other evidence needs a speaker it fits.
+    // nobody: a no-show) is them, unless that guest's own email says otherwise.
+    // Any other evidence needs a speaker it fits.
     if (a.links[0].method !== "invitee_email") return { whole: false, reason: "no_anchor" };
-    if (unidentified > 1) return { whole: false, reason: "unidentified_guest" };
-  } else if (unidentified > 0) return { whole: false, reason: "unidentified_guest" };
+    if (others.length > 1 || others.some((s) => emailKey(s.email) !== ""))
+      return { whole: false, reason: "unidentified_guest" };
+  } else if (others.length > 0) return { whole: false, reason: "unidentified_guest" };
   let last: number | undefined;
   for (const turn of [...a.turns].sort((x, y) => x.atMs - y.atMs)) {
     if (!guest[turn.speaker] || turn.words === 0) continue;

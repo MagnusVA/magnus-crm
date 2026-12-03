@@ -65,15 +65,10 @@ function lastMoment(detail: Detail): number {
   return Math.max(detail.durationMs, ...detail.speakers.map((speaker) => speaker.lastMs));
 }
 
-/**
- * The call's range as the two time fields. Saving takes the line at the end
- * time too, but a saved or agreed range ends where the next call's first line
- * starts, so the end goes back one second unless the recording ends there.
- */
-function rangeFields(call: Detail["calls"][number], durationMs: number) {
+/** The call's range as the two time fields: its first line's time and its last line's. */
+function rangeFields(call: Detail["calls"][number]) {
   if (call.proposedBy === "none" || call.startMs === undefined || call.endMs === undefined) return { start: "", end: "" };
-  const nextCallAt = call.proposedBy !== "speaker" && call.endMs < durationMs;
-  return { start: formatClock(call.startMs), end: formatClock(nextCallAt ? call.endMs - 1000 : call.endMs) };
+  return { start: formatClock(call.startMs), end: formatClock(call.endMs) };
 }
 
 function rangeNote(call: Detail["calls"][number]): string {
@@ -115,7 +110,7 @@ const callsSchema = (limitMs: number) =>
             other.start !== null &&
             other.end !== null &&
             (other.start < start || (other.start === start && at < index)) &&
-            start <= other.end,
+            start < other.end,
         );
         if (earlier) issue("start", `Another call runs until ${formatClock(earlier.end!)}. Start after that.`);
       });
@@ -291,7 +286,9 @@ function WholeRecording({
     setError(undefined);
     try {
       await attach(
-        one ? { recordingId, meetingId: meetingId as Id<"meetings"> } : { recordingId, notASalesCall: true },
+        one
+          ? { recordingId, meetingId: meetingId as Id<"meetings">, wholeRecording: true }
+          : { recordingId, notASalesCall: true },
       );
       toast.success(one ? "Recording assigned" : "Marked not a sales call");
       onDone();
@@ -365,7 +362,7 @@ function SplitForm({
     defaultValues: {
       calls: detail.calls.map((call) => ({
         meetingId: call.meetingId as string,
-        ...rangeFields(call, detail.durationMs),
+        ...rangeFields(call),
         note: rangeNote(call),
       })),
     },
@@ -601,6 +598,13 @@ function PreviewLines({ lines }: { lines: Preview }) {
     );
   return (
     <div role="status" className="flex flex-col gap-2 rounded-lg bg-muted/50 px-3 py-2.5">
+      <p className="text-[13px] text-muted-foreground">
+        Speaking between these times:{" "}
+        <span translate="no">
+          {lines.speakers.map((speaker) => `${speaker.name} (${plural(speaker.words, "word")})`).join(", ")}
+        </span>
+        . Anyone else&apos;s call should not be in here.
+      </p>
       <PreviewGroup label={lines.last.length ? "First lines" : "All lines"} lines={lines.first} />
       {lines.last.length ? <PreviewGroup label="Last lines" lines={lines.last} /> : null}
     </div>

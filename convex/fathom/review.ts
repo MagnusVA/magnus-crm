@@ -10,16 +10,14 @@ import {
   query,
   type QueryCtx,
 } from "../_generated/server";
-import { onRecordingUnmatchedForInsights } from "../callInsights/trigger";
 import { rejectRequest } from "../lib/observability/errors";
 import { log } from "../lib/observability/log";
 import { PERMISSIONS } from "../lib/permissions";
 import { requireTenantUser } from "../requireTenantUser";
 import { requireTenantUserFromAction } from "../requireTenantUserFromAction";
-import { staffKind, summarizeSpeakers, type Staff } from "./evidence";
-import { candidateFor, staffFor } from "./ingest";
-import { purgeInsightsWithTranscript } from "./maintenance";
-import { isPart, partReady, partsOf, replaceParts, requestSplit, splitEpoch } from "./parts";
+import { leadsOf, staffKind, summarizeSpeakers, type Candidate, type Speaker, type Staff } from "./evidence";
+import { loadMatchContext } from "./ingest";
+import { isPart, partReady, partsOf, replaceParts, requestSplit, resetPart, splitEpoch } from "./parts";
 import { anchorsFor } from "./segments";
 import { sliceLines } from "./split";
 import type { TranscriptLine } from "./validators";
@@ -93,7 +91,8 @@ async function toQueueItem(ctx: QueryCtx, row: Doc<"callRecordings">): Promise<t
     recordedAt: row.recordingStartAt,
     minutes: Math.max(0, (row.recordingEndAt - row.recordingStartAt) / 60_000),
     recordedByUserId: row.recordedByUserId,
-    kind: row.matchStatus === "unmatched" ? "unmatched" : "split",
+    // A recording known to hold several calls is split, never assigned whole from the list.
+    kind: row.matchStatus === "unmatched" && row.scope !== "shared" ? "unmatched" : "split",
     reason: row.reviewReason,
     partsRevision: row.partsRevision ?? 0,
     calls: calls.sort((a, b) => (a.startMs ?? a.scheduledAt) - (b.startMs ?? b.scheduledAt)),
@@ -142,7 +141,9 @@ type Access = {
   durationMs: number;
   recorderDisplayName?: string;
   staff: Staff;
-  calls: (typeof callView.type & { names: string[]; emails: string[] })[];
+  /** Everyone booked around the recording, for telling who a speaker is. */
+  candidates: Candidate<Id<"meetings">, Id<"leads">>[];
+  calls: (typeof callView.type & { leadId: Id<"leads"> | null; startLine?: number; endLineExclusive?: number })[];
   shadow: { meetingId: Id<"meetings">; startLine: number; endLineExclusive: number }[];
 };
 
@@ -159,11 +160,21 @@ export const access = internalQuery({
     const recorder = await ctx.db.get("users", row.recordedByUserId);
     if (!recorder) throw rejectRequest("fathom.recording_forbidden", "You cannot open this recording.");
     const item = await toQueueItem(ctx, row);
+    const match = await loadMatchContext(ctx, {
+      tenantId: row.tenantId,
+      userId: recorder._id,
+      recordingStartAt: row.recordingStartAt,
+      recordingEndAt: row.recordingEndAt,
+    });
+    const candidates = match && !match.overflow ? match.candidates : [];
     const calls: Access["calls"] = [];
     for (const call of item.calls) {
-      const meeting = await ctx.db.get("meetings", call.meetingId);
-      const candidate = meeting ? await candidateFor(ctx, meeting) : null;
-      calls.push({ ...call, names: candidate?.names ?? [], emails: candidate?.emails ?? [] });
+      const part = await ctx.db.get("callRecordings", call.partId);
+      calls.push({
+        ...call,
+        leadId: candidates.find((c) => c.meetingId === call.meetingId)?.leadId ?? null,
+        ...(part?.slice ? { startLine: part.slice.startLine, endLineExclusive: part.slice.endLineExclusive } : {}),
+      });
     }
     const job = await ctx.db
       .query("fathomSplitJobs")
@@ -181,7 +192,8 @@ export const access = internalQuery({
       recordingStartAt: row.recordingStartAt,
       durationMs: Math.max(0, row.recordingEndAt - row.recordingStartAt),
       recorderDisplayName: row.recorderDisplayName,
-      staff: await staffFor(ctx, recorder),
+      staff: match?.staff ?? { recorderEmail: recorder.email, recorderNames: [], users: [] },
+      candidates,
       calls,
       shadow: job?.status === "agreed" ? (job.result ?? []) : [],
     };
@@ -252,13 +264,9 @@ export const detail = action({
       ...a.staff,
       recorderNames: [...a.staff.recorderNames, ...(a.recorderDisplayName ? [a.recorderDisplayName] : [])],
     };
-    const { speakers, turns } = summarizeSpeakers(lines.map((l) => ({ ...l, atMs: lineMs(l.timestamp) })));
-    const anchors = anchorsFor(
-      speakers,
-      staff,
-      a.calls.map((c) => ({ part: c.meetingId, names: c.names, emails: c.emails })),
-    );
-    const at = (line: number) => (line < turns.length ? turns[line].atMs : a.durationMs);
+    const { speakers } = summarizeSpeakers(lines.map((l) => ({ ...l, atMs: lineMs(l.timestamp) })));
+    const known = knownRanges(a, lines);
+    const spans = speakerSpans(a, lines, speakers, staff);
     return {
       partsRevision: a.partsRevision,
       durationMs: a.durationMs,
@@ -273,23 +281,73 @@ export const detail = action({
         })),
       calls: a.calls.map((call): DetailCall => {
         const base = { meetingId: call.meetingId, label: call.label, scheduledAt: call.scheduledAt, state: call.state };
-        if (call.startMs !== undefined && call.endMs !== undefined)
-          return { ...base, startMs: call.startMs, endMs: call.endMs, proposedBy: "saved" as const };
-        const agreed = a.shadow.find((r) => r.meetingId === call.meetingId);
-        if (agreed)
-          return { ...base, startMs: at(agreed.startLine), endMs: at(agreed.endLineExclusive), proposedBy: "models" as const };
-        const own = anchors.find((p) => p.part === call.meetingId)?.anchors ?? [];
-        if (own.length === 0) return { ...base, proposedBy: "none" as const };
-        return {
-          ...base,
-          startMs: Math.min(...own.map((i) => speakers[i].firstMs)),
-          endMs: Math.max(...own.map((i) => speakers[i].lastMs)),
-          proposedBy: "speaker" as const,
-        };
+        const range = known.get(call.meetingId);
+        // "Ends at" is the time of the call's own last line.
+        if (range)
+          return {
+            ...base,
+            startMs: lineMs(lines[range.startLine].timestamp),
+            endMs: lineMs(lines[range.endLineExclusive - 1].timestamp),
+            proposedBy: range.by,
+          };
+        const span = spans.get(call.meetingId);
+        return span ? { ...base, ...span, proposedBy: "speaker" as const } : { ...base, proposedBy: "none" as const };
       }),
     };
   },
 });
+
+/** The line ranges already on record for a recording's calls: saved by a person, or agreed by the models. */
+function knownRanges(a: Access, lines: TranscriptLine[]) {
+  const known = new Map<Id<"meetings">, { startLine: number; endLineExclusive: number; by: "saved" | "models" }>();
+  const valid = (r: { startLine: number; endLineExclusive: number }) =>
+    r.startLine >= 0 && r.endLineExclusive <= lines.length && r.startLine < r.endLineExclusive;
+  for (const r of a.shadow) if (valid(r)) known.set(r.meetingId, { ...r, by: "models" });
+  for (const call of a.calls)
+    if (call.startLine !== undefined && call.endLineExclusive !== undefined) {
+      const r = { startLine: call.startLine, endLineExclusive: call.endLineExclusive };
+      if (valid(r)) known.set(call.meetingId, { ...r, by: "saved" });
+    }
+  return known;
+}
+
+/**
+ * When each call's person spoke, for a first guess at its range. No guess
+ * when another guest speaks between that person's first and last line: the
+ * span would take in someone else's call.
+ */
+function speakerSpans(a: Access, lines: TranscriptLine[], speakers: Speaker[], staff: Staff) {
+  const anchors = anchorsFor({
+    recordingStartAt: a.recordingStartAt,
+    speakers,
+    staff,
+    parts: a.calls.flatMap((c) => (c.leadId ? [{ part: c.meetingId, leadId: c.leadId }] : [])),
+    leads: leadsOf(a.candidates),
+  });
+  const spans = new Map<Id<"meetings">, { startMs: number; endMs: number }>();
+  for (const { part, anchors: own } of anchors) {
+    if (own.length === 0) continue;
+    const startMs = Math.min(...own.map((i) => speakers[i].firstMs));
+    const endMs = Math.max(...own.map((i) => speakers[i].lastMs));
+    const intruder = speakers.some(
+      (s, i) =>
+        !own.includes(i) &&
+        s.words > 0 &&
+        staffKind(s, staff) !== "recorder" &&
+        staffKind(s, staff) !== "email" &&
+        lines.some(
+          (l) =>
+            l.speaker === s.name &&
+            (l.email ?? "") === (s.email ?? "") &&
+            l.text.trim() !== "" &&
+            lineMs(l.timestamp) > startMs &&
+            lineMs(l.timestamp) < endMs,
+        ),
+    );
+    if (!intruder) spans.set(part, { startMs, endMs });
+  }
+  return spans;
+}
 
 /** The first and last lines of a range, so a person can see a cut is in the right place. */
 export const preview = action({
@@ -298,6 +356,8 @@ export const preview = action({
     first: v.array(v.object({ at: v.string(), speaker: v.string(), text: v.string() })),
     last: v.array(v.object({ at: v.string(), speaker: v.string(), text: v.string() })),
     lineCount: v.number(),
+    // Everyone who speaks in the range, so a second prospect in the middle shows.
+    speakers: v.array(v.object({ name: v.string(), words: v.number() })),
   }),
   handler: async (ctx, args) => {
     await requireTenantUserFromAction(ctx, [...ROLES]);
@@ -306,10 +366,14 @@ export const preview = action({
     const range = lineRange(lines, args.startMs, args.endMs);
     const inside = lines.slice(range.startLine, range.endLineExclusive);
     const show = (line: TranscriptLine) => ({ at: line.timestamp, speaker: line.speaker, text: line.text.slice(0, 240) });
+    const words = new Map<string, number>();
+    for (const line of inside)
+      words.set(line.speaker, (words.get(line.speaker) ?? 0) + (line.text.trim() ? line.text.trim().split(/\s+/).length : 0));
     return {
       first: inside.slice(0, PREVIEW_LINES).map(show),
       last: inside.length > PREVIEW_LINES ? inside.slice(-PREVIEW_LINES).map(show) : [],
       lineCount: inside.length,
+      speakers: [...words].filter(([, n]) => n > 0).map(([name, n]) => ({ name, words: n })),
     };
   },
 });
@@ -346,8 +410,19 @@ export const saveSplit = action({
     let outcome: string;
     try {
       const parts = [];
+      const known = knownRanges(a, lines);
+      const second = (ms: number) => Math.floor(ms / 1000);
       for (const call of args.calls) {
-        const range = lineRange(lines, call.startMs, call.endMs);
+        // Times are whole seconds. A range left as it was shown keeps its exact
+        // lines, so two lines in the same second don't change sides.
+        const shown = known.get(call.meetingId);
+        const unchanged =
+          shown !== undefined &&
+          second(lineMs(lines[shown.startLine].timestamp)) === second(call.startMs) &&
+          second(lineMs(lines[shown.endLineExclusive - 1].timestamp)) === second(call.endMs);
+        const range = unchanged
+          ? { startLine: shown.startLine, endLineExclusive: shown.endLineExclusive }
+          : lineRange(lines, call.startMs, call.endMs);
         if (range.endLineExclusive <= range.startLine)
           throw rejectRequest("fathom.split_invalid", "One of the calls has no lines between its start and end.");
         const storageId = await ctx.storage.store(
@@ -487,9 +562,13 @@ export const setSplitMode = mutation({
         changedByUserId: actor.userId,
       },
     });
+    // Automatic splits come off first; then every split still waiting is asked
+    // for again, so a job queued under the old mode doesn't leave it unseen.
     if (leavingAuto)
       await ctx.scheduler.runAfter(0, internal.fathom.review.revokeConsensus, { tenantId: tenant._id });
-    else await ctx.scheduler.runAfter(0, internal.fathom.review.requestWaiting, { tenantId: tenant._id });
+    await ctx.scheduler.runAfter(leavingAuto ? 5_000 : 0, internal.fathom.review.requestWaiting, {
+      tenantId: tenant._id,
+    });
     log.info("fathom.split.mode_changed", { tenantId: tenant._id, from: previous, to: args.mode });
     return null;
   },
@@ -512,16 +591,8 @@ export const revokeConsensus = internalMutation({
     const now = Date.now();
     const sources = new Set<Id<"callRecordings">>();
     for (const part of old) {
-      // The part keeps its meeting and goes back to waiting; its lines and what was read from them go.
-      await onRecordingUnmatchedForInsights(ctx, { recordingId: part._id });
-      if (part.transcriptStorageId) await ctx.storage.delete(part.transcriptStorageId);
-      await ctx.db.patch("callRecordings", part._id, {
-        transcriptStorageId: undefined,
-        transcriptLineCount: undefined,
-        transcriptExpiresAt: undefined,
-        slice: undefined,
-      });
-      await purgeInsightsWithTranscript(ctx, part._id);
+      // The meeting keeps a recording, as a new waiting part; the old one's lines and readings go.
+      await resetPart(ctx, part, now);
       if (part.sourceRecordingId) sources.add(part.sourceRecordingId);
     }
     for (const sourceId of sources) {
@@ -538,25 +609,21 @@ export const revokeConsensus = internalMutation({
 
 /** After a mode change, asks again for every split still waiting, so the new mode applies to it. */
 export const requestWaiting = internalMutation({
-  args: { tenantId: v.id("tenants"), cursor: v.optional(v.number()) },
+  args: { tenantId: v.id("tenants"), cursor: v.optional(v.union(v.string(), v.null())) },
   returns: v.null(),
   handler: async (ctx, args) => {
-    const rows = await ctx.db
+    const now = Date.now();
+    const page = await ctx.db
       .query("callRecordings")
       .withIndex("by_tenantId_and_matchStatus_and_createdAt", (q) =>
-        q.eq("tenantId", args.tenantId).eq("matchStatus", "matched").lt("createdAt", args.cursor ?? Date.now() + 1),
+        q.eq("tenantId", args.tenantId).eq("matchStatus", "matched").gt("createdAt", now - 90 * 86_400_000),
       )
-      .order("desc")
-      .take(100);
-    const now = Date.now();
-    for (const row of rows)
-      if (!isPart(row) && row.scope === "shared" && row.createdAt > now - 90 * 86_400_000)
-        await requestSplit(ctx, row._id, now);
-    const last = rows[rows.length - 1];
-    if (rows.length === 100 && last.createdAt > now - 90 * 86_400_000)
+      .paginate({ cursor: args.cursor ?? null, numItems: 100 });
+    for (const row of page.page) if (!isPart(row) && row.scope === "shared") await requestSplit(ctx, row._id, now);
+    if (!page.isDone)
       await ctx.scheduler.runAfter(0, internal.fathom.review.requestWaiting, {
         tenantId: args.tenantId,
-        cursor: last.createdAt,
+        cursor: page.continueCursor,
       });
     return null;
   },

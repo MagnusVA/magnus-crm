@@ -1,8 +1,9 @@
 import {
   GUEST_GAP_MS,
-  nameRelation,
+  identifySpeakers,
   REAL_SPEECH_WORDS,
   staffKind,
+  type Lead,
   type Speaker,
   type Staff,
   type TranscriptTurn,
@@ -39,6 +40,8 @@ export type PartRange<P extends string = string> = {
   endLineExclusive: number;
   startMs: number;
   endMs: number;
+  /** Lines inside the range that aren't this call's: a stray word from someone else. Left out of the part. */
+  omitLines: number[];
 };
 export type SplitFailure =
   | "too_many_candidates"
@@ -60,28 +63,24 @@ export function guestFlags(speakers: Speaker[], staff: Staff): boolean[] {
 }
 
 /**
- * The speakers identified as each part's person, by email or by name. A
- * speaker who fits two parts identifies neither.
+ * The speakers identified as each part's person, by the same rules matching
+ * uses and over everyone booked around the recording: a speaker who could be
+ * another booked person identifies nobody.
  */
-export function anchorsFor<P extends string>(
-  speakers: Speaker[],
-  staff: Staff,
-  parts: { part: P; names: string[]; emails: string[] }[],
-): PartAnchors<P>[] {
-  const fits = speakers.map((speaker) => {
-    if (speaker.words < REAL_SPEECH_WORDS || staffKind(speaker, staff) !== null) return [];
-    const email = speaker.email?.trim().toLowerCase();
-    return parts
-      .filter(
-        (p) =>
-          (email !== undefined && p.emails.includes(email)) ||
-          p.names.some((name) => nameRelation(speaker.name, name) !== null),
-      )
-      .map((p) => p.part);
-  });
-  return parts.map((p) => ({
+export function anchorsFor<P extends string, L extends string>(a: {
+  recordingStartAt: number;
+  speakers: Speaker[];
+  staff: Staff;
+  parts: { part: P; leadId: L }[];
+  leads: Lead<L>[];
+}): PartAnchors<P>[] {
+  const staffEmails = new Set(
+    [a.staff.recorderEmail, ...a.staff.users.map((u) => u.email)].map((e) => e.trim().toLowerCase()),
+  );
+  const who = identifySpeakers({ ...a, staffEmails });
+  return a.parts.map((p) => ({
     part: p.part,
-    anchors: fits.flatMap((f, at) => (f.length === 1 && f[0] === p.part ? [at] : [])),
+    anchors: who.flatMap((w, at) => (w?.leadId === p.leadId ? [at] : [])),
   }));
 }
 
@@ -230,13 +229,16 @@ export function rangesFor<P extends string>(a: {
     taken.add(segment);
     const { startLine, endLineExclusive } = segments[segment];
     let lastGuestAt: number | undefined;
+    const omitLines: number[] = [];
     for (let line = startLine; line < endLineExclusive; line++) {
       const turn = a.turns[line];
       if (!a.guest[turn.speaker] || turn.words === 0) continue;
       if (anchorOwner.get(turn.speaker) !== part.part) {
-        // Someone else spoke here. A few stray words are noise; a person is not.
+        // Someone else spoke here. A person with real speech stops the split;
+        // a few stray words are left out of this part: they aren't this prospect's.
         if (wordsOf(turn.speaker) >= REAL_SPEECH_WORDS)
           return { ok: false, reason: "unanchored_guest_in_segment" };
+        omitLines.push(line);
         continue;
       }
       if (lastGuestAt !== undefined && turn.atMs - lastGuestAt >= GUEST_GAP_MS)
@@ -251,6 +253,7 @@ export function rangesFor<P extends string>(a: {
       endLineExclusive: end,
       startMs: a.turns[first].atMs,
       endMs: end < a.turns.length ? a.turns[end].atMs : Math.max(a.durationMs, a.turns[end - 1].atMs),
+      omitLines: omitLines.filter((line) => line >= first && line < end),
     });
   }
   // A guest with real speech on both sides of a cut makes every range next to it doubtful.
@@ -270,12 +273,17 @@ export type JevVote = {
 /** How sure Jev must be for its disagreement on one place to stop a split. */
 export const JEV_MIN_PROBABILITY = 0.85;
 
+/** How long after a newcomer's first line a voter may place "where their conversation starts". */
+export const LATE_BOUNDARY_MS = 5 * 60_000;
+
 /**
  * A voter may name the line where the new person's conversation gets going
  * instead of saying yes to the place just before it: someone who joins,
- * waits, and is greeted a minute later. When everyone who speaks between an
- * offered place and that line first spoke after the place, the people on
- * each side are the same either way, so the line means "yes" to that place.
+ * waits, and is greeted a minute later. When that line comes within five
+ * minutes of the newcomer's first line and everyone who speaks in between
+ * first spoke after the place, the people on each side are the same either
+ * way, so the line means "yes" to that place. A line further on is a
+ * boundary code didn't offer, and stays one.
  */
 export function normalizeVote(vote: Vote, candidates: CutCandidate[], turns: TranscriptTurn[], guest: boolean[]): Vote {
   const missed = vote.missedBoundaryLine ?? -1;
@@ -293,7 +301,9 @@ export function normalizeVote(vote: Vote, candidates: CutCandidate[], turns: Tra
       const turn = turns[line];
       if (guest[turn.speaker] && turn.words > 0 && (firstLine.get(turn.speaker) ?? 0) < cut) onlyNewcomers = false;
     }
-    if (!onlyNewcomers) return vote;
+    const next = candidates[i].nextGuestLine;
+    const late = next >= 0 && turns[missed].atMs - turns[next].atMs <= LATE_BOUNDARY_MS;
+    if (!onlyNewcomers || !late) return vote;
     return { boundaries: [...new Set([...vote.boundaries, i])], missedBoundaryLine: -1 };
   }
   return vote;

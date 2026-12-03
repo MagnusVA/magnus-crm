@@ -362,6 +362,11 @@ describe("a recording with two prospects", () => {
     const after = await state(f);
     expect(after.rui).toBeUndefined();
     expect(after.dana!._id).not.toBe(saved.dana!._id);
+    // Times are whole seconds; a range saved again as shown keeps its exact lines.
+    expect(after.dana!.slice).toMatchObject({
+      startLine: saved.dana!.slice!.startLine,
+      endLineExclusive: saved.dana!.slice!.endLineExclusive,
+    });
     expect(after.source.rejectedMeetingIds).toEqual([f.ruiId]);
     expect(await f.closer.query(api.fathom.recordings.forMeeting, { meetingId: f.ruiId })).toBeNull();
     // The old parts' files are gone: two replaced by one.
@@ -384,21 +389,136 @@ describe("a recording with two prospects", () => {
     const f = await fixture();
     await ingest(f);
     const { source } = await state(f);
+    // A plain attach never makes a recording of several calls one meeting's.
     await f.closer.mutation(api.fathom.recordings.attach, { recordingId: source._id, meetingId: f.danaId });
+    expect((await state(f)).source.meetingId).toBeUndefined();
+    expect(await text(f, source._id)).toBe("");
+    const samId = await meeting(f, "Sam Okafor", START + 80 * MIN);
+    await f.closer.mutation(api.fathom.recordings.attach, { recordingId: source._id, meetingId: samId });
+    const added = await state(f);
+    expect(added.source.meetingId).toBeUndefined();
+    expect(added.all.find((r) => r.meetingId === samId)).toMatchObject({ sourceRecordingId: source._id, matchMethod: "manual" });
+    expect(added.all.find((r) => r.meetingId === samId)?.transcriptStorageId).toBeUndefined();
+    await f.closer.mutation(api.fathom.recordings.attach, { recordingId: source._id, notASalesCall: true });
+    await f.admin.mutation(api.fathom.recordings.attach, { recordingId: source._id, meetingId: f.danaId });
+    expect((await state(f)).source.meetingId).toBeUndefined();
+    // Only the dialog's "It's all one call" does.
+    await f.closer.mutation(api.fathom.recordings.attach, {
+      recordingId: source._id,
+      meetingId: f.danaId,
+      wholeRecording: true,
+    });
     const after = await state(f);
     expect(after.source).toMatchObject({ meetingId: f.danaId, matchMethod: "manual", scope: "single" });
     expect(after.source.reviewState).toBeUndefined();
-    expect(after.retired).toHaveLength(2);
-    expect(after.source.rejectedMeetingIds).toEqual([f.ruiId]);
+    expect(after.all.filter((r) => r.sourceRecordingId && r.matchStatus === "matched")).toEqual([]);
     expect(await text(f, source._id)).toContain("RUI-ONLY");
     expect(await f.closer.query(api.fathom.recordings.forMeeting, { meetingId: f.ruiId })).toBeNull();
   });
 });
 
+describe("what a person is shown and allowed", () => {
+  it("never offers a whole-recording assignment for a recording with two unknown guests", async () => {
+    const f = await fixture();
+    await ingest(
+      f,
+      payload({
+        transcript: [
+          closerLine(0),
+          ...talk("iPhone", 1, 20, DANA),
+          closerLine(22),
+          ...talk("Galaxy S21", 30, 50, RUI),
+        ],
+      }),
+    );
+    const [row, ...rest] = await rows(f);
+    expect(rest).toEqual([]);
+    expect(row).toMatchObject({ matchStatus: "unmatched", scope: "shared" });
+    expect(await f.closer.query(api.fathom.review.queue, {})).toMatchObject({ recordings: [{ kind: "split", calls: [] }] });
+    // Assigning it gives that meeting a waiting part, not the whole recording.
+    await f.closer.mutation(api.fathom.recordings.attach, { recordingId: row._id, meetingId: f.danaId });
+    const after = await state(f);
+    expect(after.source.meetingId).toBeUndefined();
+    expect(after.dana).toMatchObject({ matchMethod: "manual", sourceRecordingId: row._id });
+    expect(after.dana?.transcriptStorageId).toBeUndefined();
+    expect(await text(f, row._id)).toBe("");
+    expect(await f.closer.query(api.fathom.recordings.forMeeting, { meetingId: f.danaId })).toMatchObject({
+      part: "waiting",
+      url: "",
+      sourceRecordingId: row._id,
+    });
+  });
+
+  it("offers no range for a call whose person comes back after someone else's, and shows who speaks in a range", async () => {
+    const f = await fixture();
+    await ingest(
+      f,
+      payload({
+        transcript: [
+          closerLine(0),
+          ...talk("Dana Whitfield", 1, 19, DANA),
+          ...talk("Rui Almeida", 45, 69, RUI),
+          guestLine("Dana Whitfield", 72, "Sorry, one more question about the payment plan before I go, is that fine?"),
+        ],
+      }),
+    );
+    const { source, detail } = await proposed(f);
+    expect(detail.calls.map((c) => [c.label, c.proposedBy])).toEqual([
+      ["Dana Whitfield", "none"],
+      ["Rui Almeida", "speaker"],
+    ]);
+    const preview = await f.closer.action(api.fathom.review.preview, {
+      recordingId: source._id,
+      startMs: 1 * MIN,
+      endMs: 72 * MIN,
+    });
+    expect(preview.speakers.map((sp) => sp.name)).toEqual(["Dana Whitfield", "Casey Closer", "Rui Almeida"]);
+  });
+
+  it("stops counting a second opinion read from lines that came off the meeting", async () => {
+    const f = await fixture();
+    await ingest(f);
+    const first = await proposed(f);
+    await f.closer.action(api.fathom.review.saveSplit, {
+      recordingId: first.source._id,
+      expectedRevision: first.detail.partsRevision,
+      calls: first.calls,
+    });
+    const saved = await state(f);
+    const opinionId = await f.t.run((ctx) =>
+      ctx.db.insert("secondOpinions", {
+        tenantId: f.tenantId,
+        meetingId: f.danaId,
+        recordingId: saved.dana!._id,
+        closerUserId: f.closerId,
+        trigger: "recording_matched",
+        inputKey: `${f.danaId}:${saved.dana!._id}`,
+        model: "typesafe/jev-1.13",
+        status: "answered",
+        attempts: 1,
+        verdict: "disagrees",
+        reviewState: "open",
+        createdAt: NOW,
+      } as never),
+    );
+    await f.closer.mutation(api.fathom.recordings.attach, { recordingId: saved.dana!._id, notASalesCall: true });
+    expect(await f.t.run((ctx) => ctx.db.get("secondOpinions", opinionId))).toMatchObject({ status: "skipped" });
+    expect((await f.t.run((ctx) => ctx.db.get("secondOpinions", opinionId)))?.reviewState).toBeUndefined();
+  });
+});
+
 type Sent = { url: string; body: string };
 /** A fake gateway: each voter answers "yes" to the places in `yes` (1-based). */
-function gateway(answers: { gpt: number[]; claude: number[]; jev: number[]; jevCount?: number; jevSure?: number }) {
+function gateway(answers: {
+  gpt: number[];
+  claude: number[];
+  jev: number[];
+  jevCount?: number;
+  jevSure?: number;
+  jevBusyOnce?: boolean;
+}) {
   const sent: Sent[] = [];
+  let jevBusy = answers.jevBusyOnce === true;
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init: RequestInit) => {
@@ -421,6 +541,10 @@ function gateway(answers: { gpt: number[]; claude: number[]; jev: number[]; jevC
       if (url.endsWith("/v1/messages"))
         return Response.json({ id: "msg_1", content: [{ type: "text", text: vote(answers.claude) }], stop_reason: "end_turn", usage });
       if (url.endsWith("/alpha/decisions")) {
+        if (jevBusy) {
+          jevBusy = false;
+          return new Response("busy", { status: 503 });
+        }
         const sure = answers.jevSure ?? 0.95;
         const choice = (c: string) => ({ choice: c, confidence: sure, probabilities: { [c]: sure } });
         return Response.json({
@@ -531,7 +655,10 @@ describe("the three-model split check", () => {
     });
     await f.t.mutation(internal.fathom.review.revokeConsensus, { tenantId: f.tenantId });
     const after = await state(f);
-    expect(after.dana).toMatchObject({ _id: before.dana!._id, meetingId: f.danaId });
+    // The meeting keeps a recording, as a new waiting part: nothing read from the old lines can come back.
+    expect(after.dana).toMatchObject({ meetingId: f.danaId });
+    expect(after.dana!._id).not.toBe(before.dana!._id);
+    expect(after.retired.map((r) => r._id)).toEqual(expect.arrayContaining([before.dana!._id, before.rui!._id]));
     expect(after.dana?.slice).toBeUndefined();
     expect(after.dana?.transcriptStorageId).toBeUndefined();
     expect(after.source.reviewState).toBe("needs_review");
@@ -539,6 +666,18 @@ describe("the three-model split check", () => {
     await f.admin.mutation(api.fathom.review.setSplitMode, { mode: "auto" });
     expect(await text(f, before.dana!._id)).toBe("");
     expect((await f.t.run((ctx) => ctx.db.get("tenants", f.tenantId)))?.fathomSplit).toMatchObject({ mode: "auto", epoch: 1 });
+  });
+
+  it("keeps what a failed attempt cost when it tries again", async () => {
+    const f = await fixture("auto");
+    gateway({ gpt: [1], claude: [1], jev: [1], jevBusyOnce: true });
+    await ingest(f);
+    const retrying = await runSplit(f);
+    // Jev was busy: GPT and Claude were paid for, and the job waits to try again.
+    expect(retrying).toMatchObject({ status: "queued", carriedMicroUsd: 20_000, votes: [] });
+    const done = await runSplit(f);
+    expect(done).toMatchObject({ status: "agreed" });
+    expect(done.spentMicroUsd).toBe(60_000);
   });
 
   it("leaves a split a person made alone", async () => {
@@ -626,6 +765,46 @@ describe("recordings stored before these rules", () => {
     // Running it again changes nothing.
     await f.t.action(internal.fathom.recovery.assessLegacy, { dryRun: false });
     expect(await rows(f)).toEqual(all);
+  });
+
+  it("sends a time-only match to a person when the one who spoke gave another full name", async () => {
+    const f = await fixture();
+    const wrongId = await legacy(f, [closerLine(0), ...talk("Evelyn Vega", 1, 29, RUI)], 1);
+    await f.t.action(internal.fathom.recovery.assessLegacy, { dryRun: false });
+    const all = await rows(f);
+    expect(all.find((r) => r._id === wrongId)).toMatchObject({ scope: "shared", reviewState: "needs_review" });
+    expect(await text(f, wrongId)).toBe("");
+    // An unnamed device on a time-only match stays as it was: nothing says it is someone else.
+    const g = await fixture();
+    const deviceId = await legacy(g, [closerLine(0), ...talk("iPhone", 1, 29, DANA)], 1);
+    await g.t.action(internal.fathom.recovery.assessLegacy, { dryRun: false });
+    expect((await rows(g)).find((r) => r._id === deviceId)).toMatchObject({ scope: "single", meetingId: g.danaId });
+  });
+
+  it("doesn't give a transcript to a recording a person assigned while Fathom was answering", async () => {
+    const f = await fixture();
+    // Stored with no transcript, as when Fathom had none yet.
+    await f.t.run((ctx) =>
+      ctx.db.insert("callRecordings", {
+        tenantId: f.tenantId,
+        recordedByUserId: f.closerId,
+        recordedByEmail: "closer@example.com",
+        fathomRecordingId: 5,
+        url: "https://fathom.video/calls/5",
+        shareUrl: "https://fathom.video/share/5",
+        title: "Impromptu Zoom Meeting",
+        recordingStartAt: START,
+        recordingEndAt: START + 30 * MIN,
+        inviteeEmails: [],
+        matchStatus: "unmatched",
+        createdAt: NOW,
+      }),
+    );
+    const [row] = await rows(f);
+    await f.admin.mutation(api.fathom.recordings.attach, { recordingId: row._id, meetingId: f.danaId });
+    const storageId = await f.t.run((ctx) => ctx.storage.store(new Blob(["[]"], { type: "application/json" })));
+    expect(await f.t.mutation(internal.fathom.recovery.installTranscript, { recordingId: row._id, storageId, lineCount: 1 })).toBe(false);
+    expect((await rows(f))[0].transcriptStorageId).toBeUndefined();
   });
 
   it("matches a stored recording again by who spoke, and leaves one a person decided on", async () => {
