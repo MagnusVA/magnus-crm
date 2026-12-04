@@ -18,7 +18,8 @@ const keyOf = (row: DeskRow) => `${row.recordingId}:${row.partsRevision}:${row.g
 export function useEvidence(current: DeskRow | null, next: DeskRow | null) {
   const load = useAction(api.fathom.desk.evidence);
   const [loaded, setLoaded] = useState<Readonly<Record<string, Loaded>>>({});
-  const started = useRef(new Set<string>());
+  // The newest request for each recording: an older one that ends later is ignored.
+  const started = useRef(new Map<string, symbol>());
   const currentKey = current ? keyOf(current) : null;
   const nextKey = next ? keyOf(next) : null;
   const currentId = current?.recordingId;
@@ -31,13 +32,14 @@ export function useEvidence(current: DeskRow | null, next: DeskRow | null) {
       { key: nextKey, recordingId: nextId },
     ];
     const keep = new Set(wanted.map((item) => item.key));
-    for (const key of started.current) if (!keep.has(key)) started.current.delete(key);
+    for (const key of started.current.keys()) if (!keep.has(key)) started.current.delete(key);
     for (const { key, recordingId } of wanted) {
       if (!key || !recordingId || started.current.has(key)) continue;
-      started.current.add(key);
+      const request = Symbol(key);
+      started.current.set(key, request);
       const settle = (result: Loaded) => {
         // Left behind meanwhile: its names don't stay in memory.
-        if (!started.current.has(key)) return;
+        if (started.current.get(key) !== request) return;
         setLoaded((all) => ({
           ...Object.fromEntries(Object.entries(all).filter(([other]) => started.current.has(other))),
           [key]: result,

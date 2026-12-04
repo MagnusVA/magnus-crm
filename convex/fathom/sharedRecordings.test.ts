@@ -1361,6 +1361,21 @@ describe("the Recordings desk", () => {
     ]);
   });
 
+  it("keeps a person's second booking on the list when they canceled several", async () => {
+    const f = await fixture();
+    for (const minutes of [1, 2, 3, 4]) {
+      const id = await meeting(f, "Jo Martin", START + minutes * MIN);
+      await f.t.run((ctx) => ctx.db.patch("meetings", id, { status: "canceled" }));
+    }
+    const first = await meeting(f, "Jo Martin", START + 5 * MIN);
+    const second = await meeting(f, "Jo Martin", START + 6 * MIN);
+    await ingest(f, payload({ transcript: [closerLine(0), ...talk("Jo Martin", 1, 29, DANA)] }));
+    const [row] = await rows(f);
+    const { choices } = await open(f, row._id);
+    expect(choices).toHaveLength(5);
+    expect(choices.slice(0, 2).map((c) => c.meetingId)).toEqual([first, second]);
+  });
+
   it("puts a decision back exactly as it was, once, and only while nothing changed since", async () => {
     const f = await fixture();
     await ingest(f, payload({ transcript: [closerLine(0), ...talk("iPhone", 1, 29, DANA)] }));

@@ -3,7 +3,6 @@
 import { useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { SectionErrorBoundary } from "@/app/workspace/_components/section-error-boundary";
-import { CARD } from "@/app/workspace/team/_components/team-ui";
 import { SETTINGS_ROOT } from "@/app/workspace/settings/_components/settings-ui";
 import { SecondOpinionSettingsRow } from "@/components/second-opinion/settings-row";
 import { usePageTitle } from "@/hooks/use-page-title";
@@ -24,9 +23,7 @@ export function FathomChecksPageClient() {
           <FathomSplitCard />
         </SectionErrorBoundary>
         <SectionErrorBoundary sectionName="Second opinion">
-          <section aria-label="Second opinion" className={CARD}>
-            <SecondOpinionSettingsRow fathomConnected={settings.connectedCount > 0} />
-          </section>
+          <SecondOpinionSettingsRow fathomConnected={settings.connectedCount > 0} />
         </SectionErrorBoundary>
       </div>
     </div>

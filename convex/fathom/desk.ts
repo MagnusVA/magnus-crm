@@ -430,6 +430,9 @@ export function readEvidence(f: Facts, lines: TranscriptLine[]): DeskEvidence {
   const choicesFor = (): DeskEvidence["choices"] => {
     const rank = { same: 0, part: 1, none: 2 };
     const distance = (m: { scheduledAt: number }) => Math.abs(m.scheduledAt - a.recordingStartAt);
+    // One press assigns the caller's only booking around then, so a second one must make the list.
+    const theirs = ({ meeting, best }: { meeting: Infer<typeof booking>; best: string | null }) =>
+      best === "same" && mayHaveHappened(meeting.status) && distance(meeting) <= NEARBY_MS;
     return f.around
       .map((meeting) => {
         const candidate = a.candidates.find((c) => c.meetingId === meeting.meetingId);
@@ -444,6 +447,7 @@ export function readEvidence(f: Facts, lines: TranscriptLine[]): DeskEvidence {
       .sort(
         (x, y) =>
           rank[x.best ?? "none"] - rank[y.best ?? "none"] ||
+          Number(theirs(y)) - Number(theirs(x)) ||
           Number(!f.suggested.includes(x.meeting.meetingId)) - Number(!f.suggested.includes(y.meeting.meetingId)) ||
           distance(x.meeting) - distance(y.meeting),
       )
