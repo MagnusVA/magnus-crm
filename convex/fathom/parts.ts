@@ -323,6 +323,8 @@ export async function applyEvidence(
       matchedAt: now,
       scope: "single",
       suggestedMeetingIds,
+      // A person's choice made on the unmatched recording is refused, not applied over this.
+      partsRevision: (recording.partsRevision ?? 0) + 1,
     });
     await recordMatch(ctx, {
       tenantId: recording.tenantId,

@@ -2,7 +2,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { CARD } from "@/app/workspace/team/_components/team-ui";
 import { IntegrationCardSkeleton } from "@/app/workspace/settings/_components/settings-skeleton";
 import { SETTINGS_ROOT } from "@/app/workspace/settings/_components/settings-ui";
-import { FathomPageBand } from "./fathom-page-band";
+import { CHECKS_LINE, CLOSERS_LINE, FathomPageBand } from "./fathom-page-band";
 
 /** The closers table while it loads: title row, the ruled note, then 44px rows. */
 export function ClosersCardSkeleton({ rows = 5 }: { rows?: number }) {
@@ -31,18 +31,24 @@ export function ClosersCardSkeleton({ rows = 5 }: { rows?: number }) {
   );
 }
 
-/** Settings → Fathom while it loads: the band, the closers table, then recordings, splitting and the second opinion. */
+/** Settings → Fathom while it loads: the band and the closers table. */
 export function FathomPageSkeleton() {
   return (
     <div className={SETTINGS_ROOT} role="status" aria-label="Loading Fathom settings">
-      <FathomPageBand />
-      <ClosersCardSkeleton />
+      <FathomPageBand current="Closers" description={CLOSERS_LINE} figures={<div className="h-[62px]" aria-hidden="true" />} />
+      <ClosersCardSkeleton rows={2} />
+    </div>
+  );
+}
+
+/** Fathom → Automatic checks while it loads. */
+export function FathomChecksSkeleton() {
+  return (
+    <div className={SETTINGS_ROOT} role="status" aria-label="Loading automatic checks">
+      <FathomPageBand current="Automatic checks" description={CHECKS_LINE} />
       <div className="grid gap-3.5 @4xl:grid-cols-2 @4xl:items-start">
-        <IntegrationCardSkeleton label="Loading recordings without a meeting" groups={[2]} />
-        <div className="flex min-w-0 flex-col gap-3.5">
-          <IntegrationCardSkeleton label="Loading recordings with several calls" groups={[3, 2]} />
-          <IntegrationCardSkeleton label="Loading second opinion" groups={[2]} />
-        </div>
+        <IntegrationCardSkeleton label="Loading recordings with several calls" groups={[3, 2]} />
+        <IntegrationCardSkeleton label="Loading second opinion" groups={[2]} />
       </div>
     </div>
   );

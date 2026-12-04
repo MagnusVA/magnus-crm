@@ -172,7 +172,7 @@ export const prepareRepair = internalMutation({
           {
             recording: { title, recorded },
             ...(meetingLabel ? { meeting: { text: meetingLabel, by: "person" } } : { result: "Not a sales call" }),
-            openInMagnus: appLink("/workspace/settings/fathom"),
+            openInMagnus: appLink("/workspace/operations/recordings"),
           },
         );
       }

@@ -25,6 +25,8 @@ const SEGMENT_LABELS: Record<string, string> = {
   "booked-calls": "Booked Calls",
   attribution: "Attribution checks",
   fathom: "Fathom",
+  checks: "Automatic checks",
+  recordings: "Recordings",
   booking: "Booking setup",
   inbox: "Inbox",
   "event-types": "Event types",

@@ -292,7 +292,7 @@ function recordingItem(me: Admin, row: Doc<"callRecordings">) {
       row.createdAt,
       ["unmatched_recording"],
       actions,
-      appLink("/workspace/settings/fathom"),
+      appLink("/workspace/operations/recordings"),
       "integration",
     ),
     ...(row.recordedByUserId ? { closerId: row.recordedByUserId } : {}),

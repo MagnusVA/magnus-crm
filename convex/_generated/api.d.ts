@@ -192,6 +192,7 @@ import type * as fathom_closerSync from "../fathom/closerSync.js";
 import type * as fathom_closerWebhook from "../fathom/closerWebhook.js";
 import type * as fathom_config from "../fathom/config.js";
 import type * as fathom_coverage from "../fathom/coverage.js";
+import type * as fathom_desk from "../fathom/desk.js";
 import type * as fathom_evidence from "../fathom/evidence.js";
 import type * as fathom_grantLifecycle from "../fathom/grantLifecycle.js";
 import type * as fathom_grants from "../fathom/grants.js";
@@ -893,6 +894,7 @@ declare const fullApi: ApiFromModules<{
   "fathom/closerWebhook": typeof fathom_closerWebhook;
   "fathom/config": typeof fathom_config;
   "fathom/coverage": typeof fathom_coverage;
+  "fathom/desk": typeof fathom_desk;
   "fathom/evidence": typeof fathom_evidence;
   "fathom/grantLifecycle": typeof fathom_grantLifecycle;
   "fathom/grants": typeof fathom_grants;

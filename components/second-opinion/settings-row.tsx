@@ -9,7 +9,8 @@ import { api } from "@/convex/_generated/api";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { detailLinkClass } from "@/app/workspace/closer/meetings/_components/detail-card";
-import { HelpTip, LABEL } from "@/app/workspace/team/_components/team-ui";
+import { IntegrationCardSkeleton } from "@/app/workspace/settings/_components/settings-skeleton";
+import { CARD, HelpTip, LABEL } from "@/app/workspace/team/_components/team-ui";
 import { FACT_FIGURE, Fact, Facts, NoteLine, StatusWord, type Tone } from "@/app/workspace/settings/_components/settings-ui";
 import { getErrorMessage } from "@/lib/errors";
 
@@ -18,8 +19,8 @@ const SettingsDialog = dynamic(() => import("./settings-dialog"));
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
 /**
- * The Fathom card's second opinion section (docs/plans/closer-assistant.md
- * §6.9): a labelled heading row with the status word and the switch, then
+ * The second opinion card (docs/plans/closer-assistant.md §6.9): a labelled
+ * heading row with the status word and the switch, then
  * the month's cost and counts as dense facts. Hidden while Fathom isn't
  * connected, unless it is still on, so an owner can turn it off.
  */
@@ -28,7 +29,8 @@ export function SecondOpinionSettingsRow({ fathomConnected }: { fathomConnected:
   const update = useMutation(api.secondOpinion.setMode);
   const [dialog, setDialog] = useState<"consent" | "cap" | "open" | null>(null);
   const [busy, setBusy] = useState(false);
-  if (!settings || (!fathomConnected && settings.mode === "off")) return null;
+  if (!settings) return <IntegrationCardSkeleton label="Loading second opinion" groups={[2]} />;
+  if (!fathomConnected && settings.mode === "off") return null;
 
   const state: { word: string; tone: Tone } =
     settings.mode === "off"
@@ -53,7 +55,7 @@ export function SecondOpinionSettingsRow({ fathomConnected }: { fathomConnected:
   }
 
   return (
-    <div className="border-b border-border last:border-b-0">
+    <section aria-label="Second opinion" className={CARD}>
       <div className="flex min-h-11 items-center gap-2.5 border-b border-border px-4 py-1.5 last:border-b-0">
         <span className={LABEL}>
           <HelpTip tip="Jev checks each recorded call against the result the closer recorded. Transcripts go to TypeSafe's Jev model through the Convex AI Gateway, on zero-data-retention endpoints only.">
@@ -136,7 +138,7 @@ export function SecondOpinionSettingsRow({ fathomConnected }: { fathomConnected:
       {dialog ? (
         <SettingsDialog kind={dialog} mode={settings.mode} cap={settings.monthlyCapUsd} onClose={() => setDialog(null)} />
       ) : null}
-    </div>
+    </section>
   );
 }
 

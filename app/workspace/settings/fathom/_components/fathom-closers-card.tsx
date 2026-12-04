@@ -2,14 +2,16 @@
 
 import { useId, useState, type ReactNode } from "react";
 import dynamic from "next/dynamic";
+import Link from "next/link";
 import { useMutation, useQuery } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
 import { ChevronDownIcon } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
 import type { ConfirmRequest } from "@/app/workspace/pipeline/call-insights/_components/confirm-dialog";
+import { detailLinkClass } from "@/app/workspace/closer/meetings/_components/detail-card";
 import { SectionErrorBoundary } from "@/app/workspace/_components/section-error-boundary";
-import { CARD, CardHead, LABEL, firstName } from "@/app/workspace/team/_components/team-ui";
+import { CARD, CardHead, LABEL, firstName, plural } from "@/app/workspace/team/_components/team-ui";
 import { FACT_FIGURE, NoteLine, StatusWord } from "@/app/workspace/settings/_components/settings-ui";
 import {
   RateBar,
@@ -24,7 +26,6 @@ import {
   type ChipTone,
   type ConnectionView,
 } from "@/components/fathom/closer-fathom";
-import { UnmatchedRecordingList } from "@/components/fathom/unmatched-recordings";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
@@ -60,9 +61,7 @@ function attention(row: CloserRow) {
 function signalsFor(row: CloserRow): { tone: ChipTone; label: string }[] {
   const connection = row.connection;
   const chips: { tone: ChipTone; label: string }[] = [];
-  if (!connection) chips.push({ tone: "warn", label: "Never connected" });
-  else if (connection.status === "disconnected") chips.push({ tone: "warn", label: "Disconnected" });
-  else if (connection.status === "needs_reconnect") {
+  if (connection?.status === "needs_reconnect") {
     chips.push({
       tone: "warn",
       label: connection.statusChangedAt
@@ -81,7 +80,7 @@ function signalsFor(row: CloserRow): { tone: ChipTone; label: string }[] {
   const { markedInternal7d, unmatched, failedReceipts, noResultLogged, otherRecorderDrops } = row.signals;
   if (failedReceipts > 0) chips.push({ tone: "bad", label: `Failed · ${failedReceipts}` });
   if (markedInternal7d > 0) chips.push({ tone: "warn", label: `Marked internal · ${markedInternal7d}` });
-  if (unmatched > 0) chips.push({ tone: "warn", label: `Unmatched · ${unmatched}` });
+  if (unmatched > 0) chips.push({ tone: "warn", label: `To check · ${unmatched}` });
   if (noResultLogged > 0) chips.push({ tone: "warn", label: `No result logged · ${noResultLogged}` });
   if (connection?.approvalInvalid) chips.push({ tone: "bad", label: "Approval no longer valid" });
   else if (connection?.provenBy === "admin") chips.push({ tone: "info", label: "Approved other login" });
@@ -99,11 +98,15 @@ function accountLine(connection: ConnectionView | null) {
   return "—";
 }
 
+/** A closer whose Fathom is switched on, or was and needs them back. */
+const everConnected = (row: CloserRow) =>
+  row.connection !== null && row.connection.status !== "disconnected" && row.connection.status !== "disconnecting";
+
 /**
- * Every closer, one row each (docs/reviews/fathom-closer-oauth.html, Screens):
- * name and Fathom account, the status word, the recording rate with its bar,
- * the last recording and the signals. A row opens in place: a login waiting
- * for approval, or the held calls without the closer's recording.
+ * Who is recording: each connected closer with their status word, recording
+ * rate, last recording and signals. A row opens in place: a login waiting for
+ * approval, or the held calls without the closer's recording. The closers who
+ * haven't connected are one line until someone opens it.
  */
 export function FathomClosersCard({
   coverage,
@@ -115,64 +118,99 @@ export function FathomClosersCard({
   now: number;
 }) {
   const rows = [...coverage.rows].sort((a, b) => attention(a) - attention(b) || a.name.localeCompare(b.name));
+  const connected = rows.filter(everConnected);
+  const others = rows.filter((row) => !everConnected(row)).sort((a, b) => a.name.localeCompare(b.name));
   // A login waiting for approval starts open; after that the admin chooses.
   const firstWaiting = rows.find((row) => waitingCandidate(row.connection))?.userId ?? null;
   const [chosen, setChosen] = useState<string | null | undefined>(undefined);
   const openId = chosen === undefined ? firstWaiting : chosen;
+  const [showOthers, setShowOthers] = useState(false);
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
+  const othersId = useId();
+  const item = (row: CloserRow) => (
+    <CloserRowItem
+      key={row.userId}
+      row={row}
+      now={now}
+      open={openId === row.userId}
+      onToggle={() => setChosen(openId === row.userId ? null : row.userId)}
+      onConfirm={setConfirm}
+    />
+  );
+
+  async function copyLink() {
+    try {
+      await navigator.clipboard.writeText(`${window.location.origin}/workspace/profile`);
+      toast.success("Link copied. It opens their own Profile, where they connect Fathom.");
+    } catch {
+      toast.error("Couldn't copy the link.");
+    }
+  }
 
   return (
-    <section aria-label="Closers" className={cn(CARD, "@container/closers")}>
-      <CardHead
-        title="Closers"
-        meta={`${rows.length}${coverage.capped ? "+" : ""} ${rows.length === 1 ? "closer" : "closers"} · needs attention first`}
-      />
-      <div className="flex flex-col gap-1 border-b border-border px-4 py-2.5">
-        {!configured ? (
-          <NoteLine tone="warning" role="status">
-            Fathom isn&apos;t set up on this deployment yet, so closers can&apos;t connect. Rates still count recordings
-            already in Magnus.
+    <>
+      <section aria-label="Closers" className={cn(CARD, "@container/closers")}>
+        <CardHead title="Recording their calls" meta={plural(connected.length, "closer")} />
+        <div className="flex flex-col gap-1 border-b border-border px-4 py-2.5 last:border-b-0">
+          {!configured ? (
+            <NoteLine tone="warning" role="status">
+              Fathom isn&apos;t set up on this deployment yet, so closers can&apos;t connect. Rates still count recordings
+              already in Magnus.
+            </NoteLine>
+          ) : null}
+          <NoteLine>
+            {connected.length
+              ? "The rate is how many of a closer's held calls have their own recording. It turns amber under 80%, from 3 held calls up."
+              : "No closer has connected Fathom yet."}
           </NoteLine>
-        ) : null}
-        <NoteLine>
-          Rate = held meetings with the closer&apos;s own matched recording. &ldquo;—&rdquo; when a closer had no held
-          calls. Amber under 80% once a closer has 3 or more held calls.
-        </NoteLine>
-        {coverage.capped ? <NoteLine>The list is partial: too many closers to read at once.</NoteLine> : null}
-      </div>
-      {rows.length === 0 ? (
-        <div className="px-4 py-3">
-          <p className="text-sm font-medium">No active closers.</p>
-          <NoteLine>Closers appear here once they&apos;re on Team with the closer role.</NoteLine>
+          {coverage.capped ? <NoteLine>The list is partial: too many closers to read at once.</NoteLine> : null}
         </div>
-      ) : (
-        <>
-          <div
-            aria-hidden="true"
-            className={cn("hidden min-h-7 items-end gap-x-3 border-b border-border px-4 pb-1 @3xl/closers:grid", COLUMNS)}
-          >
-            <span className={LABEL}>Closer</span>
-            <span className={LABEL}>Fathom</span>
-            <span className={LABEL}>Recording rate</span>
-            <span className={LABEL}>Last recording</span>
-            <span className={LABEL}>Signals</span>
+        {connected.length ? (
+          <>
+            <div
+              aria-hidden="true"
+              className={cn("hidden min-h-7 items-end gap-x-3 border-b border-border px-4 pb-1 @3xl/closers:grid", COLUMNS)}
+            >
+              <span className={LABEL}>Closer</span>
+              <span className={LABEL}>Fathom</span>
+              <span className={LABEL}>Recording rate</span>
+              <span className={LABEL}>Last recording</span>
+              <span className={LABEL}>Signals</span>
+            </div>
+            <ul>{connected.map(item)}</ul>
+          </>
+        ) : null}
+      </section>
+      {others.length ? (
+        <section aria-label="Closers without Fathom" className={cn(CARD, "@container/closers")}>
+          <CardHead title="Not connected" meta={plural(others.length, "closer")}>
+            <Button type="button" size="sm" variant="outline" onClick={() => void copyLink()}>
+              Copy the link to send them
+            </Button>
+          </CardHead>
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-4 py-2.5">
+            <p className="min-w-0 flex-1 basis-72 text-sm" translate="no">
+              {others.map((row) => row.name).join(", ")}
+            </p>
+            <Button
+              type="button"
+              variant="link"
+              size="sm"
+              className="h-6 px-0 text-[13px] text-foreground"
+              aria-expanded={showOthers}
+              aria-controls={othersId}
+              onClick={() => setShowOthers(!showOthers)}
+            >
+              {showOthers ? "Hide their calls" : "Show their calls"}
+            </Button>
           </div>
-          <ul>
-            {rows.map((row) => (
-              <CloserRowItem
-                key={row.userId}
-                row={row}
-                now={now}
-                open={openId === row.userId}
-                onToggle={() => setChosen(openId === row.userId ? null : row.userId)}
-                onConfirm={setConfirm}
-              />
-            ))}
+          <ul id={othersId} hidden={!showOthers} className="border-t border-border">
+            {showOthers ? others.map(item) : null}
           </ul>
-        </>
-      )}
+        </section>
+      ) : null}
       {confirm ? <ConfirmDialog request={confirm} onClose={() => setConfirm(null)} /> : null}
-    </section>
+    </>
   );
 }
 
@@ -376,8 +414,8 @@ function ApprovalPanel({ row, connection, now }: { row: CloserRow; connection: C
 const MISS_REASON: Record<Miss["reason"], string> = {
   no_recording: "No recording found",
   marked_internal: "Recorded, marked internal by Fathom",
-  unmatched_recording: "Recorded, not matched · assign it under Recordings without a meeting",
-  unknown_older: "No recording found · over 7 days, reason unknown",
+  unmatched_recording: "Recorded, waiting in Recordings to be matched",
+  unknown_older: "No recording found",
 };
 
 /** Held calls without the closer's recording, their Fathom facts, the admin's actions, and the recordings to check. */
@@ -400,7 +438,6 @@ function MissesPanel({
   const resetAccount = useMutation(api.fathom.closerConnections.resetAccount);
   const importPast = useMutation(api.fathom.closerConnections.importPastRecordings);
   const findMatches = useMutation(api.fathom.closerConnections.findMatchesAgain);
-  const queue = useQuery(api.fathom.review.queue, wanted ? { userId: row.userId } : "skip");
   const [importing, setImporting] = useState(false);
   const [matching, setMatching] = useState(false);
   const connection = row.connection;
@@ -478,8 +515,16 @@ function MissesPanel({
               <span className="text-muted-foreground">—</span>
             )}
           </DetailFact>
-          <DetailFact label="Unmatched">
-            <Count n={row.signals.unmatched} one="recording waiting" many="recordings waiting" />
+          <DetailFact label="No meeting yet">
+            <Count n={row.signals.unmatched} one="recording" many="recordings" />
+            {row.signals.unmatched ? (
+              <>
+                {" · "}
+                <Link href={`/workspace/operations/recordings?closer=${row.userId}`} className={detailLinkClass}>
+                  Check them
+                </Link>
+              </>
+            ) : null}
           </DetailFact>
           <DetailFact label="Failed">
             <Count n={row.signals.failedReceipts} one="recording" many="recordings" />
@@ -558,15 +603,6 @@ function MissesPanel({
             </Button>
           </div>
         ) : null}
-      </div>
-      <div className="-mx-4 -mb-3 min-w-0 border-t border-border @3xl/closers:col-span-2">
-        {queue ? (
-          <UnmatchedRecordingList recordings={queue.recordings} capped={queue.capped} />
-        ) : (
-          <div className="px-4 py-2.5" role="status" aria-label="Loading recordings to check">
-            <Skeleton className="h-4 w-full max-w-md" />
-          </div>
-        )}
       </div>
     </div>
   );

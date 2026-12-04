@@ -45,6 +45,27 @@ type Recording = {
   partsRevision?: number;
 };
 
+/** What a decision made here was, for a list that moves on to the next recording. */
+export type SplitOutcome = "split" | "one" | "none";
+/** A call to start the form with: who spoke when, before anyone has chosen its meeting. */
+export type SplitSeed = { meetingId?: string; startMs?: number; endMs?: number; note: string };
+
+/** Fewer words than this is noise ("hello?"), not someone on a call. */
+const REAL_SPEECH_WORDS = 10;
+
+/** Guests who start or finish speaking outside these calls. Two callers named "iPhone" are one speaker here. */
+function leftOut(speakers: Detail["speakers"], calls: CallsForm["calls"]) {
+  const covered = (ms: number) => calls.some((call) => parseClock(call.start)! <= ms && parseClock(call.end)! >= ms);
+  return speakers.filter(
+    (speaker) =>
+      !speaker.staff &&
+      speaker.words >= REAL_SPEECH_WORDS &&
+      !(covered(speaker.firstMs) && covered(speaker.lastMs)),
+  );
+}
+
+const CHANGED = "This recording changed since you opened it. Close this and open it again.";
+
 const CLOCK = "font-condensed text-[15px] tabular-nums";
 const CLOCK_HINT = "Use h:mm:ss, such as 0:42:10.";
 const SCROLL = "max-h-[min(60vh,34rem)] overflow-y-auto";
@@ -128,10 +149,14 @@ export default function SplitRecordingDialog({
   recording,
   open,
   onOpenChange,
+  seeds,
+  onSaved,
 }: {
   recording: Recording;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  seeds?: SplitSeed[];
+  onSaved?: (outcome: SplitOutcome) => void;
 }) {
   const loadDetail = useAction(api.fathom.review.detail);
   const list = useQuery(
@@ -152,7 +177,11 @@ export default function SplitRecordingDialog({
     let current = true;
     loadDetail({ recordingId }).then(
       (loaded) => {
-        if (current) setDetail(loaded);
+        if (!current) return;
+        // Matched or split since it was shown: its calls aren't the ones this was opened for.
+        if (opened.partsRevision !== undefined && loaded.partsRevision !== opened.partsRevision)
+          setLoadError(CHANGED);
+        else setDetail(loaded);
       },
       (error: unknown) => {
         if (current) setLoadError(getErrorMessage(error, "Couldn't load this recording."));
@@ -161,7 +190,7 @@ export default function SplitRecordingDialog({
     return () => {
       current = false;
     };
-  }, [loadDetail, recordingId, attempt]);
+  }, [loadDetail, recordingId, attempt, opened.partsRevision]);
 
   // A call's own meeting stays a choice when the list leaves it out.
   const own = detail?.calls ?? opened.calls ?? [];
@@ -200,7 +229,7 @@ export default function SplitRecordingDialog({
     >
       <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-2xl" showCloseButton={!busy}>
         <ActionDialogHeader
-          title={`Check the calls in “${recording.title}”`}
+          title="Where does each call start and end?"
           description={`Recorded ${dayTimeFormat.format(recording.recordedAt)}. Times count from the start of the recording.`}
         />
         {view !== "split" ? (
@@ -210,12 +239,15 @@ export default function SplitRecordingDialog({
             choice={view}
             meetings={meetings}
             listed={list?.meetings}
-              capped={list?.capped ?? false}
+            capped={list?.capped ?? false}
             callCount={confirming?.callCount}
             busy={busy}
             onBusy={setBusy}
             onBack={() => setView("split")}
-            onDone={close}
+            onDone={() => {
+              onSaved?.(view);
+              close();
+            }}
           />
         ) : null}
         {/* Kept mounted, so Back returns to the times as they were typed. */}
@@ -227,9 +259,14 @@ export default function SplitRecordingDialog({
               meetings={meetings}
               listed={list?.meetings}
               capped={list?.capped ?? false}
+              seeds={seeds}
               busy={busy}
               onBusy={setBusy}
-              onDone={close}
+              onCancel={close}
+              onDone={() => {
+                onSaved?.("split");
+                close();
+              }}
               aside={wholeActions}
             />
           ) : (
@@ -239,17 +276,19 @@ export default function SplitRecordingDialog({
                   <p role="alert" className="min-w-0 flex-1 text-[13px] text-danger-ink">
                     {loadError}
                   </p>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() => {
-                      setLoadError(undefined);
-                      setAttempt((n) => n + 1);
-                    }}
-                  >
-                    Try again
-                  </Button>
+                  {loadError === CHANGED ? null : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setLoadError(undefined);
+                        setAttempt((n) => n + 1);
+                      }}
+                    >
+                      Try again
+                    </Button>
+                  )}
                 </div>
               ) : (
                 <div role="status" aria-label="Loading the recording's calls" className="flex flex-col gap-3 px-4 py-3">
@@ -364,8 +403,10 @@ function SplitForm({
   meetings,
   listed,
   capped,
+  seeds = [],
   busy,
   onBusy,
+  onCancel,
   onDone,
   aside,
 }: {
@@ -374,8 +415,10 @@ function SplitForm({
   meetings: Meeting[];
   listed: Meeting[] | undefined;
   capped: boolean;
+  seeds?: SplitSeed[];
   busy: boolean;
   onBusy: (busy: boolean) => void;
+  onCancel: () => void;
   onDone: () => void;
   aside: React.ReactNode;
 }) {
@@ -384,21 +427,41 @@ function SplitForm({
   const form = useForm({
     resolver: standardSchemaResolver(callsSchema(lastMoment(detail))),
     defaultValues: {
-      calls: detail.calls.map((call) => ({
-        meetingId: call.meetingId as string,
-        ...rangeFields(call),
-        note: rangeNote(call),
-      })),
+      calls: [
+        ...detail.calls.map((call) => ({
+          meetingId: call.meetingId as string,
+          ...rangeFields(call),
+          note: rangeNote(call),
+        })),
+        ...seeds
+          .filter((seed) => !detail.calls.some((call) => call.meetingId === seed.meetingId))
+          .map((seed) => ({
+            meetingId: seed.meetingId ?? "",
+            start: seed.startMs === undefined ? "" : formatClock(seed.startMs),
+            end: seed.endMs === undefined ? "" : formatClock(seed.endMs),
+            note: seed.note,
+          })),
+      ],
     },
   });
   const { fields, append, remove } = useFieldArray({ control: form.control, name: "calls" });
   const { isSubmitted } = form.formState;
+  // Who a save would leave on no meeting: said once, then the next press means it.
+  const [leaving, setLeaving] = useState<string>();
   // One call's times decide another's error, so an edit checks them all again.
   const recheck = () => {
+    setLeaving(undefined);
     if (isSubmitted) void form.trigger();
   };
 
   async function save(values: CallsForm) {
+    const out = leftOut(detail.speakers, values.calls)
+      .map((speaker) => speaker.name)
+      .join(", ");
+    if (out && out !== leaving) {
+      setLeaving(out);
+      return;
+    }
     onBusy(true);
     setSubmitError(undefined);
     try {
@@ -425,7 +488,21 @@ function SplitForm({
     <form noValidate className={ACTION_FORM} onSubmit={form.handleSubmit(save)}>
       <SubmitError>{submitError}</SubmitError>
       <div className={SCROLL}>
-        <Speakers speakers={detail.speakers} />
+        <Speakers
+          speakers={detail.speakers}
+          disabled={busy}
+          onAdd={(speaker) => {
+            const { alone } = speaker;
+            append({
+              meetingId: "",
+              start: alone ? formatClock(speaker.firstMs) : "",
+              end: alone ? formatClock(speaker.lastMs) : "",
+              note: alone
+                ? `This is when ${speaker.name} spoke. Choose their meeting.`
+                : `${speaker.name}'s call. Others speak in between, so set its start and end.`,
+            });
+          }}
+        />
         {fields.length === 0 ? (
           <p className="border-b px-4 py-3 text-[13px] text-muted-foreground">No calls yet. Add the first one.</p>
         ) : null}
@@ -459,17 +536,31 @@ function SplitForm({
           <MeetingsNote meetings={listed} capped={capped} />
         </div>
       </div>
+      {leaving ? (
+        <p role="alert" className="border-t px-4 py-2.5 text-sm text-warning-ink">
+          <span translate="no">{leaving}</span> also spoke, outside these calls. Add their call, or save without it.
+        </p>
+      ) : null}
       <ActionDialogFooter aside={aside}>
-        <CancelButton onClick={onDone} disabled={busy} />
+        <CancelButton onClick={onCancel} disabled={busy} />
         <SubmitButton pending={busy} pendingLabel="Saving…" disabled={fields.length === 0}>
-          Save
+          {leaving ? "Save without them" : "Save"}
         </SubmitButton>
       </ActionDialogFooter>
     </form>
   );
 }
 
-function Speakers({ speakers }: { speakers: Detail["speakers"] }) {
+function Speakers({
+  speakers,
+  disabled,
+  onAdd,
+}: {
+  speakers: Detail["speakers"];
+  disabled: boolean;
+  /** Starts a call with the times this person spoke. */
+  onAdd: (speaker: Detail["speakers"][number]) => void;
+}) {
   const head = cn(LABEL, "h-7 px-4");
   return (
     <div className="border-b pt-2.5 pb-1.5">
@@ -483,6 +574,9 @@ function Speakers({ speakers }: { speakers: Detail["speakers"] }) {
               <TableHead className={head}>Name</TableHead>
               <TableHead className={head}>From–to</TableHead>
               <TableHead className={cn(head, "text-right")}>Words</TableHead>
+              <TableHead className={head}>
+                <span className="sr-only">Add as a call</span>
+              </TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -496,6 +590,20 @@ function Speakers({ speakers }: { speakers: Detail["speakers"] }) {
                   {formatClock(speaker.firstMs)}–{formatClock(speaker.lastMs)}
                 </TableCell>
                 <TableCell className={cn(CLOCK, "px-4 py-1 text-right")}>{speaker.words.toLocaleString()}</TableCell>
+                <TableCell className="px-4 py-1 text-right">
+                  {speaker.staff ? null : (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      disabled={disabled}
+                      aria-label={`Add ${speaker.name}'s call`}
+                      onClick={() => onAdd(speaker)}
+                    >
+                      Add call
+                    </Button>
+                  )}
+                </TableCell>
               </TableRow>
             ))}
           </TableBody>

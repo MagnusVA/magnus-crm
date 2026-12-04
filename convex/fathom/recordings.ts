@@ -12,7 +12,7 @@ import type { CrmRole } from "../lib/roleMapping";
 import { rejectRequest } from "../lib/observability/errors";
 import { WEB, type Provenance } from "../lib/outcomeCores";
 import { readLiveQueryRows } from "../lib/liveQueryBounds";
-import { actionItem } from "./validators";
+import { actionItem, meetingStatus } from "./validators";
 import { onRecordingUnmatchedForInsights } from "../callInsights/trigger";
 import {
   addWaitingPart,
@@ -223,6 +223,18 @@ export async function attachRecordingCore(
       "This recording changed since you opened it. Close this and open it again.",
     );
   const parts = await partsOf(ctx, row._id);
+  const revision = (row.partsRevision ?? 0) + 1;
+  // Nothing was linked before this decision, so `desk.reopen` can put it back exactly.
+  const decidedFrom =
+    row.matchStatus === "unmatched" && parts.length === 0
+      ? {
+          revision,
+          scope: row.scope,
+          suggestedMeetingIds: row.suggestedMeetingIds,
+          rejectedMeetingIds: row.rejectedMeetingIds,
+          matchedByUserId: row.matchedByUserId,
+        }
+      : undefined;
   if (args.notASalesCall) {
     for (const part of parts) await retirePart(ctx, part, now);
     await ctx.db.patch("callRecordings", row._id, {
@@ -235,7 +247,8 @@ export async function attachRecordingCore(
       reviewReason: undefined,
       suggestedMeetingIds: undefined,
       // Every decision about the whole recording moves it on, so a dialog opened before it can't save over it.
-      partsRevision: (row.partsRevision ?? 0) + 1,
+      partsRevision: revision,
+      decidedFrom,
       ...(row.meetingId ? { rejectedMeetingIds: withRejected(row, row.meetingId) } : {}),
     });
     // Call insights stops counting the call. Non-throwing: for a recording
@@ -283,7 +296,8 @@ export async function attachRecordingCore(
     reviewReason: undefined,
     suggestedMeetingIds: undefined,
     rejectedMeetingIds,
-    partsRevision: (row.partsRevision ?? 0) + 1,
+    partsRevision: revision,
+    decidedFrom,
   });
   await recordMatch(ctx, {
     tenantId: actor.tenantId,
@@ -358,6 +372,44 @@ export const attach = mutation({
     return attachRecordingCore(ctx, actor, args);
   },
 });
+/** The bookings nearest to a recording on each side, newest first: a busy closer's own day is never cut off. */
+export async function bookingsAround(
+  ctx: QueryCtx,
+  a: { tenantId: Id<"tenants">; userId?: Id<"users">; recordedAt: number },
+) {
+  const { tenantId, userId } = a;
+  const side = (range: { from: number; to: number }, order: "asc" | "desc") =>
+    readLiveQueryRows(
+      (userId
+        ? ctx.db
+            .query("meetings")
+            .withIndex("by_tenantId_and_assignedCloserId_and_scheduledAt", (q) =>
+              q
+                .eq("tenantId", tenantId)
+                .eq("assignedCloserId", userId)
+                .gte("scheduledAt", range.from)
+                .lt("scheduledAt", range.to),
+            )
+        : ctx.db
+            .query("meetings")
+            .withIndex("by_tenantId_and_scheduledAt", (q) =>
+              q.eq("tenantId", tenantId).gte("scheduledAt", range.from).lt("scheduledAt", range.to),
+            )
+      ).order(order),
+      100,
+    );
+  const before = await side({ from: a.recordedAt - 30 * 86400_000, to: a.recordedAt }, "desc");
+  const after = await side({ from: a.recordedAt, to: a.recordedAt + 30 * 86400_000 }, "asc");
+  return {
+    meetings: [...after.rows.reverse(), ...before.rows].map((m) => ({
+      meetingId: m._id,
+      label: m.leadName ?? "Sales call",
+      scheduledAt: m.scheduledAt,
+      status: m.status,
+    })),
+    capped: before.capped || after.capped,
+  };
+}
 export const assignmentMeetings = query({
   args: { recordedAt: v.number(), userId: v.optional(v.id("users")) },
   returns: v.object({
@@ -366,51 +418,18 @@ export const assignmentMeetings = query({
         meetingId: v.id("meetings"),
         label: v.string(),
         scheduledAt: v.number(),
+        status: meetingStatus,
       }),
     ),
     capped: v.boolean(),
   }),
   handler: async (ctx, args) => {
-    const actor = await requireTenantUser(ctx, [
-      "closer",
-      "tenant_admin",
-      "tenant_master",
-    ]);
-    const since = args.recordedAt - 30 * 86400_000;
-    const until = args.recordedAt + 30 * 86400_000;
-    const userId = actor.role === "closer" ? actor.userId : args.userId;
-    const meetingsQuery = userId
-      ? ctx.db
-          .query("meetings")
-          .withIndex("by_tenantId_and_assignedCloserId_and_scheduledAt", (q) =>
-            q
-              .eq("tenantId", actor.tenantId)
-              .eq("assignedCloserId", userId)
-              .gte("scheduledAt", since)
-              .lte("scheduledAt", until),
-          )
-      : ctx.db
-          .query("meetings")
-          .withIndex("by_tenantId_and_scheduledAt", (q) =>
-            q
-              .eq("tenantId", actor.tenantId)
-              .gte("scheduledAt", since)
-              .lte("scheduledAt", until),
-          );
-    const result = await readLiveQueryRows(meetingsQuery.order("desc"), 200);
-    return {
-      meetings: result.rows
-        .filter(
-          (m) => actor.role !== "closer" || m.assignedCloserId === actor.userId,
-        )
-        .filter((m) => !args.userId || m.assignedCloserId === args.userId)
-        .map((m) => ({
-          meetingId: m._id,
-          label: m.leadName ?? "Sales call",
-          scheduledAt: m.scheduledAt,
-        })),
-      capped: result.capped,
-    };
+    const actor = await requireTenantUser(ctx, ["closer", "tenant_admin", "tenant_master"]);
+    return bookingsAround(ctx, {
+      tenantId: actor.tenantId,
+      userId: actor.role === "closer" ? actor.userId : args.userId,
+      recordedAt: args.recordedAt,
+    });
   },
 });
 export const transcriptAccess = internalQuery({
