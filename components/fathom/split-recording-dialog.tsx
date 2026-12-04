@@ -53,13 +53,14 @@ export type SplitSeed = { meetingId?: string; startMs?: number; endMs?: number; 
 /** Fewer words than this is noise ("hello?"), not someone on a call. */
 const REAL_SPEECH_WORDS = 10;
 
-/** Guests who spoke, and not wholly within one of these calls. */
+/** Guests who start or finish speaking outside these calls. Two callers named "iPhone" are one speaker here. */
 function leftOut(speakers: Detail["speakers"], calls: CallsForm["calls"]) {
+  const covered = (ms: number) => calls.some((call) => parseClock(call.start)! <= ms && parseClock(call.end)! >= ms);
   return speakers.filter(
     (speaker) =>
       !speaker.staff &&
       speaker.words >= REAL_SPEECH_WORDS &&
-      !calls.some((call) => parseClock(call.start)! <= speaker.firstMs && parseClock(call.end)! >= speaker.lastMs),
+      !(covered(speaker.firstMs) && covered(speaker.lastMs)),
   );
 }
 

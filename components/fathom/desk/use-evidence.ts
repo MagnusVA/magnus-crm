@@ -25,6 +25,9 @@ export function useEvidence(current: DeskRow | null, next: DeskRow | null) {
   const currentId = current?.recordingId;
   const nextId = next?.recordingId;
   const [attempt, setAttempt] = useState(0);
+  // Left behind: its names don't stay in memory, and it is read again when reopened.
+  const kept = Object.entries(loaded).filter(([key]) => key === currentKey || key === nextKey);
+  if (kept.length < Object.keys(loaded).length) setLoaded(Object.fromEntries(kept));
 
   useEffect(() => {
     const wanted = [
@@ -38,12 +41,7 @@ export function useEvidence(current: DeskRow | null, next: DeskRow | null) {
       const request = Symbol(key);
       started.current.set(key, request);
       const settle = (result: Loaded) => {
-        // Left behind meanwhile: its names don't stay in memory.
-        if (started.current.get(key) !== request) return;
-        setLoaded((all) => ({
-          ...Object.fromEntries(Object.entries(all).filter(([other]) => started.current.has(other))),
-          [key]: result,
-        }));
+        if (started.current.get(key) === request) setLoaded((all) => ({ ...all, [key]: result }));
       };
       load({ recordingId }).then(
         (data) => settle({ data }),
