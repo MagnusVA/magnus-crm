@@ -255,9 +255,9 @@ export async function attachRecordingCore(
       "You cannot assign this recording.",
     );
   }
-  // Adding one more call to a recording of several takes nothing off; every other write here can.
-  const addsACall = !isPart(row) && Boolean(args.meetingId) && row.scope === "shared" && !args.wholeRecording;
-  if (!admin && !addsACall && (await onAnothersBooking(ctx, row)))
+  // Adding a call is refused too: the closer couldn't save its times after
+  // (`applySplit` replaces every part), so the whole recording goes to an admin.
+  if (!admin && (await onAnothersBooking(ctx, row)))
     throw rejectRequest("fathom.recording_forbidden", ANOTHERS_BOOKING);
   const now = Date.now();
   if (isPart(row)) {
