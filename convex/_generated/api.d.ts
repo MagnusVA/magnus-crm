@@ -200,6 +200,7 @@ import type * as fathom_ingest from "../fathom/ingest.js";
 import type * as fathom_legacyShutdown from "../fathom/legacyShutdown.js";
 import type * as fathom_maintenance from "../fathom/maintenance.js";
 import type * as fathom_matchHooks from "../fathom/matchHooks.js";
+import type * as fathom_nonSales from "../fathom/nonSales.js";
 import type * as fathom_ownership from "../fathom/ownership.js";
 import type * as fathom_parts from "../fathom/parts.js";
 import type * as fathom_processor from "../fathom/processor.js";
@@ -904,6 +905,7 @@ declare const fullApi: ApiFromModules<{
   "fathom/legacyShutdown": typeof fathom_legacyShutdown;
   "fathom/maintenance": typeof fathom_maintenance;
   "fathom/matchHooks": typeof fathom_matchHooks;
+  "fathom/nonSales": typeof fathom_nonSales;
   "fathom/ownership": typeof fathom_ownership;
   "fathom/parts": typeof fathom_parts;
   "fathom/processor": typeof fathom_processor;

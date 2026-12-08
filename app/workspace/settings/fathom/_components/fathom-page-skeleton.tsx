@@ -49,6 +49,7 @@ export function FathomChecksSkeleton() {
       <div className="grid gap-3.5 @4xl:grid-cols-2 @4xl:items-start">
         <IntegrationCardSkeleton label="Loading recordings with several calls" groups={[3, 2]} />
         <IntegrationCardSkeleton label="Loading second opinion" groups={[2]} />
+        <IntegrationCardSkeleton label="Loading the never-a-sales-call list" groups={[2, 1]} />
       </div>
     </div>
   );
