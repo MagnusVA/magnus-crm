@@ -23,6 +23,12 @@ type AdminFollowUpDialogProps = {
   leadName?: string | null;
   /** Opened from the suggested result: starts on the reminder, filled in. */
   suggestion?: DialogSuggestion;
+  /**
+   * The missed status the card showed, on a canceled or no-show call with a
+   * confirmed recording: the save marks the call held, and is refused if the
+   * call changed since.
+   */
+  expectedStatus?: "canceled" | "no_show";
 };
 
 /**
@@ -38,6 +44,7 @@ export function AdminFollowUpDialog({
   onOpenChange,
   leadName,
   suggestion,
+  expectedStatus,
 }: AdminFollowUpDialogProps) {
   const createFollowUp = useMutation(api.admin.meetingActions.adminCreateFollowUp);
   const createReminder = useMutation(api.admin.meetingActions.adminCreateManualReminder);
@@ -69,6 +76,7 @@ export function AdminFollowUpDialog({
           opportunityId,
           meetingId,
           ...(fromSuggestion ? { fromSuggestion } : {}),
+          ...(expectedStatus ? { expectedStatus } : {}),
         });
         return result.schedulingLinkUrl;
       }}
@@ -98,6 +106,7 @@ export function AdminFollowUpDialog({
           contactMethod: reminder.contactMethod,
           reminderScheduledAt: reminder.reminderScheduledAt,
           reminderNote: reminder.reminderNote,
+          ...(expectedStatus ? { expectedStatus } : {}),
           ...(fromSuggestion ? { fromSuggestion } : {}),
         });
         await onSuccess?.();

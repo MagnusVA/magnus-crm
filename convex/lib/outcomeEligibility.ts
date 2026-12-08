@@ -1,4 +1,6 @@
 import type { Doc, Id } from "../_generated/dataModel";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { isPart, sliceServed } from "../fathom/slices";
 import { canRecordMeetingOutcome, describeDealState } from "../opportunities/dealGuards";
 
 /** How long before a call its outcome can be recorded. */
@@ -11,6 +13,62 @@ export function isMeetingOutcomeEligible(
   return (
     meeting.status === "scheduled" &&
     now >= meeting.scheduledAt - OUTCOME_LEAD_MS
+  );
+}
+
+/** The attendance a missed meeting has: canceled or no-show. */
+export type MissedMeetingStatus = "canceled" | "no_show";
+
+export function isMissedMeetingStatus(
+  status: Doc<"meetings">["status"],
+): status is MissedMeetingStatus {
+  return status === "canceled" || status === "no_show";
+}
+
+// Far above the recording rows one meeting has: a part retired and its
+// replacement, a single match left behind by an undo.
+const MEETING_RECORDING_SCAN = 10;
+
+/**
+ * The recording a person confirmed is this meeting's call, or null: a single
+ * call matched to it, or a part of a longer recording whose lines may be read
+ * (`sliceServed`). A waiting part, a shared source or an unmatched row is not
+ * one.
+ */
+export async function confirmedRecordingOf(
+  ctx: QueryCtx | MutationCtx,
+  meeting: Pick<Doc<"meetings">, "_id" | "tenantId">,
+): Promise<Doc<"callRecordings"> | null> {
+  const rows = await ctx.db
+    .query("callRecordings")
+    .withIndex("by_meetingId", (q) => q.eq("meetingId", meeting._id))
+    .take(MEETING_RECORDING_SCAN);
+  let tenant: Doc<"tenants"> | null | undefined;
+  for (const row of rows) {
+    if (row.tenantId !== meeting.tenantId || row.matchStatus !== "matched") continue;
+    if (!isPart(row)) {
+      if (row.scope !== "shared") return row;
+      continue;
+    }
+    tenant ??= await ctx.db.get("tenants", meeting.tenantId);
+    if (sliceServed(row, tenant)) return row;
+  }
+  return null;
+}
+
+/**
+ * A missed meeting with a confirmed recording: canceled or no-show, with a
+ * recording matched to it as one call or as a verified part. A person may
+ * record its result, which marks it held (lib/missedMeetingResult.ts). The
+ * recording never records attendance by itself.
+ */
+export async function isMissedMeetingWithConfirmedRecording(
+  ctx: QueryCtx | MutationCtx,
+  meeting: Doc<"meetings">,
+): Promise<boolean> {
+  return (
+    isMissedMeetingStatus(meeting.status) &&
+    (await confirmedRecordingOf(ctx, meeting)) !== null
   );
 }
 

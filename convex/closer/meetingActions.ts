@@ -3,6 +3,11 @@ import type { Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { mutation } from "../_generated/server";
 import { assertCanRecordMeetingOutcome } from "../lib/outcomeEligibility";
+import {
+  assertMissedResultRecorded,
+  correctMissedMeetingForResult,
+  expectedMissedStatusValidator,
+} from "../lib/missedMeetingResult";
 import { completeMeetingForOutcome } from "../lib/meetingOutcomeCompletion";
 import { transitionOpportunity } from "../lib/opportunityActivity";
 import { requireTenantUser } from "../requireTenantUser";
@@ -64,10 +69,13 @@ export const markAsLost = mutation({
     meetingId: v.optional(v.id("meetings")),
     reason: v.optional(v.string()),
     fromSuggestion: v.optional(fromSuggestionValidator),
+    expectedStatus: expectedMissedStatusValidator,
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, { expectedStatus, ...args }) => {
     const actor = await requireTenantUser(ctx, ["closer"]);
+    const correction = await correctMissedMeetingForResult(ctx, actor, { ...args, expectedStatus });
     await recordMeetingLoss(ctx, actor, args, WEB);
+    await assertMissedResultRecorded(ctx, correction);
   },
 });
 

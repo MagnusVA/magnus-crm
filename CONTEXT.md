@@ -107,7 +107,7 @@ _Avoid_: meeting comment (the closers' own web comments), lead note (DM closers'
 A closer's account of one shift, counted by Magnus from the end of their previous report to the moment they end the day, and posted to the end-of-day Slack channel. It counts with the same definitions as every other screen and groups by shift, not by business day.
 
 **Recording**:
-A Fathom recording of a call, matched to its meeting by who was invited or who spoke; time alone only suggests a meeting for a person to confirm. A recording that holds several prospects' calls is a source with no meeting, and each meeting gets a part: that prospect's lines, once the call's start and end in the source are verified. A recording never records attendance: a call is held only when a person records its result.
+A Fathom recording of a call, matched to its meeting by who was invited or who spoke; time alone only suggests a meeting for a person to confirm. A recording that holds several prospects' calls is a source with no meeting, and each meeting gets a part: that prospect's lines, once the call's start and end in the source are verified. A recording never records attendance: a call is held only when a person records its result. A recording does let a person record a result on a missed meeting: a canceled or no-show call with a confirmed recording (one call, or a verified part) still takes a payment, a loss or a follow-up, and saving it marks the call held, unless the slot moved or the deal has moved on since.
 
 **Second opinion**:
 Jev's check of a recorded call against the result its closer recorded: Agrees, Not sure or Disagrees. It never changes a record. A person acts on a disagreement through the paths that already exist.

@@ -126,11 +126,33 @@ describe("the named exceptions", () => {
       allows: [SYSTEM("no_show")],
       refuses: [SYSTEM("canceled"), BY_PERSON("no_show"), SYSTEM("stale"), BY_PERSON("budget"), {}],
     },
+    {
+      exception: "canceled_call_recorded",
+      from: "lost",
+      to: "booked",
+      allows: [SYSTEM("canceled")],
+      refuses: [SYSTEM("no_show"), BY_PERSON("canceled"), SYSTEM("stale"), BY_PERSON("budget"), {}],
+    },
+    {
+      exception: "no_show_call_recorded",
+      from: "lost",
+      to: "booked",
+      allows: [SYSTEM("no_show")],
+      refuses: [SYSTEM("canceled"), BY_PERSON("no_show"), SYSTEM("stale"), BY_PERSON("budget"), {}],
+    },
   ];
 
-  it("has the four in the plan plus the no-show undo, and no Calendly flip", () => {
+  it("has the four in the plan, the no-show undo and the recorded missed calls, and no Calendly flip", () => {
     expect(EXCEPTIONS.sort()).toEqual(
-      ["missed_meeting_next_step", "no_show_undone", "no_show_withdrawn", "payment_voided", "slack_stale_rejoin"].sort(),
+      [
+        "canceled_call_recorded",
+        "missed_meeting_next_step",
+        "no_show_call_recorded",
+        "no_show_undone",
+        "no_show_withdrawn",
+        "payment_voided",
+        "slack_stale_rejoin",
+      ].sort(),
     );
   });
 

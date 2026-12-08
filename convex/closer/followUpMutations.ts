@@ -5,6 +5,11 @@ import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { internalMutation, mutation } from "../_generated/server";
 import { completeMeetingForOutcome } from "../lib/meetingOutcomeCompletion";
 import { assertCanRecordMeetingOutcome } from "../lib/outcomeEligibility";
+import {
+  assertMissedResultRecorded,
+  correctMissedMeetingForResult,
+  expectedMissedStatusValidator,
+} from "../lib/missedMeetingResult";
 import { transitionOpportunity } from "../lib/opportunityActivity";
 import { canStartFollowUp, describeDealState } from "../opportunities/dealGuards";
 import { requireTenantUser } from "../requireTenantUser";
@@ -152,9 +157,16 @@ export const createSchedulingLinkFollowUp = mutation({
     opportunityId: v.id("opportunities"),
     meetingId: v.optional(v.id("meetings")),
     fromSuggestion: v.optional(fromSuggestionValidator),
+    expectedStatus: expectedMissedStatusValidator,
   },
-  handler: async (ctx, { opportunityId, meetingId, fromSuggestion }) => {
-    const { userId, tenantId, role } = await requireTenantUser(ctx, ["closer"]);
+  handler: async (ctx, { opportunityId, meetingId, fromSuggestion, expectedStatus }) => {
+    const actor = await requireTenantUser(ctx, ["closer"]);
+    const { userId, tenantId, role } = actor;
+    const correction = await correctMissedMeetingForResult(ctx, actor, {
+      opportunityId,
+      meetingId,
+      expectedStatus,
+    });
 
     const now = Date.now();
     const user = await ctx.db.get("users", userId);
@@ -272,6 +284,7 @@ export const createSchedulingLinkFollowUp = mutation({
         changedFields: fromSuggestion?.changedFields,
       }).catch(() => undefined);
     }
+    await assertMissedResultRecorded(ctx, correction);
 
     return { schedulingLinkUrl, followUpId };
   },
@@ -322,10 +335,14 @@ export const createManualReminderFollowUpPublic = mutation({
     reminderScheduledAt: v.number(),
     reminderNote: v.optional(v.string()),
     fromSuggestion: v.optional(fromSuggestionValidator),
+    expectedStatus: expectedMissedStatusValidator,
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, { expectedStatus, ...args }) => {
     const actor = await requireTenantUser(ctx, ["closer"]);
-    return await createCallbackTask(ctx, actor, args, WEB);
+    const correction = await correctMissedMeetingForResult(ctx, actor, { ...args, expectedStatus });
+    const result = await createCallbackTask(ctx, actor, args, WEB);
+    await assertMissedResultRecorded(ctx, correction);
+    return result;
   },
 });
 

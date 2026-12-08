@@ -22,6 +22,12 @@ type FollowUpDialogProps = {
   leadName?: string | null;
   /** Opened from the suggested result: starts on the reminder, filled in. */
   suggestion?: DialogSuggestion;
+  /**
+   * The missed status the card showed, on a canceled or no-show call with a
+   * confirmed recording: the save marks the call held, and is refused if the
+   * call changed since.
+   */
+  expectedStatus?: "canceled" | "no_show";
 };
 
 /**
@@ -38,6 +44,7 @@ export function FollowUpDialog({
   compact,
   leadName,
   suggestion,
+  expectedStatus,
 }: FollowUpDialogProps & { compact?: boolean }) {
   const createFollowUp = useMutation(api.closer.followUpMutations.createSchedulingLinkFollowUp);
   const createReminder = useMutation(api.closer.followUpMutations.createManualReminderFollowUpPublic);
@@ -69,6 +76,7 @@ export function FollowUpDialog({
           opportunityId,
           meetingId,
           ...(fromSuggestion ? { fromSuggestion } : {}),
+          ...(expectedStatus ? { expectedStatus } : {}),
         });
         return result.schedulingLinkUrl;
       }}
@@ -98,6 +106,7 @@ export function FollowUpDialog({
           contactMethod: reminder.contactMethod,
           reminderScheduledAt: reminder.reminderScheduledAt,
           reminderNote: reminder.reminderNote,
+          ...(expectedStatus ? { expectedStatus } : {}),
           ...(fromSuggestion ? { fromSuggestion } : {}),
         });
         await onSuccess?.();

@@ -85,6 +85,10 @@ export const EVENT_LABELS: Record<string, EventLabel> = {
     verb: "reverted a no-show",
     iconHint: "rotate-ccw",
   },
+  "meeting.missed_corrected": {
+    verb: "recorded a missed call as held from its recording",
+    iconHint: "video",
+  },
   "meeting.status_changed": {
     verb: "changed a meeting status",
     iconHint: "arrow-right-left",

@@ -28,6 +28,12 @@ type MarkLostDialogProps = {
   leadName?: string | null;
   /** Opened from the suggested result: the reason starts as the loss category's label. */
   suggestion?: DialogSuggestion;
+  /**
+   * The missed status the card showed, on a canceled or no-show call with a
+   * confirmed recording: the save marks the call held, and is refused if the
+   * call changed since.
+   */
+  expectedStatus?: "canceled" | "no_show";
 };
 
 /**
@@ -43,6 +49,7 @@ export function MarkLostDialog({
   onOpenChange,
   leadName,
   suggestion,
+  expectedStatus,
 }: MarkLostDialogProps) {
   const [internalOpen, setInternalOpen] = useState(false);
   const isControlled = controlledOpen !== undefined;
@@ -64,6 +71,7 @@ export function MarkLostDialog({
         opportunityId,
         meetingId,
         reason: trimmedReason,
+        ...(expectedStatus ? { expectedStatus } : {}),
         ...(fromSuggestion ? { fromSuggestion } : {}),
       });
       await onSuccess?.();

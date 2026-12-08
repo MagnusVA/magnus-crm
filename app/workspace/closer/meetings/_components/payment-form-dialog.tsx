@@ -98,6 +98,12 @@ type PaymentFormDialogProps = {
    * the USD and booked-program defaults, and proof is optional.
    */
   suggestion?: DialogSuggestion;
+  /**
+   * The missed status the card showed, on a canceled or no-show call with a
+   * confirmed recording: the save marks the call held, and is refused if the
+   * call changed since.
+   */
+  expectedStatus?: "canceled" | "no_show";
 };
 
 /** The form values a suggestion fills: only what it heard, never a proof file. */
@@ -142,6 +148,7 @@ export function PaymentFormDialog({
   defaultProgramId,
   prefill,
   suggestion,
+  expectedStatus,
 }: PaymentFormDialogProps) {
   const [internalOpen, setInternalOpen] = useState(false);
   const isControlled = controlledOpen !== undefined;
@@ -306,6 +313,7 @@ export function PaymentFormDialog({
         programId: values.programId as Id<"tenantPrograms">,
         paymentType: values.paymentType,
         proofFileId,
+        ...(expectedStatus ? { expectedStatus } : {}),
         ...(fromSuggestion ? { fromSuggestion } : {}),
       });
 

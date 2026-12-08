@@ -18,6 +18,11 @@ import { requireTenantUser, type TenantUserResult } from "../requireTenantUser";
 import { loadActiveFollowUpSummary } from "../lib/activeFollowUp";
 import { loadPendingRescheduleLink } from "../opportunities/dealState";
 import { dealLabelOf, meetingDealLabelOf } from "../opportunities/stageLabels";
+import {
+  isMissedMeetingWithConfirmedRecording,
+  type MissedMeetingStatus,
+} from "../lib/outcomeEligibility";
+import { missedResultRefusal } from "../lib/missedMeetingResult";
 
 type MeetingHistoryEntry = Doc<"meetings"> &
   ReturnType<typeof meetingDealLabelOf> & {
@@ -69,6 +74,40 @@ export const getMeetingDetail = query({
     return await buildMeetingDetail(ctx, { userId, tenantId, role }, meetingId);
   },
 });
+
+/**
+ * Whether the outcome bar shows on a missed meeting: only a canceled or
+ * no-show meeting with a confirmed recording gets an answer; every other
+ * meeting gets null and behaves as it always did. The agent tools record no
+ * result on a missed meeting; this only feeds the web's outcome bar.
+ */
+async function loadMissedResult(
+  ctx: QueryCtx,
+  actor: Pick<TenantUserResult, "userId" | "role">,
+  detail: { meeting: Doc<"meetings">; opportunity: Doc<"opportunities"> },
+): Promise<{
+  status: MissedMeetingStatus;
+  canRecord: boolean;
+  reason?: string;
+  replacementMeetingId?: Id<"meetings">;
+} | null> {
+  const { meeting } = detail;
+  if (!(await isMissedMeetingWithConfirmedRecording(ctx, meeting))) return null;
+  const status = meeting.status as MissedMeetingStatus;
+  const opportunity = await ctx.db.get("opportunities", meeting.opportunityId);
+  if (!opportunity) return null;
+  const refusal = await missedResultRefusal(ctx, { meeting, opportunity, actor });
+  return refusal
+    ? {
+        status,
+        canRecord: false,
+        reason: refusal.message,
+        ...(refusal.replacementMeetingId
+          ? { replacementMeetingId: refusal.replacementMeetingId }
+          : {}),
+      }
+    : { status, canRecord: true };
+}
 
 /** Shared reader. The caller authenticates; record authorization stays here. */
 export async function buildMeetingDetail(
@@ -390,5 +429,6 @@ export async function buildMeetingDetail(
       dmCloserIdentity: dmAttribution.dmCloserIdentity,
       dealAttribution,
       activeFollowUp,
+      missedResult: await loadMissedResult(ctx, { userId, role }, { meeting, opportunity }),
     };
 }

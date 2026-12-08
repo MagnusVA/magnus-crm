@@ -98,4 +98,17 @@ export const meetingDetailValidator = v.object({
     }),
     v.null(),
   ),
+  // A missed meeting with a confirmed recording, whose result a person may
+  // record (lib/missedMeetingResult.ts); null for any other meeting.
+  missedResult: v.union(
+    v.object({
+      status: v.union(v.literal("canceled"), v.literal("no_show")),
+      canRecord: v.boolean(),
+      // Why not, in words a person can read, when `canRecord` is false.
+      reason: v.optional(v.string()),
+      // The meeting that took this one's slot, when the slot moved.
+      replacementMeetingId: v.optional(v.id("meetings")),
+    }),
+    v.null(),
+  ),
 });
