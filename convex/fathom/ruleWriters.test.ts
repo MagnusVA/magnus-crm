@@ -672,6 +672,26 @@ describe("a recording a person decided", () => {
   });
 });
 
+describe("a recording someone reopened before the mark existed", () => {
+  it("is left alone by find matches again until the backfill has marked it, and after", async () => {
+    const f = await fixture();
+    const dana = await meeting(f, "Dana Whitfield", START);
+    const lines = call("Dana Whitfield");
+    const id = await stored(f, lines);
+    // What the old undo left: nothing matched, no mark, and two changes of revision.
+    await f.t.run((ctx) => ctx.db.patch("callRecordings", id, { partsRevision: 2 }));
+    const reopened = await row(f, id);
+    const proposal = await propose(f, id, lines);
+    expect(proposal.links).toMatchObject([{ meetingId: dana.meetingId }]);
+    expect(await commit(f, id, proposal)).toBe("untouched");
+    await rematch(f);
+    expect(await row(f, id)).toEqual(reopened);
+    await passHumanMarkCheck(f.t);
+    expect(await row(f, id)).toMatchObject({ humanDecided: true, matchStatus: "unmatched" });
+    expect(await commit(f, id, proposal)).toBe("untouched");
+  });
+});
+
 describe("a recording of several calls back to one", () => {
   /** Dana alone on the call, Rui booked inside it: one call, but split before the overlap rule. */
   async function splitOne(f: Fixture) {
@@ -734,16 +754,29 @@ describe("a recording of several calls back to one", () => {
     expect(await row(f, id)).toEqual(before);
   });
 
-  it("promotes an unmatched recording of several calls that has no parts", async () => {
+  it("places an unmatched recording of several calls that has no parts, and leaves nothing linked when taken back", async () => {
     const f = await fixture();
     const dana = await meeting(f, "Dana Whitfield", START);
     const id = await stored(f, call("Dana Whitfield"));
     await f.t.run((ctx) => ctx.db.patch("callRecordings", id, { scope: "shared" }));
     await passHumanMarkCheck(f.t);
-    expect(await f.t.action(internal.fathom.recovery.recheck, { tenantId: f.tenantId, ids: [id], dryRun: false })).toMatchObject([
-      { disposition: "promote", meetingId: dana.meetingId, written: true },
-    ]);
-    expect(await row(f, id)).toMatchObject({ scope: "single", autoRule: "promotion", meetingId: dana.meetingId });
+    const [placed] = await f.t.action(internal.fathom.recovery.recheck, { tenantId: f.tenantId, ids: [id], dryRun: false });
+    expect(placed).toMatchObject({ disposition: "place", meetingId: dana.meetingId, written: true });
+    const linked = await row(f, id);
+    expect(linked).toMatchObject({ scope: "single", matchStatus: "matched", meetingId: dana.meetingId });
+    expect(linked?.autoRule).toBeUndefined();
+    // It had no part before, so taking it back leaves none: the meeting has no recording again.
+    expect(
+      await f.t.mutation(internal.fathom.recovery.recheckReverse, { items: [{ recordingId: id, revision: placed.revision }] }),
+    ).toMatchObject([{ outcome: "withdrawn" }]);
+    const back = await row(f, id);
+    expect(back).toMatchObject({ matchStatus: "unmatched" });
+    expect(back?.meetingId).toBeUndefined();
+    expect(
+      await f.t.run((ctx) =>
+        ctx.db.query("callRecordings").withIndex("by_meetingId", (q) => q.eq("meetingId", dana.meetingId)).take(5),
+      ),
+    ).toEqual([]);
   });
 });
 

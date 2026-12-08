@@ -12,6 +12,11 @@ import { internalMutation, internalQuery, type MutationCtx, type QueryCtx } from
  * switched on, and the re-check may only write, once every recording a person
  * decided before `humanDecided` existed has been marked: until then a
  * recording someone reopened looks untouched, and a rule would decide it again.
+ *
+ * The mark is about which meetings a recording belongs to. Where each call
+ * starts and ends on a recording of several calls is still the split check's
+ * to answer for a part a person linked, until a person sets the times
+ * (`installAgreed` in parts.ts leaves a split a person made alone).
  */
 export type FathomRule = "overlap" | "timeName" | "nonSalesList";
 export const FATHOM_RULES: FathomRule[] = ["overlap", "timeName", "nonSalesList"];

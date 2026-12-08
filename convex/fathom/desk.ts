@@ -30,7 +30,7 @@ import {
   type TranscriptTurn,
 } from "./evidence";
 import { staffFor } from "./ingest";
-import { addWaitingPart, isPart, partsOf } from "./parts";
+import { addWaitingPart, ANOTHERS_BOOKING, isPart, onAnothersBooking, partsOf } from "./parts";
 import { bookingsAround } from "./recordings";
 import { HUMAN_DECISION, ruleOn } from "./rules";
 import {
@@ -872,6 +872,8 @@ export const reopen = mutation({
       (actor.role === "closer" && row.recordedByUserId !== actor.userId)
     )
       throw rejectRequest("fathom.recording_forbidden", "You cannot change this recording.");
+    if (actor.role === "closer" && (await onAnothersBooking(ctx, row)))
+      throw rejectRequest("fathom.recording_forbidden", ANOTHERS_BOOKING);
     const from = row.decidedFrom;
     if (!from || from.revision !== args.expectedRevision || from.revision !== (row.partsRevision ?? 0))
       throw rejectRequest("fathom.decision_changed", "This recording changed since then, so it can't be put back.");

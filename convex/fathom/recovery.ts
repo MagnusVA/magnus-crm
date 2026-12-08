@@ -802,6 +802,8 @@ export const recheckReverse = internalMutation({
   ),
   handler: async (ctx, a) => {
     if (a.items.length > MAX_RECHECK_IDS) throw new Error(`Reverse at most ${MAX_RECHECK_IDS} recordings at once`);
+    // It undoes what an apply wrote, and an apply needs the same check.
+    await requireHumanMarksChecked(ctx);
     const now = Date.now();
     const out = [];
     for (const item of a.items)

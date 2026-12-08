@@ -371,6 +371,24 @@ describe("a call one closer took on another closer's booking", () => {
     expect(await code(f.other.action(api.fathom.review.detail, { recordingId: source._id }))).toBe(
       "fathom.recording_forbidden",
     );
+    // The recorder can't take the admin's placement off: by saving the split
+    // without it, by setting the recording aside, or by dismissing that call.
+    const placed = await f.admin.action(api.fathom.review.detail, { recordingId: source._id });
+    for (const attempt of [
+      () => f.closer.action(api.fathom.review.saveSplit, {
+        recordingId: source._id,
+        expectedRevision: placed.partsRevision,
+        calls: [calls[0]],
+      }),
+      () => f.closer.mutation(api.fathom.recordings.attach, {
+        recordingId: source._id,
+        notASalesCall: true,
+        expectedRevision: placed.partsRevision,
+      }),
+      () => f.closer.mutation(api.fathom.recordings.attach, { recordingId: rui._id, notASalesCall: true }),
+    ])
+      expect(await code(attempt())).toBe("fathom.recording_forbidden");
+    expect(await partOn(f, f.ruiId)).toMatchObject({ _id: rui._id, matchStatus: "matched" });
     // The call on the other closer's booking is told apart by its person, as the recorder's own are.
     const again = await f.admin.action(api.fathom.review.detail, { recordingId: source._id });
     expect(again.calls.map((c) => [c.meetingId, c.proposedBy])).toEqual([

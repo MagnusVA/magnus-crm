@@ -24,6 +24,8 @@ import {
   addWaitingPart,
   isPart,
   leadOfMeeting,
+  ANOTHERS_BOOKING,
+  onAnothersBooking,
   partsOf,
   recordMatch,
   requestSplit,
@@ -253,6 +255,8 @@ export async function attachRecordingCore(
       "You cannot assign this recording.",
     );
   }
+  if (!admin && (await onAnothersBooking(ctx, row)))
+    throw rejectRequest("fathom.recording_forbidden", ANOTHERS_BOOKING);
   const now = Date.now();
   if (isPart(row)) {
     // A part is one prospect's lines. It can leave its meeting; a different

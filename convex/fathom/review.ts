@@ -28,7 +28,17 @@ import {
   type Staff,
 } from "./evidence";
 import { candidateFor, loadMatchContext } from "./ingest";
-import { isPart, partReady, partsOf, replaceParts, requestSplit, resetPart, splitEpoch } from "./parts";
+import {
+  ANOTHERS_BOOKING,
+  isPart,
+  onAnothersBooking,
+  partReady,
+  partsOf,
+  replaceParts,
+  requestSplit,
+  resetPart,
+  splitEpoch,
+} from "./parts";
 import { anchorsFor } from "./segments";
 import { sliceLines } from "./split";
 import type { TranscriptLine } from "./validators";
@@ -645,6 +655,9 @@ export const applySplit = internalMutation({
       (actor.role === "closer" && row.recordedByUserId !== actor.userId)
     )
       throw rejectRequest("fathom.recording_forbidden", "You cannot change this recording.");
+    // Saving a split replaces every part, an admin's on another closer's booking included.
+    if (actor.role === "closer" && (await onAnothersBooking(ctx, row)))
+      throw rejectRequest("fathom.recording_forbidden", ANOTHERS_BOOKING);
     // A trial answer that arrived while the lines were being stored: the dialog never showed it.
     if (args.reviewToken !== undefined && (await reviewTokenOf(ctx, row)).token !== args.reviewToken) return "stale";
     const admin = actor.role !== "closer";

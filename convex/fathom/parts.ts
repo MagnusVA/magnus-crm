@@ -16,7 +16,7 @@ import {
   type DeskReason,
 } from "./evidence";
 import { onRecordingMatched } from "./matchHooks";
-import { decidedByPerson, FATHOM_RULES, HUMAN_DECISION, ruleOn, type FathomRule } from "./rules";
+import { decidedByPerson, FATHOM_RULES, HUMAN_DECISION, humanMarksChecked, ruleOn, type FathomRule } from "./rules";
 import { isPart, partReady, splitEpoch, splitMode } from "./slices";
 import type { autoRule, evidenceProposal } from "./validators";
 
@@ -274,6 +274,22 @@ export async function requestSplit(ctx: MutationCtx, sourceId: Id<"callRecording
   await ctx.scheduler.runAfter(0, internal.fathom.split.run, { jobId });
 }
 
+/**
+ * Whether the recording, or a live part of it, is on a booking of someone
+ * other than the closer who recorded it. Only an admin puts a call there, so
+ * only an admin takes it off: the recorder's own writes are refused.
+ */
+export async function onAnothersBooking(ctx: QueryCtx | MutationCtx, row: Doc<"callRecordings">): Promise<boolean> {
+  const meetingIds = [row.meetingId, ...(isPart(row) ? [] : (await partsOf(ctx, row._id)).map((part) => part.meetingId))];
+  for (const meetingId of meetingIds) {
+    const meeting = meetingId ? await ctx.db.get("meetings", meetingId) : null;
+    if (meeting && meeting.assignedCloserId !== row.recordedByUserId) return true;
+  }
+  return false;
+}
+/** What a closer is told when `onAnothersBooking` refuses their write. */
+export const ANOTHERS_BOOKING = "An admin placed a call from this recording on another closer's booking. Ask an admin to change it.";
+
 /** The rules switched on for a tenant now. Writers read them here, in their own transaction. */
 export function rulesNow(tenant: Doc<"tenants"> | null): Rules {
   return Object.fromEntries(FATHOM_RULES.map((rule) => [rule, ruleOn(tenant, rule)])) as Rules;
@@ -435,6 +451,8 @@ async function timeNameHolds(
   const overlap = await overlapHolds(ctx, recording, meeting._id, leadId, proposal);
   if (overlap !== "ok") return overlap === "capped" ? "capped" : "confirm";
   const lead = await ctx.db.get("leads", leadId);
+  // The names as they are now: a correction since the evidence was read asks a person.
+  if (![meeting.leadName, lead?.fullName].some((name) => name && resembles(label, name))) return "confirm";
   const queries = [label, meeting.leadName ?? "", lead?.fullName ?? ""];
   const named = await leadsNamed(ctx, recording.tenantId, queries, label, leadId);
   return named === "none" ? "ok" : named === "capped" ? "capped" : "confirm";
@@ -654,7 +672,11 @@ export async function planEvidence(
     if (!blocked) {
       if (!shared) return { kind: "single", link, stamp, suggestions: suggestedMeetingIds };
       const check = await promotable(ctx, recording, link.meetingId);
-      if (check.ok) return { kind: "promote", link };
+      // With no placeholder to restore it is a plain placement: taken back, nothing stays linked.
+      if (check.ok)
+        return check.placeholder
+          ? { kind: "promote", link }
+          : { kind: "single", link, stamp, suggestions: suggestedMeetingIds };
       if (check.cause !== "other_part") return { kind: "untouched", cause: check.cause };
     }
   }
@@ -710,6 +732,8 @@ export async function executePlan(
         scope: "single",
         suggestedMeetingIds: plan.suggestions,
         deskReason: undefined,
+        reviewState: undefined,
+        reviewReason: undefined,
         ...(plan.stamp ? { autoRule: plan.stamp } : {}),
         // A person's choice made on the unmatched recording is refused, not applied over this.
         partsRevision: before + 1,
@@ -754,6 +778,15 @@ export async function applyEvidence(
 ): Promise<"single" | "shared" | "unmatched" | "untouched" | "listed" | "promoted"> {
   const recording = await ctx.db.get("callRecordings", recordingId);
   if (!recording) return "untouched";
+  // A recording someone reopened before the mark existed shows only in its
+  // revision (`humanSignals`). Until the backfill has marked those, it waits.
+  if (
+    recording.matchStatus === "unmatched" &&
+    (recording.partsRevision ?? 0) >= 2 &&
+    !decidedByPerson(recording) &&
+    !(await humanMarksChecked(ctx))
+  )
+    return "untouched";
   const tenant = await ctx.db.get("tenants", recording.tenantId);
   const plan = await planEvidence(ctx, recording, proposal, { rules: rulesNow(tenant) });
   return (await executePlan(ctx, recording, plan, now)).outcome;
