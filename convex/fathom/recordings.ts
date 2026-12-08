@@ -23,6 +23,7 @@ import { onRecordingUnmatchedForInsights } from "../callInsights/trigger";
 import {
   addWaitingPart,
   isPart,
+  leadOfMeeting,
   partsOf,
   recordMatch,
   requestSplit,
@@ -199,6 +200,13 @@ export const attachArgs = {
   // From a dialog that showed the recording's calls: the decision is refused
   // when they changed since, so it never removes a call the person didn't see.
   expectedRevision: v.optional(v.number()),
+  // The booking as the person saw it when they confirmed: the attach is
+  // refused when its status or its person changed since. A slot Calendly
+  // canceled or moved, or a meeting a merge gave to someone else, changes
+  // neither the recording's revision.
+  expectedMeeting: v.optional(
+    v.object({ status: meetingStatus, leadId: v.optional(v.id("leads")) }),
+  ),
 };
 export type AttachArgs = {
   recordingId: Id<"callRecordings">;
@@ -206,6 +214,7 @@ export type AttachArgs = {
   notASalesCall?: boolean;
   wholeRecording?: boolean;
   expectedRevision?: number;
+  expectedMeeting?: { status: Doc<"meetings">["status"]; leadId?: Id<"leads"> };
 };
 /**
  * Mutation core for the web UI and MCP. A closer may only resolve their own
@@ -274,15 +283,18 @@ export async function attachRecordingCore(
     );
   const parts = await partsOf(ctx, row._id);
   const revision = (row.partsRevision ?? 0) + 1;
+  // A recording of several calls set aside whole: its calls come back, waiting, on undo.
+  const dismissingCalls = Boolean(args.notASalesCall) && parts.length > 0 && row.meetingId === undefined;
   // Nothing was linked before this decision, so `desk.reopen` can put it back exactly.
   const decidedFrom =
-    row.matchStatus === "unmatched" && parts.length === 0
+    (row.matchStatus === "unmatched" && parts.length === 0) || dismissingCalls
       ? {
           revision,
           scope: row.scope,
           suggestedMeetingIds: row.suggestedMeetingIds,
           rejectedMeetingIds: row.rejectedMeetingIds,
           matchedByUserId: row.matchedByUserId,
+          ...(dismissingCalls ? { partMeetingIds: parts.map((part) => part.meetingId!) } : {}),
         }
       : undefined;
   if (args.notASalesCall) {
@@ -308,7 +320,17 @@ export async function attachRecordingCore(
     return null;
   }
   const meetingId = args.meetingId!;
-  await requireRecordingMeeting(ctx, actor, meetingId);
+  const meeting = await requireRecordingMeeting(ctx, actor, meetingId);
+  if (
+    args.expectedMeeting &&
+    (meeting.status !== args.expectedMeeting.status ||
+      (args.expectedMeeting.leadId !== undefined &&
+        (await leadOfMeeting(ctx, meeting)) !== args.expectedMeeting.leadId))
+  )
+    throw rejectRequest(
+      "fathom.meeting_changed",
+      "This booking changed since you looked at it. Check it again before you confirm.",
+    );
   const existing = await ctx.db
     .query("callRecordings")
     .withIndex("by_meetingId", (q) => q.eq("meetingId", meetingId))

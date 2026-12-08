@@ -1249,17 +1249,24 @@ describe("the Recordings desk", () => {
     await ingest(f);
     const { source } = await state(f);
     expect(await list(f.admin, "split")).toMatchObject([
-      { recordingId: source._id, group: "set_times", linked: true, recorder: { userId: f.closerId, name: "Casey Closer" } },
+      {
+        recordingId: source._id,
+        group: "set_times",
+        calls: ["Dana Whitfield", "Rui Almeida"],
+        recorder: { userId: f.closerId, name: "Casey Closer" },
+      },
     ]);
     await runSplit(f);
-    expect(await list(f.closer, "split")).toMatchObject([{ group: "save_split", people: ["Dana Whitfield", "Rui Almeida"] }]);
+    expect(await list(f.closer, "split")).toMatchObject([{ group: "save_split", calls: ["Dana Whitfield", "Rui Almeida"] }]);
     expect(await list(f.closer, "unmatched")).toEqual([]);
     expect(await list(f.other, "split")).toEqual([]);
     expect(await open(f, source._id, f.other).then(() => "ok", getErrorCode)).toBe("fathom.recording_forbidden");
 
-    // With its transcript gone there is nothing left to check: its calls stay on their meetings.
+    // With its transcript gone its times can't be checked, but it still waits for a person: it goes
+    // whole on one meeting, or isn't a sales call.
     await f.t.run((ctx) => ctx.db.patch("callRecordings", source._id, { transcriptExpiresAt: NOW }));
-    expect(await list(f.admin, "split")).toEqual([]);
+    expect(await list(f.admin, "split")).toMatchObject([{ recordingId: source._id, group: "find_meeting" }]);
+    expect((await list(f.admin, "split"))[0].transcriptUntil).toBeUndefined();
     expect(await open(f, source._id)).toMatchObject({ transcript: "gone", speakers: [], opening: [] });
   });
 
@@ -1413,7 +1420,7 @@ describe("the Recordings desk", () => {
     const unknown = [closerLine(0), ...talk("iPhone", 1, 20, DANA), closerLine(22), ...talk("Galaxy S21", 30, 50, RUI)];
     await ingest(f, payload({ transcript: unknown }));
     const [row] = await rows(f);
-    expect(await list(f.admin, "unmatched")).toMatchObject([{ group: "set_times", linked: false }]);
+    expect(await list(f.admin, "unmatched")).toMatchObject([{ group: "set_times", calls: [] }]);
     await f.closer.mutation(api.fathom.recordings.attach, { recordingId: row._id, meetingId: f.danaId });
     const { source } = await state(f);
     expect(

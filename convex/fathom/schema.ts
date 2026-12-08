@@ -375,6 +375,9 @@ export const fathomTables = {
         suggestedMeetingIds: v.optional(v.array(v.id("meetings"))),
         rejectedMeetingIds: v.optional(v.array(v.id("meetings"))),
         matchedByUserId: v.optional(v.id("users")),
+        // The meetings of the calls a "Not a sales call" took off a recording
+        // of several calls: putting it back gives them waiting calls again.
+        partMeetingIds: v.optional(v.array(v.id("meetings"))),
       }),
     ),
   })
