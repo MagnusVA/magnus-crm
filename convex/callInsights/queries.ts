@@ -12,6 +12,7 @@ import {
 } from "../../lib/callInsights/taxonomy";
 import {
   atTime,
+  canReadCall,
   canSeeMeeting,
   insightsViewer,
   visibleHeader,
@@ -184,7 +185,7 @@ export const forMeeting = query({
       !viewer?.settings ||
       (!viewer.isAdmin && viewer.settings.mode !== "on") ||
       !meeting ||
-      !(await canSeeMeeting(ctx, viewer, meeting))
+      !(await canReadCall(ctx, viewer, meeting))
     )
       return null;
     const headers = await meetingHeaders(ctx, meeting);

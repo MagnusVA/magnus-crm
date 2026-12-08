@@ -49,6 +49,32 @@ export async function canSeeMeeting(
   );
 }
 
+/**
+ * What a call's insights need: the deal's closer and admins (as
+ * `canSeeMeeting`), or the closer who took the call on another closer's
+ * booking. A closer who recorded their own booking follows the deal: when the
+ * deal moves on, so does the call. Results and suggestions keep `canSeeMeeting`.
+ */
+export async function canReadCall(
+  ctx: QueryCtx | MutationCtx,
+  viewer: InsightsViewer,
+  meeting: Doc<"meetings">,
+): Promise<boolean> {
+  if (await canSeeMeeting(ctx, viewer, meeting)) return true;
+  if (meeting.tenantId !== viewer.tenant._id) return false;
+  const recording = await ctx.db
+    .query("callRecordings")
+    .withIndex("by_meetingId", (q) => q.eq("meetingId", meeting._id))
+    .first();
+  return (
+    !!recording &&
+    recording.tenantId === viewer.tenant._id &&
+    recording.matchStatus === "matched" &&
+    recording.recordedByUserId === viewer.user._id &&
+    meeting.assignedCloserId !== viewer.user._id
+  );
+}
+
 export type CallHeader = Extract<Doc<"callInsightFacts">, { kind: "call" }>;
 export type ItemFact = Exclude<Doc<"callInsightFacts">, { kind: "call" }>;
 

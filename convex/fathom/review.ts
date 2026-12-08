@@ -27,7 +27,7 @@ import {
   type Speaker,
   type Staff,
 } from "./evidence";
-import { loadMatchContext } from "./ingest";
+import { candidateFor, loadMatchContext } from "./ingest";
 import { isPart, partReady, partsOf, replaceParts, requestSplit, resetPart, splitEpoch } from "./parts";
 import { anchorsFor } from "./segments";
 import { sliceLines } from "./split";
@@ -162,8 +162,13 @@ export type Access = {
     omitLines?: number[];
   })[];
   shadow: { meetingId: Id<"meetings">; startLine: number; endLineExclusive: number; omitLines?: number[] }[];
-  /** Changes whenever what the dialog would show changes: the parts, or a trial answer arriving. */
+  /**
+   * Changes whenever what the dialog would show changes: the parts, a trial
+   * answer arriving, or a call's meeting going to another person in a merge.
+   */
   reviewToken: string;
+  /** The parts and trial-answer half of `reviewToken`, which `applySplit` checks again. */
+  jobToken: string;
 };
 
 /** Lets in the closer who recorded it, or an admin of its tenant. */
@@ -192,9 +197,19 @@ export async function loadAccess(
     recordingStartAt: row.recordingStartAt,
     recordingEndAt: row.recordingEndAt,
   });
-  const candidates = match && !match.overflow ? match.candidates : [];
+  const candidates = match && !match.overflow ? [...match.candidates] : [];
   const calls: Access["calls"] = [];
   for (const call of item.calls) {
+    // An admin placed this call on another closer's booking: that booking is
+    // never in the recorder's own calendar, so its person is read here.
+    if (!candidates.some((c) => c.meetingId === call.meetingId)) {
+      const meeting = await ctx.db.get("meetings", call.meetingId);
+      const other =
+        meeting && meeting.tenantId === row.tenantId && meeting.assignedCloserId !== recorder._id
+          ? await candidateFor(ctx, meeting)
+          : null;
+      if (other) candidates.push(other);
+    }
     const part = await ctx.db.get("callRecordings", call.partId);
     calls.push({
       ...call,
@@ -224,7 +239,10 @@ export async function loadAccess(
     candidates,
     calls,
     shadow: job?.status === "agreed" ? (job.result ?? []) : [],
-    reviewToken: token,
+    // Who each call is with: a merge that gives a call's meeting to another
+    // person since the dialog opened makes the save stale.
+    reviewToken: `${token}|${calls.map((call) => `${call.meetingId}:${call.leadId ?? "-"}`).join(",")}`,
+    jobToken: token,
   };
   return { row, access };
 }
@@ -557,8 +575,13 @@ export const saveSplit = action({
           }),
         );
         stored.push(storageId);
+        // The person the dialog showed for this meeting, checked again as the split is saved.
+        const leadId =
+          a.calls.find((c) => c.meetingId === call.meetingId)?.leadId ??
+          a.candidates.find((c) => c.meetingId === call.meetingId)?.leadId;
         parts.push({
           meetingId: call.meetingId,
+          ...(leadId ? { leadId } : {}),
           startLine: range.startLine,
           endLineExclusive: range.endLineExclusive,
           ...(range.omitLines?.length ? { omitLines: range.omitLines } : {}),
@@ -574,7 +597,8 @@ export const saveSplit = action({
       outcome = await ctx.runMutation(internal.fathom.review.applySplit, {
         recordingId: args.recordingId,
         expectedRevision: args.expectedRevision,
-        reviewToken: args.reviewToken,
+        // Matched `a.reviewToken` above; the mutation checks its parts and trial-answer half again.
+        reviewToken: args.reviewToken === undefined ? undefined : a.jobToken,
         parts,
       });
     } catch (error) {
@@ -599,6 +623,8 @@ export const applySplit = internalMutation({
     parts: v.array(
       v.object({
         meetingId: v.id("meetings"),
+        // The meeting's person when the split was read: another one now is a merge since.
+        leadId: v.optional(v.id("leads")),
         startLine: v.number(),
         endLineExclusive: v.number(),
         startMs: v.number(),
@@ -621,15 +647,31 @@ export const applySplit = internalMutation({
       throw rejectRequest("fathom.recording_forbidden", "You cannot change this recording.");
     // A trial answer that arrived while the lines were being stored: the dialog never showed it.
     if (args.reviewToken !== undefined && (await reviewTokenOf(ctx, row)).token !== args.reviewToken) return "stale";
+    const admin = actor.role !== "closer";
     for (const part of args.parts) {
       const meeting = await ctx.db.get("meetings", part.meetingId);
-      // Every call goes to a meeting of the closer who recorded it.
-      if (!meeting || meeting.tenantId !== row.tenantId || meeting.assignedCloserId !== row.recordedByUserId)
+      // A closer's calls go to their own meetings. An admin may place a call
+      // another closer took on that closer's booking; the booking and its
+      // closer stay as they are.
+      if (
+        !meeting ||
+        meeting.tenantId !== row.tenantId ||
+        (!admin && meeting.assignedCloserId !== row.recordedByUserId)
+      )
         throw rejectRequest("fathom.meeting_forbidden", "One of these meetings isn't this closer's.");
+      if (part.leadId !== undefined) {
+        const deal = await ctx.db.get("opportunities", meeting.opportunityId);
+        if (!deal || deal.leadId !== part.leadId) return "stale";
+      }
     }
     const outcome = await replaceParts(
       ctx,
-      { sourceId: row._id, expectedRevision: args.expectedRevision, userId: actor.userId, parts: args.parts },
+      {
+        sourceId: row._id,
+        expectedRevision: args.expectedRevision,
+        userId: actor.userId,
+        parts: args.parts.map(({ leadId: _leadId, ...part }) => part),
+      },
       Date.now(),
     );
     if (outcome === "saved")

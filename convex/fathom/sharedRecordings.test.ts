@@ -332,8 +332,9 @@ describe("a recording with two prospects", () => {
     expect(await save(f.closer, { calls: [calls[0], { ...calls[1], startMs: calls[0].startMs }] })).toBe(
       "fathom.split_invalid",
     );
+    // Only an admin places a call on another closer's booking (crossCloser.test.ts).
     const theirs = await meeting(f, "Sam Okafor", START + 60 * MIN, f.otherId);
-    expect(await save(f.admin, { calls: [calls[0], { ...calls[1], meetingId: theirs }] })).toBe(
+    expect(await save(f.closer, { calls: [calls[0], { ...calls[1], meetingId: theirs }] })).toBe(
       "fathom.meeting_forbidden",
     );
     // Nothing changed, and no slice file was left behind.

@@ -76,6 +76,27 @@ describe("recording tools", () => {
     expect(result.text ?? "").toContain("You cannot access this meeting.");
   });
 
+  it("reads a call the closer took on another closer's booking, for the recorder and the booked closer only", async () => {
+    const f = await mcpToolsFixture();
+    const recordingId = await insertRecording(f, { meetingId: f.otherMeetingId, recordedByUserId: f.closerId, matchStatus: "matched" });
+    await f.t.run((ctx) =>
+      ctx.db.insert("users", { tenantId: f.tenantId, workosUserId: "user_third", role: "closer", email: "third@example.com", isActive: true }),
+    );
+    const byMeeting = await callTool(f.t, f.token, f.sessionId, "magnus_get_recording", { meetingId: f.otherMeetingId });
+    expect(byMeeting.isError).toBe(false);
+    expect(byMeeting.data).toMatchObject({ transcript: { page: 1, pageCount: 1 } });
+    const read = (sub: string, target: { meetingId: string } | { recordingId: string }) =>
+      f.t
+        .action(internal.mcp.tools.recordings.getRecording, { caller: testCaller(f.orgId, "claude-ai", sub), ...target })
+        .then((r) => ("transcript" in r ? r.transcript.lines.length : 0), (error: Error) => error.message);
+    for (const sub of ["user_alex", "user_other"]) {
+      expect(await read(sub, { meetingId: f.otherMeetingId })).toBe(2);
+      expect(await read(sub, { recordingId })).toBe(2);
+    }
+    for (const target of [{ meetingId: f.otherMeetingId }, { recordingId }])
+      expect(await read("user_third", target)).toContain("You cannot access this meeting.");
+  });
+
   it("attaches an unmatched recording to the closer's meeting, as a manual match", async () => {
     const f = await mcpToolsFixture();
     const recordingId = await insertRecording(f, { matchStatus: "unmatched" });

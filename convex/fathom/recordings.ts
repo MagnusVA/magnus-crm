@@ -1,5 +1,8 @@
-import { v } from "convex/values";
+import type { FunctionReturnType } from "convex/server";
+import { v, type Infer } from "convex/values";
+import { internal } from "../_generated/api";
 import {
+  action,
   query,
   mutation,
   internalQuery,
@@ -8,6 +11,9 @@ import {
 } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import { requireTenantUser } from "../requireTenantUser";
+import { requireTenantUserFromAction } from "../requireTenantUserFromAction";
+import { isPlaceholderEmail, normalizeEmail } from "../lib/normalization";
+import { candidateFor } from "./ingest";
 import type { CrmRole } from "../lib/roleMapping";
 import { rejectRequest } from "../lib/observability/errors";
 import { WEB, type Provenance } from "../lib/outcomeCores";
@@ -59,6 +65,8 @@ export const recordingView = v.object({
   // Magnus linked it alone and this viewer, the recorder or an admin, may take
   // it off with "Not this call". The revision the card checks it against.
   withdraw: v.optional(v.object({ expectedRevision: v.number() })),
+  // Who took the call, when it isn't the closer the meeting is booked with.
+  recordedByName: v.optional(v.string()),
 });
 export function toRecordingView(
   row: Doc<"callRecordings">,
@@ -101,7 +109,7 @@ export function toRecordingView(
       : {}),
   };
 }
-export type RecordingView = ReturnType<typeof toRecordingView>;
+export type RecordingView = ReturnType<typeof toRecordingView> & { recordedByName?: string };
 
 export async function requireRecordingMeeting(
   ctx: QueryCtx | MutationCtx,
@@ -122,24 +130,64 @@ export async function requireRecordingMeeting(
   }
   return meeting;
 }
+/**
+ * Who may read the recording on a meeting: the meeting's assigned closer, the
+ * closer who recorded it (a call taken on another closer's booking stays
+ * theirs to read), and admins. Writes keep `requireRecordingMeeting`.
+ */
+export async function requireRecordingReader(
+  ctx: QueryCtx | MutationCtx,
+  actor: RecordingActor,
+  meetingId: Id<"meetings">,
+) {
+  const meeting = await ctx.db.get("meetings", meetingId);
+  const row = meeting
+    ? await ctx.db
+        .query("callRecordings")
+        .withIndex("by_meetingId", (q) => q.eq("meetingId", meetingId))
+        .first()
+    : null;
+  const recording =
+    row && row.tenantId === actor.tenantId && row.matchStatus === "matched" ? row : null;
+  if (
+    !meeting ||
+    meeting.tenantId !== actor.tenantId ||
+    actor.role === "lead_generator" ||
+    (actor.role === "closer" &&
+      meeting.assignedCloserId !== actor.userId &&
+      recording?.recordedByUserId !== actor.userId)
+  ) {
+    throw rejectRequest(
+      "fathom.meeting_forbidden",
+      "You cannot access this meeting.",
+    );
+  }
+  return { meeting, recording };
+}
 /** Internal read core. Authorizes the meeting before returning any recording content. Pages contain 100 lines. */
 export async function getRecordingForMeeting(
   ctx: QueryCtx | MutationCtx,
   actor: RecordingActor,
   meetingId: Id<"meetings">,
 ): Promise<RecordingView | null> {
-  await requireRecordingMeeting(ctx, actor, meetingId);
-  const row = await ctx.db
-    .query("callRecordings")
-    .withIndex("by_meetingId", (q) => q.eq("meetingId", meetingId))
-    .first();
-  if (!row || row.tenantId !== actor.tenantId || row.matchStatus !== "matched") return null;
-  return toRecordingView(
-    row,
-    await ctx.db.get("tenants", actor.tenantId),
-    actor,
-    row.sourceRecordingId ? await ctx.db.get("callRecordings", row.sourceRecordingId) : null,
-  );
+  const { meeting, recording: row } = await requireRecordingReader(ctx, actor, meetingId);
+  if (!row) return null;
+  // Taken by a closer the meeting isn't booked with: the card says who.
+  const recorder =
+    row.recordedByUserId && row.recordedByUserId !== meeting.assignedCloserId
+      ? await ctx.db.get("users", row.recordedByUserId)
+      : null;
+  return {
+    ...toRecordingView(
+      row,
+      await ctx.db.get("tenants", actor.tenantId),
+      actor,
+      row.sourceRecordingId ? await ctx.db.get("callRecordings", row.sourceRecordingId) : null,
+    ),
+    ...(recorder && recorder.tenantId === actor.tenantId
+      ? { recordedByName: recorder.fullName ?? recorder.email }
+      : {}),
+  };
 }
 export const attachArgs = {
   recordingId: v.id("callRecordings"),
@@ -435,6 +483,114 @@ export const assignmentMeetings = query({
       userId: actor.role === "closer" ? actor.userId : args.userId,
       recordedAt: args.recordedAt,
     });
+  },
+});
+const crossBooking = v.object({
+  meetingId: v.id("meetings"),
+  label: v.string(),
+  scheduledAt: v.number(),
+  status: meetingStatus,
+  closerUserId: v.id("users"),
+  closerName: v.string(),
+  // The booked person has an email a speaker or an invitee of the recording used.
+  emailMatch: v.boolean(),
+});
+
+/**
+ * Every closer's bookings around a recording, for an admin placing a call one
+ * closer took on another closer's booking. Each booking's person emails are
+ * returned to the action only, which compares them and drops them.
+ */
+export const bookingsAcrossClosersFacts = internalQuery({
+  args: { recordingId: v.id("callRecordings"), tenantId: v.id("tenants") },
+  returns: v.union(
+    v.null(),
+    v.object({
+      storageId: v.union(v.id("_storage"), v.null()),
+      inviteeEmails: v.array(v.string()),
+      recorderEmail: v.string(),
+      meetings: v.array(
+        v.object({
+          meetingId: v.id("meetings"),
+          label: v.string(),
+          scheduledAt: v.number(),
+          status: meetingStatus,
+          closerUserId: v.id("users"),
+          closerName: v.string(),
+          emails: v.array(v.string()),
+        }),
+      ),
+      capped: v.boolean(),
+    }),
+  ),
+  handler: async (ctx, args) => {
+    const row = await ctx.db.get("callRecordings", args.recordingId);
+    if (!row || row.tenantId !== args.tenantId || isPart(row)) return null;
+    const around = await bookingsAround(ctx, { tenantId: args.tenantId, recordedAt: row.recordingStartAt });
+    const closers = new Map<Id<"users">, string>();
+    const meetings = [];
+    for (const booking of around.meetings) {
+      const meeting = await ctx.db.get("meetings", booking.meetingId);
+      if (!meeting) continue;
+      const closerUserId = meeting.assignedCloserId;
+      if (!closers.has(closerUserId)) {
+        const user = await ctx.db.get("users", closerUserId);
+        closers.set(closerUserId, user?.fullName ?? user?.email ?? "Someone who left");
+      }
+      const person = await candidateFor(ctx, meeting);
+      meetings.push({
+        ...booking,
+        closerUserId,
+        closerName: closers.get(closerUserId)!,
+        emails: person?.emails ?? [],
+      });
+    }
+    const expired = (row.transcriptExpiresAt ?? row.recordingStartAt + 90 * 86400_000) <= Date.now();
+    return {
+      storageId: expired ? null : (row.transcriptStorageId ?? null),
+      inviteeEmails: row.inviteeEmails,
+      recorderEmail: row.recordedByEmail,
+      meetings,
+      capped: around.capped,
+    };
+  },
+});
+
+/** An admin's search of every closer's bookings around a recording: bookings whose person's email was on the call first. */
+export const bookingsAcrossClosers = action({
+  args: { recordingId: v.id("callRecordings") },
+  returns: v.object({ meetings: v.array(crossBooking), capped: v.boolean() }),
+  handler: async (ctx, args): Promise<{ meetings: Infer<typeof crossBooking>[]; capped: boolean }> => {
+    const actor = await requireTenantUserFromAction(ctx, ["tenant_master", "tenant_admin"]);
+    const facts: FunctionReturnType<typeof internal.fathom.recordings.bookingsAcrossClosersFacts> =
+      await ctx.runQuery(internal.fathom.recordings.bookingsAcrossClosersFacts, {
+        recordingId: args.recordingId,
+        tenantId: actor.tenantId,
+      });
+    if (!facts)
+      throw rejectRequest("fathom.recording_forbidden", "You cannot open this recording.");
+    const onCall = new Set<string>();
+    const add = (raw: string | undefined) => {
+      const email = raw ? normalizeEmail(raw) : undefined;
+      if (email && !isPlaceholderEmail(email)) onCall.add(email);
+    };
+    facts.inviteeEmails.forEach(add);
+    const blob = facts.storageId ? await ctx.storage.get(facts.storageId) : null;
+    if (blob) {
+      const lines: unknown = JSON.parse(await blob.text());
+      if (Array.isArray(lines))
+        for (const line of lines) {
+          const email: unknown = (line as { email?: unknown } | null)?.email;
+          if (typeof email === "string") add(email);
+        }
+    }
+    // The recorder is on every call they record.
+    onCall.delete(normalizeEmail(facts.recorderEmail) ?? "");
+    const meetings = facts.meetings
+      .map(({ emails, ...booking }) => ({ ...booking, emailMatch: emails.some((email) => onCall.has(email)) }))
+      // Stable: within each group the bookings keep their nearest-first order.
+      .sort((a, b) => Number(b.emailMatch) - Number(a.emailMatch));
+    return { meetings, capped: facts.capped };
   },
 });
 export const transcriptAccess = internalQuery({

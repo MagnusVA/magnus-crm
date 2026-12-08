@@ -10,6 +10,7 @@ import {
   getRecordingForMeeting,
   recordingView,
   requireRecordingMeeting,
+  requireRecordingReader,
   toRecordingView,
   type RecordingView,
 } from "../../fathom/recordings";
@@ -46,17 +47,19 @@ export const authorizeRecording = internalQuery({
       throw rejectRequest("recording.target_required", "Pass a meetingId or a recordingId.");
     }
     if (meetingId) {
-      const meeting = await requireRecordingMeeting(ctx, me, meetingId);
+      // The meeting's closer, the closer who recorded its call, and admins.
+      const { meeting } = await requireRecordingReader(ctx, me, meetingId);
       return { recording: await getRecordingForMeeting(ctx, me, meetingId), timeZone: me.timeZone, savedFathomLink: meeting.fathomLink ?? null };
     }
     const row = await ctx.db.get("callRecordings", recordingId!);
     if (!row || row.tenantId !== me.tenantId) {
       throw rejectRequest("recording.not_found", "That recording isn't one of yours.");
     }
-    // A closer reads their own recordings, matched to their meetings or not.
-    if (row.meetingId) await requireRecordingMeeting(ctx, me, row.meetingId);
-    else if (me.role === "closer" && row.recordedByUserId !== me.userId) {
-      throw rejectRequest("recording.not_found", "That recording isn't one of yours.");
+    // A closer reads their own recordings, matched to anyone's meeting or not,
+    // and the recording on a meeting of theirs.
+    if (me.role === "closer" && row.recordedByUserId !== me.userId) {
+      if (!row.meetingId) throw rejectRequest("recording.not_found", "That recording isn't one of yours.");
+      await requireRecordingMeeting(ctx, me, row.meetingId);
     }
     // With the tenant, as the meeting path has it: a call the models split shows as ready when it is served.
     return {

@@ -79,6 +79,8 @@ export function RecordingCard(props: {
         <p className="text-sm text-muted-foreground">
           {new Date(recording.recordedAt).toLocaleString()} ·{" "}
           {Math.round(recording.minutes)} min
+          {/* Another closer took the call on this booking. */}
+          {recording.recordedByName ? ` · Recorded by ${recording.recordedByName}` : null}
         </p>
         {!part && (
           <CardAction>
