@@ -369,8 +369,9 @@ const rangeValidator = v.object({
   lineCount: v.number(),
   storageId: v.optional(v.id("_storage")),
   // The emails of the speakers who identify the range's person, checked again
-  // at install. Never stored on the job or logged.
-  emails: v.array(v.string()),
+  // at install. Never stored on the job or logged. Optional only for a worker
+  // that started before a deploy and doesn't send them: its split isn't installed.
+  emails: v.optional(v.array(v.string())),
 });
 
 /**
@@ -413,7 +414,9 @@ export const finish = internalMutation({
     let refused: string | undefined;
     const ranges = a.ranges ?? [];
     if (a.outcome === "agreed" && job.mode === "auto") {
-      const installed = await installAgreed(
+      // Ranges without their emails can't be checked, so a person looks.
+      const unchecked = ranges.some((r) => r.storageId && r.emails === undefined);
+      const installed = unchecked ? ("email_capped" as const) : await installAgreed(
         ctx,
         {
           sourceId: job.recordingId,

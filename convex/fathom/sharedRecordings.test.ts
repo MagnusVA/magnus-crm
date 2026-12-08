@@ -1319,6 +1319,42 @@ describe("making automatic splits safe to switch on", () => {
     expect((await f.t.run((ctx) => ctx.db.get("tenants", f.tenantId)))?.fathomSplit).toMatchObject({ mode: "auto", epoch: 1 });
   });
 
+  it("installs nothing from a worker that started before the deploy and sends no emails", async () => {
+    const f = await fixture("auto");
+    gateway({ gpt: [1], claude: [1], jev: [1] });
+    await ingest(f);
+    const before = await state(f);
+    const queued = await job(f);
+    const storageId = await f.t.run(async (ctx) => {
+      await ctx.db.patch("fathomSplitJobs", queued._id, { status: "running", claim: { token: "old", leaseUntil: NOW + 60_000 } });
+      return ctx.storage.store(new Blob(["[]"], { type: "application/json" }));
+    });
+    const used = await f.t.mutation(internal.fathom.split.finish, {
+      jobId: queued._id,
+      token: "old",
+      outcome: "agreed",
+      ranges: [
+        {
+          partId: before.dana!._id,
+          meetingId: f.danaId,
+          leadId: await leadOf(f, f.danaId),
+          startLine: 0,
+          endLineExclusive: 1,
+          startMs: 0,
+          endMs: 1_000,
+          omitLines: [],
+          lineCount: 1,
+          storageId,
+        },
+      ],
+    });
+    expect(used).toBe(false);
+    expect(await job(f)).toMatchObject({ status: "stale", reason: "email_capped" });
+    const after = await state(f);
+    expect(after.dana?.slice).toBeUndefined();
+    expect(after.source).toMatchObject({ reviewState: "needs_review", reviewReason: "split_needed" });
+  });
+
   it("keeps a split a person saved while the models were voting", async () => {
     const f = await fixture("auto");
     gateway({ gpt: [1], claude: [1], jev: [1] });
