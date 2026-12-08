@@ -64,6 +64,48 @@ export const fathomNonSales = v.object({
   changedAt: v.number(),
   changedByUserId: v.id("users"),
 });
+/** One meeting the evidence names. `leadId`: the person it named, checked again when it is applied. */
+export const evidenceLink = v.object({
+  meetingId: v.id("meetings"),
+  method: autoMatchMethod,
+  leadId: v.optional(v.id("leads")),
+});
+/**
+ * What the matcher read from a transcript, for the mutation that applies it.
+ * Ids, enums, booleans and numbers only, except `guestEmails` and
+ * `guestLabel`, which the mutation checks against the tenant's people and
+ * never stores or logs.
+ */
+export const evidenceProposalFields = {
+  links: v.array(evidenceLink),
+  suggestions: v.array(v.id("meetings")),
+  /** One call with one identified person, by the checks that run with every rule off. */
+  whole: v.boolean(),
+  /** More than one group of guests, one after another. */
+  several: v.boolean(),
+  /** Why the recording waits if nothing is written. */
+  reason: v.optional(deskReason),
+  /**
+   * The overlap rule's verdict, for a single link: used instead of `whole`
+   * while the overlap rule is on, and always for a `time_name` link. With
+   * the bookings in the overlap window as it read them, so the mutation can
+   * tell a booking it never saw.
+   */
+  overlap: v.optional(
+    v.object({
+      whole: v.boolean(),
+      reason: v.optional(deskReason),
+      bookings: v.array(v.object({ meetingId: v.id("meetings"), status: meetingStatus })),
+    }),
+  ),
+  /** Every guest who spoke is on the never-a-sales-call list, at this revision. */
+  listed: v.optional(v.object({ revision: v.number() })),
+  /** The normalized emails of the guests who spoke. Checked, never stored. */
+  guestEmails: v.optional(v.array(v.string())),
+  /** The `time_name` guest's label, for the lead search. Checked, never stored. */
+  guestLabel: v.optional(v.string()),
+};
+export const evidenceProposal = v.object(evidenceProposalFields);
 export const actionItem = v.object({
   description: v.string(),
   assigneeEmail: v.optional(v.string()),

@@ -26,6 +26,8 @@ export const NEAR_BOOKING_MS = 30 * 60_000;
 /** Fewer words than this is noise ("hello?"), not a person on the call. */
 export const REAL_SPEECH_WORDS = 10;
 export const MAX_SUGGESTIONS = 8;
+/** More speaking guests with an email than this, and the writer can't check who owns them all. */
+export const MAX_GUEST_EMAILS = 8;
 /** The longest silence from the prospect's side inside one call. Real calls reach 5 minutes while the closer presents. */
 export const GUEST_GAP_MS = 10 * 60_000;
 
@@ -603,6 +605,27 @@ export function guestResemblesAny(a: {
     speaker.words > 0 && staffKind(speaker, a.staff) !== "recorder" &&
     a.names.some((name) => resembles(speaker.name, name)),
   );
+}
+
+/**
+ * The normalized emails of the guests who spoke, for the writer's tenant-wide
+ * check of who owns them. Staff proven by email and placeholders are left out.
+ */
+export function speakingGuestEmails(speakers: readonly Speaker[], staff: Staff): string[] {
+  const emails = speakingGuestIndexes(speakers, staff).map((at) => emailKey(speakers[at].email));
+  return [...new Set(emails.filter((email) => email !== "" && !isPlaceholderEmail(email)))];
+}
+
+/** The labels `guestResemblesAny` compares, for the same check against the tenant's leads. */
+export function speakingGuestLabels(speakers: readonly Speaker[], staff: Staff): string[] {
+  return [
+    ...new Set(
+      speakers
+        .filter((speaker) => speaker.words > 0 && staffKind(speaker, staff) !== "recorder")
+        .map((speaker) => speaker.name.trim())
+        .filter(Boolean),
+    ),
+  ];
 }
 
 /** Near-name booking choices for a person to confirm. Pass the desk's eligible bookings and exact anchor indexes. */

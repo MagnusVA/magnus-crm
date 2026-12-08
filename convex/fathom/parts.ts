@@ -1,13 +1,24 @@
+import type { Infer } from "convex/values";
 import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { headerFor, onRecordingUnmatchedForInsights } from "../callInsights/trigger";
 import { withdrawOpinions } from "../secondOpinion/trigger";
 import { emitDomainEvent } from "../lib/domainEvents";
+import { isPlaceholderEmail, normalizeEmail } from "../lib/normalization";
 import { provenanceMetadata, WEB, type Provenance } from "../lib/outcomeCores";
+import { followMergeChain } from "../leads/identityResolution";
+import {
+  BOOKING_WINDOW_MS,
+  MAX_GUEST_EMAILS,
+  OVERLAP_BEFORE_MS,
+  resembles,
+  type DeskReason,
+} from "./evidence";
 import { onRecordingMatched } from "./matchHooks";
-import { decidedByPerson, HUMAN_DECISION } from "./rules";
+import { decidedByPerson, FATHOM_RULES, HUMAN_DECISION, ruleOn, type FathomRule } from "./rules";
 import { isPart, partReady, splitEpoch, splitMode } from "./slices";
+import type { autoRule, evidenceProposal } from "./validators";
 
 export { isPart, partReady, sliceServed, splitEpoch } from "./slices";
 
@@ -27,17 +38,21 @@ const TRANSCRIPT_DAYS = 90;
 export const MAX_SUGGESTED = 8;
 const MAX_REJECTED = 16;
 const MAX_JOBS_PER_REVISION = 10;
+/** Owner rows read for one email; past this the lookup can't be completed. */
+const MAX_OWNER_ROWS = 16;
+/** Bookings of the recorder read in one window; past this the check can't be completed. */
+const MAX_WINDOW_BOOKINGS = 50;
+/** Leads read per name search; past this a different person may be past the page. */
+const LEAD_SEARCH = 50;
 
-type AutoMethod = "time_email" | "speaker_name";
-export type EvidenceProposal = {
-  /** `leadId`: the person the evidence named, checked again against the meeting when it is applied. */
-  links: { meetingId: Id<"meetings">; method: AutoMethod; leadId?: Id<"leads"> }[];
-  suggestions: Id<"meetings">[];
-  /** The transcript shows one call with one identified person. */
-  whole: boolean;
-  /** The transcript shows more than one group of guests, one after another. */
-  several?: boolean;
-};
+type AutoMethod = "time_email" | "speaker_name" | "time_name";
+type AutoRule = Infer<typeof autoRule>;
+type Rules = Record<FathomRule, boolean>;
+/**
+ * What an action read from a transcript, for `applyEvidence` to check again
+ * and write (`validators.ts` `evidenceProposal`). `several` may be left out.
+ */
+export type EvidenceProposal = Omit<Infer<typeof evidenceProposal>, "several"> & { several?: boolean };
 
 
 /** The live parts of a source, in the order of their meetings' links. */
@@ -259,38 +274,320 @@ export async function requestSplit(ctx: MutationCtx, sourceId: Id<"callRecording
   await ctx.scheduler.runAfter(0, internal.fathom.split.run, { jobId });
 }
 
+/** The rules switched on for a tenant now. Writers read them here, in their own transaction. */
+export function rulesNow(tenant: Doc<"tenants"> | null): Rules {
+  return Object.fromEntries(FATHOM_RULES.map((rule) => [rule, ruleOn(tenant, rule)])) as Rules;
+}
+
+/** The recorder's bookings of any status scheduled in [from, to], read up to `limit`. */
+async function recorderBookings(
+  ctx: QueryCtx | MutationCtx,
+  recording: Pick<Doc<"callRecordings">, "tenantId" | "recordedByUserId">,
+  from: number,
+  to: number,
+  limit: number,
+) {
+  const userId = recording.recordedByUserId;
+  if (!userId) return { rows: [], capped: false };
+  const rows = await ctx.db
+    .query("meetings")
+    .withIndex("by_tenantId_and_assignedCloserId_and_scheduledAt", (q) =>
+      q.eq("tenantId", recording.tenantId).eq("assignedCloserId", userId).gte("scheduledAt", from).lte("scheduledAt", to),
+    )
+    .take(limit + 1);
+  return { rows: rows.slice(0, limit), capped: rows.length > limit };
+}
+
 /**
- * Applies evidence to a stored recording nobody has decided on. One link with
- * a transcript that shows one call matches the recording itself; anything
- * else makes it a source with a part per link. Time-only candidates, an
- * occupied meeting and a meeting a person refused become suggestions.
+ * The people an email belongs to in the tenant, by identifier or by the
+ * person's own email, as they are after merges. Unlike identity resolution,
+ * which throws, it reports a conflict as owners and a lookup it couldn't
+ * finish (too many rows, a broken merge chain) as `capped`.
  */
-export async function applyEvidence(
+export async function emailOwners(
+  ctx: QueryCtx | MutationCtx,
+  tenantId: Id<"tenants">,
+  raw: string,
+): Promise<{ owners: Id<"leads">[]; capped: boolean }> {
+  const email = normalizeEmail(raw);
+  if (!email || isPlaceholderEmail(email)) return { owners: [], capped: false };
+  const identifiers = await ctx.db
+    .query("leadIdentifiers")
+    .withIndex("by_tenantId_and_type_and_value", (q) => q.eq("tenantId", tenantId).eq("type", "email").eq("value", email))
+    .take(MAX_OWNER_ROWS + 1);
+  const direct = await ctx.db
+    .query("leads")
+    .withIndex("by_tenantId_and_email", (q) => q.eq("tenantId", tenantId).eq("email", email))
+    .take(MAX_OWNER_ROWS + 1);
+  if (identifiers.length > MAX_OWNER_ROWS || direct.length > MAX_OWNER_ROWS) return { owners: [], capped: true };
+  const leads = [...direct];
+  for (const identifier of identifiers) {
+    const lead = await ctx.db.get("leads", identifier.leadId);
+    if (!lead || lead.tenantId !== tenantId) return { owners: [], capped: true };
+    leads.push(lead);
+  }
+  const owners = new Set<Id<"leads">>();
+  for (const lead of leads) {
+    const current = await followMergeChain(ctx as QueryCtx, lead);
+    if (!current) return { owners: [], capped: true };
+    owners.add(current._id);
+  }
+  return { owners: [...owners], capped: false };
+}
+
+/** Whether every guest email is nobody's, or `allowed`'s. */
+async function guestEmailsHold(
+  ctx: QueryCtx | MutationCtx,
+  tenantId: Id<"tenants">,
+  emails: readonly string[] | undefined,
+  allowed: Id<"leads"> | null,
+): Promise<"ok" | "conflict" | "capped"> {
+  if (!emails || emails.length > MAX_GUEST_EMAILS) return "capped";
+  let capped = false;
+  for (const email of emails) {
+    const found = await emailOwners(ctx, tenantId, email);
+    if (found.owners.some((owner) => owner !== allowed)) return "conflict";
+    if (found.capped) capped = true;
+  }
+  return capped ? "capped" : "ok";
+}
+
+/**
+ * Whether the tenant has a person other than `except` whose full name the
+ * label resembles, found by searching for each of `queries`. A search that
+ * returns more than it reads is `capped`: the person may be past the page.
+ */
+export async function leadsNamed(
+  ctx: QueryCtx | MutationCtx,
+  tenantId: Id<"tenants">,
+  queries: readonly string[],
+  label: string,
+  except: Id<"leads"> | null,
+): Promise<"none" | "conflict" | "capped"> {
+  let capped = false;
+  for (const text of new Set(queries.map((query) => query.trim()).filter(Boolean))) {
+    const rows = await ctx.db
+      .query("leads")
+      .withSearchIndex("search_leads", (q) => q.search("searchText", text).eq("tenantId", tenantId))
+      .take(LEAD_SEARCH + 1);
+    if (rows.length > LEAD_SEARCH) capped = true;
+    for (const lead of rows.slice(0, LEAD_SEARCH)) {
+      if (lead.status === "merged" || lead._id === except || !lead.fullName) continue;
+      if (resembles(label, lead.fullName)) return "conflict";
+    }
+  }
+  return capped ? "capped" : "none";
+}
+
+/**
+ * The overlap rule's checks on current rows: the guests' emails are nobody
+ * else's, and every booking of the recorder in the overlap window is one the
+ * evidence read, with the status it read. Any other booking blocks.
+ */
+async function overlapHolds(
+  ctx: QueryCtx | MutationCtx,
+  recording: Doc<"callRecordings">,
+  meetingId: Id<"meetings">,
+  leadId: Id<"leads"> | null,
+  proposal: EvidenceProposal,
+): Promise<"ok" | "blocked" | "conflict" | "capped"> {
+  if (!proposal.overlap) return "capped";
+  const { rows, capped } = await recorderBookings(
+    ctx,
+    recording,
+    recording.recordingStartAt - OVERLAP_BEFORE_MS,
+    recording.recordingEndAt,
+    MAX_WINDOW_BOOKINGS,
+  );
+  if (capped) return "capped";
+  const emails = await guestEmailsHold(ctx, recording.tenantId, proposal.guestEmails, leadId);
+  if (emails !== "ok") return emails;
+  const seen = new Map(proposal.overlap.bookings.map((b) => [b.meetingId, b.status]));
+  return rows.some((m) => m._id !== meetingId && seen.get(m._id) !== m.status) ? "blocked" : "ok";
+}
+
+/**
+ * The time-and-name link's checks on current rows (plan PR 4): the meeting
+ * may have happened, is the recorder's only one that may have in the booking
+ * window, the overlap checks pass, and no other person in the CRM has a name
+ * the guest's resembles. Anything less is the confirm list.
+ */
+async function timeNameHolds(
+  ctx: QueryCtx | MutationCtx,
+  recording: Doc<"callRecordings">,
+  meeting: Doc<"meetings">,
+  leadId: Id<"leads">,
+  proposal: EvidenceProposal,
+): Promise<"ok" | "confirm" | "capped"> {
+  const label = proposal.guestLabel;
+  if (!proposal.overlap?.whole || label === undefined) return "confirm";
+  if (meeting.status !== "scheduled" && meeting.status !== "held") return "confirm";
+  const window = await recorderBookings(
+    ctx,
+    recording,
+    recording.recordingStartAt - BOOKING_WINDOW_MS.before,
+    recording.recordingStartAt + BOOKING_WINDOW_MS.after,
+    MAX_WINDOW_BOOKINGS,
+  );
+  if (window.capped) return "capped";
+  const open = window.rows.filter((m) => m.status === "scheduled" || m.status === "held");
+  if (open.length !== 1 || open[0]._id !== meeting._id) return "confirm";
+  const overlap = await overlapHolds(ctx, recording, meeting._id, leadId, proposal);
+  if (overlap !== "ok") return overlap === "capped" ? "capped" : "confirm";
+  const lead = await ctx.db.get("leads", leadId);
+  const queries = [label, meeting.leadName ?? "", lead?.fullName ?? ""];
+  const named = await leadsNamed(ctx, recording.tenantId, queries, label, leadId);
+  return named === "none" ? "ok" : named === "capped" ? "capped" : "confirm";
+}
+
+/**
+ * The never-a-sales-call list's checks on current rows: the list is the one
+ * the evidence read, the recorder has no booking that may have happened in
+ * the overlap window, and no guest's email belongs to a person in the CRM.
+ */
+async function listedHolds(
+  ctx: QueryCtx | MutationCtx,
+  recording: Doc<"callRecordings">,
+  proposal: EvidenceProposal,
+): Promise<"ok" | "no" | "capped"> {
+  const tenant = await ctx.db.get("tenants", recording.tenantId);
+  if (!proposal.listed || tenant?.fathomNonSales?.revision !== proposal.listed.revision) return "no";
+  const { rows, capped } = await recorderBookings(
+    ctx,
+    recording,
+    recording.recordingStartAt - OVERLAP_BEFORE_MS,
+    recording.recordingEndAt,
+    MAX_WINDOW_BOOKINGS,
+  );
+  if (capped) return "capped";
+  if (rows.some((m) => m.status === "scheduled" || m.status === "held")) return "no";
+  const emails = await guestEmailsHold(ctx, recording.tenantId, proposal.guestEmails, null);
+  return emails === "ok" ? "ok" : emails === "capped" ? "capped" : "no";
+}
+
+/**
+ * Whether a recording of several calls can go back to being one: nobody
+ * decided it, no part holds a slice, and its only live part, if any, is a
+ * waiting automatic placeholder for this meeting. An unmatched one has no parts.
+ */
+export async function promotable(
+  ctx: QueryCtx | MutationCtx,
+  recording: Doc<"callRecordings">,
+  meetingId: Id<"meetings">,
+): Promise<
+  | { ok: true; placeholder: Doc<"callRecordings"> | null }
+  | { ok: false; cause: "decided" | "verified_slice" | "other_part" }
+> {
+  if (decidedByPerson(recording)) return { ok: false, cause: "decided" };
+  if (isPart(recording) || recording.scope !== "shared" || recording.meetingId !== undefined)
+    return { ok: false, cause: "other_part" };
+  const parts = await partsOf(ctx, recording._id);
+  if (parts.some((part) => part.slice !== undefined)) return { ok: false, cause: "verified_slice" };
+  if (recording.matchStatus === "unmatched")
+    return parts.length === 0 ? { ok: true, placeholder: null } : { ok: false, cause: "other_part" };
+  if (recording.matchStatus !== "matched" || parts.length !== 1) return { ok: false, cause: "other_part" };
+  const [part] = parts;
+  const placeholder =
+    part.meetingId === meetingId &&
+    !partReady(part) &&
+    part.matchMethod !== "manual" &&
+    part.matchedByUserId === undefined;
+  return placeholder ? { ok: true, placeholder: part } : { ok: false, cause: "other_part" };
+}
+
+/**
+ * A recording of several calls that fresh evidence shows is one call, back
+ * to being one (plan PR 6): its placeholder is retired and the recording
+ * holds the meeting itself, stamped `promotion`. Withdrawing it puts a
+ * waiting placeholder for the same meeting back (`withdraw.ts`). Returns the
+ * new revision, or null with nothing written.
+ */
+export async function revertToSingle(
   ctx: MutationCtx,
   recordingId: Id<"callRecordings">,
-  proposal: EvidenceProposal,
+  link: { meetingId: Id<"meetings">; method: AutoMethod },
   now: number,
-): Promise<"single" | "shared" | "unmatched" | "untouched"> {
+): Promise<number | null> {
   const recording = await ctx.db.get("callRecordings", recordingId);
-  if (
-    !recording ||
-    isPart(recording) ||
-    recording.matchStatus !== "unmatched" ||
-    decidedByPerson(recording)
-  )
-    return "untouched";
+  // Time and a name never place a recording that once looked like several calls.
+  if (!recording || link.method === "time_name") return null;
+  const check = await promotable(ctx, recording, link.meetingId);
+  if (!check.ok) return null;
+  const taken = await occupant(ctx, link.meetingId);
+  if (taken && taken._id !== check.placeholder?._id) return null;
+  if (!(await ownMeeting(ctx, recording, link.meetingId))) return null;
+  if (check.placeholder) await retirePart(ctx, check.placeholder, now);
+  const revision = (recording.partsRevision ?? 0) + 1;
+  await ctx.db.patch("callRecordings", recordingId, {
+    meetingId: link.meetingId,
+    matchStatus: "matched",
+    // The placeholder's method and time, so taking it back restores the same placeholder.
+    matchMethod: check.placeholder?.matchMethod ?? link.method,
+    matchedAt: check.placeholder?.matchedAt ?? now,
+    scope: "single",
+    autoRule: "promotion",
+    partsRevision: revision,
+    reviewState: undefined,
+    reviewReason: undefined,
+    deskReason: undefined,
+  });
+  await recordMatch(ctx, { tenantId: recording.tenantId, meetingId: link.meetingId, recordingId });
+  return revision;
+}
+
+type Link = EvidenceProposal["links"][number];
+/** What applying evidence to a recording would write, decided on current rows without writing. */
+export type EvidencePlan =
+  | { kind: "untouched"; cause: "decided" | "not_waiting" | "verified_slice" }
+  | { kind: "single"; link: Link; stamp?: AutoRule; suggestions?: Id<"meetings">[] }
+  | { kind: "promote"; link: Link }
+  | { kind: "shared"; links: Link[]; suggestions?: Id<"meetings">[] }
+  | { kind: "listed"; suggestions?: Id<"meetings">[] }
+  | { kind: "unmatched"; suggestions?: Id<"meetings">[]; severalCalls: boolean; reason: DeskReason };
+
+/**
+ * Decides, on current rows, what evidence read in an action may write. Writes
+ * nothing, so the re-check's dry run gives the answer a write would. Every
+ * rule is checked again here, under `rules` as they are now: a link or
+ * verdict from a rule that is off counts as that rule having found nothing,
+ * and a check that can't be completed leaves the recording waiting.
+ * `promote` is the re-check's: a recording of several calls may go back to one.
+ */
+export async function planEvidence(
+  ctx: QueryCtx | MutationCtx,
+  recording: Doc<"callRecordings">,
+  proposal: EvidenceProposal,
+  opts: { rules: Rules; promote?: boolean },
+): Promise<EvidencePlan> {
+  if (isPart(recording)) return { kind: "untouched", cause: "not_waiting" };
+  if (decidedByPerson(recording)) return { kind: "untouched", cause: "decided" };
+  const waitingSplit =
+    opts.promote && recording.matchStatus === "matched" && recording.scope === "shared" && recording.meetingId === undefined;
+  if (recording.matchStatus !== "unmatched" && !waitingSplit) return { kind: "untouched", cause: "not_waiting" };
+  const { rules } = opts;
   const rejected = new Set(recording.rejectedMeetingIds ?? []);
-  const links: EvidenceProposal["links"] = [];
+  const sole = proposal.links.length === 1 ? proposal.links[0] : null;
+  // A time-and-name link stands alone and only while its rule is on; its meeting is a suggestion already.
+  const timeName = sole?.method === "time_name" && rules.timeName ? sole : null;
+  const exact = proposal.links.filter((link) => link.method !== "time_name");
+  const links: Link[] = [];
+  const meetings = new Map<Id<"meetings">, { meeting: Doc<"meetings">; leadId: Id<"leads"> | null }>();
   const suggestions: Id<"meetings">[] = [];
-  for (const link of proposal.links) {
+  for (const link of timeName ? [timeName] : exact) {
     if (rejected.has(link.meetingId) || links.some((l) => l.meetingId === link.meetingId)) continue;
     const meeting = await ownMeeting(ctx, recording, link.meetingId);
     if (!meeting) continue;
     // The meeting went to another person since the evidence was read: it names the old one.
-    if (link.leadId !== undefined && (await leadOfMeeting(ctx, meeting)) !== link.leadId) continue;
+    const leadId = await leadOfMeeting(ctx, meeting);
+    if (link.leadId !== undefined && leadId !== link.leadId) continue;
     // A meeting holds one recording: evidence for a taken meeting is only a hint.
-    if (await occupant(ctx, link.meetingId)) suggestions.push(link.meetingId);
-    else links.push(link);
+    // A promotion's own placeholder doesn't count as taking it.
+    const taken = await occupant(ctx, link.meetingId);
+    if (taken && !(waitingSplit && taken.sourceRecordingId === recording._id)) suggestions.push(link.meetingId);
+    else {
+      links.push(link);
+      meetings.set(link.meetingId, { meeting, leadId });
+    }
   }
   for (const meetingId of proposal.suggestions) {
     if (rejected.has(meetingId) || suggestions.includes(meetingId)) continue;
@@ -299,55 +596,167 @@ export async function applyEvidence(
   }
   const suggestedMeetingIds = suggestions.length ? suggestions.slice(0, MAX_SUGGESTED) : undefined;
 
+  const useOverlap = rules.overlap && proposal.overlap !== undefined && timeName === null;
+  const whole = useOverlap ? proposal.overlap!.whole : proposal.whole;
+  // Several groups of guests and nobody identified: a person splits it, and
+  // attaching it to one meeting never makes the whole of it that meeting's.
+  // The same when its evidence named a meeting that is already taken: the
+  // recording still isn't known to be one call.
+  const severalCalls = (proposal.several ?? false) || (exact.length > 0 && !whole);
+  const wait = (reason?: DeskReason, first: Id<"meetings">[] = []): EvidencePlan => {
+    const ids = [...first, ...(suggestedMeetingIds ?? []).filter((id) => !first.includes(id))].slice(0, MAX_SUGGESTED);
+    return {
+      kind: "unmatched",
+      suggestions: ids.length ? ids : undefined,
+      severalCalls,
+      reason: reason ?? proposal.reason ?? (severalCalls ? "several" : "no_link"),
+    };
+  };
+
   if (links.length === 0) {
-    // Several groups of guests and nobody identified: a person splits it, and
-    // attaching it to one meeting never makes the whole of it that meeting's.
-    // The same when its evidence named a meeting that is already taken: the
-    // recording still isn't known to be one call.
-    const severalCalls = proposal.several || (proposal.links.length > 0 && !proposal.whole);
-    await ctx.db.patch("callRecordings", recordingId, {
-      suggestedMeetingIds,
-      ...(severalCalls ? { scope: "shared" as const } : {}),
-    });
-    return "unmatched";
+    if (proposal.listed && rules.nonSalesList && recording.matchStatus === "unmatched") {
+      const held = await listedHolds(ctx, recording, proposal);
+      if (held === "ok") return { kind: "listed", suggestions: suggestedMeetingIds };
+      if (held === "capped") return wait("overflow");
+    }
+    return wait();
   }
-  const single =
-    links.length === 1 &&
-    proposal.whole &&
-    recording.scope !== "shared" &&
-    (await otherBookingsDuring(ctx, recording, [links[0].meetingId])) === 0;
-  if (single) {
-    await ctx.db.patch("callRecordings", recordingId, {
-      meetingId: links[0].meetingId,
-      matchStatus: "matched",
-      matchMethod: links[0].method,
-      matchedAt: now,
-      scope: "single",
-      suggestedMeetingIds,
-      // A person's choice made on the unmatched recording is refused, not applied over this.
-      partsRevision: (recording.partsRevision ?? 0) + 1,
-    });
-    await recordMatch(ctx, {
-      tenantId: recording.tenantId,
-      meetingId: links[0].meetingId,
-      recordingId,
-    });
-    return "single";
+
+  if (timeName) {
+    const [link] = links;
+    const { meeting, leadId } = meetings.get(link.meetingId)!;
+    // Never part of a recording of several calls: only a whole call is placed by time and a name.
+    const held =
+      recording.scope === "shared" || leadId === null
+        ? "confirm"
+        : await timeNameHolds(ctx, recording, meeting, leadId, proposal);
+    if (held === "ok") return { kind: "single", link, stamp: "time_name", suggestions: suggestedMeetingIds };
+    return wait(held === "capped" ? "overflow" : undefined, [link.meetingId]);
   }
-  await ctx.db.patch("callRecordings", recordingId, {
-    matchStatus: "matched",
-    matchedAt: now,
-    scope: "shared",
-    partsRevision: (recording.partsRevision ?? 0) + 1,
-    suggestedMeetingIds,
-  });
-  for (const link of links) {
-    const partId = await insertPart(ctx, recording, link, now);
-    // The meeting has a recording from now on; its lines wait for the split.
-    await emitMatched(ctx, { tenantId: recording.tenantId, meetingId: link.meetingId, recordingId: partId });
+
+  const linkIds = links.map((link) => link.meetingId);
+  if (useOverlap && !whole && proposal.overlap!.reason === "overflow") return wait("overflow", linkIds);
+  const shared = recording.scope === "shared";
+  // Outside the re-check a recording once seen as several calls stays a source, as before the rules.
+  if (links.length === 1 && whole && (!shared || opts.promote === true)) {
+    const [link] = links;
+    let blocked: boolean;
+    let stamp: AutoRule | undefined;
+    const legacyBlocked = async () => (await otherBookingsDuring(ctx, recording, linkIds)) > 0;
+    if (useOverlap) {
+      const held = await overlapHolds(ctx, recording, link.meetingId, meetings.get(link.meetingId)!.leadId, proposal);
+      if (held === "capped") return wait("overflow", linkIds);
+      if (held === "conflict") return wait("not_one_link", linkIds);
+      blocked = held === "blocked";
+      // The rule allowed what the checks without it would not have.
+      if (!blocked && (!proposal.whole || (await legacyBlocked()))) stamp = "overlap";
+    } else blocked = await legacyBlocked();
+    if (!blocked) {
+      if (!shared) return { kind: "single", link, stamp, suggestions: suggestedMeetingIds };
+      const check = await promotable(ctx, recording, link.meetingId);
+      if (check.ok) return { kind: "promote", link };
+      if (check.cause !== "other_part") return { kind: "untouched", cause: check.cause };
+    }
   }
-  await requestSplit(ctx, recordingId, now);
-  return "shared";
+  return { kind: "shared", links, suggestions: suggestedMeetingIds };
+}
+
+const sameIds = (a: readonly string[] | undefined, b: readonly string[] | undefined) =>
+  (a ?? []).length === (b ?? []).length && (a ?? []).every((id, at) => id === (b ?? [])[at]);
+
+/** Writes a plan. Returns what it did, and the recording's revision after. */
+export async function executePlan(
+  ctx: MutationCtx,
+  recording: Doc<"callRecordings">,
+  plan: EvidencePlan,
+  now: number,
+): Promise<{ outcome: "single" | "shared" | "unmatched" | "untouched" | "listed" | "promoted"; revision: number }> {
+  const recordingId = recording._id;
+  const before = recording.partsRevision ?? 0;
+  switch (plan.kind) {
+    case "untouched":
+      return { outcome: "untouched", revision: before };
+    case "unmatched": {
+      // A replay that stores nothing new leaves the revision, and any open card, alone.
+      const changed =
+        !sameIds(recording.suggestedMeetingIds, plan.suggestions) ||
+        (plan.severalCalls && recording.scope !== "shared") ||
+        recording.deskReason !== plan.reason;
+      if (!changed) return { outcome: "unmatched", revision: before };
+      await ctx.db.patch("callRecordings", recordingId, {
+        suggestedMeetingIds: plan.suggestions,
+        ...(plan.severalCalls ? { scope: "shared" as const } : {}),
+        deskReason: plan.reason,
+        partsRevision: before + 1,
+      });
+      return { outcome: "unmatched", revision: before + 1 };
+    }
+    case "listed":
+      // Kept, set aside under normal retention; withdrawing it puts it back on the desk.
+      await ctx.db.patch("callRecordings", recordingId, {
+        matchStatus: "ignored",
+        deskReason: "listed_contact",
+        autoRule: "list",
+        suggestedMeetingIds: plan.suggestions,
+        partsRevision: before + 1,
+      });
+      return { outcome: "listed", revision: before + 1 };
+    case "single":
+      await ctx.db.patch("callRecordings", recordingId, {
+        meetingId: plan.link.meetingId,
+        matchStatus: "matched",
+        matchMethod: plan.link.method,
+        matchedAt: now,
+        scope: "single",
+        suggestedMeetingIds: plan.suggestions,
+        deskReason: undefined,
+        ...(plan.stamp ? { autoRule: plan.stamp } : {}),
+        // A person's choice made on the unmatched recording is refused, not applied over this.
+        partsRevision: before + 1,
+      });
+      await recordMatch(ctx, { tenantId: recording.tenantId, meetingId: plan.link.meetingId, recordingId });
+      return { outcome: "single", revision: before + 1 };
+    case "promote": {
+      const revision = await revertToSingle(ctx, recordingId, plan.link, now);
+      return revision === null ? { outcome: "untouched", revision: before } : { outcome: "promoted", revision };
+    }
+    case "shared":
+      await ctx.db.patch("callRecordings", recordingId, {
+        matchStatus: "matched",
+        matchedAt: now,
+        scope: "shared",
+        partsRevision: before + 1,
+        suggestedMeetingIds: plan.suggestions,
+        deskReason: undefined,
+      });
+      for (const link of plan.links) {
+        const partId = await insertPart(ctx, recording, link, now);
+        // The meeting has a recording from now on; its lines wait for the split.
+        await emitMatched(ctx, { tenantId: recording.tenantId, meetingId: link.meetingId, recordingId: partId });
+      }
+      await requestSplit(ctx, recordingId, now);
+      return { outcome: "shared", revision: before + 1 };
+  }
+}
+
+/**
+ * Applies evidence to a stored recording nobody has decided on. One link with
+ * a transcript that shows one call matches the recording itself; anything
+ * else makes it a source with a part per link. Time-only candidates, an
+ * occupied meeting and a meeting a person refused become suggestions. The
+ * rules are read here, in this transaction (`planEvidence`).
+ */
+export async function applyEvidence(
+  ctx: MutationCtx,
+  recordingId: Id<"callRecordings">,
+  proposal: EvidenceProposal,
+  now: number,
+): Promise<"single" | "shared" | "unmatched" | "untouched" | "listed" | "promoted"> {
+  const recording = await ctx.db.get("callRecordings", recordingId);
+  if (!recording) return "untouched";
+  const tenant = await ctx.db.get("tenants", recording.tenantId);
+  const plan = await planEvidence(ctx, recording, proposal, { rules: rulesNow(tenant) });
+  return (await executePlan(ctx, recording, plan, now)).outcome;
 }
 
 export type VerifiedRange = {
@@ -391,7 +800,7 @@ function sliceFields(
 }
 
 /** A source whose transcript is still there to cut from. */
-const readable = (source: Doc<"callRecordings">, now: number) =>
+export const readable = (source: Doc<"callRecordings">, now: number) =>
   source.transcriptStorageId !== undefined &&
   source.transcriptDeletedAt === undefined &&
   (source.transcriptExpiresAt ?? source.recordingStartAt + TRANSCRIPT_DAYS * 86_400_000) > now;
