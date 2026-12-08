@@ -570,13 +570,18 @@ export function timeNameMatch<M extends string, L extends string>(a: {
   return { kind: "link", meetingId: booking.meetingId, leadId: booking.leadId, anchor };
 }
 
-/** Every speaking participant besides the recorder must match a list entry exactly. */
+/**
+ * A call with listed contacts and nobody else: at least one guest spoke, and
+ * every guest who spoke matches a list entry exactly. A team member proven by
+ * their own email needs no entry; one known only by a display name does,
+ * because a prospect can share a name.
+ */
 export function listedOnly(a: {
   speakers: readonly Speaker[];
   staff: Staff;
   entries: readonly Infer<typeof nonSalesEntry>[];
 }): boolean {
-  const guests = a.speakers.filter((speaker) => speaker.words > 0 && staffKind(speaker, a.staff) !== "recorder");
+  const guests = a.speakers.filter((speaker) => speaker.words > 0 && !proven(staffKind(speaker, a.staff)));
   const emails = new Set(a.entries.filter((entry) => entry.kind === "email").map((entry) => emailKey(entry.value)));
   const labels = new Set(a.entries.filter((entry) => entry.kind === "label").map((entry) => entry.value.trim().toLowerCase()));
   return guests.length > 0 && guests.every((speaker) => {

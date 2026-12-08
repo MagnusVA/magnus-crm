@@ -484,6 +484,17 @@ describe("listedOnly", () => {
     expect(guestResemblesAny({ speakers, staff, names: [closer.name, "Bob Brooks"] })).toBe(false);
   });
 
+  it("needs no entry for a team member proven by email, and one for a team member known only by name", () => {
+    const team = { ...staff, users: [...staff.users, { email: "manager@team.test", name: "Morgan Lee" }] };
+    const entries = [{ kind: "label" as const, value: "Bob Berri" }];
+    const byEmail = [closer, speaker("Morgan Lee", 1, 5, { email: "manager@team.test" }), speaker("Bob Berri")];
+    expect(listedOnly({ speakers: byEmail, staff: team, entries })).toBe(true);
+    const byName = [closer, speaker("Morgan Lee", 1, 5), speaker("Bob Berri")];
+    expect(listedOnly({ speakers: byName, staff: team, entries })).toBe(false);
+    // Team members alone are not a listed contact's call.
+    expect(listedOnly({ speakers: byEmail.slice(0, 2), staff: team, entries })).toBe(false);
+  });
+
   it("requires a speaking guest when only the recorder spoke", () => {
     const speakers = [closer, speaker("Bob Berri", 2, 3, { words: 0 })];
     expect(listedOnly({ speakers, staff, entries: [{ kind: "label", value: closer.name }] })).toBe(false);
