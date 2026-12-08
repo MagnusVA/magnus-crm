@@ -37,6 +37,12 @@ export const decidedByPerson = (row: Doc<"callRecordings">) =>
  * The traces a person's decision left on a recording before the mark existed.
  * A part carries its source's mark, so only sources are asked. "reopened" is
  * what an undo leaves: nothing matched, no parts, and two changes of revision.
+ *
+ * "reopened" is exact only for recordings from before the mark: since then
+ * the matcher bumps a waiting recording's revision too, and so does the
+ * re-check's reversal. So the backfill runs once, right after the deploy. A
+ * recording the matcher touched twice before that gets the mark too, which
+ * only leaves it for a person.
  */
 export async function humanSignals(ctx: QueryCtx | MutationCtx, row: Doc<"callRecordings">) {
   if (row.sourceRecordingId !== undefined) return [];
