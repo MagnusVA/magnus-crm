@@ -207,6 +207,7 @@ import type * as fathom_recordings from "../fathom/recordings.js";
 import type * as fathom_recovery from "../fathom/recovery.js";
 import type * as fathom_review from "../fathom/review.js";
 import type * as fathom_segments from "../fathom/segments.js";
+import type * as fathom_rules from "../fathom/rules.js";
 import type * as fathom_slices from "../fathom/slices.js";
 import type * as fathom_split from "../fathom/split.js";
 import type * as fathom_tokens from "../fathom/tokens.js";
@@ -909,6 +910,7 @@ declare const fullApi: ApiFromModules<{
   "fathom/recovery": typeof fathom_recovery;
   "fathom/review": typeof fathom_review;
   "fathom/segments": typeof fathom_segments;
+  "fathom/rules": typeof fathom_rules;
   "fathom/slices": typeof fathom_slices;
   "fathom/split": typeof fathom_split;
   "fathom/tokens": typeof fathom_tokens;

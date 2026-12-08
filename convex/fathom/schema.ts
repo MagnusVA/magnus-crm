@@ -1,5 +1,6 @@
 import { defineTable } from "convex/server";
 import { v } from "convex/values";
+import { autoRule, deskReason, matchMethod } from "./validators";
 
 /** A page-by-page sync window on a grant: live or history (closerSync.ts). */
 export const syncSlot = v.object({
@@ -313,15 +314,14 @@ export const fathomTables = {
       v.literal("unmatched"),
       v.literal("ignored"),
     ),
-    matchMethod: v.optional(
-      v.union(
-        v.literal("time_email"),
-        v.literal("time_url"),
-        v.literal("time_only"),
-        v.literal("speaker_name"),
-        v.literal("manual"),
-      ),
-    ),
+    matchMethod: v.optional(matchMethod),
+    // A person has decided about this recording at some point. It survives an
+    // undo, and automation never moves or dismisses a marked recording.
+    humanDecided: v.optional(v.literal(true)),
+    // Why it is waiting or was set aside, as the matcher last saw it.
+    deskReason: v.optional(deskReason),
+    // The rule that made the current automatic decision. Cleared by any person's decision.
+    autoRule: v.optional(autoRule),
     rawEventId: v.optional(v.id("fathomWebhookEvents")),
     createdAt: v.number(),
     matchedAt: v.optional(v.number()),

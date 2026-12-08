@@ -6,6 +6,7 @@ import {
   assertActivityEventCountEntries,
   backfillActivityEventCountEntries,
 } from "./reporting/activityEventCounts";
+import { humanSignals } from "./fathom/rules";
 import { Migrations } from "@convex-dev/migrations";
 import { v } from "convex/values";
 import { internalMutation, internalQuery, type MutationCtx } from "./_generated/server";
@@ -1502,6 +1503,32 @@ export const assertFathomRecorderNames = migrations.define({
   migrateOne: async (ctx, recording) => {
     if (!recording.recorderDisplayName && (await rosterNameFor(ctx, recording)))
       throw new Error(`Recording ${recording._id} lacks the roster's recorder name`);
+  },
+});
+
+// Recordings desk rules (convex/fathom/rules.ts). Run both right after the
+// deploy, in this order. No matching rule can be switched on, and the re-check
+// writes nothing, until the assert has passed after the backfill's latest run.
+// `fathom/rules:humanMarkPreview` reports what the backfill would mark first.
+export const backfillFathomHumanDecided = migrations.define({
+  table: "callRecordings",
+  batchSize: 50,
+  migrateOne: async (ctx, recording) => {
+    if (recording.humanDecided) return;
+    if ((await humanSignals(ctx, recording)).length > 0) return { humanDecided: true as const };
+  },
+});
+
+export const assertFathomHumanDecided = migrations.define({
+  table: "callRecordings",
+  batchSize: 50,
+  migrateOne: async (ctx, recording) => {
+    if (recording.humanDecided) return;
+    const signals = await humanSignals(ctx, recording);
+    if (signals.length > 0)
+      throw new Error(
+        `Recording ${recording._id} was decided by a person (${signals.join(", ")}) and isn't marked`,
+      );
   },
 });
 

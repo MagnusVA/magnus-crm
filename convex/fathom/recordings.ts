@@ -12,7 +12,7 @@ import type { CrmRole } from "../lib/roleMapping";
 import { rejectRequest } from "../lib/observability/errors";
 import { WEB, type Provenance } from "../lib/outcomeCores";
 import { readLiveQueryRows } from "../lib/liveQueryBounds";
-import { actionItem, meetingStatus } from "./validators";
+import { actionItem, matchMethod, meetingStatus } from "./validators";
 import { onRecordingUnmatchedForInsights } from "../callInsights/trigger";
 import {
   addWaitingPart,
@@ -40,15 +40,7 @@ export const recordingView = v.object({
   minutes: v.number(),
   summary: v.optional(v.string()),
   actionItems: v.array(actionItem),
-  matchMethod: v.optional(
-    v.union(
-      v.literal("time_email"),
-      v.literal("time_url"),
-      v.literal("time_only"),
-      v.literal("speaker_name"),
-      v.literal("manual"),
-    ),
-  ),
+  matchMethod: v.optional(matchMethod),
   transcriptPageCount: v.number(),
   transcriptDeletedAt: v.optional(v.number()),
   recordedByUserId: v.optional(v.id("users")),
