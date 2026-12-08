@@ -812,41 +812,62 @@ const overlaps = (ranges: { startLine: number; endLineExclusive: number }[]) => 
   );
 };
 
+type ConsensusArgs = {
+  sourceId: Id<"callRecordings">;
+  expectedRevision: number;
+  epoch: number;
+  /**
+   * `leadId`: the person whose lines the range holds. `emails`: the emails
+   * of the speakers who identify that person, checked again here and never
+   * stored or logged.
+   */
+  ranges: (VerifiedRange & { partId: Id<"callRecordings">; leadId: Id<"leads">; emails?: string[] })[];
+};
+
 /**
  * Gives waiting parts the ranges the three models agreed on. False, with
  * nothing written, when the source changed since the job read it, a person
  * has split it by hand, or a range is unusable; the caller deletes its files.
  */
-export async function installConsensus(
+export async function installConsensus(ctx: MutationCtx, args: ConsensusArgs, now: number): Promise<boolean> {
+  return (await installAgreed(ctx, args, now)) === "installed";
+}
+
+/**
+ * `installConsensus`, saying why nothing was written. "email_conflict" and
+ * "email_capped": an email that identified a range's person now belongs to
+ * someone else in the tenant, or that couldn't be checked.
+ */
+export async function installAgreed(
   ctx: MutationCtx,
-  args: {
-    sourceId: Id<"callRecordings">;
-    expectedRevision: number;
-    epoch: number;
-    /** `leadId`: the person whose lines the range holds. */
-    ranges: (VerifiedRange & { partId: Id<"callRecordings">; leadId: Id<"leads"> })[];
-  },
+  args: ConsensusArgs,
   now: number,
-): Promise<boolean> {
+): Promise<"installed" | "stale" | "email_conflict" | "email_capped"> {
   const source = await ctx.db.get("callRecordings", args.sourceId);
-  if (!source || isPart(source) || (source.partsRevision ?? 0) !== args.expectedRevision) return false;
+  if (!source || isPart(source) || (source.partsRevision ?? 0) !== args.expectedRevision) return "stale";
   // The transcript expired or was removed while the job ran: its copies aren't kept.
-  if (!readable(source, now)) return false;
+  if (!readable(source, now)) return "stale";
   const tenant = await ctx.db.get("tenants", source.tenantId);
-  if (splitMode(tenant) !== "auto" || splitEpoch(tenant) !== args.epoch) return false;
+  if (splitMode(tenant) !== "auto" || splitEpoch(tenant) !== args.epoch) return "stale";
   const parts = await partsOf(ctx, args.sourceId);
-  if (parts.some((part) => part.slice?.verifiedBy === "manual")) return false;
+  if (parts.some((part) => part.slice?.verifiedBy === "manual")) return "stale";
   const lineCount = source.transcriptLineCount ?? 0;
   if (overlaps(args.ranges) || args.ranges.some((r) => r.startLine < 0 || r.endLineExclusive > lineCount))
-    return false;
+    return "stale";
   const byId = new Map(parts.map((part) => [part._id, part]));
-  if (args.ranges.some((r) => !byId.has(r.partId) || partReady(byId.get(r.partId)!))) return false;
+  if (args.ranges.some((r) => !byId.has(r.partId) || partReady(byId.get(r.partId)!))) return "stale";
   // A meeting that moved to another person since the job read it would get the first person's lines.
   for (const range of args.ranges) {
     const meeting = await ctx.db.get("meetings", byId.get(range.partId)!.meetingId!);
-    if (!meeting || (await leadOfMeeting(ctx, meeting)) !== range.leadId) return false;
+    if (!meeting || (await leadOfMeeting(ctx, meeting)) !== range.leadId) return "stale";
   }
-  for (const { leadId: _leadId, partId, ...range } of args.ranges) {
+  // The whole-recording rules' check, on the emails that justify each range:
+  // one that became another person's while the models voted means a person looks.
+  for (const range of args.ranges) {
+    const held = await guestEmailsHold(ctx, source.tenantId, [...new Set(range.emails ?? [])], range.leadId);
+    if (held !== "ok") return held === "conflict" ? "email_conflict" : "email_capped";
+  }
+  for (const { leadId: _leadId, emails: _emails, partId, ...range } of args.ranges) {
     const part = byId.get(partId)!;
     await ctx.db.patch(
       "callRecordings",
@@ -859,7 +880,7 @@ export async function installConsensus(
     partsRevision: args.expectedRevision + 1,
   });
   await requestSplit(ctx, source._id, now);
-  return true;
+  return "installed";
 }
 
 /**

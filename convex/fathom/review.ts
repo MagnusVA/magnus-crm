@@ -753,6 +753,15 @@ export const setSplitMode = mutation({
         "Someone else changed this setting. Check what it says now and choose again.",
       );
     if (previous === args.mode) return null;
+    // Splits from the last time it was on must all be off before it goes on again.
+    if (args.mode === "auto") {
+      const left = await endedConsensus(ctx, tenant._id);
+      if (left.found || !left.complete)
+        throw rejectRequest(
+          "fathom.split_cleanup_running",
+          "Automatic splits from the last time this was on are still being taken off their meetings. Try again in a minute.",
+        );
+    }
     const leavingAuto = previous === "auto";
     await ctx.db.patch("tenants", tenant._id, {
       fathomSplit: {
@@ -774,20 +783,53 @@ export const setSplitMode = mutation({
   },
 });
 
-/** Takes every automatic split from an older epoch off its meeting, a page at a time. */
-export const revokeConsensus = internalMutation({
+/** Consensus parts read per page when taking automatic splits off. */
+const REVOKE_PAGE = 20;
+/** Consensus parts read when asking whether any from an ended epoch is left. */
+const ENDED_SCAN = 200;
+
+/**
+ * Whether a part still holds an automatic split from an epoch other than the
+ * tenant's current one. `complete` is false when there were more consensus
+ * parts than one read covers, so `found: false` doesn't settle it.
+ */
+async function endedConsensus(ctx: QueryCtx | MutationCtx, tenantId: Id<"tenants">) {
+  const tenant = await ctx.db.get("tenants", tenantId);
+  const epoch = splitEpoch(tenant);
+  const rows = await ctx.db
+    .query("callRecordings")
+    .withIndex("by_tenantId_and_slice_verifiedBy", (q) => q.eq("tenantId", tenantId).eq("slice.verifiedBy", "consensus"))
+    .take(ENDED_SCAN + 1);
+  return {
+    found: rows.slice(0, ENDED_SCAN).some((part) => part.slice?.epoch !== epoch),
+    complete: rows.length <= ENDED_SCAN,
+  };
+}
+
+/** The check `setSplitMode` makes before automatic splits go on again. */
+export const endedConsensusLeft = internalQuery({
   args: { tenantId: v.id("tenants") },
+  returns: v.object({ found: v.boolean(), complete: v.boolean() }),
+  handler: (ctx, args) => endedConsensus(ctx, args.tenantId),
+});
+
+/**
+ * Takes every automatic split from an older epoch off its meeting, a page at
+ * a time, through to the last consensus part.
+ */
+export const revokeConsensus = internalMutation({
+  args: { tenantId: v.id("tenants"), cursor: v.optional(v.union(v.string(), v.null())) },
   returns: v.null(),
   handler: async (ctx, args) => {
     const tenant = await ctx.db.get("tenants", args.tenantId);
     const epoch = splitEpoch(tenant);
-    const parts = await ctx.db
+    const page = await ctx.db
       .query("callRecordings")
       .withIndex("by_tenantId_and_slice_verifiedBy", (q) =>
         q.eq("tenantId", args.tenantId).eq("slice.verifiedBy", "consensus"),
       )
-      .take(100);
-    const old = parts.filter((part) => part.slice?.epoch !== epoch || tenant?.fathomSplit?.mode !== "auto").slice(0, 20);
+      .paginate({ cursor: args.cursor ?? null, numItems: REVOKE_PAGE });
+    const old = page.page.filter((part) => part.slice?.epoch !== epoch || tenant?.fathomSplit?.mode !== "auto");
     const now = Date.now();
     const sources = new Set<Id<"callRecordings">>();
     for (const part of old) {
@@ -801,8 +843,11 @@ export const revokeConsensus = internalMutation({
       await ctx.db.patch("callRecordings", sourceId, { partsRevision: (source.partsRevision ?? 0) + 1 });
       await requestSplit(ctx, sourceId, now);
     }
-    if (old.length === 20)
-      await ctx.scheduler.runAfter(0, internal.fathom.review.revokeConsensus, args);
+    if (!page.isDone)
+      await ctx.scheduler.runAfter(0, internal.fathom.review.revokeConsensus, {
+        tenantId: args.tenantId,
+        cursor: page.continueCursor,
+      });
     return null;
   },
 });
