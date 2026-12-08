@@ -38,6 +38,10 @@ export function mayWithdraw(row: Doc<"callRecordings">, viewer: Pick<RecordingAc
  *
  * Writes nothing unless the recording is still at `expectedRevision` and the
  * decision is still Magnus's alone.
+ *
+ * One thing isn't put back: a recording that waited as several calls with no
+ * part, and was then placed whole, comes back as one call. The evidence that
+ * placed it read it as one, and the old flag is what kept it stuck.
  */
 export async function withdrawAutomatic(
   ctx: MutationCtx,
