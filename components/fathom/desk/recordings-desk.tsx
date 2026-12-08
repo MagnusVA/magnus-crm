@@ -632,6 +632,7 @@ function Desk({ rows, aside }: { rows: DeskRow[]; aside: Aside }) {
 
       {searching && row ? (
         <MeetingSearch
+          recordingId={row.recordingId}
           meetings={bookings?.meetings}
           capped={bookings?.capped ?? false}
           onPick={(meeting) =>
