@@ -14,6 +14,7 @@ import { FathomRetry } from "./client";
 import { applyEvidence, installConsensus, requestSplit } from "./parts";
 import * as tokens from "./tokens";
 import { readTranscriptPage } from "./transcript";
+import { insertRecording } from "../../tests/fathomRuleFixtures";
 
 vi.mock("convex/server", async (importOriginal) => ({
   ...(await importOriginal<typeof import("convex/server")>()),
@@ -332,8 +333,9 @@ describe("a recording with two prospects", () => {
     expect(await save(f.closer, { calls: [calls[0], { ...calls[1], startMs: calls[0].startMs }] })).toBe(
       "fathom.split_invalid",
     );
+    // Only an admin places a call on another closer's booking (crossCloser.test.ts).
     const theirs = await meeting(f, "Sam Okafor", START + 60 * MIN, f.otherId);
-    expect(await save(f.admin, { calls: [calls[0], { ...calls[1], meetingId: theirs }] })).toBe(
+    expect(await save(f.closer, { calls: [calls[0], { ...calls[1], meetingId: theirs }] })).toBe(
       "fathom.meeting_forbidden",
     );
     // Nothing changed, and no slice file was left behind.
@@ -411,26 +413,32 @@ describe("a recording with two prospects", () => {
       }),
     );
     const lead = { dana: await leadOf(f.danaId), rui: await leadOf(f.ruiId) };
-    const outcome = await f.t.run((ctx) =>
-      applyEvidence(
-        ctx,
-        recordingId,
-        {
-          links: [
-            // A person took Rui's meeting off; the evidence for Sam names the person Dana's meeting is with.
-            { meetingId: f.ruiId, method: "speaker_name", leadId: lead.rui },
-            { meetingId: samId, method: "speaker_name", leadId: lead.dana },
-            { meetingId: f.danaId, method: "speaker_name", leadId: lead.dana },
-          ],
-          suggestions: [f.ruiId],
-          whole: false,
-        },
-        NOW,
-      ),
-    );
+    const apply = () =>
+      f.t.run((ctx) =>
+        applyEvidence(
+          ctx,
+          recordingId,
+          {
+            links: [
+              // A person took Rui's meeting off; the evidence for Sam names the person Dana's meeting is with.
+              { meetingId: f.ruiId, method: "speaker_name", leadId: lead.rui },
+              { meetingId: samId, method: "speaker_name", leadId: lead.dana },
+              { meetingId: f.danaId, method: "speaker_name", leadId: lead.dana },
+            ],
+            suggestions: [f.ruiId],
+            whole: false,
+          },
+          NOW,
+        ),
+      );
+    // A meeting a person took off is a decision about the recording: the matcher leaves all of it alone.
+    expect(await apply()).toBe("untouched");
+    expect((await rows(f)).filter((r) => r.sourceRecordingId === recordingId)).toEqual([]);
+    await f.t.run((ctx) => ctx.db.patch("callRecordings", recordingId, { rejectedMeetingIds: undefined }));
+    const outcome = await apply();
     expect(outcome).toBe("shared");
     const after = (await rows(f)).filter((r) => r.sourceRecordingId === recordingId);
-    expect(after.map((r) => r.meetingId)).toEqual([f.danaId]);
+    expect(after.map((r) => r.meetingId).sort()).toEqual([f.danaId, f.ruiId].sort());
     expect((await rows(f)).find((r) => r._id === recordingId)?.suggestedMeetingIds).toBeUndefined();
   });
 
@@ -1229,6 +1237,197 @@ describe("the three-model split check", () => {
   });
 });
 
+/** Runs `change` once, while the three models are being asked. */
+function whileVoting(change: () => Promise<unknown>) {
+  const ask = globalThis.fetch;
+  let pending = true;
+  vi.stubGlobal("fetch", async (...args: Parameters<typeof fetch>) => {
+    if (pending) {
+      pending = false;
+      await change();
+    }
+    return ask(...args);
+  });
+}
+const DANA_EMAIL = "dana@example.com";
+/** Dana joins under her own email, which is her person's: her speaker identifies her by it. */
+const emailTranscript = sharedTranscript.map((line) =>
+  line.speaker.display_name === "Dana Whitfield"
+    ? { ...line, speaker: { ...line.speaker, matched_calendar_invitee_email: DANA_EMAIL } }
+    : line,
+);
+const leadOf = (f: Fixture, meetingId: Id<"meetings">) =>
+  f.t.run(async (ctx) => (await ctx.db.get("opportunities", (await ctx.db.get("meetings", meetingId))!.opportunityId))!.leadId);
+const claimEmail = (f: Fixture, leadId: Id<"leads">, copies = 1) =>
+  f.t.run(async (ctx) => {
+    for (let i = 0; i < copies; i++)
+      await ctx.db.insert("leadIdentifiers", {
+        tenantId: f.tenantId,
+        leadId,
+        type: "email",
+        value: DANA_EMAIL,
+        rawValue: DANA_EMAIL,
+        source: "manual_entry",
+        confidence: "verified",
+        createdAt: NOW,
+      });
+  });
+
+describe("making automatic splits safe to switch on", () => {
+  it.each([
+    ["nothing changed", null, "agreed", undefined],
+    ["another person was given the email", "claimed", "stale", "email_conflict"],
+    ["the email's owners can't all be read", "capped", "stale", "email_capped"],
+  ] as const)("checks the emails that identify each call at install: %s", async (_name, change, status, reason) => {
+    const f = await fixture("auto");
+    gateway({ gpt: [1], claude: [1], jev: [1] });
+    const danaLead = await leadOf(f, f.danaId);
+    await f.t.run((ctx) => ctx.db.patch("leads", danaLead, { email: DANA_EMAIL }));
+    await ingest(f, payload({ transcript: emailTranscript }));
+    const filesBefore = await files(f);
+    if (change === "claimed") whileVoting(async () => claimEmail(f, await leadOf(f, f.ruiId)));
+    // More rows for one email than a check reads.
+    if (change === "capped") whileVoting(() => claimEmail(f, danaLead, 17));
+    const done = await runSplit(f);
+    expect(done).toMatchObject({ status });
+    expect(done.reason).toBe(reason);
+    // The emails are checked, never kept.
+    expect(JSON.stringify(done)).not.toContain(DANA_EMAIL);
+    const after = await state(f);
+    if (change === null) {
+      expect(after.dana).toMatchObject({ slice: { verifiedBy: "consensus" } });
+      return;
+    }
+    expect(after.source).toMatchObject({ reviewState: "needs_review", reviewReason: "split_needed" });
+    expect(after.dana?.slice).toBeUndefined();
+    expect(after.rui?.slice).toBeUndefined();
+    expect(await files(f)).toBe(filesBefore);
+  });
+
+  it("installs nothing from a vote that arrives after the mode changed, even back to automatic", async () => {
+    const f = await fixture("auto");
+    gateway({ gpt: [1], claude: [1], jev: [1] });
+    await ingest(f);
+    whileVoting(async () => {
+      await f.admin.mutation(api.fathom.review.setSplitMode, { mode: "manual" });
+      await f.admin.mutation(api.fathom.review.setSplitMode, { mode: "auto" });
+    });
+    expect(await runSplit(f)).toMatchObject({ status: "stale", epoch: 0 });
+    const after = await state(f);
+    expect(after.dana?.slice).toBeUndefined();
+    expect(after.rui?.slice).toBeUndefined();
+    expect((await f.t.run((ctx) => ctx.db.get("tenants", f.tenantId)))?.fathomSplit).toMatchObject({ mode: "auto", epoch: 1 });
+  });
+
+  it("installs nothing from a worker that started before the deploy and sends no emails", async () => {
+    const f = await fixture("auto");
+    gateway({ gpt: [1], claude: [1], jev: [1] });
+    await ingest(f);
+    const before = await state(f);
+    const queued = await job(f);
+    const storageId = await f.t.run(async (ctx) => {
+      await ctx.db.patch("fathomSplitJobs", queued._id, { status: "running", claim: { token: "old", leaseUntil: NOW + 60_000 } });
+      return ctx.storage.store(new Blob(["[]"], { type: "application/json" }));
+    });
+    const used = await f.t.mutation(internal.fathom.split.finish, {
+      jobId: queued._id,
+      token: "old",
+      outcome: "agreed",
+      ranges: [
+        {
+          partId: before.dana!._id,
+          meetingId: f.danaId,
+          leadId: await leadOf(f, f.danaId),
+          startLine: 0,
+          endLineExclusive: 1,
+          startMs: 0,
+          endMs: 1_000,
+          omitLines: [],
+          lineCount: 1,
+          storageId,
+        },
+      ],
+    });
+    expect(used).toBe(false);
+    expect(await job(f)).toMatchObject({ status: "stale", reason: "email_capped" });
+    const after = await state(f);
+    expect(after.dana?.slice).toBeUndefined();
+    expect(after.source).toMatchObject({ reviewState: "needs_review", reviewReason: "split_needed" });
+  });
+
+  it("keeps a split a person saved while the models were voting", async () => {
+    const f = await fixture("auto");
+    gateway({ gpt: [1], claude: [1], jev: [1] });
+    await ingest(f);
+    const { source, detail, calls } = await proposed(f);
+    whileVoting(() =>
+      f.closer.action(api.fathom.review.saveSplit, { recordingId: source._id, expectedRevision: detail.partsRevision, calls }),
+    );
+    expect(await runSplit(f)).toMatchObject({ status: "stale" });
+    const after = await state(f);
+    expect(after.dana).toMatchObject({ slice: { verifiedBy: "manual" } });
+    expect(after.rui).toMatchObject({ slice: { verifiedBy: "manual" } });
+  });
+
+  it("takes off every automatic split from ended epochs, however many come first from the current one", async () => {
+    const f = await fixture();
+    await f.t.run(async (ctx) => {
+      await ctx.db.patch("tenants", f.tenantId, {
+        fathomSplit: { mode: "auto", epoch: 2, changedAt: NOW, changedByUserId: f.adminId },
+      });
+      const sourceId = await insertRecording(ctx, { tenantId: f.tenantId, userId: f.closerId, fathomRecordingId: 900, at: START });
+      const { _id: _ignored, _creationTime: _created, ...source } = (await ctx.db.get("callRecordings", sourceId))!;
+      const part = (verifiedBy: "consensus" | "manual", epoch?: number) =>
+        ctx.db.insert("callRecordings", {
+          ...source,
+          sourceRecordingId: sourceId,
+          matchStatus: "matched",
+          slice: { startLine: 0, endLineExclusive: 1, startMs: 0, endMs: MIN, verifiedBy, ...(epoch !== undefined ? { epoch } : {}) },
+        });
+      // The current epoch's come first, more than one page's worth.
+      for (let i = 0; i < 120; i++) await part("consensus", 2);
+      for (const epoch of [0, 1]) for (let i = 0; i < 25; i++) await part("consensus", epoch);
+      for (let i = 0; i < 3; i++) await part("manual");
+    });
+    expect(await f.t.query(internal.fathom.review.endedConsensusLeft, { tenantId: f.tenantId })).toEqual({
+      found: true,
+      complete: true,
+    });
+    await f.t.mutation(internal.fathom.review.revokeConsensus, { tenantId: f.tenantId });
+    await f.t.finishAllScheduledFunctions(vi.runAllTimers);
+    const all = await f.t.run((ctx) => ctx.db.query("callRecordings").take(500));
+    const live = all.filter((r) => r.sourceRecordingId && r.matchStatus === "matched");
+    expect(live.filter((r) => r.slice?.verifiedBy === "consensus").map((r) => r.slice?.epoch)).toEqual(Array(120).fill(2));
+    expect(live.filter((r) => r.slice?.verifiedBy === "manual")).toHaveLength(3);
+    expect(all.filter((r) => r.matchStatus === "ignored")).toHaveLength(50);
+    expect((await scheduled(f, "fathom/review:revokeConsensus")).length).toBeGreaterThan(5);
+    expect(await f.t.query(internal.fathom.review.endedConsensusLeft, { tenantId: f.tenantId })).toEqual({
+      found: false,
+      complete: true,
+    });
+  });
+
+  it("won't switch automatic splits back on until the last ones are off", async () => {
+    const f = await fixture("auto");
+    gateway({ gpt: [1], claude: [1], jev: [1] });
+    await ingest(f);
+    await runSplit(f);
+    await f.admin.mutation(api.fathom.review.setSplitMode, { mode: "manual" });
+    expect(await f.t.query(internal.fathom.review.endedConsensusLeft, { tenantId: f.tenantId })).toMatchObject({ found: true });
+    expect(
+      await f.admin.mutation(api.fathom.review.setSplitMode, { mode: "auto" }).then(() => "ok", getErrorCode),
+    ).toBe("fathom.split_cleanup_running");
+    expect((await f.t.run((ctx) => ctx.db.get("tenants", f.tenantId)))?.fathomSplit).toMatchObject({ mode: "manual" });
+    await f.t.mutation(internal.fathom.review.revokeConsensus, { tenantId: f.tenantId });
+    expect(await f.t.query(internal.fathom.review.endedConsensusLeft, { tenantId: f.tenantId })).toEqual({
+      found: false,
+      complete: true,
+    });
+    await f.admin.mutation(api.fathom.review.setSplitMode, { mode: "auto" });
+    expect((await f.t.run((ctx) => ctx.db.get("tenants", f.tenantId)))?.fathomSplit).toMatchObject({ mode: "auto", epoch: 1 });
+  });
+});
+
 describe("the Recordings desk", () => {
   const page = { numItems: 50, cursor: null };
   const list = async (as: Fixture["closer"], lane: "split" | "unmatched") =>
@@ -1242,17 +1441,24 @@ describe("the Recordings desk", () => {
     await ingest(f);
     const { source } = await state(f);
     expect(await list(f.admin, "split")).toMatchObject([
-      { recordingId: source._id, group: "set_times", linked: true, recorder: { userId: f.closerId, name: "Casey Closer" } },
+      {
+        recordingId: source._id,
+        group: "set_times",
+        calls: ["Dana Whitfield", "Rui Almeida"],
+        recorder: { userId: f.closerId, name: "Casey Closer" },
+      },
     ]);
     await runSplit(f);
-    expect(await list(f.closer, "split")).toMatchObject([{ group: "save_split", people: ["Dana Whitfield", "Rui Almeida"] }]);
+    expect(await list(f.closer, "split")).toMatchObject([{ group: "save_split", calls: ["Dana Whitfield", "Rui Almeida"] }]);
     expect(await list(f.closer, "unmatched")).toEqual([]);
     expect(await list(f.other, "split")).toEqual([]);
     expect(await open(f, source._id, f.other).then(() => "ok", getErrorCode)).toBe("fathom.recording_forbidden");
 
-    // With its transcript gone there is nothing left to check: its calls stay on their meetings.
+    // With its transcript gone its times can't be checked, but it still waits for a person: it goes
+    // whole on one meeting, or isn't a sales call.
     await f.t.run((ctx) => ctx.db.patch("callRecordings", source._id, { transcriptExpiresAt: NOW }));
-    expect(await list(f.admin, "split")).toEqual([]);
+    expect(await list(f.admin, "split")).toMatchObject([{ recordingId: source._id, group: "find_meeting" }]);
+    expect((await list(f.admin, "split"))[0].transcriptUntil).toBeUndefined();
     expect(await open(f, source._id)).toMatchObject({ transcript: "gone", speakers: [], opening: [] });
   });
 
@@ -1406,7 +1612,7 @@ describe("the Recordings desk", () => {
     const unknown = [closerLine(0), ...talk("iPhone", 1, 20, DANA), closerLine(22), ...talk("Galaxy S21", 30, 50, RUI)];
     await ingest(f, payload({ transcript: unknown }));
     const [row] = await rows(f);
-    expect(await list(f.admin, "unmatched")).toMatchObject([{ group: "set_times", linked: false }]);
+    expect(await list(f.admin, "unmatched")).toMatchObject([{ group: "set_times", calls: [] }]);
     await f.closer.mutation(api.fathom.recordings.attach, { recordingId: row._id, meetingId: f.danaId });
     const { source } = await state(f);
     expect(

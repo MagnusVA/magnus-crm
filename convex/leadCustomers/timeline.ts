@@ -164,6 +164,7 @@ const TIMELINE_LABELS: Record<string, string> = {
   "meeting.canceled": "Call canceled",
   "meeting.no_show": "Marked a no-show",
   "meeting.no_show_reverted": "No-show undone",
+  "meeting.missed_corrected": "Missed call recorded as held",
   "meeting.status_changed": "Call attendance changed",
   "followUp.created": "Task created",
   "followUp.booked": "Follow-up call booked",

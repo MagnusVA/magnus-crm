@@ -13,6 +13,11 @@ import {
 } from "../lib/paymentHelpers";
 import { completeMeetingForOutcome } from "../lib/meetingOutcomeCompletion";
 import { assertCanRecordMeetingOutcome } from "../lib/outcomeEligibility";
+import {
+  assertMissedResultRecorded,
+  correctMissedMeetingForResult,
+  expectedMissedStatusValidator,
+} from "../lib/missedMeetingResult";
 import { transitionOpportunity } from "../lib/opportunityActivity";
 import {
   assertCoreRole,
@@ -66,10 +71,16 @@ export const logPayment = mutation({
     paymentType: paymentTypeValidator,
     proofFileId: v.optional(v.id("_storage")),
     fromSuggestion: v.optional(fromSuggestionValidator),
+    // The card saw a missed meeting with a confirmed recording: the save
+    // corrects it first (lib/missedMeetingResult.ts).
+    expectedStatus: expectedMissedStatusValidator,
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, { expectedStatus, ...args }) => {
     const actor = await requireTenantUser(ctx, [...MEETING_PAYMENT_ROLES]);
-    return await recordMeetingPayment(ctx, actor, args, WEB);
+    const correction = await correctMissedMeetingForResult(ctx, actor, { ...args, expectedStatus });
+    const paymentId = await recordMeetingPayment(ctx, actor, args, WEB);
+    await assertMissedResultRecorded(ctx, correction);
+    return paymentId;
   },
 });
 

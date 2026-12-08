@@ -23,7 +23,7 @@ import {
   type Staff,
 } from "./evidence";
 import { loadMatchContext } from "./ingest";
-import { installConsensus, isPart, partReady, partsOf, requestSplit, splitEpoch } from "./parts";
+import { installAgreed, isPart, partReady, partsOf, requestSplit, splitEpoch } from "./parts";
 import {
   agreedCuts,
   anchorsFor,
@@ -368,6 +368,10 @@ const rangeValidator = v.object({
   omitLines: v.array(v.number()),
   lineCount: v.number(),
   storageId: v.optional(v.id("_storage")),
+  // The emails of the speakers who identify the range's person, checked again
+  // at install. Never stored on the job or logged. Optional only for a worker
+  // that started before a deploy and doesn't send them: its split isn't installed.
+  emails: v.optional(v.array(v.string())),
 });
 
 /**
@@ -407,9 +411,12 @@ export const finish = internalMutation({
     }
     let status: Doc<"fathomSplitJobs">["status"] = a.outcome === "retry" ? "failed" : a.outcome;
     let used = false;
+    let refused: string | undefined;
     const ranges = a.ranges ?? [];
     if (a.outcome === "agreed" && job.mode === "auto") {
-      used = await installConsensus(
+      // Ranges without their emails can't be checked, so a person looks.
+      const unchecked = ranges.some((r) => r.storageId && r.emails === undefined);
+      const installed = unchecked ? ("email_capped" as const) : await installAgreed(
         ctx,
         {
           sourceId: job.recordingId,
@@ -427,19 +434,22 @@ export const finish = internalMutation({
                   omitLines: r.omitLines,
                   storageId: r.storageId,
                   lineCount: r.lineCount,
+                  emails: r.emails,
                 }]
               : [],
           ),
         },
         now,
       );
+      used = installed === "installed";
       if (!used) status = "stale";
+      if (installed === "email_conflict" || installed === "email_capped") refused = installed;
     }
     if (!used) await dropStaged(ctx, job);
     await ctx.db.patch("fathomSplitJobs", job._id, {
       stagedStorageIds: undefined,
       status,
-      reason: used || a.outcome === "agreed" ? (status === "stale" ? "parts_changed" : undefined) : a.reason,
+      reason: used || a.outcome === "agreed" ? (status === "stale" ? (refused ?? "parts_changed") : undefined) : a.reason,
       claim: undefined,
       spentMicroUsd,
       finishedAt: now,
@@ -469,7 +479,7 @@ export const finish = internalMutation({
       recordingId: job.recordingId,
       status,
       mode: job.mode,
-      reason: a.reason,
+      reason: refused ?? a.reason,
       spentMicroUsd,
     });
     return used;
@@ -613,6 +623,7 @@ export const run = internalAction({
       });
       if (!checked.ok) return void (await end("disagreed", checked.reason));
       const partOf = new Map(c.parts.map((p) => [p.partId, p]));
+      const anchorsOf = new Map(parts.map((p) => [p.part, p.anchors]));
       const ranges: (typeof rangeValidator.type)[] = [];
       for (const range of checked.ranges) {
         let storageId: Id<"_storage"> | undefined;
@@ -638,6 +649,7 @@ export const run = internalAction({
           omitLines: range.omitLines,
           lineCount: range.endLineExclusive - range.startLine - range.omitLines.length,
           ...(storageId ? { storageId } : {}),
+          emails: (anchorsOf.get(range.part) ?? []).flatMap((at) => speakers[at].email ?? []),
         });
       }
       if (!(await end("agreed", undefined, ranges)))

@@ -12,9 +12,10 @@ import {
   CheckIcon,
   ClockIcon,
   CornerUpLeftIcon,
+  VideoIcon,
   XIcon,
 } from "lucide-react";
-import type { Doc } from "@/convex/_generated/dataModel";
+import type { Doc, Id } from "@/convex/_generated/dataModel";
 import { Button } from "@/components/ui/button";
 import { formatCurrency } from "@/lib/format-currency";
 import {
@@ -123,12 +124,21 @@ export function OutcomeSection({
     viewerRole === "tenant_master" || viewerRole === "tenant_admin";
   const awaiting = isAwaitingOutcome(opportunity);
   const hasActiveFollowUp = activeFollowUp !== null;
-  const canRecord =
-    meeting.status === "scheduled" &&
-    awaiting &&
+  // A canceled or no-show call with a confirmed recording: its result can
+  // still be recorded, which marks it held (convex/lib/missedMeetingResult.ts).
+  const missedResult = detail.missedResult;
+  const recordsMissed =
+    missedResult?.canRecord === true &&
     (viewerIsCloser || viewerIsAdmin) &&
-    (viewerIsAdmin || eligible) &&
     !hasActiveFollowUp;
+  const expectedStatus = recordsMissed ? missedResult.status : undefined;
+  const canRecord =
+    recordsMissed ||
+    (meeting.status === "scheduled" &&
+      awaiting &&
+      (viewerIsCloser || viewerIsAdmin) &&
+      (viewerIsAdmin || eligible) &&
+      !hasActiveFollowUp);
 
   const leadName = lead.fullName ?? lead.email ?? null;
   const firstName = firstNameOf(lead.fullName);
@@ -178,6 +188,25 @@ export function OutcomeSection({
         leadName={firstName}
         onDismiss={() => setRescheduleLinkUrl(null)}
       />
+    );
+  } else if (recordsMissed) {
+    body = (
+      <>
+        <MissedResultNote status={missedResult.status} />
+        {suggestion ? (
+          <SuggestionCard
+            suggestion={suggestion}
+            onUse={openFromSuggestion}
+            onOpenEmpty={openDialog}
+          />
+        ) : null}
+        <OutcomeQuestion
+          firstName={firstName}
+          mode={mode}
+          onPick={openDialog}
+          missed
+        />
+      </>
     );
   } else if (activeFollowUp && awaiting) {
     body = (
@@ -267,6 +296,13 @@ export function OutcomeSection({
 
   return (
     <>
+      {missedResult && !missedResult.canRecord && missedResult.reason ? (
+        <MissedResultRefusal
+          reason={missedResult.reason}
+          replacementMeetingId={missedResult.replacementMeetingId}
+          mode={mode}
+        />
+      ) : null}
       {body}
 
       {/* A dialog suspends on its first render; this boundary keeps that wait
@@ -280,6 +316,7 @@ export function OutcomeSection({
             leadName={leadName}
             defaultProgramId={defaultProgramId}
             suggestion={suggestionFor("payment")}
+            expectedStatus={expectedStatus}
             {...dialogState("payment")}
           />
         ) : null}
@@ -291,6 +328,7 @@ export function OutcomeSection({
               onSuccess={onStatusChanged}
               leadName={leadName}
               suggestion={suggestionFor("follow_up")}
+              expectedStatus={expectedStatus}
               {...dialogState("follow_up")}
             />
           ) : (
@@ -300,6 +338,7 @@ export function OutcomeSection({
               onSuccess={onStatusChanged}
               leadName={leadName}
               suggestion={suggestionFor("follow_up")}
+              expectedStatus={expectedStatus}
               {...dialogState("follow_up")}
             />
           )
@@ -332,6 +371,7 @@ export function OutcomeSection({
               onSuccess={onStatusChanged}
               leadName={leadName}
               suggestion={suggestionFor("lost")}
+              expectedStatus={expectedStatus}
               {...dialogState("lost")}
             />
           ) : (
@@ -341,6 +381,7 @@ export function OutcomeSection({
               onSuccess={onStatusChanged}
               leadName={leadName}
               suggestion={suggestionFor("lost")}
+              expectedStatus={expectedStatus}
               {...dialogState("lost")}
             />
           )
@@ -366,15 +407,19 @@ function OutcomeQuestion({
   firstName,
   mode,
   onPick,
+  missed = false,
 }: {
   firstName: string | null;
   mode: MeetingDetailMode;
   onPick: (dialog: OutcomeDialog) => void;
+  /** A missed call with a confirmed recording: only the result is asked. */
+  missed?: boolean;
 }) {
   // "Showed up" records nothing on its own: no mutation marks a call held
   // without its result, so it only opens step 2, whose choices each mark the
-  // call held as they write the deal's result.
-  const [showed, setShowed] = useState(false);
+  // call held as they write the deal's result. A missed call with a
+  // recording starts there: the recording says the call happened.
+  const [showed, setShowed] = useState(missed);
   const stepTwoHeading = useRef<HTMLHeadingElement>(null);
   const stepOneHeading = useRef<HTMLHeadingElement>(null);
   // Moving between the steps moves focus to the new question.
@@ -393,11 +438,13 @@ function OutcomeQuestion({
     >
       {showed ? (
         <>
-          <OutcomeHeading ref={stepTwoHeading} step="Step 2 of 2">
+          <OutcomeHeading ref={stepTwoHeading} step={missed ? undefined : "Step 2 of 2"}>
             How did the call end?
           </OutcomeHeading>
           <p className="px-4 text-muted-foreground @md:px-5">
-            {firstName ?? "The lead"} showed up. Each choice marks the call held.
+            {missed
+              ? "Each choice marks the call held."
+              : `${firstName ?? "The lead"} showed up. Each choice marks the call held.`}
           </p>
           <div className="grid gap-2.5 p-4 @md:px-5 @2xl:grid-cols-3">
             <ChoiceButton
@@ -422,6 +469,7 @@ function OutcomeQuestion({
               onClick={() => onPick("lost")}
             />
           </div>
+          {missed ? null : (
           <div className="flex items-center border-t bg-background px-4 py-1.5 @md:px-5">
             <Button
               variant="ghost"
@@ -436,6 +484,7 @@ function OutcomeQuestion({
               Back to &ldquo;Did {who} show up?&rdquo;
             </Button>
           </div>
+          )}
         </>
       ) : (
         <>
@@ -602,6 +651,50 @@ function ShortcutPill({
     >
       {children}
     </button>
+  );
+}
+
+// ─── A missed call with a recording ──────────────────────────────────────────
+
+const MISSED_WORDS = { canceled: "canceled", no_show: "a no-show" } as const;
+
+function MissedResultNote({ status }: { status: "canceled" | "no_show" }) {
+  return (
+    <p className="flex items-start gap-2 rounded-xl border border-dashed bg-card px-4 py-3 text-muted-foreground">
+      <VideoIcon className="mt-0.5 size-4 shrink-0" aria-hidden />
+      <span>
+        This call is marked {MISSED_WORDS[status]}, but its recording is confirmed.
+        Saving a result marks the call held.
+      </span>
+    </p>
+  );
+}
+
+function MissedResultRefusal({
+  reason,
+  replacementMeetingId,
+  mode,
+}: {
+  reason: string;
+  replacementMeetingId?: Id<"meetings">;
+  mode: MeetingDetailMode;
+}) {
+  const base = mode === "admin" ? "/workspace/pipeline/meetings" : "/workspace/closer/meetings";
+  return (
+    <p
+      role="status"
+      className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-dashed bg-card px-4 py-3 text-muted-foreground"
+    >
+      <VideoIcon className="size-4 shrink-0" aria-hidden />
+      <span className="min-w-0 flex-1">
+        This call has a confirmed recording. {reason}
+      </span>
+      {replacementMeetingId ? (
+        <Button asChild variant="outline" size="sm">
+          <Link href={`${base}/${replacementMeetingId}`}>Open the new meeting</Link>
+        </Button>
+      ) : null}
+    </p>
   );
 }
 

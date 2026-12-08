@@ -1,4 +1,4 @@
-import { v } from "convex/values";
+import { v, type Infer } from "convex/values";
 import { z } from "zod";
 import {
   internalAction,
@@ -12,7 +12,10 @@ import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import { log, reportError } from "../lib/observability/log";
 import {
+  evidenceProposal,
+  evidenceProposalFields,
   meetingSchema,
+  nonSalesEntry,
   parseTranscript,
   recordingFields,
   recordingInput,
@@ -24,15 +27,27 @@ import {
   assessWhole,
   CANDIDATE_AFTER_MS,
   CANDIDATE_BEFORE_MS,
+  guestResemblesAny,
   isStaffOnly,
+  listedOnly,
   matchEvidence,
+  MAX_GUEST_EMAILS,
+  MAX_SUGGESTIONS,
+  OVERLAP_BEFORE_MS,
   REAL_SPEECH_WORDS,
+  speakingGuestEmails,
+  speakingGuestLabels,
   staffForRecording,
   summarizeSpeakers,
+  timeNameMatch,
+  waitingReason,
   type Candidate,
+  type LinkMethod,
   type Staff,
+  type WholeVerdict,
 } from "./evidence";
-import { applyEvidence } from "./parts";
+import { applyEvidence, leadsNamed } from "./parts";
+import { FATHOM_RULES, ruleOn, type FathomRule } from "./rules";
 import { cutCandidates, guestFlags } from "./segments";
 import { FathomRetry } from "./client";
 import { FathomAuthLost, grantFetch } from "./tokens";
@@ -328,18 +343,7 @@ export const commit = internalMutation({
     transcriptStorageId: v.optional(v.id("_storage")),
     transcriptLineCount: v.number(),
     evidence: v.object({
-      links: v.array(
-        v.object({
-          meetingId: v.id("meetings"),
-          method: v.union(v.literal("time_email"), v.literal("speaker_name")),
-          // The person the evidence named: the meeting may be someone else's by the time this runs.
-          leadId: v.optional(v.id("leads")),
-        }),
-      ),
-      suggestions: v.array(v.id("meetings")),
-      whole: v.boolean(),
-      // No link, and more than one group of guests one after another.
-      several: v.boolean(),
+      ...evidenceProposalFields,
       // Two or more proven team members spoke and nobody else did.
       staffOnly: v.boolean(),
     }),
@@ -412,21 +416,12 @@ export const commit = internalMutation({
       await ctx.db.patch("fathomCloserConnections", connection._id, {
         lastOwnRecordingAt: data.recordingEndAt,
       });
-    const outcome = await applyEvidence(
-      ctx,
-      recordingId,
-      {
-        links: a.evidence.links,
-        suggestions: a.evidence.suggestions,
-        whole: a.evidence.whole,
-        several: a.evidence.several,
-      },
-      now,
-    );
+    const { staffOnly: _staffOnly, ...proposal } = a.evidence;
+    const outcome = await applyEvidence(ctx, recordingId, proposal, now);
     log.info("fathom.recording.processed", {
       tenantId: e.tenantId,
       recordingId,
-      matched: outcome !== "unmatched",
+      matched: outcome === "single" || outcome === "shared",
       outcome,
     });
     return true;
@@ -482,18 +477,34 @@ export const fail = internalMutation({
 const lineMs = (timestamp: string) =>
   timestamp.split(":").reduce((n, part) => n * 60 + Number(part), 0) * 1000;
 
-/** The evidence for a new recording, from its transcript and the closer's bookings around it. */
+/** The matching rules a recording is read with: the tenant's switches, plus any a dry run assumes on. */
+export type EvidenceRules = Record<FathomRule, boolean>;
+export const RULES_OFF: EvidenceRules = { overlap: false, timeName: false, nonSalesList: false };
+
+export type EvidenceProposal = Infer<typeof evidenceProposal>;
+type RecordingFacts = {
+  recordingStartAt: number;
+  recordingEndAt: number;
+  inviteeEmails: string[];
+  recordedByEmail?: string;
+  recorderDisplayName?: string;
+};
+
+/**
+ * The evidence for a recording, from its transcript and the closer's bookings
+ * around it. With every rule off it is what the matcher proposed before the
+ * rules existed, plus the reason it would wait. Each rule that is on adds to
+ * it only what that rule found; `applyEvidence` checks it all again.
+ *
+ * `listed`: every guest who spoke is on the never-a-sales-call list and none
+ * resembles a booked person. The caller still checks the tenant's leads
+ * (`proposeFor`), and only then sets `proposal.listed`.
+ */
 export function evidenceFor(
   context: MatchContext,
-  recording: {
-    recordingStartAt: number;
-    recordingEndAt: number;
-    inviteeEmails: string[];
-    recordedByEmail?: string;
-    recorderDisplayName?: string;
-  },
+  recording: RecordingFacts,
   lines: TranscriptLine[],
-) {
+): { proposal: EvidenceProposal; staffOnly: boolean; listed?: { revision: number; labels: string[] } } {
   const { speakers, turns } = summarizeSpeakers(
     lines.map((line) => ({ ...line, atMs: lineMs(line.timestamp) })),
   );
@@ -507,7 +518,7 @@ export function evidenceFor(
     staff,
   });
   const linked = new Set(links.map((link) => link.meetingId));
-  const whole = assessWhole({
+  const legacy = assessWhole({
     links,
     speakers,
     turns,
@@ -518,57 +529,194 @@ export function evidenceFor(
         c.scheduledAt >= recording.recordingStartAt &&
         c.scheduledAt <= recording.recordingEndAt,
     ).length,
-  }).whole;
-  return {
+  });
+  const several = (
+    cutCandidates({
+      turns,
+      // People, not a stray word from an unnamed device.
+      guest: guestFlags(speakers, staff).map((g, i) => g && speakers[i].words >= REAL_SPEECH_WORDS),
+      bookingOffsetsMs: [],
+    }) ?? [{ reason: "guests_change" }]
+  ).some((c) => c.reason === "guests_change");
+  const proposal: EvidenceProposal = {
     links: links.map((link) => ({
       meetingId: link.meetingId,
       leadId: link.leadId,
       method: link.method === "speaker_name" ? ("speaker_name" as const) : ("time_email" as const),
     })),
     suggestions,
-    whole,
-    several: (
-        cutCandidates({
-          turns,
-          // People, not a stray word from an unnamed device.
-          guest: guestFlags(speakers, staff).map((g, i) => g && speakers[i].words >= REAL_SPEECH_WORDS),
-          bookingOffsetsMs: [],
-        }) ?? [{ reason: "guests_change" }]
-      ).some(
-        (c) => c.reason === "guests_change",
-      ),
-    staffOnly: isStaffOnly(speakers, staff),
+    whole: legacy.whole,
+    several,
   };
+  const rules = context.rules ?? RULES_OFF;
+  const start = recording.recordingStartAt;
+  const inOverlap = context.candidates.filter(
+    (c) => c.scheduledAt >= start - OVERLAP_BEFORE_MS && c.scheduledAt <= recording.recordingEndAt,
+  );
+  const guestEmails = speakingGuestEmails(speakers, staff);
+  // The overlap rule's verdict on one link, with the bookings it was read against.
+  const overlapVerdict = (
+    link: { anchors: number[]; method: LinkMethod | "time_name" },
+    meetingId: Id<"meetings">,
+  ): NonNullable<EvidenceProposal["overlap"]> => {
+    const bookings = inOverlap.flatMap((c) => (c.status ? [{ meetingId: c.meetingId, status: c.status }] : []));
+    const linkedBooking = context.candidates.find((c) => c.meetingId === meetingId);
+    if (!linkedBooking || guestEmails.length > MAX_GUEST_EMAILS) return { whole: false, reason: "overflow", bookings };
+    const verdict = assessWhole(
+      { links: [link], speakers, turns, staff, otherBookingsInInterval: 0 },
+      {
+        recordingStartAt: start,
+        recordingEndAt: recording.recordingEndAt,
+        linkedBooking,
+        otherBookings: context.candidates,
+      },
+    );
+    return verdict.whole ? { whole: true, bookings } : { whole: false, reason: verdict.reason, bookings };
+  };
+
+  let whole: WholeVerdict = legacy;
+  let overflow = context.overflow;
+  // Without a transcript nothing shows who was on the call: the checks without the rule stand.
+  if (rules.overlap && links.length === 1 && !context.overflow && lines.length > 0) {
+    proposal.overlap = overlapVerdict(links[0], links[0].meetingId);
+    proposal.guestEmails = guestEmails;
+  }
+  // Time and a resembling name, only when nothing else named anyone.
+  if (rules.timeName && links.length === 0 && !context.overflow) {
+    const match = timeNameMatch({ recordingStartAt: start, speakers, candidates: context.candidates, staff });
+    if (match?.kind === "link") {
+      proposal.links = [{ meetingId: match.meetingId, leadId: match.leadId, method: "time_name" }];
+      proposal.overlap = overlapVerdict({ anchors: [match.anchor], method: "time_name" }, match.meetingId);
+      proposal.guestEmails = guestEmails;
+      proposal.guestLabel = speakers[match.anchor].name;
+    }
+    // A link that fails its checks, and a name that doesn't resemble, wait on the confirm list.
+    if (match)
+      proposal.suggestions = [match.meetingId, ...suggestions.filter((id) => id !== match.meetingId)].slice(
+        0,
+        MAX_SUGGESTIONS,
+      );
+  }
+  if (proposal.overlap) {
+    if (proposal.overlap.reason === "overflow") overflow = true;
+    else
+      whole = proposal.overlap.whole
+        ? { whole: true }
+        : { whole: false, reason: (proposal.overlap.reason ?? "other_booking") as Extract<WholeVerdict, { whole: false }>["reason"] };
+  }
+
+  let listed: { revision: number; labels: string[] } | undefined;
+  if (
+    rules.nonSalesList &&
+    context.nonSales &&
+    proposal.links.length === 0 &&
+    !context.overflow &&
+    listedOnly({ speakers, staff, entries: context.nonSales.entries }) &&
+    !guestResemblesAny({ speakers, staff, names: context.candidates.flatMap((c) => c.names) }) &&
+    !inOverlap.some((c) => c.status === "scheduled" || c.status === "held")
+  ) {
+    proposal.guestEmails = guestEmails;
+    if (guestEmails.length > MAX_GUEST_EMAILS) overflow = true;
+    else listed = { revision: context.nonSales.revision, labels: speakingGuestLabels(speakers, staff) };
+  }
+
+  proposal.reason = waitingReason({
+    hasTranscript: lines.length > 0,
+    speakers,
+    staff,
+    overflow,
+    several,
+    linkCount: proposal.links.length,
+    whole,
+  });
+  return { proposal, staffOnly: isStaffOnly(speakers, staff), ...(listed ? { listed } : {}) };
 }
+
+/**
+ * The proposal for a recording, with the never-a-sales-call list's last veto
+ * checked against the tenant's leads. Labels go to that query and nowhere else.
+ */
+export async function proposeFor(
+  ctx: Pick<ActionCtx, "runQuery">,
+  tenantId: Id<"tenants">,
+  context: MatchContext,
+  recording: RecordingFacts,
+  lines: TranscriptLine[],
+): Promise<{ proposal: EvidenceProposal; staffOnly: boolean }> {
+  const { proposal, staffOnly, listed } = evidenceFor(context, recording, lines);
+  if (listed) {
+    const leads: "none" | "conflict" | "capped" = await ctx.runQuery(internal.fathom.ingest.leadsResembling, {
+      tenantId,
+      labels: listed.labels,
+    });
+    if (leads === "none") proposal.listed = { revision: listed.revision };
+    else if (leads === "capped") proposal.reason = "overflow";
+  }
+  return { proposal, staffOnly };
+}
+
+/** Whether a lead of the tenant has a name one of these labels resembles. Never logs the labels. */
+export const leadsResembling = internalQuery({
+  args: { tenantId: v.id("tenants"), labels: v.array(v.string()) },
+  returns: v.union(v.literal("none"), v.literal("conflict"), v.literal("capped")),
+  handler: async (ctx, a) => {
+    if (a.labels.length > MAX_GUEST_EMAILS) return "capped";
+    let capped = false;
+    for (const label of a.labels) {
+      const found = await leadsNamed(ctx, a.tenantId, [label], label, null);
+      if (found === "conflict") return "conflict";
+      if (found === "capped") capped = true;
+    }
+    return capped ? "capped" : "none";
+  },
+});
 
 async function gatherEvidence(
   ctx: ActionCtx,
-  eventId: Id<"fathomWebhookEvents">,
+  e: { _id: Id<"fathomWebhookEvents">; tenantId: Id<"tenants"> },
   fields: ReturnType<typeof recordingFields>,
   lines: TranscriptLine[],
 ) {
   const context: MatchContext | null = await ctx.runQuery(internal.fathom.ingest.matchContext, {
-    eventId,
+    eventId: e._id,
     recordingStartAt: fields.recordingStartAt,
     recordingEndAt: fields.recordingEndAt,
   });
   if (!context) return { links: [], suggestions: [], whole: false, several: false, staffOnly: false };
-  return evidenceFor(context, fields, lines);
+  const { proposal, staffOnly } = await proposeFor(ctx, e.tenantId, context, fields, lines);
+  return { ...proposal, staffOnly };
 }
 
-type MatchContext = {
+export type MatchContext = {
   candidates: Candidate<Id<"meetings">, Id<"leads">>[];
   overflow: boolean;
   staff: Staff;
+  rules: EvidenceRules;
+  /** The never-a-sales-call entries, only while that rule is on. */
+  nonSales?: { entries: Infer<typeof nonSalesEntry>[]; revision: number };
 };
 
-/** The bookings a recording could belong to and who counts as staff, for one closer. */
+/**
+ * The bookings a recording could belong to and who counts as staff, for one
+ * closer, with the tenant's matching rules. `assume` treats rules as on for a
+ * dry run; nothing that writes passes it.
+ */
 export async function loadMatchContext(
   ctx: QueryCtx,
-  a: { tenantId: Id<"tenants">; userId: Id<"users">; recordingStartAt: number; recordingEndAt: number },
+  a: {
+    tenantId: Id<"tenants">;
+    userId: Id<"users">;
+    recordingStartAt: number;
+    recordingEndAt: number;
+    assume?: readonly FathomRule[];
+  },
 ): Promise<MatchContext | null> {
   const user = await ctx.db.get("users", a.userId);
   if (!user || user.tenantId !== a.tenantId) return null;
+  const tenant = await ctx.db.get("tenants", a.tenantId);
+  const rules = Object.fromEntries(
+    FATHOM_RULES.map((rule) => [rule, ruleOn(tenant, rule) || (a.assume ?? []).includes(rule)]),
+  ) as EvidenceRules;
   const meetings = await ctx.db
     .query("meetings")
     .withIndex("by_tenantId_and_assignedCloserId_and_scheduledAt", (q) =>
@@ -584,10 +732,17 @@ export async function loadMatchContext(
     const candidate = await candidateFor(ctx, meeting);
     if (candidate) candidates.push(candidate);
   }
-  return { candidates, overflow: meetings.length > 100, staff: await staffFor(ctx, user) };
+  const list = rules.nonSalesList ? tenant?.fathomNonSales : undefined;
+  return {
+    candidates,
+    overflow: meetings.length > 100,
+    staff: await staffFor(ctx, user),
+    rules,
+    ...(list ? { nonSales: { entries: list.entries, revision: list.revision } } : {}),
+  };
 }
 
-/** A booking as evidence is compared with it: its person's names and confirmed emails. */
+/** A booking as evidence is compared with it: its person's names and confirmed emails, and its attendance. */
 export async function candidateFor(
   ctx: QueryCtx,
   meeting: Doc<"meetings">,
@@ -612,6 +767,7 @@ export async function candidateFor(
     meetingId: meeting._id,
     leadId: deal.leadId,
     scheduledAt: meeting.scheduledAt,
+    status: meeting.status,
     names: [meeting.leadName, lead?.fullName].filter((n): n is string => Boolean(n)),
     emails: [...new Set(emails)],
   };
@@ -716,7 +872,7 @@ export const process = internalAction({
       // action: only meeting ids and verdicts go to the mutation.
       const evidence = already
         ? { links: [], suggestions: [], whole: false, several: false, staffOnly: false }
-        : await gatherEvidence(ctx, e._id, fields, lines);
+        : await gatherEvidence(ctx, e, fields, lines);
       const used = await ctx.runMutation(internal.fathom.ingest.commit, {
         eventId: e._id,
         data: fields,

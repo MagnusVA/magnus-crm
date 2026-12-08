@@ -8,6 +8,104 @@ export const meetingStatus = v.union(
   v.literal("canceled"),
   v.literal("no_show"),
 );
+/** How a recording got its meeting. One list for the table, the views and the writers. */
+export const matchMethod = v.union(
+  v.literal("time_email"),
+  v.literal("time_url"),
+  v.literal("time_only"),
+  v.literal("speaker_name"),
+  // One caller, one open booking at that time, and a name that resembles it.
+  v.literal("time_name"),
+  v.literal("manual"),
+);
+/** The methods automation may write. */
+export const autoMatchMethod = v.union(
+  v.literal("time_email"),
+  v.literal("speaker_name"),
+  v.literal("time_name"),
+);
+/** Why a recording is waiting for a person, or was set aside. Enums only: never a name. */
+export const deskReason = v.union(
+  v.literal("not_one_link"),
+  v.literal("no_anchor"),
+  v.literal("unidentified_guest"),
+  v.literal("guest_gap"),
+  v.literal("other_booking"),
+  v.literal("no_link"),
+  v.literal("several"),
+  v.literal("no_transcript"),
+  v.literal("recorder_only"),
+  v.literal("listed_contact"),
+  v.literal("overflow"),
+);
+/** The rule behind an automatic decision, so its writes can be found and taken back. */
+export const autoRule = v.union(
+  v.literal("time_name"),
+  v.literal("overlap"),
+  v.literal("promotion"),
+  v.literal("list"),
+);
+/** The matching rules a tenant has switched on. Unset means off. */
+export const fathomRules = v.object({
+  overlap: v.optional(v.boolean()),
+  timeName: v.optional(v.boolean()),
+  nonSalesList: v.optional(v.boolean()),
+  changedAt: v.number(),
+  changedByUserId: v.optional(v.id("users")),
+});
+export const nonSalesEntry = v.object({
+  kind: v.union(v.literal("email"), v.literal("label")),
+  value: v.string(),
+});
+/** People whose calls are never sales calls, typed by an admin. */
+export const fathomNonSales = v.object({
+  entries: v.array(nonSalesEntry),
+  revision: v.number(),
+  changedAt: v.number(),
+  changedByUserId: v.id("users"),
+});
+/** One meeting the evidence names. `leadId`: the person it named, checked again when it is applied. */
+export const evidenceLink = v.object({
+  meetingId: v.id("meetings"),
+  method: autoMatchMethod,
+  leadId: v.optional(v.id("leads")),
+});
+/**
+ * What the matcher read from a transcript, for the mutation that applies it.
+ * Ids, enums, booleans and numbers only, except `guestEmails` and
+ * `guestLabel`, which the mutation checks against the tenant's people and
+ * never stores or logs.
+ */
+export const evidenceProposalFields = {
+  links: v.array(evidenceLink),
+  suggestions: v.array(v.id("meetings")),
+  /** One call with one identified person, by the checks that run with every rule off. */
+  whole: v.boolean(),
+  /** More than one group of guests, one after another. */
+  several: v.boolean(),
+  /** Why the recording waits if nothing is written. */
+  reason: v.optional(deskReason),
+  /**
+   * The overlap rule's verdict, for a single link: used instead of `whole`
+   * while the overlap rule is on, and always for a `time_name` link. With
+   * the bookings in the overlap window as it read them, so the mutation can
+   * tell a booking it never saw.
+   */
+  overlap: v.optional(
+    v.object({
+      whole: v.boolean(),
+      reason: v.optional(deskReason),
+      bookings: v.array(v.object({ meetingId: v.id("meetings"), status: meetingStatus })),
+    }),
+  ),
+  /** Every guest who spoke is on the never-a-sales-call list, at this revision. */
+  listed: v.optional(v.object({ revision: v.number() })),
+  /** The normalized emails of the guests who spoke. Checked, never stored. */
+  guestEmails: v.optional(v.array(v.string())),
+  /** The `time_name` guest's label, for the lead search. Checked, never stored. */
+  guestLabel: v.optional(v.string()),
+};
+export const evidenceProposal = v.object(evidenceProposalFields);
 export const actionItem = v.object({
   description: v.string(),
   assigneeEmail: v.optional(v.string()),

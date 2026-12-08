@@ -27,8 +27,18 @@ import {
   type Speaker,
   type Staff,
 } from "./evidence";
-import { loadMatchContext } from "./ingest";
-import { isPart, partReady, partsOf, replaceParts, requestSplit, resetPart, splitEpoch } from "./parts";
+import { candidateFor, loadMatchContext } from "./ingest";
+import {
+  ANOTHERS_BOOKING,
+  isPart,
+  onAnothersBooking,
+  partReady,
+  partsOf,
+  replaceParts,
+  requestSplit,
+  resetPart,
+  splitEpoch,
+} from "./parts";
 import { anchorsFor } from "./segments";
 import { sliceLines } from "./split";
 import type { TranscriptLine } from "./validators";
@@ -162,8 +172,13 @@ export type Access = {
     omitLines?: number[];
   })[];
   shadow: { meetingId: Id<"meetings">; startLine: number; endLineExclusive: number; omitLines?: number[] }[];
-  /** Changes whenever what the dialog would show changes: the parts, or a trial answer arriving. */
+  /**
+   * Changes whenever what the dialog would show changes: the parts, a trial
+   * answer arriving, or a call's meeting going to another person in a merge.
+   */
   reviewToken: string;
+  /** The parts and trial-answer half of `reviewToken`, which `applySplit` checks again. */
+  jobToken: string;
 };
 
 /** Lets in the closer who recorded it, or an admin of its tenant. */
@@ -192,9 +207,19 @@ export async function loadAccess(
     recordingStartAt: row.recordingStartAt,
     recordingEndAt: row.recordingEndAt,
   });
-  const candidates = match && !match.overflow ? match.candidates : [];
+  const candidates = match && !match.overflow ? [...match.candidates] : [];
   const calls: Access["calls"] = [];
   for (const call of item.calls) {
+    // An admin placed this call on another closer's booking: that booking is
+    // never in the recorder's own calendar, so its person is read here.
+    if (!candidates.some((c) => c.meetingId === call.meetingId)) {
+      const meeting = await ctx.db.get("meetings", call.meetingId);
+      const other =
+        meeting && meeting.tenantId === row.tenantId && meeting.assignedCloserId !== recorder._id
+          ? await candidateFor(ctx, meeting)
+          : null;
+      if (other) candidates.push(other);
+    }
     const part = await ctx.db.get("callRecordings", call.partId);
     calls.push({
       ...call,
@@ -224,7 +249,10 @@ export async function loadAccess(
     candidates,
     calls,
     shadow: job?.status === "agreed" ? (job.result ?? []) : [],
-    reviewToken: token,
+    // Who each call is with: a merge that gives a call's meeting to another
+    // person since the dialog opened makes the save stale.
+    reviewToken: `${token}|${calls.map((call) => `${call.meetingId}:${call.leadId ?? "-"}`).join(",")}`,
+    jobToken: token,
   };
   return { row, access };
 }
@@ -557,8 +585,13 @@ export const saveSplit = action({
           }),
         );
         stored.push(storageId);
+        // The person the dialog showed for this meeting, checked again as the split is saved.
+        const leadId =
+          a.calls.find((c) => c.meetingId === call.meetingId)?.leadId ??
+          a.candidates.find((c) => c.meetingId === call.meetingId)?.leadId;
         parts.push({
           meetingId: call.meetingId,
+          ...(leadId ? { leadId } : {}),
           startLine: range.startLine,
           endLineExclusive: range.endLineExclusive,
           ...(range.omitLines?.length ? { omitLines: range.omitLines } : {}),
@@ -574,7 +607,8 @@ export const saveSplit = action({
       outcome = await ctx.runMutation(internal.fathom.review.applySplit, {
         recordingId: args.recordingId,
         expectedRevision: args.expectedRevision,
-        reviewToken: args.reviewToken,
+        // Matched `a.reviewToken` above; the mutation checks its parts and trial-answer half again.
+        reviewToken: args.reviewToken === undefined ? undefined : a.jobToken,
         parts,
       });
     } catch (error) {
@@ -599,6 +633,8 @@ export const applySplit = internalMutation({
     parts: v.array(
       v.object({
         meetingId: v.id("meetings"),
+        // The meeting's person when the split was read: another one now is a merge since.
+        leadId: v.optional(v.id("leads")),
         startLine: v.number(),
         endLineExclusive: v.number(),
         startMs: v.number(),
@@ -619,17 +655,36 @@ export const applySplit = internalMutation({
       (actor.role === "closer" && row.recordedByUserId !== actor.userId)
     )
       throw rejectRequest("fathom.recording_forbidden", "You cannot change this recording.");
+    // Saving a split replaces every part, an admin's on another closer's booking included.
+    if (actor.role === "closer" && (await onAnothersBooking(ctx, row)))
+      throw rejectRequest("fathom.recording_forbidden", ANOTHERS_BOOKING);
     // A trial answer that arrived while the lines were being stored: the dialog never showed it.
     if (args.reviewToken !== undefined && (await reviewTokenOf(ctx, row)).token !== args.reviewToken) return "stale";
+    const admin = actor.role !== "closer";
     for (const part of args.parts) {
       const meeting = await ctx.db.get("meetings", part.meetingId);
-      // Every call goes to a meeting of the closer who recorded it.
-      if (!meeting || meeting.tenantId !== row.tenantId || meeting.assignedCloserId !== row.recordedByUserId)
+      // A closer's calls go to their own meetings. An admin may place a call
+      // another closer took on that closer's booking; the booking and its
+      // closer stay as they are.
+      if (
+        !meeting ||
+        meeting.tenantId !== row.tenantId ||
+        (!admin && meeting.assignedCloserId !== row.recordedByUserId)
+      )
         throw rejectRequest("fathom.meeting_forbidden", "One of these meetings isn't this closer's.");
+      if (part.leadId !== undefined) {
+        const deal = await ctx.db.get("opportunities", meeting.opportunityId);
+        if (!deal || deal.leadId !== part.leadId) return "stale";
+      }
     }
     const outcome = await replaceParts(
       ctx,
-      { sourceId: row._id, expectedRevision: args.expectedRevision, userId: actor.userId, parts: args.parts },
+      {
+        sourceId: row._id,
+        expectedRevision: args.expectedRevision,
+        userId: actor.userId,
+        parts: args.parts.map(({ leadId: _leadId, ...part }) => part),
+      },
       Date.now(),
     );
     if (outcome === "saved")
@@ -711,6 +766,15 @@ export const setSplitMode = mutation({
         "Someone else changed this setting. Check what it says now and choose again.",
       );
     if (previous === args.mode) return null;
+    // Splits from the last time it was on must all be off before it goes on again.
+    if (args.mode === "auto") {
+      const left = await endedConsensus(ctx, tenant._id);
+      if (left.found || !left.complete)
+        throw rejectRequest(
+          "fathom.split_cleanup_running",
+          "Automatic splits from the last time this was on are still being taken off their meetings. Try again in a minute.",
+        );
+    }
     const leavingAuto = previous === "auto";
     await ctx.db.patch("tenants", tenant._id, {
       fathomSplit: {
@@ -732,20 +796,53 @@ export const setSplitMode = mutation({
   },
 });
 
-/** Takes every automatic split from an older epoch off its meeting, a page at a time. */
-export const revokeConsensus = internalMutation({
+/** Consensus parts read per page when taking automatic splits off. */
+const REVOKE_PAGE = 20;
+/** Consensus parts read when asking whether any from an ended epoch is left. */
+const ENDED_SCAN = 200;
+
+/**
+ * Whether a part still holds an automatic split from an epoch other than the
+ * tenant's current one. `complete` is false when there were more consensus
+ * parts than one read covers, so `found: false` doesn't settle it.
+ */
+async function endedConsensus(ctx: QueryCtx | MutationCtx, tenantId: Id<"tenants">) {
+  const tenant = await ctx.db.get("tenants", tenantId);
+  const epoch = splitEpoch(tenant);
+  const rows = await ctx.db
+    .query("callRecordings")
+    .withIndex("by_tenantId_and_slice_verifiedBy", (q) => q.eq("tenantId", tenantId).eq("slice.verifiedBy", "consensus"))
+    .take(ENDED_SCAN + 1);
+  return {
+    found: rows.slice(0, ENDED_SCAN).some((part) => part.slice?.epoch !== epoch),
+    complete: rows.length <= ENDED_SCAN,
+  };
+}
+
+/** The check `setSplitMode` makes before automatic splits go on again. */
+export const endedConsensusLeft = internalQuery({
   args: { tenantId: v.id("tenants") },
+  returns: v.object({ found: v.boolean(), complete: v.boolean() }),
+  handler: (ctx, args) => endedConsensus(ctx, args.tenantId),
+});
+
+/**
+ * Takes every automatic split from an older epoch off its meeting, a page at
+ * a time, through to the last consensus part.
+ */
+export const revokeConsensus = internalMutation({
+  args: { tenantId: v.id("tenants"), cursor: v.optional(v.union(v.string(), v.null())) },
   returns: v.null(),
   handler: async (ctx, args) => {
     const tenant = await ctx.db.get("tenants", args.tenantId);
     const epoch = splitEpoch(tenant);
-    const parts = await ctx.db
+    const page = await ctx.db
       .query("callRecordings")
       .withIndex("by_tenantId_and_slice_verifiedBy", (q) =>
         q.eq("tenantId", args.tenantId).eq("slice.verifiedBy", "consensus"),
       )
-      .take(100);
-    const old = parts.filter((part) => part.slice?.epoch !== epoch || tenant?.fathomSplit?.mode !== "auto").slice(0, 20);
+      .paginate({ cursor: args.cursor ?? null, numItems: REVOKE_PAGE });
+    const old = page.page.filter((part) => part.slice?.epoch !== epoch || tenant?.fathomSplit?.mode !== "auto");
     const now = Date.now();
     const sources = new Set<Id<"callRecordings">>();
     for (const part of old) {
@@ -759,8 +856,11 @@ export const revokeConsensus = internalMutation({
       await ctx.db.patch("callRecordings", sourceId, { partsRevision: (source.partsRevision ?? 0) + 1 });
       await requestSplit(ctx, sourceId, now);
     }
-    if (old.length === 20)
-      await ctx.scheduler.runAfter(0, internal.fathom.review.revokeConsensus, args);
+    if (!page.isDone)
+      await ctx.scheduler.runAfter(0, internal.fathom.review.revokeConsensus, {
+        tenantId: args.tenantId,
+        cursor: page.continueCursor,
+      });
     return null;
   },
 });

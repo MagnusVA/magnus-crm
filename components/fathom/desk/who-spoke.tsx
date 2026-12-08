@@ -1,3 +1,6 @@
+"use client";
+
+import { useState } from "react";
 import { clock, type DeskEvidence } from "@/lib/fathom-desk";
 import { LABEL, plural } from "@/app/workspace/team/_components/team-ui";
 import { cn } from "@/lib/utils";
@@ -12,6 +15,7 @@ const percent = (ms: number, of: number) => `${Math.min(100, Math.max(0, (ms / M
  */
 export function WhoSpoke({ evidence }: { evidence: DeskEvidence }) {
   const { durationMs, calls } = evidence;
+  const [all, setAll] = useState(false);
   // Only once calls are linked is anyone left out of them.
   const left = new Set(calls.length ? evidence.unclaimed.map((guest) => guest.name) : []);
   const first = (speaker: DeskEvidence["speakers"][number]) => speaker.talk[0]?.startMs ?? 0;
@@ -45,7 +49,7 @@ export function WhoSpoke({ evidence }: { evidence: DeskEvidence }) {
           </div>
         </>
       ) : null}
-      {speakers.slice(0, SHOWN).map((speaker, index) => (
+      {(all ? speakers : speakers.slice(0, SHOWN)).map((speaker, index) => (
         <div key={index} className="col-span-2 grid grid-cols-subgrid items-center">
           <span
             translate="no"
@@ -74,7 +78,16 @@ export function WhoSpoke({ evidence }: { evidence: DeskEvidence }) {
         </div>
       ))}
       <span className="text-[13px] text-muted-foreground">
-        {speakers.length > SHOWN ? `${speakers.length - SHOWN} more` : null}
+        {speakers.length > SHOWN ? (
+          <button
+            type="button"
+            aria-expanded={all}
+            onClick={() => setAll(!all)}
+            className="inline-flex min-h-6 items-center underline decoration-foreground/40 underline-offset-2 outline-none hover:text-foreground hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {all ? "Show fewer" : `${speakers.length - SHOWN} more`}
+          </button>
+        ) : null}
       </span>
       <div
         aria-hidden="true"

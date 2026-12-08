@@ -1,6 +1,8 @@
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../../_generated/server";
 import { canRecordMeetingOutcome } from "../../opportunities/dealGuards";
+import { isMissedMeetingStatus } from "../../lib/outcomeEligibility";
+import { missedResultRefusal } from "../../lib/missedMeetingResult";
 import { isOtherProspectsCall } from "../../secondOpinion/trigger";
 import { log } from "../../lib/observability/log";
 import type {
@@ -173,14 +175,25 @@ export async function suggestionLiveness(
   if (!settings || (!args.ignoreVisibility && settings.suggestions !== "on"))
     return { live: false, reason: "off" };
   if (args.row.usedAt !== undefined) return { live: false, reason: "used" };
-  if (args.meeting.status !== "scheduled")
+  // A missed meeting with a confirmed recording can still take a result
+  // (lib/missedMeetingResult.ts), but never a no-show: it already is missed.
+  const missed = isMissedMeetingStatus(args.meeting.status);
+  if (
+    (args.meeting.status !== "scheduled" && !missed) ||
+    (missed && NO_SHOW_KINDS.has(args.row.kind))
+  )
     return { live: false, reason: "has_result" };
   const deal = await ctx.db.get("opportunities", args.meeting.opportunityId);
-  if (
-    !deal ||
-    deal.tenantId !== args.meeting.tenantId ||
-    !canRecordMeetingOutcome(deal)
-  )
+  if (!deal || deal.tenantId !== args.meeting.tenantId)
+    return { live: false, reason: "deal_not_waiting" };
+  if (missed) {
+    const refusal = await missedResultRefusal(ctx, { meeting: args.meeting, opportunity: deal });
+    if (refusal)
+      return {
+        live: false,
+        reason: refusal.code === "missed_result.no_recording" ? "has_result" : "deal_not_waiting",
+      };
+  } else if (!canRecordMeetingOutcome(deal))
     return { live: false, reason: "deal_not_waiting" };
   const recording = await ctx.db.get("callRecordings", args.row.recordingId);
   if (

@@ -22,6 +22,11 @@ import {
 } from "../lib/outcomeCores";
 import { completeMeetingForOutcome } from "../lib/meetingOutcomeCompletion";
 import { assertCanRecordMeetingOutcome } from "../lib/outcomeEligibility";
+import {
+  assertMissedResultRecorded,
+  correctMissedMeetingForResult,
+  expectedMissedStatusValidator,
+} from "../lib/missedMeetingResult";
 import { emitDomainEvent } from "../lib/domainEvents";
 import { expireUnfinishedFollowUp } from "../lib/activeFollowUp";
 import { landFollowUp, resolveFollowUpStart } from "../lib/followUpStart";
@@ -194,10 +199,13 @@ export const adminMarkAsLost = mutation({
     meetingId: v.optional(v.id("meetings")),
     reason: v.optional(v.string()),
     fromSuggestion: v.optional(fromSuggestionValidator),
+    expectedStatus: expectedMissedStatusValidator,
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, { expectedStatus, ...args }) => {
     const actor = await requireTenantUser(ctx, ["tenant_master", "tenant_admin"]);
+    const correction = await correctMissedMeetingForResult(ctx, actor, { ...args, expectedStatus });
     await adminMarkLostCore(ctx, actor, args, WEB);
+    await assertMissedResultRecorded(ctx, correction);
   },
 });
 
@@ -215,15 +223,19 @@ export const adminCreateFollowUp = mutation({
     opportunityId: v.id("opportunities"),
     meetingId: v.optional(v.id("meetings")),
     fromSuggestion: v.optional(fromSuggestionValidator),
+    expectedStatus: expectedMissedStatusValidator,
   },
   returns: v.object({ schedulingLinkUrl: v.string(), followUpId: v.id("followUps") }),
-  handler: async (ctx, args) => {
-    const { tenantId, userId, role } = await requireTenantUser(ctx, [
+  handler: async (ctx, { expectedStatus, ...args }) => {
+    const actor = await requireTenantUser(ctx, [
       "tenant_master",
       "tenant_admin",
     ]);
+    const { tenantId, userId, role } = actor;
 
+    const correction = await correctMissedMeetingForResult(ctx, actor, { ...args, expectedStatus });
     const result = await adminCreateFollowUpCore(ctx, { tenantId, userId, role }, args, WEB);
+    await assertMissedResultRecorded(ctx, correction);
     return { followUpId: result.followUpId, schedulingLinkUrl: result.schedulingLinkUrl! };
   },
 });
@@ -685,10 +697,14 @@ export const adminCreateManualReminder = mutation({
     reminderScheduledAt: v.number(),
     reminderNote: v.optional(v.string()),
     fromSuggestion: v.optional(fromSuggestionValidator),
+    expectedStatus: expectedMissedStatusValidator,
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, { expectedStatus, ...args }) => {
     const actor = await requireTenantUser(ctx, ["tenant_master", "tenant_admin"]);
-    return await adminCreateManualReminderCore(ctx, actor, args, WEB);
+    const correction = await correctMissedMeetingForResult(ctx, actor, { ...args, expectedStatus });
+    const result = await adminCreateManualReminderCore(ctx, actor, args, WEB);
+    await assertMissedResultRecorded(ctx, correction);
+    return result;
   },
 });
 

@@ -241,6 +241,13 @@ export const STAGE_TRANSITION_EXCEPTIONS = {
   // late and the call happened, so its result is still owed
   // (docs/plans/closer-assistant.md, decision 33).
   no_show_undone: { from: "lost", to: "booked", loss: [SYSTEM_LOSS_REASONS.no_show] },
+  // A person records the result of a canceled call that has a confirmed
+  // recording: the call happened, so the cancellation's loss is undone and
+  // the result closes or moves the deal in the same transaction
+  // (lib/missedMeetingResult.ts).
+  canceled_call_recorded: { from: "lost", to: "booked", loss: [SYSTEM_LOSS_REASONS.canceled] },
+  // The same for a no-show, Calendly's included.
+  no_show_call_recorded: { from: "lost", to: "booked", loss: [SYSTEM_LOSS_REASONS.no_show] },
 } as const satisfies Record<
   string,
   { from: DealPosition; to: DealPosition; loss: readonly SystemLossReason[] | null }

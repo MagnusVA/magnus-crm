@@ -1,8 +1,15 @@
-import { v } from "convex/values";
+import { v, type Infer, type ObjectType } from "convex/values";
 import { z } from "zod";
 import { internal } from "../_generated/api";
-import type { Id } from "../_generated/dataModel";
-import { internalAction, internalMutation, internalQuery } from "../_generated/server";
+import type { Doc, Id } from "../_generated/dataModel";
+import {
+  internalAction,
+  internalMutation,
+  internalQuery,
+  type ActionCtx,
+  type MutationCtx,
+  type QueryCtx,
+} from "../_generated/server";
 import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
 import { log, reportError } from "../lib/observability/log";
 import {
@@ -16,12 +23,32 @@ import {
   type Candidate,
   type Staff,
 } from "./evidence";
-import { evidenceFor, loadMatchContext } from "./ingest";
-import { applyEvidence, demoteToShared, isPart } from "./parts";
+import { loadMatchContext, proposeFor, type MatchContext } from "./ingest";
+import {
+  applyEvidence,
+  demoteToShared,
+  executePlan,
+  isPart,
+  partsOf,
+  planEvidence,
+  readable,
+  rulesNow,
+  type EvidencePlan,
+} from "./parts";
+import { decidedByPerson, FATHOM_RULES, requireHumanMarksChecked, type FathomRule } from "./rules";
+import { withdrawAutomatic } from "./withdraw";
 import { anchorsFor } from "./segments";
 import { FathomRetry } from "./client";
 import { grantFetch } from "./tokens";
-import { parseTranscript, type TranscriptLine } from "./validators";
+import {
+  autoMatchMethod,
+  autoRule,
+  deskReason,
+  evidenceProposalFields,
+  meetingStatus,
+  parseTranscript,
+  type TranscriptLine,
+} from "./validators";
 
 /**
  * Recordings stored before the shared-recording rules
@@ -86,7 +113,7 @@ export const legacyPage = internalQuery({
           })
         : null;
       // A person's choice stands; a recording with nothing left to read has nothing to split.
-      if (row.matchMethod === "manual" || !row.transcriptStorageId || expiry(row) <= now || !match) {
+      if (decidedByPerson(row) || !row.transcriptStorageId || expiry(row) <= now || !match) {
         skipped.push(row._id);
         continue;
       }
@@ -124,7 +151,7 @@ export const settleLegacy = internalMutation({
     for (const { recordingId, meetingId } of a.shared) {
       const row = await ctx.db.get("callRecordings", recordingId);
       // Only the recording as it was read: a person may have moved it since.
-      if (!row || row.scope !== undefined || row.meetingId !== meetingId || row.matchMethod === "manual") continue;
+      if (!row || row.scope !== undefined || row.meetingId !== meetingId || decidedByPerson(row)) continue;
       await demoteToShared(ctx, recordingId, now);
     }
     return null;
@@ -269,7 +296,7 @@ export const rematchPage = internalQuery({
       .first();
     return {
       rows: page
-        .filter((row) => row.matchedByUserId === undefined && !isPart(row) && expiry(row) > now)
+        .filter((row) => !decidedByPerson(row) && !isPart(row) && expiry(row) > now)
         .map((row) => ({
           recordingId: row._id,
           storageId: row.transcriptDeletedAt === undefined ? (row.transcriptStorageId ?? null) : null,
@@ -304,7 +331,7 @@ export const installTranscript = internalMutation({
       !row ||
       isPart(row) ||
       row.matchStatus !== "unmatched" ||
-      row.matchedByUserId !== undefined ||
+      decidedByPerson(row) ||
       row.transcriptStorageId ||
       row.transcriptDeletedAt !== undefined ||
       expiry(row) <= Date.now()
@@ -322,32 +349,18 @@ export const installTranscript = internalMutation({
 export const applyRematch = internalMutation({
   args: {
     recordingId: v.id("callRecordings"),
-    links: v.array(
-      v.object({
-        meetingId: v.id("meetings"),
-        method: v.union(v.literal("time_email"), v.literal("speaker_name")),
-        leadId: v.optional(v.id("leads")),
-      }),
-    ),
-    suggestions: v.array(v.id("meetings")),
-    whole: v.boolean(),
-    several: v.boolean(),
     // The transcript the evidence was read from; null when there was none.
     transcriptStorageId: v.union(v.id("_storage"), v.null()),
+    ...evidenceProposalFields,
   },
   returns: v.string(),
-  handler: async (ctx, a) => {
+  handler: async (ctx, { recordingId, transcriptStorageId, ...proposal }) => {
     // "One call" was decided from that transcript. If the recording has
     // another by now (a second run fetched one), the decision isn't about it.
-    const row = await ctx.db.get("callRecordings", a.recordingId);
+    const row = await ctx.db.get("callRecordings", recordingId);
     const current = row && row.transcriptDeletedAt === undefined ? (row.transcriptStorageId ?? null) : null;
-    if (!row || current !== a.transcriptStorageId) return "untouched";
-    return applyEvidence(
-      ctx,
-      a.recordingId,
-      { links: a.links, suggestions: a.suggestions, whole: a.whole, several: a.several },
-      Date.now(),
-    );
+    if (!row || current !== transcriptStorageId) return "untouched";
+    return applyEvidence(ctx, recordingId, proposal, Date.now());
   },
 });
 
@@ -449,10 +462,10 @@ export const rematch = internalAction({
         recordingEndAt: row.recordingEndAt,
       });
       if (!context) continue;
-      const { staffOnly: _staffOnly, ...evidence } = evidenceFor(context, row, lines);
+      const { proposal } = await proposeFor(ctx, a.tenantId, context, row, lines);
       const outcome: string = await ctx.runMutation(internal.fathom.recovery.applyRematch, {
         recordingId: row.recordingId,
-        ...evidence,
+        ...proposal,
         transcriptStorageId: readFrom,
       });
       if (outcome === "single" || outcome === "shared") matched++;
@@ -468,3 +481,393 @@ export const rematch = internalAction({
     return null;
   },
 });
+
+/*
+ * The re-check: the waiting recordings, matched again under the rules that
+ * are on, by an operator from the CLI (plan PR 1 step 8, PR 6). One runner,
+ * with a dry run that writes and schedules nothing:
+ *
+ * 1. `recheckPage` lists a tenant's waiting recordings five at a time, ids
+ *    only, up to a cutoff. The operator keeps the ids and drives the cursor.
+ * 2. `recheck` with `dryRun: true` says what each would become. `assume`
+ *    reads named rules as on, to try a rule before switching it on.
+ * 3. `recheck` with `dryRun: false` on the same ids writes only what can be
+ *    taken back: whole placements, promotions and list dismissals.
+ * 4. `recheckCheck` checks the result; `recheckReverse` takes the writes back.
+ */
+const MAX_RECHECK_IDS = 25;
+const ruleName = v.union(v.literal("overlap"), v.literal("timeName"), v.literal("nonSalesList"));
+const skipCause = v.union(
+  v.literal("decided"),
+  v.literal("verified_slice"),
+  v.literal("no_transcript"),
+  v.literal("expired"),
+  v.literal("overflow"),
+  v.literal("changed"),
+  v.literal("not_waiting"),
+  v.literal("missing"),
+);
+export const recheckResult = v.object({
+  recordingId: v.id("callRecordings"),
+  disposition: v.union(
+    // Whole on `meetingId`, by `method`, with `rule` when a new rule allowed it.
+    v.literal("place"),
+    // A recording of several calls back to one.
+    v.literal("promote"),
+    // Set aside as a listed contact's call.
+    v.literal("set_aside"),
+    // Several calls: left for the split card.
+    v.literal("split"),
+    v.literal("waiting"),
+    v.literal("skipped"),
+  ),
+  meetingId: v.optional(v.id("meetings")),
+  method: v.optional(autoMatchMethod),
+  rule: v.optional(autoRule),
+  reason: v.optional(deskReason),
+  cause: v.optional(skipCause),
+  /** The revision the run read, and the one after its write. */
+  revisionBefore: v.number(),
+  revision: v.number(),
+  written: v.boolean(),
+});
+type RecheckResult = Infer<typeof recheckResult>;
+type RecheckSource =
+  | { skip: Infer<typeof skipCause>; revision: number }
+  | {
+      revision: number;
+      storageId: Id<"_storage">;
+      recording: {
+        recordingStartAt: number;
+        recordingEndAt: number;
+        inviteeEmails: string[];
+        recordedByEmail: string;
+        recorderDisplayName?: string;
+      };
+      context: MatchContext;
+    };
+
+/** A tenant's waiting recordings nobody decided, five per page, ids only. `split`: several calls waiting for times. */
+export const recheckPage = internalQuery({
+  args: {
+    tenantId: v.id("tenants"),
+    lane: v.union(v.literal("waiting"), v.literal("split")),
+    cutoff: v.number(),
+    cursor: v.union(v.string(), v.null()),
+  },
+  returns: v.object({ ids: v.array(v.id("callRecordings")), cursor: v.union(v.string(), v.null()) }),
+  handler: async (ctx, a) => {
+    const result =
+      a.lane === "waiting"
+        ? await ctx.db
+            .query("callRecordings")
+            .withIndex("by_tenantId_and_matchStatus_and_createdAt", (q) =>
+              q.eq("tenantId", a.tenantId).eq("matchStatus", "unmatched").lte("createdAt", a.cutoff),
+            )
+            .paginate({ cursor: a.cursor, numItems: PAGE })
+        : await ctx.db
+            .query("callRecordings")
+            .withIndex("by_tenantId_and_reviewState", (q) => q.eq("tenantId", a.tenantId).eq("reviewState", "needs_review"))
+            .paginate({ cursor: a.cursor, numItems: PAGE });
+    const ids = result.page
+      .filter(
+        (row) =>
+          !isPart(row) &&
+          !decidedByPerson(row) &&
+          row.createdAt <= a.cutoff &&
+          (a.lane === "waiting" || (row.matchStatus === "matched" && row.scope === "shared" && row.meetingId === undefined)),
+      )
+      .map((row) => row._id);
+    return { ids, cursor: result.isDone ? null : result.continueCursor };
+  },
+});
+
+/** One waiting recording and what matching it needs, read in its own transaction. */
+export const recheckSource = internalQuery({
+  args: { tenantId: v.id("tenants"), recordingId: v.id("callRecordings"), assume: v.array(ruleName) },
+  returns: v.any(),
+  handler: async (ctx, a): Promise<RecheckSource> => {
+    const row = await ctx.db.get("callRecordings", a.recordingId);
+    const revision = row?.partsRevision ?? 0;
+    const skip = (cause: Infer<typeof skipCause>): RecheckSource => ({ skip: cause, revision });
+    if (!row || row.tenantId !== a.tenantId || !row.recordedByUserId) return skip("missing");
+    if (isPart(row)) return skip("not_waiting");
+    if (decidedByPerson(row)) return skip("decided");
+    const splitWaiting = row.matchStatus === "matched" && row.scope === "shared" && row.meetingId === undefined;
+    if (row.matchStatus !== "unmatched" && !splitWaiting) return skip("not_waiting");
+    if (row.scope === "shared" && (await partsOf(ctx, row._id)).some((part) => part.slice !== undefined))
+      return skip("verified_slice");
+    if (!row.transcriptStorageId || row.transcriptDeletedAt !== undefined) return skip("no_transcript");
+    if (!readable(row, Date.now())) return skip("expired");
+    const context = await loadMatchContext(ctx, {
+      tenantId: row.tenantId,
+      userId: row.recordedByUserId,
+      recordingStartAt: row.recordingStartAt,
+      recordingEndAt: row.recordingEndAt,
+      assume: a.assume,
+    });
+    if (!context) return skip("missing");
+    if (context.overflow) return skip("overflow");
+    return {
+      revision,
+      storageId: row.transcriptStorageId,
+      recording: {
+        recordingStartAt: row.recordingStartAt,
+        recordingEndAt: row.recordingEndAt,
+        inviteeEmails: row.inviteeEmails,
+        recordedByEmail: row.recordedByEmail,
+        recorderDisplayName: row.recorderDisplayName,
+      },
+      context,
+    };
+  },
+});
+
+export const recheckGate = internalQuery({
+  args: {},
+  returns: v.null(),
+  handler: async (ctx) => {
+    await requireHumanMarksChecked(ctx);
+    return null;
+  },
+});
+
+const recheckArgs = {
+  tenantId: v.id("tenants"),
+  recordingId: v.id("callRecordings"),
+  expectedRevision: v.number(),
+  transcriptStorageId: v.id("_storage"),
+  /** The status the evidence read for each meeting it links. */
+  seen: v.array(v.object({ meetingId: v.id("meetings"), status: meetingStatus })),
+  ...evidenceProposalFields,
+};
+type RecheckArgs = ObjectType<typeof recheckArgs>;
+
+/**
+ * Decides one recording on current rows, and with `write` applies what may
+ * be taken back. Refuses a recording that changed since the run read it:
+ * its revision, its transcript, or the status of a meeting it would link.
+ */
+async function recheckOne(
+  ctx: QueryCtx | MutationCtx,
+  a: RecheckArgs,
+  rules: Record<FathomRule, boolean>,
+  write: ((plan: EvidencePlan, row: Doc<"callRecordings">) => Promise<number | null>) | null,
+): Promise<RecheckResult> {
+  const { tenantId, recordingId, expectedRevision, transcriptStorageId, seen, ...proposal } = a;
+  const row = await ctx.db.get("callRecordings", recordingId);
+  const base = { recordingId, revisionBefore: expectedRevision, revision: row?.partsRevision ?? 0, written: false };
+  const skipped = (cause: Infer<typeof skipCause>): RecheckResult => ({ ...base, disposition: "skipped", cause });
+  if (!row || row.tenantId !== tenantId) return skipped("missing");
+  if (decidedByPerson(row)) return skipped("decided");
+  if ((row.partsRevision ?? 0) !== expectedRevision || row.transcriptStorageId !== transcriptStorageId)
+    return skipped("changed");
+  if (!readable(row, Date.now())) return skipped("expired");
+  for (const booking of seen) {
+    const meeting = await ctx.db.get("meetings", booking.meetingId);
+    if (!meeting || meeting.status !== booking.status) return skipped("changed");
+  }
+  const plan = await planEvidence(ctx, row, proposal, { rules, promote: true });
+  switch (plan.kind) {
+    case "untouched":
+      return skipped(plan.cause);
+    case "shared":
+      return { ...base, disposition: "split" };
+    case "unmatched":
+      return { ...base, disposition: "waiting", reason: plan.reason };
+  }
+  const found: RecheckResult =
+    plan.kind === "listed"
+      ? { ...base, disposition: "set_aside", rule: "list" }
+      : plan.kind === "promote"
+        ? { ...base, disposition: "promote", meetingId: plan.link.meetingId, method: plan.link.method, rule: "promotion" }
+        : { ...base, disposition: "place", meetingId: plan.link.meetingId, method: plan.link.method, rule: plan.stamp };
+  if (!write) return found;
+  const revision = await write(plan, row);
+  return revision === null ? skipped("changed") : { ...found, revision, written: true };
+}
+
+/** The dry run's answer for one recording: what a write would do now, with `assume` read as on. */
+export const recheckPlan = internalQuery({
+  args: { ...recheckArgs, assume: v.array(ruleName) },
+  returns: recheckResult,
+  handler: async (ctx, { assume, ...a }) => {
+    const tenant = await ctx.db.get("tenants", a.tenantId);
+    const now = rulesNow(tenant);
+    const rules = Object.fromEntries(FATHOM_RULES.map((rule) => [rule, now[rule] || assume.includes(rule)])) as Record<
+      FathomRule,
+      boolean
+    >;
+    return recheckOne(ctx, a, rules, null);
+  },
+});
+
+/** Applies one recording's re-check, with only the rules switched on now. */
+export const recheckApply = internalMutation({
+  args: recheckArgs,
+  returns: recheckResult,
+  handler: async (ctx, a) => {
+    await requireHumanMarksChecked(ctx);
+    const tenant = await ctx.db.get("tenants", a.tenantId);
+    return recheckOne(ctx, a, rulesNow(tenant), async (plan, row) => {
+      const { outcome, revision } = await executePlan(ctx, row, plan, Date.now());
+      return outcome === "single" || outcome === "promoted" || outcome === "listed" ? revision : null;
+    });
+  },
+});
+
+/**
+ * Re-checks a fixed list of a tenant's waiting recordings. A dry run writes
+ * and schedules nothing; `assume` reads named rules as on. Applying needs the
+ * `humanDecided` backfill's check to have passed, uses only the rules that
+ * are on, and writes one recording per mutation. Returns enums and ids only:
+ * `npx convex run fathom/recovery:recheck '{"tenantId":"...","ids":[...],"dryRun":true}'`.
+ */
+export const recheck = internalAction({
+  args: {
+    tenantId: v.id("tenants"),
+    ids: v.array(v.id("callRecordings")),
+    dryRun: v.boolean(),
+    assume: v.optional(v.array(ruleName)),
+  },
+  returns: v.array(recheckResult),
+  handler: async (ctx, a): Promise<RecheckResult[]> => {
+    if (a.ids.length > MAX_RECHECK_IDS) throw new Error(`Re-check at most ${MAX_RECHECK_IDS} recordings at once`);
+    const assume = a.assume ?? [];
+    if (!a.dryRun) {
+      if (assume.length > 0) throw new Error("Applying uses only the rules that are switched on");
+      await ctx.runQuery(internal.fathom.recovery.recheckGate, {});
+    }
+    const results: RecheckResult[] = [];
+    for (const recordingId of [...new Set(a.ids)]) {
+      const source: RecheckSource = await ctx.runQuery(internal.fathom.recovery.recheckSource, {
+        tenantId: a.tenantId,
+        recordingId,
+        assume: a.dryRun ? assume : [],
+      });
+      const skipped = (cause: Infer<typeof skipCause>, revision: number): RecheckResult => ({
+        recordingId,
+        disposition: "skipped",
+        cause,
+        revisionBefore: revision,
+        revision,
+        written: false,
+      });
+      if ("skip" in source) {
+        results.push(skipped(source.skip, source.revision));
+        continue;
+      }
+      const lines = await readStored(ctx, source.storageId);
+      if (!lines) {
+        results.push(skipped("no_transcript", source.revision));
+        continue;
+      }
+      const { proposal } = await proposeFor(ctx, a.tenantId, source.context, source.recording, lines);
+      const seen = proposal.links.flatMap((link) => {
+        const status = source.context.candidates.find((c) => c.meetingId === link.meetingId)?.status;
+        return status ? [{ meetingId: link.meetingId, status }] : [];
+      });
+      const args = {
+        tenantId: a.tenantId,
+        recordingId,
+        expectedRevision: source.revision,
+        transcriptStorageId: source.storageId,
+        seen,
+        ...proposal,
+      };
+      results.push(
+        a.dryRun
+          ? await ctx.runQuery(internal.fathom.recovery.recheckPlan, { ...args, assume })
+          : await ctx.runMutation(internal.fathom.recovery.recheckApply, args),
+      );
+    }
+    const counts: Record<string, number> = {};
+    for (const r of results) counts[r.disposition] = (counts[r.disposition] ?? 0) + 1;
+    log.info("fathom.recheck.ran", { tenantId: a.tenantId, dryRun: a.dryRun, ...counts });
+    return results;
+  },
+});
+
+/**
+ * Takes back what an apply run wrote, at the revisions it returned. A
+ * recording a person touched since is left as it is.
+ */
+export const recheckReverse = internalMutation({
+  args: { items: v.array(v.object({ recordingId: v.id("callRecordings"), revision: v.number() })) },
+  returns: v.array(
+    v.object({
+      recordingId: v.id("callRecordings"),
+      outcome: v.union(v.literal("withdrawn"), v.literal("stale"), v.literal("decided"), v.literal("not_automatic")),
+    }),
+  ),
+  handler: async (ctx, a) => {
+    if (a.items.length > MAX_RECHECK_IDS) throw new Error(`Reverse at most ${MAX_RECHECK_IDS} recordings at once`);
+    // It undoes what an apply wrote, and an apply needs the same check.
+    await requireHumanMarksChecked(ctx);
+    const now = Date.now();
+    const out = [];
+    for (const item of a.items)
+      out.push({
+        recordingId: item.recordingId,
+        outcome: await withdrawAutomatic(ctx, { recordingId: item.recordingId, expectedRevision: item.revision }, now),
+      });
+    return out;
+  },
+});
+
+/**
+ * The check after a run: every recording on the list is placed, waiting
+ * with a reason, or skipped with a cause; no recording a person decided was
+ * written; and every new link is to a meeting of the same tenant and recorder.
+ */
+export const recheckCheck = internalQuery({
+  args: { tenantId: v.id("tenants"), results: v.array(recheckResult) },
+  returns: v.object({
+    ok: v.boolean(),
+    problems: v.array(v.object({ recordingId: v.id("callRecordings"), problem: v.string() })),
+  }),
+  handler: async (ctx, a) => {
+    const problems: { recordingId: Id<"callRecordings">; problem: string }[] = [];
+    for (const r of a.results) {
+      const problem = (text: string) => problems.push({ recordingId: r.recordingId, problem: text });
+      const row = await ctx.db.get("callRecordings", r.recordingId);
+      if (!row) {
+        if (r.cause !== "missing") problem("missing");
+        continue;
+      }
+      if (row.tenantId !== a.tenantId) {
+        problem("other_tenant");
+        continue;
+      }
+      if (r.disposition === "skipped" && !r.cause) problem("skipped_without_cause");
+      if (r.disposition === "waiting" && !r.reason) problem("waiting_without_reason");
+      if (decidedByPerson(row) && row.autoRule !== undefined) problem("rule_on_decided_row");
+      if (r.cause === "decided" && (row.partsRevision ?? 0) !== r.revisionBefore) problem("decided_row_changed");
+      // Only while the row is as the run left it: a person or a reversal may have moved it since.
+      if (!r.written || (row.partsRevision ?? 0) !== r.revision) continue;
+      if (r.disposition === "set_aside") {
+        if (row.matchStatus !== "ignored" || row.deskReason !== "listed_contact" || row.autoRule !== "list")
+          problem("not_set_aside");
+        continue;
+      }
+      const meeting = row.meetingId ? await ctx.db.get("meetings", row.meetingId) : null;
+      if (row.matchStatus !== "matched" || row.scope !== "single" || !meeting || row.meetingId !== r.meetingId)
+        problem("not_placed");
+      else if (meeting.tenantId !== row.tenantId || meeting.assignedCloserId !== row.recordedByUserId)
+        problem("link_outside_tenant_or_recorder");
+    }
+    return { ok: problems.length === 0, problems };
+  },
+});
+
+/** A stored transcript, or null when it can't be read. */
+async function readStored(ctx: ActionCtx, storageId: Id<"_storage">): Promise<TranscriptLine[] | null> {
+  try {
+    const blob = await ctx.storage.get(storageId);
+    if (!blob || blob.size > MAX_SOURCE_BYTES) return null;
+    const parsed = stored.safeParse(JSON.parse(await blob.text()));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}

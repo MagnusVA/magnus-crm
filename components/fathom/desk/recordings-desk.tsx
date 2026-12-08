@@ -24,17 +24,21 @@ import { getErrorMessage } from "@/lib/errors";
 import {
   daysLeft,
   deskOrder,
+  laterKey,
   nextAction,
+  parseLater,
   type DeskGroup,
   type DeskRow,
   type Choice,
   type DeskEvidence,
+  type SplitHint,
 } from "@/lib/fathom-desk";
 import { cn } from "@/lib/utils";
-import { DeskCard, recordedText } from "./desk-card";
-import { DeskQueue, DoneNow, GROUPS, type Done } from "./desk-queue";
+import { DeskCard } from "./desk-card";
+import { DeskQueue, DoneNow, GROUPS, rowName, SetAside, type Done, type SetAsideRow } from "./desk-queue";
 import { DESK_ROOT, RecordingsDeskSkeleton } from "./recordings-desk-skeleton";
 import { useEvidence } from "./use-evidence";
+import { useRowLabels, type RowLabel } from "./use-row-labels";
 
 const SplitDialog = dynamic(() => import("@/components/fathom/split-recording-dialog"));
 const MeetingSearch = dynamic(() => import("./meeting-search"));
@@ -64,14 +68,33 @@ export function RecordingsDesk() {
   usePageTitle("Recordings");
   const split = useLane("split");
   const unmatched = useLane("unmatched");
+  const aside = useQuery(api.fathom.desk.setAside);
   const [ready, setReady] = useState(false);
-  if (!ready && split.loaded && unmatched.loaded) setReady(true);
+  if (!ready && split.loaded && unmatched.loaded && aside) setReady(true);
   const rows = useMemo(() => [...split.rows, ...unmatched.rows].sort(deskOrder), [split.rows, unmatched.rows]);
-  if (!ready) return <RecordingsDeskSkeleton />;
-  return <Desk rows={rows} />;
+  if (!ready || !aside) return <RecordingsDeskSkeleton />;
+  return <Desk key={aside.viewerKey} rows={rows} aside={aside} />;
 }
 
-function Desk({ rows }: { rows: DeskRow[] }) {
+/** What browser storage holds, or nothing when it can't be read. */
+function readLater(viewerKey: string): ReadonlySet<string> {
+  try {
+    return new Set(parseLater(window.localStorage.getItem(laterKey(viewerKey))));
+  } catch {
+    return new Set();
+  }
+}
+function writeLater(viewerKey: string, ids: ReadonlySet<string>) {
+  try {
+    window.localStorage.setItem(laterKey(viewerKey), JSON.stringify([...ids]));
+  } catch {
+    // Private windows and full storage: "Later" lasts for this visit only.
+  }
+}
+
+type Aside = { viewerKey: string; rows: SetAsideRow[]; capped: boolean };
+
+function Desk({ rows, aside }: { rows: DeskRow[]; aside: Aside }) {
   const { isAdmin } = useRole();
   const now = useNow();
   const params = useSearchParams();
@@ -88,11 +111,23 @@ function Desk({ rows }: { rows: DeskRow[] }) {
   // A finished group hands over to the rest.
   const shown = tab === "all" || count(tab) === 0 ? "all" : tab;
 
-  const [later, setLater] = useState<ReadonlySet<string>>(new Set());
+  // Put off with "Later": out of the list until shown again, remembered in this browser.
+  const [later, setLaterState] = useState<ReadonlySet<string>>(() =>
+    typeof window === "undefined" ? new Set() : readLater(aside.viewerKey),
+  );
+  const [showHidden, setShowHidden] = useState(false);
+  function setLater(update: (all: ReadonlySet<string>) => ReadonlySet<string>) {
+    const waitingIds = new Set<string>(rows.map((item) => item.recordingId));
+    // Only rows still waiting are kept, so the stored list doesn't grow.
+    const next = new Set([...update(later)].filter((id) => waitingIds.has(id)));
+    setLaterState(next);
+    writeLater(aside.viewerKey, next);
+  }
   const listed = mine.filter((row) => shown === "all" || row.group === shown);
+  const hiddenCount = listed.filter((row) => later.has(row.recordingId)).length;
   const ordered = [
     ...listed.filter((row) => !later.has(row.recordingId)),
-    ...listed.filter((row) => later.has(row.recordingId)),
+    ...(showHidden ? listed.filter((row) => later.has(row.recordingId)) : []),
   ];
   const [openId, setOpenId] = useState<string | null>(null);
   // Put back with Undo: it opens again once the list has it.
@@ -106,7 +141,13 @@ function Desk({ rows }: { rows: DeskRow[] }) {
   if (row && openId !== row.recordingId) setOpenId(row.recordingId);
 
   const { evidence, error: evidenceError, reload } = useEvidence(row, ordered[at + 1] ?? ordered[0] ?? null);
-  const action = evidence && row ? nextAction(evidence, row.recordedAt) : null;
+  const action = evidence && row ? nextAction(evidence, row) : null;
+
+  // Who spoke on the rows in view, read as they come into view. The open one is named from its evidence.
+  const [visible, setVisible] = useState<string[]>([]);
+  const read = useRowLabels(visible);
+  const labels = row && evidence && !read.has(row.recordingId) ? new Map(read).set(row.recordingId, labelOf(evidence)) : read;
+  const nameOf = (item: DeskRow) => rowName(item, labels.get(item.recordingId), isAdmin);
 
   const [searching, setSearching] = useState(false);
   // A meeting picked for a recording with someone else on it too: is all of it theirs?
@@ -114,6 +155,8 @@ function Desk({ rows }: { rows: DeskRow[] }) {
   const [asking, setAsking] = useState<{ id: string; revision: number; meeting: Choice } | null>(null);
   const asked = asking && asking.id === row?.recordingId && asking.revision === row.partsRevision ? asking.meeting : null;
   const [editing, setEditing] = useState<Editing | null>(null);
+  // "Not a sales call" on a recording with calls asks first, naming what comes off.
+  const [dismissing, setDismissing] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ id: string; text: string }>();
@@ -123,6 +166,7 @@ function Desk({ rows }: { rows: DeskRow[] }) {
 
   const attach = useMutation(api.fathom.recordings.attach);
   const reopen = useMutation(api.fathom.desk.reopen);
+  const withdraw = useMutation(api.fathom.withdraw.withdraw);
   const saveSplit = useAction(api.fathom.review.saveSplit);
 
   // Every booking around it, once someone looks past the likely ones.
@@ -150,7 +194,8 @@ function Desk({ rows }: { rows: DeskRow[] }) {
 
   function settle(decision: DeskRow, what: string, back: Done["back"]) {
     setDone((all) => [
-      { id: `${decision.recordingId}:${decision.partsRevision}`, who: rowName(decision), what, back, row: decision },
+      // Named as the card showed it, so the list keeps the label it had.
+      { id: `${decision.recordingId}:${decision.partsRevision}`, who: nameOf(decision), what, back, row: decision },
       ...all,
     ]);
     setDecided((all) => new Map(all).set(decision.recordingId, decision.partsRevision));
@@ -178,7 +223,11 @@ function Desk({ rows }: { rows: DeskRow[] }) {
     }
   }
 
-  /** Puts the whole recording on a meeting, once it is known to be one call or the person says so. */
+  /**
+   * Puts the whole recording on a meeting, once it is known to be one call or
+   * the person says so. The booking's status and person go with it, as the
+   * card showed them: a booking that changed since is refused.
+   */
   function assign(meeting: Choice, allOfIt = false) {
     if (!row || !evidence) return;
     setSearching(false);
@@ -186,26 +235,73 @@ function Desk({ rows }: { rows: DeskRow[] }) {
       setAsking({ id: row.recordingId, revision: row.partsRevision, meeting });
       return;
     }
+    // A recording that already has calls only goes on one meeting whole.
+    const whole = allOfIt || evidence.calls.length > 0;
     void decide(
       () =>
         attach({
           recordingId: row.recordingId,
           meetingId: meeting.meetingId,
           expectedRevision: evidence.partsRevision,
-          ...(allOfIt ? { wholeRecording: true } : {}),
+          expectedMeeting: { status: meeting.status, ...(meeting.leadId ? { leadId: meeting.leadId } : {}) },
+          ...(whole ? { wholeRecording: true } : {}),
         }),
       `Goes on ${meeting.label}'s meeting`,
-      "undo",
+      // Undo puts back a recording that had no calls; one that had them changes from its meeting.
+      evidence.calls.length ? "none" : "undo",
     );
   }
 
   function notSales() {
-    if (!row || !evidence || evidence.calls.length) return;
+    if (!row || !evidence) return;
+    if (evidence.calls.length) {
+      setDismissing(true);
+      return;
+    }
     void decide(
       () => attach({ recordingId: row.recordingId, notASalesCall: true, expectedRevision: evidence.partsRevision }),
       "Not a sales call",
       "undo",
     );
+  }
+
+  /** Takes every call off its meeting, with what was read from them, after the person said yes. */
+  function dismissCalls() {
+    if (!row || !evidence) return;
+    setDismissing(false);
+    const count = evidence.calls.length;
+    void decide(
+      () => attach({ recordingId: row.recordingId, notASalesCall: true, expectedRevision: evidence.partsRevision }),
+      `Not a sales call. ${count === 1 ? "Its call came" : `Its ${count} calls came`} off.`,
+      "undo",
+    );
+  }
+
+  /** "Not this call": takes back the meeting Magnus chose alone. */
+  function withdrawLink() {
+    if (!row?.withdraw) return;
+    const { meeting, expectedRevision } = row.withdraw;
+    void decide(
+      () => withdraw({ recordingId: row.recordingId, expectedRevision }),
+      `Taken off ${meeting}'s meeting`,
+      "none",
+    );
+  }
+
+  /** Adds the suggested booking as one more call. The card stays open: its times come next. */
+  async function addSuggested(hint: SplitHint) {
+    if (!row || !evidence || busy) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      await attach({ recordingId: row.recordingId, meetingId: hint.meetingId, expectedRevision: evidence.partsRevision });
+      toast.success(`${hint.label}'s call is added. Check its times next.`);
+    } catch (cause) {
+      setError({ id: row.recordingId, text: getErrorMessage(cause, "Couldn't add that call. Try again.") });
+      reload();
+    } finally {
+      setBusy(false);
+    }
   }
 
   function saveCalls() {
@@ -249,21 +345,30 @@ function Desk({ rows }: { rows: DeskRow[] }) {
   }
 
   function primary() {
-    if (action?.kind === "save_split") saveCalls();
-    else if (action?.kind === "assign") assign(action.meeting);
-    else if (action?.kind === "set_times" || action?.kind === "add_call") setTimes();
+    if (!action) return;
+    if (action.kind === "save_split") saveCalls();
+    else if (action.kind === "assign" || action.kind === "confirm") assign(action.meeting);
+    else if (action.kind === "set_times" || action.kind === "add_call") setTimes();
+    else if (action.kind === "add_suggested") void addSuggested(action.hint);
+    else if (action.kind === "withdraw") withdrawLink();
+    else setSearching(true);
   }
 
+  /** "Later" hides the open row, or brings a hidden one back. */
   function postpone() {
     if (!row) return;
-    const next = ordered.slice(at + 1).find((item) => !later.has(item.recordingId)) ?? ordered[at + 1] ?? ordered[0];
-    setLater((all) => new Set([...without(all, row.recordingId), row.recordingId]));
+    if (later.has(row.recordingId)) {
+      setLater((all) => without(all, row.recordingId));
+      return;
+    }
+    const next = ordered.slice(at + 1).find((item) => !later.has(item.recordingId)) ?? ordered.find((item) => item !== row && !later.has(item.recordingId));
+    setLater((all) => new Set([...all, row.recordingId]));
     setOpenId(next?.recordingId ?? null);
   }
 
   async function takeBack(id: string | undefined) {
     const entry = done.find((item) => item.id === id);
-    if (!entry || busy) return;
+    if (!entry || busy || entry.back === "none") return;
     if (entry.back === "change") {
       setEditing({ row: entry.row });
       return;
@@ -309,8 +414,9 @@ function Desk({ rows }: { rows: DeskRow[] }) {
     }
     if (key === "t") return handle(setTimes);
     if (key === "y" && asked) return handle(() => assign(asked, true));
-    if (evidence.calls.length) return;
     if (key === "n") return handle(notSales);
+    // A recording whose calls can still be cut has no meetings to pick from.
+    if (evidence.calls.length && evidence.transcript === "ready") return;
     if (key === "m") return handle(() => setSearching(true));
     const choice = /^[1-5]$/.test(key) ? choices[Number(key) - 1] : undefined;
     if (choice && !choice.taken) handle(() => assign(choice));
@@ -320,6 +426,17 @@ function Desk({ rows }: { rows: DeskRow[] }) {
     window.addEventListener("keydown", listener);
     return () => window.removeEventListener("keydown", listener);
   }, []);
+
+  /** "Reopen" on a recording the list set aside: the list's decision comes off at the revision shown. */
+  async function reopenAside(item: SetAsideRow) {
+    try {
+      await withdraw({ recordingId: item.recordingId, expectedRevision: item.expectedRevision });
+      toast.success("It's back in the queue.");
+    } catch (cause) {
+      toast.error(getErrorMessage(cause, "Couldn't reopen it. Try again."));
+    }
+  }
+  const setAside = <SetAside rows={aside.rows} capped={aside.capped} showCloser={isAdmin} onReopen={reopenAside} />;
 
   const soon = mine.filter((item) => daysLeft(item, now) !== null).length;
   const help = (
@@ -333,12 +450,12 @@ function Desk({ rows }: { rows: DeskRow[] }) {
         <p className="mb-1 text-sm font-semibold">Keyboard</p>
         <dl className="text-[13.5px]">
           {[
-            ["Do what the green button says", "↵"],
+            ["Do what the main button says", "↵"],
             ["Pick a meeting", "1–5"],
             ["Another meeting", "M"],
             ["Not a sales call", "N"],
             ["Set the times", "T"],
-            ["Later", "S"],
+            ["Later, or back in the queue", "S"],
             ["Undo the last one", "U"],
           ].map(([label, keys]) => (
             <div key={label} className="flex items-center justify-between border-t border-border py-1 first:border-t-0">
@@ -461,7 +578,11 @@ function Desk({ rows }: { rows: DeskRow[] }) {
             onSetTimes={setTimes}
             onSearch={() => setSearching(true)}
             onNotSales={notSales}
+            dismissing={dismissing}
+            onDismissingChange={setDismissing}
+            onDismiss={dismissCalls}
             onLater={postpone}
+            isLater={later.has(row.recordingId)}
             onUndo={() => void takeBack(undoable?.id)}
             canUndo={undoable !== undefined}
             help={help}
@@ -472,19 +593,32 @@ function Desk({ rows }: { rows: DeskRow[] }) {
               openId={row.recordingId}
               now={now}
               later={later}
+              hiddenCount={hiddenCount}
+              showHidden={showHidden}
+              onShowHidden={setShowHidden}
+              labels={labels}
               showCloser={isAdmin && closer === "all" && closers.length > 1}
               onOpen={(item) => setOpenId(item.recordingId)}
+              onVisible={setVisible}
             />
             <DoneNow rows={done} busy={busy} onBack={(id) => void takeBack(id)} />
+            {setAside}
           </div>
         </div>
       ) : (
         <>
           <section aria-label="Recordings" className={cn(CARD, "px-5 py-6")}>
-            <h2 className="text-xl font-semibold">Every recording is checked.</h2>
+            <h2 className="text-xl font-semibold">
+              {hiddenCount ? "Only the ones you put off are left." : "Every recording is checked."}
+            </h2>
             <p className="mt-1 text-sm text-muted-foreground">
               New ones appear here when Magnus can&apos;t tell whose call they are.
             </p>
+            {hiddenCount ? (
+              <Button variant="outline" className="mt-4 mr-2" onClick={() => setShowHidden(true)}>
+                Show the {hiddenCount} put off for later
+              </Button>
+            ) : null}
             {isAdmin ? (
               <Button asChild variant="outline" className="mt-4">
                 <Link href="/workspace/settings/fathom">See who is recording</Link>
@@ -492,11 +626,13 @@ function Desk({ rows }: { rows: DeskRow[] }) {
             ) : null}
           </section>
           <DoneNow rows={done} busy={busy} onBack={(id) => void takeBack(id)} />
+          {setAside}
         </>
       )}
 
       {searching && row ? (
         <MeetingSearch
+          recordingId={row.recordingId}
           meetings={bookings?.meetings}
           capped={bookings?.capped ?? false}
           onPick={(meeting) =>
@@ -505,8 +641,12 @@ function Desk({ rows }: { rows: DeskRow[] }) {
                 ...meeting,
                 taken: false,
                 likeness: null,
-                // Whoever was booked while it ran is someone else.
-                severalCalls: (evidence?.severalCalls ?? false) || (evidence?.booked.length ?? 0) > 0,
+                // Whoever was booked while it ran is someone else, and a recording with calls goes whole only on a yes.
+                severalCalls:
+                  (evidence?.severalCalls ?? false) ||
+                  (evidence?.booked.length ?? 0) > 0 ||
+                  (evidence?.calls.length ?? 0) > 0,
+                secondGuest: false,
               },
             )
           }
@@ -518,7 +658,7 @@ function Desk({ rows }: { rows: DeskRow[] }) {
           open
           recording={{
             recordingId: editing.row.recordingId,
-            title: rowName(editing.row),
+            title: nameOf(editing.row),
             recordedAt: editing.row.recordedAt,
             recordedByUserId: editing.row.recorder?.userId,
             ...(editing.shown ? { partsRevision: editing.row.partsRevision, calls: editing.shown } : {}),
@@ -544,9 +684,13 @@ const OUTCOME: Record<SplitOutcome, string> = {
   none: "Not a sales call",
 };
 
-/** Who the recording is probably with, else when it was. */
-function rowName(row: DeskRow) {
-  return row.people.length ? row.people.join(", ") : recordedText(row.recordedAt);
+/** The open row's name, from the evidence already on screen. */
+function labelOf(evidence: DeskEvidence): RowLabel {
+  const guests = evidence.speakers
+    .filter((speaker) => speaker.guest)
+    .sort((a, b) => b.words - a.words)
+    .map((speaker) => speaker.name);
+  return { transcript: evidence.transcript === "ready", guests: guests.slice(0, 3), more: Math.max(0, guests.length - 3) };
 }
 
 function without(set: ReadonlySet<string>, id: string) {

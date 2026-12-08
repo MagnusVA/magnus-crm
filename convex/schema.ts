@@ -52,6 +52,7 @@ import { mcpTables } from "./mcp/schema";
 import { mcpReportTables } from "./mcp/reportSchema";
 import { writeFamilyValidator } from "./mcp/families";
 import { fathomTables } from "./fathom/schema";
+import { fathomNonSales, fathomRules } from "./fathom/validators";
 import { secondOpinionTables } from "./secondOpinion/schema";
 import { callInsightTables } from "./callInsights/schema";
 import { callInsightsSettingsValidator } from "./callInsights/validators";
@@ -185,6 +186,11 @@ export default defineSchema({
         changedByUserId: v.id("users"),
       }),
     ),
+    // Matching rules that act without a person (convex/fathom/rules.ts). Each
+    // starts off and is switched on after its dry run has been read.
+    fathomRules: v.optional(fathomRules),
+    // Contacts whose calls are never sales calls (convex/fathom/nonSales.ts).
+    fathomNonSales: v.optional(fathomNonSales),
   })
     .index("by_contactEmail", ["contactEmail"])
     .index("by_workosOrgId", ["workosOrgId"])

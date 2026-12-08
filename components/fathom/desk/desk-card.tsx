@@ -5,8 +5,18 @@ import dynamic from "next/dynamic";
 import { ExternalLinkIcon } from "lucide-react";
 import { KeyHint } from "@/app/workspace/booking/_components/event-types/key-hint";
 import { QuietButton } from "@/app/workspace/booking/inbox/_components/inbox-card";
-import { plural } from "@/app/workspace/team/_components/team-ui";
+import { LABEL, plural } from "@/app/workspace/team/_components/team-ui";
 import { StatusWord } from "@/app/workspace/settings/_components/settings-ui";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
@@ -14,6 +24,7 @@ import {
   bookingGap,
   clock,
   daysLeft,
+  peopleText,
   type DeskEvidence,
   type DeskRow,
   type NextAction,
@@ -64,7 +75,13 @@ type DeskCardProps = {
   onSetTimes: () => void;
   onSearch: () => void;
   onNotSales: () => void;
+  /** "Not a sales call" on a recording with calls: the question naming what comes off. */
+  dismissing: boolean;
+  onDismissingChange: (open: boolean) => void;
+  onDismiss: () => void;
   onLater: () => void;
+  /** It is hidden by "Later": the button brings it back. */
+  isLater: boolean;
   onUndo: () => void;
   canUndo: boolean;
   help: ReactNode;
@@ -87,9 +104,13 @@ export function DeskCard({ ref, ...props }: DeskCardProps) {
         <div className="min-w-0 flex-1 basis-64">
           <h2 id="desk-card-title" tabIndex={-1} className="text-xl leading-tight font-semibold text-balance outline-none">
             {props.asked ? (
-              <>
-                Is all of it <span translate="no">{props.asked.label}</span>&apos;s call?
-              </>
+              props.asked.secondGuest ? (
+                "One call with several people?"
+              ) : (
+                <>
+                  Is all of it <span translate="no">{props.asked.label}</span>&apos;s call?
+                </>
+              )
             ) : (
               title(row, evidence, action)
             )}
@@ -166,15 +187,19 @@ export function DeskCard({ ref, ...props }: DeskCardProps) {
 }
 
 function title(row: DeskRow, evidence: DeskEvidence | undefined, action: NextAction | null): ReactNode {
+  const name = (text: string) => <span translate="no">{text}</span>;
+  if (row.withdraw) return <>Was this {name(row.withdraw.meeting)}&apos;s call?</>;
   if (evidence && action) {
-    const name = (text: string) => <span translate="no">{text}</span>;
+    if (action.kind === "add_suggested") return <>Is there a call with {name(action.hint.label)} on here?</>;
+    if (action.kind === "confirm") return <>Is this {name(action.meeting.label)}&apos;s call?</>;
+    if (evidence.calls.length && evidence.transcript !== "ready") return "Which meeting is this recording?";
     if (action.kind === "save_split")
       return evidence.calls.length === 1 ? <>Is this {name(evidence.calls[0].label)}&apos;s call?</> : "Are these the right calls?";
     if (action.kind === "add_call") return "Is there another call on here?";
     if (action.kind === "assign") return <>Is this {name(action.meeting.label)}&apos;s call?</>;
   }
   const guests = evidence?.speakers.filter((speaker) => speaker.guest) ?? [];
-  if (action?.kind === "choose" && guests.length === 1 && guests[0].named)
+  if (action?.kind === "find" && guests.length === 1 && guests[0].named)
     return (
       <>
         Who is <span translate="no">{guests[0].name}</span>?
@@ -244,17 +269,91 @@ function Summary({ markdown }: { markdown: string }) {
 
 const PRIMARY = "h-9 max-w-full gap-2 px-3.5 font-semibold";
 
+const CONFLICT_TEXT: Record<NonNullable<DeskEvidence["confirm"]>["conflicts"][number], string> = {
+  taken: "This booking already has another recording.",
+  refused: "Someone took this booking off this recording before.",
+  several: "Someone else may be on this recording too.",
+  other_name: "The name on the call isn't the booked name.",
+  other_booking: "Another booking at that time was canceled or missed.",
+};
+
+/** The caller and the booking side by side, so a person confirms what time alone suggests. */
+function ConfirmPair({ confirm, recordedAt }: { confirm: NonNullable<DeskEvidence["confirm"]>; recordedAt: number }) {
+  const conflicts = confirm.conflicts.map((item) =>
+    item === "several" && confirm.secondGuest ? "Someone else spoke too, and nothing ties them to this booking." : CONFLICT_TEXT[item],
+  );
+  return (
+    <div className="flex flex-col gap-2">
+      <dl className="grid overflow-hidden rounded-lg border border-border bg-card @sm/card:grid-cols-2">
+        <div className="min-w-0 border-b border-border px-3 py-2 @sm/card:border-r @sm/card:border-b-0">
+          <dt className={LABEL}>On the call</dt>
+          <dd className="mt-1">
+            {confirm.caller ? (
+              <>
+                <span className="block truncate font-semibold" translate="no">
+                  {confirm.caller.name}
+                </span>
+                <span className="block text-[13px] text-muted-foreground">
+                  From <span className={FIGURE}>{clock(confirm.caller.firstMs)}</span> · {plural(confirm.caller.words, "word")}
+                  {confirm.guests > 1 ? ` · ${plural(confirm.guests - 1, "other guest")}` : null}
+                </span>
+              </>
+            ) : (
+              <span className="block text-sm text-muted-foreground">No guest spoke</span>
+            )}
+          </dd>
+        </div>
+        <div className="min-w-0 px-3 py-2">
+          <dt className={LABEL}>Booked then</dt>
+          <dd className="mt-1">
+            <span className="flex items-baseline gap-2">
+              <span className="min-w-0 truncate font-semibold" translate="no">
+                {confirm.label}
+              </span>
+              <span className="ml-auto shrink-0">
+                <StatusWord tone={STATUS_TONE[confirm.status]}>
+                  {meetingStatusConfig[confirm.status === "scheduled" ? "not_recorded" : confirm.status].label}
+                </StatusWord>
+              </span>
+            </span>
+            <span className="block text-[13px] text-muted-foreground">
+              <span className={FIGURE}>{recordedText(confirm.scheduledAt)}</span> · {bookingGap(confirm.scheduledAt, recordedAt)}
+            </span>
+          </dd>
+        </div>
+      </dl>
+      {conflicts.length ? (
+        <ul className="flex flex-col gap-0.5 text-[13px] text-warning-ink" aria-label="Before you confirm">
+          {conflicts.map((text) => (
+            <li key={text}>{text}</li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
 function Decision(props: Omit<DeskCardProps, "ref">) {
   const { row, evidence, action, busy, choices } = props;
   const readable = evidence?.transcript === "ready";
-  const split = row.group === "save_split" || (evidence?.calls.length ?? 0) > 0;
+  const calls = evidence?.calls ?? [];
+  // Its calls are on their meetings and their times can still be checked.
+  const split = row.group === "save_split" || (calls.length > 0 && readable);
   const ready = Boolean(evidence && action);
+  const confirm = evidence && calls.length === 0 ? evidence.confirm : undefined;
 
   return (
     <>
-      {evidence?.calls.length ? (
-        <ul className="overflow-hidden rounded-lg border border-border bg-card">
-          {evidence.calls.map((call) => (
+      {row.withdraw ? (
+        <p className="text-sm">
+          Magnus put the whole recording on <span translate="no">{row.withdraw.meeting}</span>&apos;s meeting on its own.
+          Check who spoke before you keep it.
+        </p>
+      ) : null}
+
+      {calls.length ? (
+        <ul className="overflow-hidden rounded-lg border border-border bg-card" aria-label="Its calls">
+          {calls.map((call) => (
             <li key={call.meetingId} className="border-b border-border px-3 py-2 last:border-b-0">
               <p className="flex items-baseline gap-2">
                 <span className="min-w-0 truncate font-semibold" translate="no">
@@ -268,7 +367,9 @@ function Decision(props: Omit<DeskCardProps, "ref">) {
               </p>
               <p className="text-[13px] text-muted-foreground">
                 Booked <span className="font-condensed text-[14px] tabular-nums">{recordedText(call.scheduledAt)}</span>
-                {call.agreed ? (
+                {!readable ? (
+                  " · no transcript to check"
+                ) : call.agreed ? (
                   call.speakers.length ? (
                     <>
                       {" "}
@@ -284,6 +385,14 @@ function Decision(props: Omit<DeskCardProps, "ref">) {
             </li>
           ))}
         </ul>
+      ) : null}
+
+      {action?.kind === "add_suggested" ? (
+        <p className="text-sm">
+          <span translate="no">{action.hint.speaker}</span> spoke and is on none of these calls. The name is like{" "}
+          <span translate="no">{action.hint.label}</span>&apos;s, booked at{" "}
+          <span className={FIGURE}>{recordedText(action.hint.scheduledAt)}</span>.
+        </p>
       ) : null}
 
       {action?.kind === "add_call" && evidence ? (
@@ -304,22 +413,27 @@ function Decision(props: Omit<DeskCardProps, "ref">) {
         </ul>
       ) : null}
 
-      {!split && evidence ? (
+      {confirm ? <ConfirmPair confirm={confirm} recordedAt={row.recordedAt} /> : null}
+
+      {!split && !row.withdraw && evidence ? (
         choices.length ? (
-          <ul className="overflow-hidden rounded-lg border border-border bg-card" aria-label="Meetings it could be">
-            {choices.map((meeting, index) => (
-              <li key={meeting.meetingId} className="border-b border-border last:border-b-0">
-                <ChoiceRow
-                  meeting={meeting}
-                  hint={index + 1}
-                  recordedAt={row.recordedAt}
-                  disabled={busy || !ready}
-                  onChoose={() => props.onChoose(meeting)}
-                />
-              </li>
-            ))}
-          </ul>
-        ) : (
+          <div>
+            {confirm ? <p className={cn(LABEL, "mb-1.5")}>Or another booking</p> : null}
+            <ul className="overflow-hidden rounded-lg border border-border bg-card" aria-label="Meetings it could be">
+              {choices.map((meeting, index) => (
+                <li key={meeting.meetingId} className="border-b border-border last:border-b-0">
+                  <ChoiceRow
+                    meeting={meeting}
+                    hint={index + 1}
+                    recordedAt={row.recordedAt}
+                    disabled={busy || !ready}
+                    onChoose={() => props.onChoose(meeting)}
+                  />
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : confirm ? null : (
           <p className="text-sm text-muted-foreground">
             {row.recorder ? <span translate="no">{row.recorder.name}</span> : "This closer"} had no call around then, and
             nobody by that name within a month.
@@ -329,11 +443,20 @@ function Decision(props: Omit<DeskCardProps, "ref">) {
 
       {props.asked ? (
         <div role="status" className="flex flex-col gap-2 rounded-lg border border-foreground px-3 py-2.5">
-          <p className="text-sm">Someone else may be on this recording too.</p>
+          <p className="text-sm">
+            {props.asked.secondGuest ? (
+              <>
+                Another guest spoke, and nothing ties them to <span translate="no">{props.asked.label}</span>&apos;s booking.
+                Was it one call with all of them?
+              </>
+            ) : (
+              "Someone else may be on this recording too."
+            )}
+          </p>
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant="outline" className="gap-2 bg-card" disabled={busy} onClick={props.onAllOfIt} aria-keyshortcuts="Y">
               <KeyHint>Y</KeyHint>
-              Yes, all of it
+              {props.asked.secondGuest ? "Yes, one call" : "Yes, all of it"}
             </Button>
             {readable ? (
               <Button size="sm" variant="outline" className="gap-2 bg-card" disabled={busy} onClick={props.onSetTimes} aria-keyshortcuts="T">
@@ -347,41 +470,37 @@ function Decision(props: Omit<DeskCardProps, "ref">) {
 
       {props.asked ? null : (
         <div className="flex flex-wrap gap-2">
-          {action && action.kind !== "choose" ? (
-            <Button
-              size="lg"
-              className={PRIMARY}
-              disabled={busy}
-              onClick={props.onPrimary}
-              aria-keyshortcuts="Enter"
-              data-desk-primary=""
-            >
-              {busy ? <Spinner /> : <KeyHint tone="lime">↵</KeyHint>}
-              <span className="truncate">{primaryLabel(action, evidence)}</span>
-            </Button>
-          ) : null}
+          <Button
+            size="lg"
+            className={PRIMARY}
+            disabled={busy || !action}
+            onClick={props.onPrimary}
+            aria-keyshortcuts="Enter"
+            data-desk-primary=""
+          >
+            {busy ? <Spinner /> : <KeyHint tone="lime">↵</KeyHint>}
+            <span className="truncate">{action ? primaryLabel(action, evidence) : "Loading…"}</span>
+          </Button>
           {action?.kind === "add_call" && evidence ? (
             <Button size="lg" variant="outline" className="h-9 max-w-full bg-card px-3.5" disabled={busy} onClick={props.onSaveAnyway}>
               No, save without it
             </Button>
           ) : null}
-          {!split ? (
-            <Button
-              size="lg"
-              variant="outline"
-              className="h-9 gap-2 bg-card px-3.5"
-              disabled={busy || !ready}
-              onClick={props.onNotSales}
-              aria-keyshortcuts="N"
-            >
-              <KeyHint>N</KeyHint>
-              Not a sales call
-            </Button>
-          ) : null}
+          <Button
+            size="lg"
+            variant="outline"
+            className="h-9 gap-2 bg-card px-3.5"
+            disabled={busy || !ready}
+            onClick={props.onNotSales}
+            aria-keyshortcuts="N"
+          >
+            <KeyHint>N</KeyHint>
+            Not a sales call
+          </Button>
         </div>
       )}
       {action && !props.asked ? (
-        <p className="text-[13px] leading-[1.45] text-muted-foreground">{consequence(action)}</p>
+        <p className="text-[13px] leading-[1.45] text-muted-foreground">{consequence(action, evidence)}</p>
       ) : null}
       {props.error ? (
         <p role="alert" className="text-sm text-danger-ink">
@@ -390,7 +509,7 @@ function Decision(props: Omit<DeskCardProps, "ref">) {
       ) : null}
 
       <div className="-mx-2 mt-auto flex flex-wrap items-center gap-0.5 border-t border-border pt-2">
-        {!split ? (
+        {!split && action?.kind !== "find" ? (
           <QuietButton hint="M" onClick={props.onSearch} disabled={busy || !ready}>
             Another meeting…
           </QuietButton>
@@ -400,8 +519,8 @@ function Decision(props: Omit<DeskCardProps, "ref">) {
             {split ? "Change the times" : "It holds several calls"}
           </QuietButton>
         ) : null}
-        <QuietButton hint="S" onClick={props.onLater} disabled={busy}>
-          Later
+        <QuietButton hint="S" onClick={props.onLater} disabled={busy} pressed={props.isLater}>
+          {props.isLater ? "Back in the queue" : "Later"}
         </QuietButton>
         <span className="flex-1" />
         <QuietButton hint="U" onClick={props.onUndo} disabled={busy || !props.canUndo}>
@@ -409,6 +528,25 @@ function Decision(props: Omit<DeskCardProps, "ref">) {
         </QuietButton>
         {props.help}
       </div>
+
+      <AlertDialog open={props.dismissing} onOpenChange={props.onDismissingChange}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Not a sales call?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {calls.length === 1 ? "Its call comes off " : `Its ${calls.length} calls come off `}
+              <span translate="no">{peopleText(calls.map((call) => `${call.label}'s meeting`))}</span>, and what Magnus read
+              from {calls.length === 1 ? "it" : "them"} is withdrawn. You can undo this.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={props.onDismiss}>
+              {calls.length === 1 ? "Take it off" : "Take them off"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </>
   );
 }
@@ -419,27 +557,41 @@ function primaryLabel(action: NextAction, evidence: DeskEvidence | undefined): s
       return `Yes, save ${plural(evidence?.calls.length ?? 0, "call")}`;
     case "add_call":
       return "Yes, add it";
+    case "add_suggested":
+      return `Add ${action.hint.label}'s call`;
     case "set_times":
       return "Set the times";
     case "assign":
       return `Yes, it's ${action.meeting.label}`;
-    case "choose":
-      return "";
+    case "confirm":
+      return "Confirm";
+    case "withdraw":
+      return "Not this call";
+    case "find":
+      return "Find the meeting";
   }
 }
 
-function consequence(action: NextAction): string {
+function consequence(action: NextAction, evidence: DeskEvidence | undefined): string {
   switch (action.kind) {
     case "save_split":
       return "Each meeting gets only its own part of the transcript.";
     case "add_call":
       return "Without it, that part of the recording goes on no meeting.";
+    case "add_suggested":
+      return "It becomes one more call on this recording. You check its times next.";
     case "set_times":
       return "Several calls are on here, so each meeting gets only its own part.";
     case "assign":
       return "The whole recording goes on this meeting.";
-    case "choose":
-      return "Pick the meeting it belongs to, or say it isn't a sales call. You can undo either.";
+    case "confirm":
+      return "Only the time points to this booking. The whole recording goes on it once you confirm.";
+    case "withdraw":
+      return "It comes off that meeting and waits here for the right one.";
+    case "find":
+      return evidence?.calls.length
+        ? "There is no transcript to split it, so it can only go whole on one meeting."
+        : "Pick the meeting it belongs to, or say it isn't a sales call. You can undo either.";
   }
 }
 
