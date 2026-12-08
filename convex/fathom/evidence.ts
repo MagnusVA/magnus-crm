@@ -1,4 +1,6 @@
+import type { Infer } from "convex/values";
 import { isPlaceholderEmail, normalizeEmail } from "../lib/normalization";
+import type { deskReason, meetingStatus, nonSalesEntry } from "./validators";
 
 /**
  * Which meetings a recording belongs to, decided from who spoke and who was
@@ -11,6 +13,14 @@ import { isPlaceholderEmail, normalizeEmail } from "../lib/normalization";
  */
 export const CANDIDATE_BEFORE_MS = 120 * 60_000;
 export const CANDIDATE_AFTER_MS = 30 * 60_000;
+/** The time-and-name window starts 20 minutes before the recording and ends 10 minutes after its start. */
+export const BOOKING_WINDOW_MS = { before: 20 * 60_000, after: 10 * 60_000 } as const;
+/** The overlap window starts 20 minutes before the recording and runs through its end. */
+export const OVERLAP_BEFORE_MS = BOOKING_WINDOW_MS.before;
+/** How far either side of the recording's start the desk looks for manual assignment. */
+export const MANUAL_ASSIGNMENT_WINDOW_MS = 3 * 60 * 60_000;
+/** A new guest can be the next prospect from five minutes before their booking. */
+export const NEXT_PROSPECT_EARLY_MS = 5 * 60_000;
 /** How far a speaker's first line may be from a booking for a partial name or a time suggestion. */
 export const NEAR_BOOKING_MS = 30 * 60_000;
 /** Fewer words than this is noise ("hello?"), not a person on the call. */
@@ -31,6 +41,7 @@ export type Candidate<M extends string = string, L extends string = string> = {
   meetingId: M;
   leadId: L;
   scheduledAt: number;
+  status?: Infer<typeof meetingStatus>;
   /** The booking's display name and the person's full name. */
   names: string[];
   /** The person's confirmed email identifiers, normalized. */
@@ -68,6 +79,35 @@ export function nameTokens(name: string | undefined): string[] {
   return [...new Set(folded.match(/\p{L}{3,}/gu) ?? [])].filter((t) => !GENERIC.has(t));
 }
 
+function oneEdit(label: string[], booked: string[]): boolean {
+  if (Math.abs(label.length - booked.length) > 1) return false;
+  const [shorter, longer] = label.length <= booked.length ? [label, booked] : [booked, label];
+  const firstDifference = shorter.findIndex((letter, at) => letter !== longer[at]);
+  if (firstDifference === -1) return shorter.length < longer.length;
+  const next = shorter.length === longer.length ? firstDifference + 1 : firstDifference;
+  return shorter.slice(next).every((letter, at) => letter === longer[firstDifference + 1 + at]);
+}
+
+function tokensResemble(label: string[], booked: string[]): boolean {
+  if (label.length === 0 || booked.length === 0) return false;
+  if (label.join("") === booked.join("")) return true;
+  if (label.length !== booked.length) return false;
+  let edited = false;
+  for (const [at, token] of booked.entries()) {
+    if (label[at] === token) continue;
+    const letters = [...token];
+    if (edited || letters.length < 5 || !oneEdit([...label[at]], letters)) return false;
+    edited = true;
+  }
+  return true;
+}
+
+/** Compare the full booked name with a label that joins its tokens or has one edit on a token of at least five letters. */
+export function resembles(label: string, bookedName: string): boolean {
+  const booked = nameTokens(bookedName);
+  return booked.length >= 2 && tokensResemble(nameTokens(label), booked);
+}
+
 function subsetEither(a: string[], b: string[]): boolean {
   if (a.length === 0 || b.length === 0) return false;
   const [small, large] = a.length <= b.length ? [a, new Set(b)] : [b, new Set(a)];
@@ -101,6 +141,12 @@ export function staffKind(speaker: Speaker, staff: Staff): "recorder" | "email" 
   return named.some((n) => subsetEither(tokens, nameTokens(n))) ? "name" : null;
 }
 const proven = (kind: ReturnType<typeof staffKind>) => kind === "recorder" || kind === "email";
+
+function speakingGuestIndexes(speakers: readonly Speaker[], staff: Staff): number[] {
+  return speakers.flatMap((speaker, at) =>
+    speaker.words > 0 && !proven(staffKind(speaker, staff)) ? [at] : [],
+  );
+}
 
 /** The staff list for one recording: its recorder under the login and name Fathom has for them. */
 export function staffForRecording(
@@ -330,32 +376,146 @@ export type WholeVerdict =
       reason: "not_one_link" | "no_anchor" | "unidentified_guest" | "guest_gap" | "other_booking";
     };
 
+export type BookingOverlap<M extends string = string> = {
+  recordingStartAt: number;
+  recordingEndAt: number;
+  linkedBooking: Candidate<M>;
+  otherBookings: readonly Candidate<M>[];
+};
+
+function bookingHasEmail(speaker: Speaker, booking: Pick<Candidate, "emails">): boolean {
+  const email = emailKey(speaker.email);
+  return email !== "" && !isPlaceholderEmail(email) && booking.emails.includes(email);
+}
+
+const mayHaveHappened = (status: Candidate["status"]) => status === "scheduled" || status === "held";
+
+/**
+ * Other bookings in the inclusive overlap window that could be on this recording.
+ * Pass the recorder's bookings, including canceled and no-show slots. Supply turns
+ * if speaker spans include blank lines. Missing status keeps the attendance checks
+ * for a booking that could have happened.
+ */
+export function blockingBookings<M extends string>(a: BookingOverlap<M> & {
+  speakers: readonly Speaker[];
+  staff: Staff;
+  anchors: readonly number[];
+  turns?: readonly TranscriptTurn[];
+}): M[] {
+  const bookings = a.otherBookings.filter((booking) =>
+    booking.meetingId !== a.linkedBooking.meetingId &&
+    booking.scheduledAt >= a.recordingStartAt - OVERLAP_BEFORE_MS &&
+    booking.scheduledAt <= a.recordingEndAt,
+  );
+  if (bookings.length === 0) return [];
+
+  const spans = new Map<number, { firstMs: number; lastMs: number }>();
+  for (const turn of a.turns ?? []) {
+    if (turn.words <= 0) continue;
+    const span = spans.get(turn.speaker);
+    if (span) {
+      span.firstMs = Math.min(span.firstMs, turn.atMs);
+      span.lastMs = Math.max(span.lastMs, turn.atMs);
+    } else {
+      spans.set(turn.speaker, { firstMs: turn.atMs, lastMs: turn.atMs });
+    }
+  }
+  const speaking = a.speakers.filter((speaker) => speaker.words > 0);
+  const guests = speakingGuestIndexes(a.speakers, a.staff).map((at) => {
+    const { firstMs, lastMs } = spans.get(at) ?? a.speakers[at];
+    return { at, firstMs, lastMs, words: a.speakers[at].words };
+  }).sort((x, y) => x.firstMs - y.firstMs);
+  let end: number | undefined;
+  let secondGroup = false;
+  for (const guest of guests) {
+    if (guest.words < REAL_SPEECH_WORDS) continue;
+    if (end !== undefined && guest.firstMs > end) {
+      secondGroup = true;
+      break;
+    }
+    end = end === undefined ? guest.lastMs : Math.max(end, guest.lastMs);
+  }
+
+  return bookings.filter((booking) => {
+    if (speaking.some((speaker) =>
+      bookingHasEmail(speaker, booking) || booking.names.some((name) => resembles(speaker.name, name)),
+    )) return true;
+    if (booking.status === "canceled" || booking.status === "no_show") return false;
+    return secondGroup || guests.some((guest) =>
+      !a.anchors.includes(guest.at) &&
+      a.recordingStartAt + guest.firstMs >= booking.scheduledAt - NEXT_PROSPECT_EARLY_MS,
+    );
+  }).map((booking) => booking.meetingId);
+}
+
+/**
+ * Speaking guest indexes that lack evidence tying them to the booking. A companion
+ * can match a name explicitly listed after "and" or "&", including a single name,
+ * or a confirmed email. An invitee-email link can account for a sole guest without
+ * an email when the matcher has no speaker anchor.
+ */
+export function uncoveredGuests(a: {
+  speakers: readonly Speaker[];
+  staff: Staff;
+  anchors: readonly number[];
+  linkedBooking: Pick<Candidate, "names" | "emails"> | null;
+  inviteeMatched?: boolean;
+}): number[] {
+  const companions = a.linkedBooking?.names.flatMap((name) =>
+    name.split(/\band\b|&/i).slice(1).map(nameTokens),
+  ) ?? [];
+  const guests = speakingGuestIndexes(a.speakers, a.staff);
+  if (
+    a.inviteeMatched && a.anchors.length === 0 && guests.length === 1 &&
+    emailKey(a.speakers[guests[0]].email) === ""
+  )
+    return [];
+
+  return guests.filter((at) => {
+    const speaker = a.speakers[at];
+    if (a.anchors.includes(at) || (a.linkedBooking && bookingHasEmail(speaker, a.linkedBooking))) return false;
+    const label = nameTokens(speaker.name);
+    return !companions.some((name) => tokensResemble(label, name));
+  });
+}
+
 /**
  * Whether a recording is one call with one booked person, so its whole
  * transcript may be read for that meeting. A silence from the prospect's
  * side longer than `guestGapMs` can hide a second caller.
+ * Pass the overlap context to use positive companion evidence and booking
+ * attendance. The legacy count applies when overlap is omitted or false.
  */
 export function assessWhole(a: {
-  links: Pick<EvidenceLink, "anchors" | "method">[];
+  links: { anchors: number[]; method: LinkMethod | "time_name" }[];
   speakers: Speaker[];
   turns: TranscriptTurn[];
   staff: Staff;
   otherBookingsInInterval: number;
   guestGapMs?: number;
-}): WholeVerdict {
+}, overlap?: BookingOverlap | false): WholeVerdict {
   if (a.links.length !== 1) return { whole: false, reason: "not_one_link" };
-  const anchors = new Set(a.links[0].anchors);
+  const link = a.links[0];
   const guest = a.speakers.map((s) => !proven(staffKind(s, a.staff)));
-  // Anyone who isn't proven staff or the identified person: even a few words of theirs are someone else's.
-  const others = a.speakers.filter((s, at) => guest[at] && s.words > 0 && !anchors.has(at));
-  if (anchors.size === 0) {
-    // The calendar event named this prospect, so the one guest who spoke (or
-    // nobody: a no-show) is them, unless that guest's own email says otherwise.
-    // Any other evidence needs a speaker it fits.
-    if (a.links[0].method !== "invitee_email") return { whole: false, reason: "no_anchor" };
-    if (others.length > 1 || others.some((s) => emailKey(s.email) !== ""))
+  if (link.anchors.length === 0 && link.method !== "invitee_email") return { whole: false, reason: "no_anchor" };
+  if (overlap) {
+    if (uncoveredGuests({
+      speakers: a.speakers,
+      staff: a.staff,
+      anchors: link.anchors,
+      linkedBooking: overlap.linkedBooking,
+      inviteeMatched: link.method === "invitee_email",
+    }).length > 0) return { whole: false, reason: "unidentified_guest" };
+  } else {
+    const anchors = new Set(link.anchors);
+    // Even a few words from an unidentified guest keep the whole recording waiting.
+    const others = a.speakers.filter((s, at) => guest[at] && s.words > 0 && !anchors.has(at));
+    const unknown = anchors.size > 0
+      ? others.length > 0
+      : others.length > 1 || others.some((s) => emailKey(s.email) !== "");
+    if (unknown)
       return { whole: false, reason: "unidentified_guest" };
-  } else if (others.length > 0) return { whole: false, reason: "unidentified_guest" };
+  }
   let last: number | undefined;
   for (const turn of [...a.turns].sort((x, y) => x.atMs - y.atMs)) {
     if (!guest[turn.speaker] || turn.words === 0) continue;
@@ -363,6 +523,114 @@ export function assessWhole(a: {
       return { whole: false, reason: "guest_gap" };
     last = turn.atMs;
   }
-  if (a.otherBookingsInInterval > 0) return { whole: false, reason: "other_booking" };
+  const otherBookings = overlap
+    ? blockingBookings({ ...overlap, speakers: a.speakers, staff: a.staff, anchors: link.anchors, turns: a.turns }).length
+    : a.otherBookingsInInterval;
+  if (otherBookings > 0) return { whole: false, reason: "other_booking" };
   return { whole: true };
+}
+
+export type TimeNameMatch<M extends string = string, L extends string = string> =
+  | { kind: "link"; meetingId: M; leadId: L; anchor: number }
+  | { kind: "confirm"; meetingId: M }
+  | null;
+
+/**
+ * The time-and-name candidate from the recorder's calendar and transcript.
+ * Pass the full candidate set, including bookings outside the narrow window.
+ * The matcher needs current statuses for every booking in the window.
+ * Before linking, the writer checks occupancy, rejected meetings, tenant-wide
+ * email ownership and lead-name conflicts, and runs assessWhole with overlap.
+ * `anchor` is the index of the one guest with real speech in `speakers`.
+ */
+export function timeNameMatch<M extends string, L extends string>(a: {
+  recordingStartAt: number;
+  speakers: readonly Speaker[];
+  candidates: readonly Candidate<M, L>[];
+  staff: Staff;
+  overflow?: boolean;
+}): TimeNameMatch<M, L> {
+  if (a.overflow) return null;
+  const inWindow = a.candidates.filter((booking) =>
+    booking.scheduledAt >= a.recordingStartAt - BOOKING_WINDOW_MS.before &&
+    booking.scheduledAt <= a.recordingStartAt + BOOKING_WINDOW_MS.after,
+  );
+  if (inWindow.some((booking) => booking.status === undefined)) return null;
+  const bookings = inWindow.filter((booking) => mayHaveHappened(booking.status));
+  if (bookings.length !== 1) return null;
+  const [booking] = bookings;
+  const guests = speakingGuestIndexes(a.speakers, a.staff).filter((at) => a.speakers[at].words >= REAL_SPEECH_WORDS);
+  if (guests.length !== 1) return null;
+  const [anchor] = guests;
+  const others = a.candidates.filter((candidate) => candidate.leadId !== booking.leadId);
+  if (others.some((candidate) => a.speakers.some((speaker) => bookingHasEmail(speaker, candidate)))) return null;
+  const label = a.speakers[anchor].name;
+  if (!booking.names.some((name) => resembles(label, name))) return { kind: "confirm", meetingId: booking.meetingId };
+  if (others.some((candidate) => candidate.names.some((name) => resembles(label, name)))) return null;
+  return { kind: "link", meetingId: booking.meetingId, leadId: booking.leadId, anchor };
+}
+
+/** Every speaking participant besides the recorder must match a list entry exactly. */
+export function listedOnly(a: {
+  speakers: readonly Speaker[];
+  staff: Staff;
+  entries: readonly Infer<typeof nonSalesEntry>[];
+}): boolean {
+  const guests = a.speakers.filter((speaker) => speaker.words > 0 && staffKind(speaker, a.staff) !== "recorder");
+  const emails = new Set(a.entries.filter((entry) => entry.kind === "email").map((entry) => emailKey(entry.value)));
+  const labels = new Set(a.entries.filter((entry) => entry.kind === "label").map((entry) => entry.value.trim().toLowerCase()));
+  return guests.length > 0 && guests.every((speaker) => {
+    const email = emailKey(speaker.email);
+    const label = speaker.name.trim().toLowerCase();
+    return (email !== "" && emails.has(email)) || (label !== "" && labels.has(label));
+  });
+}
+
+/** Veto a list dismissal when a speaking guest resembles a booked person or CRM lead. */
+export function guestResemblesAny(a: {
+  speakers: readonly Speaker[];
+  staff: Staff;
+  names: readonly string[];
+}): boolean {
+  return a.speakers.some((speaker) =>
+    speaker.words > 0 && staffKind(speaker, a.staff) !== "recorder" &&
+    a.names.some((name) => resembles(speaker.name, name)),
+  );
+}
+
+/** Near-name booking choices for a person to confirm. Pass the desk's eligible bookings and exact anchor indexes. */
+export function splitSuggestions<M extends string>(a: {
+  speakers: readonly Speaker[];
+  staff: Staff;
+  linkedAnchors: readonly number[];
+  candidates: readonly Candidate<M>[];
+}): { speakerIndex: number; meetingId: M }[] {
+  return speakingGuestIndexes(a.speakers, a.staff).flatMap((speakerIndex) => {
+    if (a.linkedAnchors.includes(speakerIndex)) return [];
+    return a.candidates.flatMap((booking) => booking.names.some((name) => resembles(a.speakers[speakerIndex].name, name))
+      ? [{ speakerIndex, meetingId: booking.meetingId }]
+      : []);
+  });
+}
+
+export type DeskReason = Infer<typeof deskReason>;
+
+/** The stored reason for a row left waiting. Call after deciding against an automatic write. */
+export function waitingReason(a: {
+  hasTranscript: boolean;
+  speakers: readonly Speaker[];
+  staff: Staff;
+  overflow: boolean;
+  several: boolean;
+  linkCount: number;
+  whole: WholeVerdict;
+}): Exclude<DeskReason, "listed_contact"> {
+  if (!a.hasTranscript) return "no_transcript";
+  const speaking = a.speakers.filter((speaker) => speaker.words > 0);
+  if (speaking.length > 0 && speaking.every((speaker) => staffKind(speaker, a.staff) === "recorder"))
+    return "recorder_only";
+  if (a.overflow) return "overflow";
+  if (a.several) return "several";
+  if (a.linkCount === 0 || a.whole.whole) return "no_link";
+  return a.whole.reason;
 }
