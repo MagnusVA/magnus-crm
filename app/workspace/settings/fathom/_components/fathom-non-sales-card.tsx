@@ -118,6 +118,9 @@ export function FathomNonSalesCard() {
           recordings can be reopened from Recordings.
         </NoteLine>
         <NoteLine>A Zoom name must match the name Zoom shows exactly.</NoteLine>
+        {list && !list.inUse ? (
+          <NoteLine>Not in use yet. You can build the list now; it starts setting recordings aside once it is switched on.</NoteLine>
+        ) : null}
       </div>
       {entries.length === 0 ? (
         <p className="border-b border-border px-4 py-2.5 text-[13px] text-muted-foreground">

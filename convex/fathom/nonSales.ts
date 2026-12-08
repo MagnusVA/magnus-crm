@@ -6,6 +6,7 @@ import { rejectRequest } from "../lib/observability/errors";
 import { log } from "../lib/observability/log";
 import { PERMISSIONS } from "../lib/permissions";
 import { requireTenantUser } from "../requireTenantUser";
+import { ruleOn } from "./rules";
 import { nonSalesEntry } from "./validators";
 
 /**
@@ -27,6 +28,8 @@ const ADMIN_ROLES = [...PERMISSIONS["settings:manage"]];
 const listResult = v.object({
   entries: v.array(nonSalesEntry),
   revision: v.number(),
+  // Whether the rule that reads the list is switched on for this workspace.
+  inUse: v.boolean(),
 });
 
 /** A tenant's entries, for the rule to read. Empty when nobody has saved a list. */
@@ -89,6 +92,7 @@ export const list = query({
     return {
       entries: nonSalesEntries(tenant),
       revision: tenant?.fathomNonSales?.revision ?? 0,
+      inUse: ruleOn(tenant, "nonSalesList"),
     };
   },
 });
@@ -122,6 +126,6 @@ export const save = mutation({
     });
     // Counts only: the entries are people's emails and names.
     log.info("fathom.non_sales.saved", { tenantId: tenant._id, revision, count: entries.length });
-    return { entries, revision };
+    return { entries, revision, inUse: ruleOn(tenant, "nonSalesList") };
   },
 });

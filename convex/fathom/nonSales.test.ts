@@ -73,7 +73,7 @@ const codeOf = async (promise: Promise<unknown>) => {
 describe("never-a-sales-call list", () => {
   it("starts empty at revision 0", async () => {
     const f = await fixture();
-    expect(await f.admin.query(api.fathom.nonSales.list, {})).toEqual({ entries: [], revision: 0 });
+    expect(await f.admin.query(api.fathom.nonSales.list, {})).toEqual({ entries: [], revision: 0, inUse: false });
     expect(nonSalesEntries(await f.t.run((ctx) => ctx.db.get("tenants", f.tenantId)))).toEqual([]);
   });
 
@@ -115,7 +115,7 @@ describe("never-a-sales-call list", () => {
       entries: [{ kind: "label", value: "Accountant" }],
       expectedRevision: 0,
     });
-    expect(await f.adminB.query(api.fathom.nonSales.list, {})).toEqual({ entries: [], revision: 0 });
+    expect(await f.adminB.query(api.fathom.nonSales.list, {})).toEqual({ entries: [], revision: 0, inUse: false });
     await f.adminB.mutation(api.fathom.nonSales.save, {
       entries: [{ kind: "label", value: "Lawyer" }],
       expectedRevision: 0,
@@ -214,6 +214,6 @@ describe("never-a-sales-call list", () => {
       expect(saved.revision).toBe(expected + 1);
     }
     const cleared = await f.admin.mutation(api.fathom.nonSales.save, { entries: [], expectedRevision: 3 });
-    expect(cleared).toEqual({ entries: [], revision: 4 });
+    expect(cleared).toEqual({ entries: [], revision: 4, inUse: false });
   });
 });

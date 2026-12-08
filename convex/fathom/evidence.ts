@@ -583,10 +583,12 @@ export function listedOnly(a: {
 }): boolean {
   const guests = a.speakers.filter((speaker) => speaker.words > 0 && !proven(staffKind(speaker, a.staff)));
   const emails = new Set(a.entries.filter((entry) => entry.kind === "email").map((entry) => emailKey(entry.value)));
-  const labels = new Set(a.entries.filter((entry) => entry.kind === "label").map((entry) => entry.value.trim().toLowerCase()));
+  // The same shape the list's editor stores: trimmed, inner spaces collapsed, case folded.
+  const fold = (label: string) => label.trim().replace(/\s+/g, " ").toLowerCase();
+  const labels = new Set(a.entries.filter((entry) => entry.kind === "label").map((entry) => fold(entry.value)));
   return guests.length > 0 && guests.every((speaker) => {
     const email = emailKey(speaker.email);
-    const label = speaker.name.trim().toLowerCase();
+    const label = fold(speaker.name);
     return (email !== "" && emails.has(email)) || (label !== "" && labels.has(label));
   });
 }

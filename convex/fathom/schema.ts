@@ -401,6 +401,8 @@ export const fathomTables = {
       "tenantId",
       "fathomRecordingId",
     ])
+    // Finds what one rule decided alone, to list it or take it back.
+    .index("by_tenantId_and_autoRule_and_createdAt", ["tenantId", "autoRule", "createdAt"])
     .index("by_transcriptExpiresAt", ["transcriptExpiresAt"])
     .index("by_transcriptDeletedAt_and_createdAt", [
       "transcriptDeletedAt",

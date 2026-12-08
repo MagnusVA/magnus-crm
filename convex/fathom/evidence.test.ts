@@ -495,6 +495,11 @@ describe("listedOnly", () => {
     expect(listedOnly({ speakers: byEmail.slice(0, 2), staff: team, entries })).toBe(false);
   });
 
+  it("matches a Zoom name whatever its spacing and case", () => {
+    const speakers = [closer, speaker("  bob   BERRI ")];
+    expect(listedOnly({ speakers, staff, entries: [{ kind: "label", value: "Bob Berri" }] })).toBe(true);
+  });
+
   it("requires a speaking guest when only the recorder spoke", () => {
     const speakers = [closer, speaker("Bob Berri", 2, 3, { words: 0 })];
     expect(listedOnly({ speakers, staff, entries: [{ kind: "label", value: closer.name }] })).toBe(false);
