@@ -6,6 +6,7 @@ import { withdrawOpinions } from "../secondOpinion/trigger";
 import { emitDomainEvent } from "../lib/domainEvents";
 import { provenanceMetadata, WEB, type Provenance } from "../lib/outcomeCores";
 import { onRecordingMatched } from "./matchHooks";
+import { decidedByPerson, HUMAN_DECISION } from "./rules";
 import { isPart, partReady, splitEpoch, splitMode } from "./slices";
 
 export { isPart, partReady, sliceServed, splitEpoch } from "./slices";
@@ -275,7 +276,7 @@ export async function applyEvidence(
     !recording ||
     isPart(recording) ||
     recording.matchStatus !== "unmatched" ||
-    recording.matchedByUserId !== undefined
+    decidedByPerson(recording)
   )
     return "untouched";
   const rejected = new Set(recording.rejectedMeetingIds ?? []);
@@ -501,6 +502,7 @@ export async function replaceParts(
     matchMethod: undefined,
     matchedAt: now,
     matchedByUserId: args.userId,
+    ...HUMAN_DECISION,
     scope: "shared",
     partsRevision: args.expectedRevision + 1,
     reviewState: undefined,
@@ -582,6 +584,7 @@ export async function addWaitingPart(
   await ctx.db.patch("callRecordings", source._id, {
     matchStatus: "matched",
     matchedAt: now,
+    ...HUMAN_DECISION,
     scope: "shared",
     partsRevision: (source.partsRevision ?? 0) + 1,
     suggestedMeetingIds: (source.suggestedMeetingIds ?? []).filter((id) => id !== link.meetingId),

@@ -24,6 +24,8 @@ import {
   sliceServed,
   withRejected,
 } from "./parts";
+import { HUMAN_DECISION } from "./rules";
+import { mayWithdraw } from "./withdraw";
 
 
 export type RecordingActor = {
@@ -54,6 +56,9 @@ export const recordingView = v.object({
   // The state of that recording's calls, so a decision made from the meeting
   // card is checked against it even when the recording itself can't be loaded.
   sourcePartsRevision: v.optional(v.number()),
+  // Magnus linked it alone and this viewer, the recorder or an admin, may take
+  // it off with "Not this call". The revision the card checks it against.
+  withdraw: v.optional(v.object({ expectedRevision: v.number() })),
 });
 export function toRecordingView(
   row: Doc<"callRecordings">,
@@ -90,6 +95,9 @@ export function toRecordingView(
           ...(maySplit ? { sourceRecordingId: row.sourceRecordingId } : {}),
           ...(maySplit && source ? { sourcePartsRevision: source.partsRevision ?? 0 } : {}),
         }
+      : {}),
+    ...(viewer && row.meetingId && mayWithdraw(row, viewer)
+      ? { withdraw: { expectedRevision: row.partsRevision ?? 0 } }
       : {}),
   };
 }
@@ -204,6 +212,8 @@ export async function attachRecordingCore(
       partsRevision: (source.partsRevision ?? 0) + 1,
       rejectedMeetingIds: withRejected(source, row.meetingId),
       matchedByUserId: actor.userId,
+      // A part carries its source's mark.
+      ...HUMAN_DECISION,
       ...((await partsOf(ctx, source._id)).length === 0 ? { matchStatus: "unmatched" as const } : {}),
     });
     await requestSplit(ctx, source._id, now);
@@ -234,6 +244,7 @@ export async function attachRecordingCore(
       matchStatus: "ignored",
       matchMethod: "manual",
       matchedByUserId: actor.userId,
+      ...HUMAN_DECISION,
       matchedAt: now,
       reviewState: undefined,
       reviewReason: undefined,
@@ -265,6 +276,7 @@ export async function attachRecordingCore(
   // of such a recording one meeting's.
   if (row.scope === "shared" && !args.wholeRecording) {
     if (parts.some((part) => part.meetingId === meetingId)) return null;
+    // `addWaitingPart` sets the mark and keeps the recording in the split lane.
     await ctx.db.patch("callRecordings", row._id, { matchedByUserId: actor.userId });
     await addWaitingPart(ctx, row, { meetingId, userId: actor.userId, provenance }, now);
     return null;
@@ -283,6 +295,7 @@ export async function attachRecordingCore(
     matchMethod: "manual",
     matchedAt: now,
     matchedByUserId: actor.userId,
+    ...HUMAN_DECISION,
     scope: "single",
     reviewState: undefined,
     reviewReason: undefined,

@@ -214,6 +214,7 @@ import type * as fathom_tokens from "../fathom/tokens.js";
 import type * as fathom_transcript from "../fathom/transcript.js";
 import type * as fathom_validators from "../fathom/validators.js";
 import type * as fathom_webhook from "../fathom/webhook.js";
+import type * as fathom_withdraw from "../fathom/withdraw.js";
 import type * as http from "../http.js";
 import type * as leadCustomers_detail from "../leadCustomers/detail.js";
 import type * as leadCustomers_detailPayload from "../leadCustomers/detailPayload.js";
@@ -917,6 +918,7 @@ declare const fullApi: ApiFromModules<{
   "fathom/transcript": typeof fathom_transcript;
   "fathom/validators": typeof fathom_validators;
   "fathom/webhook": typeof fathom_webhook;
+  "fathom/withdraw": typeof fathom_withdraw;
   http: typeof http;
   "leadCustomers/detail": typeof leadCustomers_detail;
   "leadCustomers/detailPayload": typeof leadCustomers_detailPayload;

@@ -29,6 +29,7 @@ import { RecordingSummary } from "./recording-summary";
 const AssignDialog = dynamic(() => import("./assign-recording-dialog"));
 const RecordingDialog = dynamic(() => import("./recording-dialog"));
 const SplitDialog = dynamic(() => import("./split-recording-dialog"));
+const WithdrawDialog = dynamic(() => import("./withdraw-recording-dialog"));
 
 /** Shows the summary's top in the card and says when more sits below. */
 function useClipped(content: string | undefined) {
@@ -59,6 +60,7 @@ export function RecordingCard(props: {
   const [assigning, setAssigning] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [splitting, setSplitting] = useState(false);
+  const [withdrawing, setWithdrawing] = useState(false);
   const [previewRef, previewClipped] = useClipped(recording?.summary);
   if (recording === undefined)
     return (
@@ -166,7 +168,21 @@ export function RecordingCard(props: {
               Wrong meeting? Reassign
             </Button>
           )}
+          {/* Only on a link Magnus made alone, for the closer who recorded it and admins. */}
+          {recording.withdraw ? (
+            <Button variant="ghost" onClick={() => setWithdrawing(true)}>
+              Not this call
+            </Button>
+          ) : null}
         </div>
+        {withdrawing && recording.withdraw ? (
+          <WithdrawDialog
+            recordingId={recording.recordingId}
+            expectedRevision={recording.withdraw.expectedRevision}
+            open={withdrawing}
+            onOpenChange={setWithdrawing}
+          />
+        ) : null}
         {splitting && recording.sourceRecordingId ? (
           <SplitDialog
             recording={{

@@ -21,6 +21,7 @@ import {
 } from "./evidence";
 import { isPart, partsOf } from "./parts";
 import { bookingsAround } from "./recordings";
+import { HUMAN_DECISION } from "./rules";
 import {
   knownRanges,
   lineMs,
@@ -532,6 +533,8 @@ export const reopen = mutation({
       suggestedMeetingIds: from.suggestedMeetingIds,
       rejectedMeetingIds: from.rejectedMeetingIds,
       decidedFrom: undefined,
+      // The undo is a decision too: the matcher leaves the recording alone from now on.
+      ...HUMAN_DECISION,
       partsRevision: from.revision + 1,
     });
     return null;

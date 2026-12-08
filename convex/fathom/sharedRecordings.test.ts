@@ -411,26 +411,32 @@ describe("a recording with two prospects", () => {
       }),
     );
     const lead = { dana: await leadOf(f.danaId), rui: await leadOf(f.ruiId) };
-    const outcome = await f.t.run((ctx) =>
-      applyEvidence(
-        ctx,
-        recordingId,
-        {
-          links: [
-            // A person took Rui's meeting off; the evidence for Sam names the person Dana's meeting is with.
-            { meetingId: f.ruiId, method: "speaker_name", leadId: lead.rui },
-            { meetingId: samId, method: "speaker_name", leadId: lead.dana },
-            { meetingId: f.danaId, method: "speaker_name", leadId: lead.dana },
-          ],
-          suggestions: [f.ruiId],
-          whole: false,
-        },
-        NOW,
-      ),
-    );
+    const apply = () =>
+      f.t.run((ctx) =>
+        applyEvidence(
+          ctx,
+          recordingId,
+          {
+            links: [
+              // A person took Rui's meeting off; the evidence for Sam names the person Dana's meeting is with.
+              { meetingId: f.ruiId, method: "speaker_name", leadId: lead.rui },
+              { meetingId: samId, method: "speaker_name", leadId: lead.dana },
+              { meetingId: f.danaId, method: "speaker_name", leadId: lead.dana },
+            ],
+            suggestions: [f.ruiId],
+            whole: false,
+          },
+          NOW,
+        ),
+      );
+    // A meeting a person took off is a decision about the recording: the matcher leaves all of it alone.
+    expect(await apply()).toBe("untouched");
+    expect((await rows(f)).filter((r) => r.sourceRecordingId === recordingId)).toEqual([]);
+    await f.t.run((ctx) => ctx.db.patch("callRecordings", recordingId, { rejectedMeetingIds: undefined }));
+    const outcome = await apply();
     expect(outcome).toBe("shared");
     const after = (await rows(f)).filter((r) => r.sourceRecordingId === recordingId);
-    expect(after.map((r) => r.meetingId)).toEqual([f.danaId]);
+    expect(after.map((r) => r.meetingId).sort()).toEqual([f.danaId, f.ruiId].sort());
     expect((await rows(f)).find((r) => r._id === recordingId)?.suggestedMeetingIds).toBeUndefined();
   });
 

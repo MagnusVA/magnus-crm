@@ -18,6 +18,7 @@ import {
 } from "./evidence";
 import { evidenceFor, loadMatchContext } from "./ingest";
 import { applyEvidence, demoteToShared, isPart } from "./parts";
+import { decidedByPerson } from "./rules";
 import { anchorsFor } from "./segments";
 import { FathomRetry } from "./client";
 import { grantFetch } from "./tokens";
@@ -86,7 +87,7 @@ export const legacyPage = internalQuery({
           })
         : null;
       // A person's choice stands; a recording with nothing left to read has nothing to split.
-      if (row.matchMethod === "manual" || !row.transcriptStorageId || expiry(row) <= now || !match) {
+      if (decidedByPerson(row) || !row.transcriptStorageId || expiry(row) <= now || !match) {
         skipped.push(row._id);
         continue;
       }
@@ -124,7 +125,7 @@ export const settleLegacy = internalMutation({
     for (const { recordingId, meetingId } of a.shared) {
       const row = await ctx.db.get("callRecordings", recordingId);
       // Only the recording as it was read: a person may have moved it since.
-      if (!row || row.scope !== undefined || row.meetingId !== meetingId || row.matchMethod === "manual") continue;
+      if (!row || row.scope !== undefined || row.meetingId !== meetingId || decidedByPerson(row)) continue;
       await demoteToShared(ctx, recordingId, now);
     }
     return null;
@@ -269,7 +270,7 @@ export const rematchPage = internalQuery({
       .first();
     return {
       rows: page
-        .filter((row) => row.matchedByUserId === undefined && !isPart(row) && expiry(row) > now)
+        .filter((row) => !decidedByPerson(row) && !isPart(row) && expiry(row) > now)
         .map((row) => ({
           recordingId: row._id,
           storageId: row.transcriptDeletedAt === undefined ? (row.transcriptStorageId ?? null) : null,
@@ -304,7 +305,7 @@ export const installTranscript = internalMutation({
       !row ||
       isPart(row) ||
       row.matchStatus !== "unmatched" ||
-      row.matchedByUserId !== undefined ||
+      decidedByPerson(row) ||
       row.transcriptStorageId ||
       row.transcriptDeletedAt !== undefined ||
       expiry(row) <= Date.now()
