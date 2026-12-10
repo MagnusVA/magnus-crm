@@ -304,6 +304,13 @@ export const inviteUser = action({
 				email: normalizedEmail,
 			},
 		);
+		if (existingTenantUser?.isActive === false) {
+			throw rejectRequest(
+				"team.login_deactivated",
+				"This person's login was deactivated. Open them in Team and choose Reactivate login.",
+				{ tenantId: caller.tenantId, userId: existingTenantUser._id },
+			);
+		}
 		if (existingTenantUser) {
 			throw new Error("A team member with this email already exists");
 		}
@@ -697,5 +704,188 @@ export const removeUser = action({
 		});
 
 		return { userId };
+	},
+});
+
+async function getWorkosUserIfExists(workosUserId: string) {
+	try {
+		return await workos.userManagement.getUser(
+			getRawWorkosUserId(workosUserId),
+		);
+	} catch (error) {
+		if (workosErrorStatus(error) === 404) return null;
+		throw error;
+	}
+}
+
+/**
+ * Put a user back in the organization with the given role. Deactivating
+ * deleted their membership and left their WorkOS account, so this adds the
+ * membership again; WorkOS also turns an `inactive` one back on this way.
+ */
+async function restoreMembership(
+	workosUserId: string,
+	organizationId: string,
+	roleSlug: string,
+): Promise<{ membershipId: string; created: boolean }> {
+	const active = await workos.userManagement.listOrganizationMemberships({
+		userId: getRawWorkosUserId(workosUserId),
+		organizationId,
+		statuses: ["active"],
+	});
+	const membership = active.data[0];
+	if (membership) {
+		if (membership.role.slug !== roleSlug) {
+			await workos.userManagement.updateOrganizationMembership(
+				membership.id,
+				{ roleSlug },
+			);
+		}
+		return { membershipId: membership.id, created: false };
+	}
+
+	const created = await workos.userManagement.createOrganizationMembership({
+		organizationId,
+		userId: getRawWorkosUserId(workosUserId),
+		roleSlug,
+	});
+	return { membershipId: created.id, created: true };
+}
+
+async function undoWorkosAccess({
+	invitation,
+	membership,
+}: {
+	invitation?: { workosInvitationId: string };
+	membership?: { membershipId: string; created: boolean };
+}) {
+	if (invitation) {
+		await workos.userManagement.revokeInvitation(invitation.workosInvitationId);
+	}
+	if (membership?.created) {
+		await workos.userManagement.deleteOrganizationMembership(
+			membership.membershipId,
+		);
+	}
+}
+
+/**
+ * Reactivate a deactivated user with the role they had.
+ *
+ * Someone who had signed in gets their WorkOS membership back and can sign in
+ * again straight away with the same account. Someone who never signed up, or
+ * whose WorkOS account was deleted, gets a new invitation instead. Either way
+ * the same CRM user comes back, with their meetings, deals and payments.
+ */
+export const reactivateUser = action({
+	args: { userId: v.id("users") },
+	handler: async (
+		ctx,
+		{ userId },
+	): Promise<{
+		userId: Id<"users">;
+		outcome: "membership_restored" | "invitation_sent";
+		calendly: "unchanged" | "relinked" | "cleared";
+	}> => {
+		const { caller, tenant, callerWorkosUserId } =
+			await requireAdminContext(ctx);
+		if (!hasPermission(caller.role, "team:invite")) {
+			throw rejectRequest(
+				"auth.insufficient_permissions",
+				"Insufficient permissions",
+				{ role: caller.role },
+			);
+		}
+		const user = await getTenantUserOrThrow(ctx, caller.tenantId, userId);
+
+		if (user.isActive && user.deletedAt === undefined) {
+			throw rejectRequest("team.already_active", "This login is already active.", {
+				userId,
+			});
+		}
+		if (user.role === "tenant_master") {
+			throw rejectRequest(
+				"team.owner_role",
+				"This login has the owner role, which only the workspace owner can hold.",
+				{ userId },
+			);
+		}
+		const blocker: string | null = await ctx.runQuery(
+			internal.workos.userMutations.getReactivationBlocker,
+			{ userId },
+		);
+		if (blocker) {
+			throw rejectRequest("team.reactivate_conflict", blocker, { userId });
+		}
+
+		const roleSlug = mapCrmRoleToWorkosSlug(user.role);
+		const neverSignedUp =
+			user.invitationStatus === "pending" ||
+			user.workosUserId.startsWith("pending:");
+		const workosUser = neverSignedUp
+			? null
+			: await getWorkosUserIfExists(user.workosUserId);
+
+		let outcome: "membership_restored" | "invitation_sent";
+		let invitation:
+			| { workosUserId: string; workosInvitationId: string }
+			| undefined;
+		let membership: { membershipId: string; created: boolean } | undefined;
+		if (workosUser) {
+			membership = await restoreMembership(
+				user.workosUserId,
+				tenant.workosOrgId,
+				roleSlug,
+			);
+			outcome = "membership_restored";
+		} else {
+			// The claim flow links whichever account accepts this invitation.
+			const workosInvitationId = await sendOrResendInvitation(
+				user.email,
+				tenant.workosOrgId,
+				callerWorkosUserId,
+				roleSlug,
+			);
+			invitation = {
+				workosUserId: `pending:${user.email}`,
+				workosInvitationId,
+			};
+			outcome = "invitation_sent";
+		}
+
+		let result: {
+			reactivated: boolean;
+			calendly: "unchanged" | "relinked" | "cleared";
+		};
+		try {
+			result = await ctx.runMutation(
+				internal.workos.userMutations.reactivateUser,
+				{ userId, actorUserId: caller._id, invitation },
+			);
+		} catch (error) {
+			// The CRM said no (say another login became active meanwhile), so
+			// take back the access this call just gave in WorkOS.
+			await undoWorkosAccess({ invitation, membership }).catch((undoError) =>
+				reportError("workos.user.reactivate_undo_failed", undoError, {
+					integration: "workos",
+					tenantId: caller.tenantId,
+					userId,
+				}),
+			);
+			throw error;
+		}
+		log.info("workos.user.reactivate_completed", {
+			tenantId: caller.tenantId,
+			userId,
+			role: user.role,
+			outcome,
+			neverSignedUp,
+			workosAccountMissing: !neverSignedUp && !workosUser,
+			membershipCreated: membership?.created,
+			reactivated: result.reactivated,
+			calendly: result.calendly,
+		});
+
+		return { userId, outcome, calendly: result.calendly };
 	},
 });

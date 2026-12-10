@@ -2,8 +2,10 @@ import { v } from "convex/values";
 import { internal } from "../_generated/api";
 import {
   internalMutation,
+  internalQuery,
   mutation,
   type MutationCtx,
+  type QueryCtx,
 } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import {
@@ -14,7 +16,8 @@ import {
 import { getIdentityOrgId } from "../lib/identity";
 import { emitDomainEvent } from "../lib/domainEvents";
 import { log } from "../lib/observability/log";
-import { ensureUserTeamMember } from "../lib/teamMembers";
+import { ensureUserTeamMember, isActiveLogin, memberLogins } from "../lib/teamMembers";
+import { expectedError } from "../lib/observability/errors";
 import { disconnectFathomIfNotCloser } from "../fathom/grantLifecycle";
 
 const crmRoleValidator = v.union(
@@ -701,5 +704,130 @@ export const removeUser = internalMutation({
     });
     await syncLeadGenWorkerProfile(ctx, userId);
     await disconnectFathomIfNotCloser(ctx, userId);
+  },
+});
+
+const ANOTHER_ACTIVE_LOGIN =
+  "This person already has another active login. Deactivate that one before reactivating this one.";
+
+// A human holds one active login (see mergeTeamMembers); a removed login
+// joined into someone who has one can't come back alongside it.
+async function hasAnotherActiveLogin(ctx: QueryCtx | MutationCtx, user: Doc<"users">) {
+  if (!user.teamMemberId) return false;
+  const logins = await memberLogins(ctx, user.tenantId, user.teamMemberId);
+  return logins.some((login) => login._id !== user._id && isActiveLogin(login));
+}
+
+/** Why reactivateUser can't bring this user back, checked before WorkOS. */
+export const getReactivationBlocker = internalQuery({
+  args: { userId: v.id("users") },
+  handler: async (ctx, { userId }) => {
+    const user = await ctx.db.get("users", userId);
+    if (!user) return null;
+    return (await hasAnotherActiveLogin(ctx, user)) ? ANOTHER_ACTIVE_LOGIN : null;
+  },
+});
+
+/**
+ * Give a deactivated CRM user their access back, after the reactivateUser
+ * action restored their WorkOS membership or sent a new invitation.
+ *
+ * Undoes removeUser on the same row, so their meetings, deals and payments
+ * come back with them. A closer gets their Calendly member back unless
+ * someone else was linked to it meanwhile or it's gone; then the link is
+ * cleared for an admin to choose again. The DM portal link stays off (see removeUser), and a
+ * Fathom connection is the closer's to reconnect.
+ */
+export const reactivateUser = internalMutation({
+  args: {
+    userId: v.id("users"),
+    actorUserId: v.id("users"),
+    // Set when they never signed up, or their WorkOS account is gone: they
+    // come back as a pending invitation for the claim flow to finish.
+    invitation: v.optional(
+      v.object({
+        workosUserId: v.string(),
+        workosInvitationId: v.string(),
+      }),
+    ),
+  },
+  handler: async (ctx, { userId, actorUserId, invitation }) => {
+    const user = await ctx.db.get("users", userId);
+    if (!user) {
+      throw new Error("User not found");
+    }
+    if (isActiveLogin(user)) {
+      log.info("workos.user.reactivate_skipped", {
+        reason: "already_active",
+        tenantId: user.tenantId,
+        userId,
+      });
+      return { reactivated: false, calendly: "unchanged" as const };
+    }
+    if (await hasAnotherActiveLogin(ctx, user)) {
+      throw expectedError("team.reactivate_conflict", ANOTHER_ACTIVE_LOGIN);
+    }
+
+    let calendly: "unchanged" | "relinked" | "cleared" = "unchanged";
+    let calendlyFields: Partial<Doc<"users">> = {};
+    if (user.role === "closer" && user.calendlyUserUri) {
+      const member = await ctx.db
+        .query("calendlyOrgMembers")
+        .withIndex("by_tenantId_and_calendlyUserUri", (q) =>
+          q.eq("tenantId", user.tenantId).eq("calendlyUserUri", user.calendlyUserUri!),
+        )
+        .unique();
+      if (member && (member.matchedUserId === undefined || member.matchedUserId === userId)) {
+        await ctx.db.patch("calendlyOrgMembers", member._id, { matchedUserId: userId });
+        calendly = "relinked";
+        log.info("user.calendly_member.linked", {
+          tenantId: user.tenantId,
+          userId,
+          calendlyMemberId: member._id,
+          source: "reactivate",
+        });
+      } else {
+        // Someone else took this Calendly member while they were away, or
+        // it left the Calendly organization.
+        calendlyFields = {
+          calendlyUserUri: undefined,
+          calendlyMemberName: undefined,
+          personalEventTypeUri: undefined,
+        };
+        calendly = "cleared";
+      }
+    }
+
+    await ctx.db.patch("users", userId, {
+      ...calendlyFields,
+      ...(invitation
+        ? {
+            workosUserId: invitation.workosUserId,
+            invitationStatus: "pending" as const,
+            workosInvitationId: invitation.workosInvitationId,
+          }
+        : {}),
+      isActive: true,
+      deletedAt: undefined,
+    });
+    await emitDomainEvent(ctx, {
+      tenantId: user.tenantId,
+      entityType: "user",
+      entityId: userId,
+      eventType: "user.reactivated",
+      source: "admin",
+      actorUserId,
+      fromStatus: "inactive",
+      toStatus: invitation ? "pending" : "active",
+    });
+    await syncLeadGenWorkerProfile(ctx, userId);
+    log.info("workos.user.reactivated", {
+      tenantId: user.tenantId,
+      userId,
+      role: user.role,
+      pendingInvitation: Boolean(invitation),
+      calendly,
+    });
+    return { reactivated: true, calendly };
   },
 });
