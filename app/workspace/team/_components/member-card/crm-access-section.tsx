@@ -13,18 +13,21 @@ import { LOGIN_ROLE_LABEL, type DirectoryMember } from "./member-model";
 
 const RoleEditDialog = dynamic(() => import("../role-edit-dialog").then((module) => ({ default: module.RoleEditDialog })));
 const RemoveUserDialog = dynamic(() => import("../remove-user-dialog").then((module) => ({ default: module.RemoveUserDialog })));
+const ReactivateUserDialog = dynamic(() =>
+  import("../reactivate-user-dialog").then((module) => ({ default: module.ReactivateUserDialog })),
+);
 
 /**
  * CRM access, for logins only. The old Team page's rules: the owner's login
- * and your own can't change role or be deactivated; a deactivated login has
- * no actions; each action needs its permission.
+ * and your own can't change role or be deactivated; a deactivated login can
+ * only be reactivated; each action needs its permission.
  */
 export function CrmAccessSection({ member }: { member: DirectoryMember }) {
   const login = member.login;
   const { hasPermission } = useRole();
   const currentUser = useQuery(api.users.queries.getCurrentUser, login ? {} : "skip");
   const users = useQuery(api.users.queries.listTeamMembers, login ? {} : "skip");
-  const [open, setOpen] = useState<null | "role" | "remove">(null);
+  const [open, setOpen] = useState<null | "role" | "remove" | "reactivate">(null);
   if (!login) return null;
 
   const first = firstName(member.name);
@@ -35,6 +38,7 @@ export function CrmAccessSection({ member }: { member: DirectoryMember }) {
   const known = currentUser !== undefined;
   const canEditRole = known && active && !isSelf && !isOwner && hasPermission("team:update-role");
   const canRemove = known && active && !isSelf && !isOwner && hasPermission("team:remove");
+  const canReactivate = known && !active && !isSelf && !isOwner && hasPermission("team:invite");
   const why = isSelf
     ? "This is your own login, so you can’t change its role or deactivate it here."
     : isOwner
@@ -62,13 +66,17 @@ export function CrmAccessSection({ member }: { member: DirectoryMember }) {
         />
         <RecordRow
           label="Sign-in"
-          tip="Deactivating removes their access to the workspace. Their meetings, payments and deals stay."
+          tip="Deactivating removes their access to the workspace. Their meetings, payments and deals stay, and an admin can reactivate them later."
           primary={active ? (login.invitationPending ? "Invited, not signed up yet" : "Can sign in") : "Deactivated"}
           secondary={login.email}
           actions={
             canRemove ? (
               <Button variant="outline" size="sm" className="text-danger-ink" onClick={() => setOpen("remove")}>
                 Deactivate login
+              </Button>
+            ) : canReactivate ? (
+              <Button variant="outline" size="sm" onClick={() => setOpen("reactivate")}>
+                Reactivate login
               </Button>
             ) : null
           }
@@ -99,6 +107,17 @@ export function CrmAccessSection({ member }: { member: DirectoryMember }) {
           onOpenChange={(next) => !next && setOpen(null)}
           userId={login.userId}
           userName={name}
+          userIdentity={user?.avatar}
+        />
+      ) : null}
+      {open === "reactivate" ? (
+        <ReactivateUserDialog
+          open
+          onOpenChange={(next) => !next && setOpen(null)}
+          userId={login.userId}
+          userName={name}
+          roleLabel={LOGIN_ROLE_LABEL[login.role]}
+          isCloser={login.role === "closer"}
           userIdentity={user?.avatar}
         />
       ) : null}
