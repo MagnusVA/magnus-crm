@@ -433,18 +433,15 @@ it("a non-closer booking's early cancellation settles once the booking attaches 
   expect(await h.meetingFor(followUp)).toMatchObject({ status: "canceled" });
 });
 
-// Desired behavior (not implemented): if the replacement is processed before its original
-// (for example, the original was queued, failed, or retried later), applying the original
-// should wake the `previous_booking_missing` replacement, as processor.ts already does for
-// `booking_not_tracked` cancellations.
-it.fails("desired: a replacement processed before its original is applied once the original lands", async () => {
+// The creation receipt is keyed before the worker starts, so settling
+// the original releases an earlier-arriving replacement for this person.
+it("a replacement processed before its original is applied once the original lands", async () => {
   const h = await setup();
   const { original, replacement } = incidentAPayloads(CLOSER);
   await h.deliver("invitee.created", replacement, "2026-10-12T16:27:16Z");
   expect(await h.receipt("invitee.created", replacement)).toMatchObject({ status: "blocked", reason: "previous_booking_missing" });
   await h.deliver("invitee.created", original, "2026-10-08T04:27:44Z");
   expect(await h.receipt("invitee.created", original)).toMatchObject({ status: "applied" });
-  // Today: stays blocked previous_booking_missing until someone retries it.
   expect(await h.receipt("invitee.created", replacement)).toMatchObject({ status: "applied" });
 });
 

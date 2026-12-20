@@ -3,7 +3,7 @@
 import { v } from "convex/values";
 import type { Doc } from "../_generated/dataModel";
 import { action } from "../_generated/server";
-import { internal } from "../_generated/api";
+import { api, internal } from "../_generated/api";
 import { getValidAccessToken } from "../calendly/tokens";
 import { canStartFollowUp, describeDealState } from "../opportunities/dealGuards";
 import { requireTenantUserFromAction } from "../requireTenantUserFromAction";
@@ -77,6 +77,12 @@ export const createFollowUp = action({
       internal.calendly.connectionQueries.getTenantConnectionContext,
       { tenantId: caller.tenantId },
     );
+    if (connectionState?.bookingProvider === "calvana") {
+      const link = await ctx.runMutation(api.closer.followUpMutations.createSchedulingLinkFollowUp, {
+        opportunityId, calvanaVersion:connectionState.bookingProviderVersion,
+      });
+      return {bookingUrl:link.schedulingLinkUrl};
+    }
     if (!connectionState?.accessToken) {
       throw rejectRequest(
         "calendly.not_connected",
@@ -108,6 +114,10 @@ export const createFollowUp = action({
       );
     }
 
+    const commandId = await ctx.runMutation(internal.closer.followUpMutations.reserveSingleUseLink,{
+      opportunityId, version:connectionState.bookingProviderVersion,
+    });
+    try {
     // ==== Step 3: Create single-use scheduling link via Calendly API ====
     const response = await fetch("https://api.calendly.com/scheduling_links", {
       method: "POST",
@@ -161,10 +171,15 @@ export const createFollowUp = action({
         leadId: opportunity.leadId,
         closerId: caller.userId,
         schedulingLinkUrl: bookingUrl,
+        commandId,
         reason: "closer_initiated",
       },
     );
 
     return { bookingUrl };
+    } catch (error) {
+      await ctx.runMutation(internal.closer.followUpMutations.abandonSingleUseLink,{id:commandId});
+      throw error;
+    }
   },
 });

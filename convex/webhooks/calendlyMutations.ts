@@ -1,6 +1,8 @@
 import { v } from "convex/values";
 import { internalMutation } from "../_generated/server";
 import { recordBookingFact } from "../pipeline/bookingFacts";
+import { getString } from "../lib/payloadExtraction";
+import { holdKeyFor } from "../pipeline/holdOrder";
 import { enqueueDelivery } from "../pipeline/delivery";
 import { adoptRawDelivery, deliveryMetadata } from "../pipeline/receipts";
 
@@ -23,6 +25,8 @@ export const persistRawEvent = internalMutation({
     const rawEventId = await ctx.db.insert("rawWebhookEvents", { ...args, processed: false, occurredAt, receivedAt });
     const deliveryId = await ctx.db.insert("webhookDeliveries", {
       tenantId: args.tenantId, key, inviteeUri: args.calendlyEventUri, eventUri,
+      holdKey: args.eventType==="invitee.created" && payload
+        ? await holdKeyFor(args.tenantId,getString(payload,"email")) : undefined,
       eventType: args.eventType, rawEventId, occurredAt, receivedAt, status: "queued", queuedAt: Date.now(), generation: 0,
     });
     await recordBookingFact(ctx, { tenantId: args.tenantId, eventType: args.eventType, eventUri, inviteeUri: args.calendlyEventUri, occurredAt, payload });

@@ -36,31 +36,23 @@ import {
   SubmitButton,
 } from "@/app/workspace/_components/action-dialog";
 import { RoleChoices } from "./team-dialog-parts";
+import { CALVANA_HOSTS_HREF, useCalvanaTeam } from "./calvana-team";
 
 // ---------------------------------------------------------------------------
-// Zod schema — conditional validation via .superRefine()
+// Zod schema. Whether a closer needs a Calendly member depends on the booking
+// provider, so that check runs in onSubmit.
 // ---------------------------------------------------------------------------
 
-const inviteUserSchema = z
-  .object({
-    email: z
-      .string()
-      .min(1, "Email is required")
-      .email("Please enter a valid email address"),
-    firstName: z.string().min(1, "First name is required"),
-    lastName: z.string().optional(),
-    role: z.enum(["closer", "tenant_admin", "lead_generator"]),
-    calendlyMemberId: z.string().optional(),
-  })
-  .superRefine((data, ctx) => {
-    if (data.role === "closer" && !data.calendlyMemberId) {
-      ctx.addIssue({
-        code: "custom",
-        message: "Calendly member is required for Closers",
-        path: ["calendlyMemberId"],
-      });
-    }
-  });
+const inviteUserSchema = z.object({
+  email: z
+    .string()
+    .min(1, "Email is required")
+    .email("Please enter a valid email address"),
+  firstName: z.string().min(1, "First name is required"),
+  lastName: z.string().optional(),
+  role: z.enum(["closer", "tenant_admin", "lead_generator"]),
+  calendlyMemberId: z.string().optional(),
+});
 
 type InviteUserFormValues = z.infer<typeof inviteUserSchema>;
 
@@ -99,15 +91,31 @@ export function InviteUserDialog({ onSuccess, trigger, defaultValues, note }: In
   // Watch role to conditionally render the Calendly member field
   const watchedRole = useWatch({ control: form.control, name: "role" });
 
+  // With Calvana selected, a closer's host is assigned in Booking after the
+  // invite; a Calendly member is optional and only offered while Calendly stays
+  // connected for earlier meetings.
+  const calvana = useCalvanaTeam();
+  const showCalendly = !calvana.selected || calvana.calendlyConnected;
+  const calendlyRequired = !calvana.selected;
+
   // Queries — unmatched Calendly members for closer assignment
   const unmatchedMembers = useQuery(
     api.users.queries.listUnmatchedCalendlyMembers,
+    showCalendly ? {} : "skip",
   );
 
   // Actions
   const inviteUser = useAction(api.workos.userManagement.inviteUser);
 
   const onSubmit = async (values: InviteUserFormValues) => {
+    if (values.role === "closer" && calendlyRequired && !values.calendlyMemberId) {
+      form.setError("calendlyMemberId", { message: "Calendly member is required for Closers" });
+      return;
+    }
+    const calendlyMemberId =
+      values.role === "closer" && showCalendly && values.calendlyMemberId
+        ? (values.calendlyMemberId as Id<"calendlyOrgMembers">)
+        : undefined;
     setIsSubmitting(true);
     try {
       await inviteUser({
@@ -115,17 +123,21 @@ export function InviteUserDialog({ onSuccess, trigger, defaultValues, note }: In
         firstName: values.firstName,
         lastName: values.lastName || undefined,
         role: values.role,
-        calendlyMemberId:
-          values.role === "closer"
-            ? (values.calendlyMemberId as Id<"calendlyOrgMembers">)
-            : undefined,
+        calendlyMemberId,
       });
 
       posthog.capture("team_member_invited", {
         role: values.role,
-        has_calendly_member: values.role === "closer",
+        has_calendly_member: !!calendlyMemberId,
       });
-      toast.success("User invited successfully");
+      if (values.role === "closer" && calvana.selected) {
+        toast.success("User invited successfully", {
+          description: `Assign ${values.firstName}'s Calvana host in Booking. They can be reserved now and take bookings once they sign up.`,
+          action: { label: "Open Booking", onClick: () => router.push(CALVANA_HOSTS_HREF) },
+        });
+      } else {
+        toast.success("User invited successfully");
+      }
       setOpen(false);
       form.reset();
       onSuccess?.();
@@ -227,7 +239,16 @@ export function InviteUserDialog({ onSuccess, trigger, defaultValues, note }: In
               control={form.control}
               name="role"
               render={({ field, fieldState }) => (
-                <FormRow label="Role" invalid={fieldState.invalid} error={fieldState.error}>
+                <FormRow
+                  label="Role"
+                  invalid={fieldState.invalid}
+                  error={fieldState.error}
+                  description={
+                    field.value === "closer" && calvana.selected
+                      ? "New bookings use Calvana. After the invite, an admin assigns this closer a Calvana host in Booking → Forms and hosts. Hosts are never matched by email."
+                      : undefined
+                  }
+                >
                   <RoleChoices
                     id={`${ids}-role`}
                     value={field.value}
@@ -246,20 +267,21 @@ export function InviteUserDialog({ onSuccess, trigger, defaultValues, note }: In
             />
 
             {/* Calendly Member — only visible when role is "closer" */}
-            {watchedRole === "closer" && (
+            {watchedRole === "closer" && showCalendly && (
               <Controller
                 control={form.control}
                 name="calendlyMemberId"
                 render={({ field, fieldState }) => (
                   <FormRow
-                    label="Calendly member"
+                    label={calendlyRequired ? "Calendly member" : "Calendly member (optional)"}
                     htmlFor={`${ids}-calendly`}
                     invalid={fieldState.invalid}
                     error={fieldState.error}
                     description={
-                      unmatchedMembers?.length === 0
+                      (unmatchedMembers?.length === 0
                         ? "Every Calendly member is already linked to someone."
-                        : "Only members not linked to anyone are listed."
+                        : "Only members not linked to anyone are listed.") +
+                      (calendlyRequired ? "" : " Only for meetings still booked through Calendly.")
                     }
                   >
                     <Select
@@ -298,7 +320,7 @@ export function InviteUserDialog({ onSuccess, trigger, defaultValues, note }: In
               }}
               disabled={isSubmitting}
             />
-            <SubmitButton pending={isSubmitting} pendingLabel="Sending…">
+            <SubmitButton pending={isSubmitting} pendingLabel="Sending…" disabled={calvana.loading}>
               Send invite
             </SubmitButton>
           </ActionDialogFooter>

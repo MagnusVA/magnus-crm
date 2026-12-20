@@ -19,6 +19,7 @@ type ReadCtx = QueryCtx | MutationCtx;
 
 const CHANNEL_BY_EVENT_TYPE: Record<string, TouchChannel> = {
   "lead.captured": "lead_gen",
+  "lead.calvana_form": "calvana",
   "lead.portal_note_added": "dm_portal",
   "lead.portal_profile_updated": "dm_portal",
   "lead.portal_link_copied": "dm_portal",
@@ -38,6 +39,7 @@ export function touchChannel(
   eventType: string,
   metadataSource: unknown,
 ): TouchChannel | null {
+  if (eventType === "meeting.created" && metadataSource === "calvana") return "calvana";
   const channel = CHANNEL_BY_EVENT_TYPE[eventType];
   if (channel) return channel;
   if (eventType === "opportunity.created") {
@@ -65,7 +67,7 @@ export function touchOfEvent(
 ): TouchSnapshot | null {
   const channel = touchChannel(
     event.eventType,
-    event.eventType === "opportunity.created"
+    event.eventType === "opportunity.created" || event.eventType === "meeting.created"
       ? storedMetadataSource(event.metadata)
       : undefined,
   );

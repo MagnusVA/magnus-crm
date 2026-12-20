@@ -4,10 +4,10 @@ import { Suspense, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { CheckIcon, CopyIcon, Link2OffIcon, XIcon } from "lucide-react";
-import { toast } from "sonner";
 import { dealPositionLabel } from "@/convex/opportunities/stageLabels";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
 import { useBusinessDay } from "@/hooks/use-business-day";
 import { useIdle } from "@/hooks/use-idle";
 import { useNow } from "@/hooks/use-now";
@@ -19,6 +19,7 @@ import {
   formatDateTime,
   formatShortDate,
 } from "@/app/workspace/closer/_components/today-time";
+import { TaskLinkUnavailable, useTaskLink } from "@/app/workspace/_components/task-link";
 import { DealCard } from "@/app/workspace/closer/meetings/_components/deal-card";
 import { firstNameOf } from "@/app/workspace/closer/meetings/_components/meeting-detail-types";
 import { ChoiceButton } from "@/app/workspace/closer/meetings/_components/outcome-section";
@@ -321,28 +322,18 @@ function LinkCard({
   setting: BusinessDaySetting;
   firstName: string;
 }) {
-  const [copied, setCopied] = useState(false);
-  const url = detail.followUp.schedulingLinkUrl ?? null;
   const pending = detail.followUp.status === "pending";
-
-  const copy = async () => {
-    if (!url) return;
-    try {
-      await navigator.clipboard.writeText(url);
-      setCopied(true);
-      toast.success("Link copied");
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      toast.error("Couldn't copy the link. Select it and copy it instead.");
-    }
-  };
+  // Only a pending task has a link to send, read live: a closed task's link
+  // or one the booking settings no longer back is hidden (task-link.tsx).
+  const { link, copied, copy } = useTaskLink(pending ? detail.followUp._id : null);
+  const url = link?.url ?? null;
 
   return (
     <Card className="gap-2.5 px-4 py-3.5" aria-label="The scheduling link">
       {url ? (
         <div className="flex flex-col gap-2 @md:flex-row @md:items-center">
           {/* One row: the whole URL stays selectable (select-all) and in the
-              title, and Copy link copies it. */}
+              title, and Copy link copies the current one. */}
           <p
             className="flex h-10 min-w-0 shrink-0 items-center rounded-lg border bg-background px-3 text-sm font-medium select-all @md:flex-1 @md:shrink"
             translate="no"
@@ -354,10 +345,10 @@ function LinkCard({
           <Button
             type="button"
             // Copying the link is the next action while it waits.
-            variant={pending ? "default" : "outline"}
+            variant="default"
             size="lg"
             className="shrink-0 px-3.5 font-semibold @md:self-auto self-start"
-            onClick={copy}
+            onClick={() => void copy()}
           >
             {copied ? (
               <CheckIcon data-icon="inline-start" aria-hidden />
@@ -367,9 +358,11 @@ function LinkCard({
             {copied ? "Copied" : "Copy link"}
           </Button>
         </div>
-      ) : (
-        <p className="font-medium">No link was saved on this task.</p>
-      )}
+      ) : pending && link === undefined ? (
+        <Skeleton role="status" aria-label="Loading the link" className="h-10" />
+      ) : pending ? (
+        <TaskLinkUnavailable className="font-medium text-foreground" />
+      ) : null}
       <p className="text-[0.8125rem] text-pretty text-muted-foreground">
         {linkLine(detail, setting, firstName)}
       </p>

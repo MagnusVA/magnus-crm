@@ -3,6 +3,8 @@ import { internal } from "./_generated/api";
 
 const crons = cronJobs();
 
+crons.interval("calvana-reconcile", { minutes: 2 }, internal.calvana.sync.tick, {});
+
 crons.interval(
   "refresh-calendly-tokens",
   { minutes: 90 },

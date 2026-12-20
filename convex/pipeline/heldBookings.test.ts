@@ -156,3 +156,44 @@ it("another tenant's admin and a closer can't list held bookings", async () => {
   expect((await otherAdmin.query(api.pipeline.heldBookings.list, args)).page).toEqual([]);
   await expect(harness.closer.query(api.pipeline.heldBookings.list, args)).rejects.toThrow();
 });
+
+it("holds a new Calendly invitation from an old link until an admin accepts it", async () => {
+  const h = await setup();
+  await h.t.run(async ({ db }) => {
+    await db.patch("tenants", h.tenantId, { bookingProvider: "calvana" });
+  });
+  await deliver(h, "old-site", "old-site@example.com", "+14165550314");
+  const [held] = (await h.admin.query(api.pipeline.heldBookings.list, {
+    paginationOpts: { cursor: null, numItems: 10 }, status: "blocked",
+  })).page;
+  expect(held.reason).toBe("inactive_booking_provider");
+  expect(holdNextStep(held.reason).actions).toContain("retry");
+  expect(await h.t.run(({ db }) => db.query("meetings").first())).toBeNull();
+  const manifest = await h.admin.query(api.pipeline.recovery.preview, {deliveryIds:[held.deliveryId]});
+  await expect(h.closer.mutation(api.pipeline.recovery.retry, {manifest})).rejects.toThrow();
+  await h.admin.mutation(api.pipeline.recovery.retry, {manifest});
+  await h.t.finishAllScheduledFunctions(vi.runAllTimers);
+  const slot = await h.t.run(({ db }) => db.query("meetings").unique());
+  expect(slot?.calendlyEventUri).toContain("old-site");
+  expect(slot?.calvanaBookingId).toBeUndefined();
+});
+
+it("a Calendly invitee created before the first switch can arrive afterwards", async () => {
+  const {t,tenantId} = await setup();
+  await t.run(async ({db}) => {
+    const admin = (await db.query("users").take(5)).find(u=>u.role === "tenant_admin")!;
+    await db.patch("tenants",tenantId,{bookingProvider:"calvana",bookingProviderVersion:1});
+    await db.insert("bookingProviderChanges",{
+      tenantId, userId:admin._id, reason:"switch", version:1, selected:"calvana",
+      previous:"calendly",paused:false,changedAt:Date.now()-500,
+    });
+  });
+  const payload = {...bookingPayload("delayed","delayed@example.com"),
+    created_at:new Date(Date.now()-60_000).toISOString()};
+  await t.mutation(internal.webhooks.calendlyMutations.persistRawEvent, {
+    tenantId,calendlyEventUri:payload.uri,eventType:"invitee.created",
+    payload:JSON.stringify({created_at:new Date().toISOString(),payload}),
+  });
+  await t.finishAllScheduledFunctions(vi.runAllTimers);
+  expect((await t.run(({db})=>db.query("meetings").unique()))?.calendlyEventUri).toContain("delayed");
+});

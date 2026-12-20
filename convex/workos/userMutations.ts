@@ -18,6 +18,7 @@ import { emitDomainEvent } from "../lib/domainEvents";
 import { log } from "../lib/observability/log";
 import { ensureUserTeamMember, isActiveLogin, memberLogins } from "../lib/teamMembers";
 import { expectedError } from "../lib/observability/errors";
+import { getCalvana } from "../lib/bookingProvider";
 import { disconnectFathomIfNotCloser } from "../fathom/grantLifecycle";
 
 const crmRoleValidator = v.union(
@@ -582,6 +583,7 @@ export const updateRole = internalMutation({
         role !== "closer" ? undefined : existing.closerLinkInPortalAt,
     });
     if (existing.role !== role) {
+      if (existing.role === "closer") await releaseCalvanaHost(ctx, existing);
       await emitDomainEvent(ctx, {
         tenantId: existing.tenantId,
         entityType: "user",
@@ -627,6 +629,7 @@ export const updateRoleAndInvitation = internalMutation({
         role !== "closer" ? undefined : existing.closerLinkInPortalAt,
     });
     if (existing.role !== role) {
+      if (existing.role === "closer") await releaseCalvanaHost(ctx, existing);
       await emitDomainEvent(ctx, {
         tenantId: existing.tenantId,
         entityType: "user",
@@ -642,6 +645,20 @@ export const updateRoleAndInvitation = internalMutation({
     return { unlinkedCalendlyMemberId };
   },
 });
+
+/** The invitation's historical host stays on each meeting. Reinstating
+ * access must not silently reactivate an old or reserved external identity. */
+async function releaseCalvanaHost(ctx:MutationCtx, user: Doc<"users">) {
+  const conn=await getCalvana(ctx,user.tenantId);
+  if (!conn?.mappings?.hosts.some(h=>h.userId===user._id)) return;
+  const tenant=await ctx.db.get("tenants",user.tenantId);
+  if (!tenant) throw new Error("Workspace not found");
+  const mappings={...conn.mappings,hosts:conn.mappings.hosts.filter(h=>h.userId!==user._id)};
+  await ctx.db.patch("calvanaConnections",conn._id,{mappings});
+  await ctx.db.patch("tenants",tenant._id,{bookingProviderVersion:(tenant.bookingProviderVersion ?? 0)+1});
+  await emitDomainEvent(ctx,{tenantId:tenant._id,entityType:"user",entityId:user._id,
+    eventType:"user.calvana_host_unlinked",source:"system"});
+}
 
 /**
  * Remove a CRM user and unlink their Calendly org member.
@@ -666,6 +683,7 @@ export const removeUser = internalMutation({
 
     const now = Date.now();
 
+    await releaseCalvanaHost(ctx, user);
     // Unlink Calendly org member (if linked)
     if (user.calendlyUserUri) {
       const member = await ctx.db

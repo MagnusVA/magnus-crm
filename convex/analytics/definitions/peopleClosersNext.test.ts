@@ -18,7 +18,7 @@ beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(now); });
 afterEach(() => vi.useRealTimers());
 
 describe("People closers aggregate candidate", () => {
-  it("keeps calls.summary's exact SQL and serves the panel from the switch's build only", () => {
+  it("keeps the raw closers' exact SQL and serves the panel from the switch's build only", () => {
     // Captured before exporting the shared fragment, so formatting changes fail too.
     expect(createHash("sha256").update(callFactsSql).digest("hex")).toBe("da7d3c8a62bb99b69a4b1adb8a6ff1f4159e1bdf7558a44e334233b02a8ab970");
     expect(callFactsSql).toContain(callEvidenceJoinsSql);
@@ -107,7 +107,7 @@ describe("People closers aggregate candidate", () => {
       const meeting: Doc<"meetings"> = { ...base, _id: `meeting${String(i).padStart(4, "0")}` as Id<"meetings">,
         scheduledAt: from + DAY, _creationTime: from + i, heldMarkedAt: from + DAY + (i % 2 ? 29 : 35) * 60000 };
       const proof = { closerId: f.ana, moved: false, rebooked: false };
-      return { ...proof, ...callState(meeting, proof, now), meeting, closerName: "Ana", leadName: "Person", programName: "Coaching", standard: false, dealOutcome: "won" };
+      return { ...proof, ...callState(meeting, proof, now), meeting, closerName: "Ana", leadName: "Person", programName: "Coaching", schedulingMode: "priority", dealOutcome: "won" };
     });
     const live = buildPeopleClosers({ facts, partial: false, users, payments: [], callPayments: [], cohort: [], firstPaymentIds: [], firstPaymentDealIds: [],
       cohortPartial: false, paymentsPartial: false }, f.memberA, range);

@@ -1,3 +1,5 @@
+import { invitationCurrent } from "./bookingSlots";
+import { ownsMeeting } from "./outcomeEligibility";
 import { v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
@@ -58,7 +60,7 @@ export async function missedResultRefusal(
     if (!ROLES.has(actor.role)) {
       return { code: "missed_result.role", message: "This action isn't available for your role." };
     }
-    if (actor.role === "closer" && opportunity.assignedCloserId !== actor.userId) {
+    if (actor.role === "closer" && !ownsMeeting(meeting, opportunity, actor.userId)) {
       return { code: "missed_result.not_yours", message: "Not your meeting." };
     }
   }
@@ -93,14 +95,15 @@ export async function missedResultRefusal(
       replacementMeetingId: replacement._id,
     };
   }
-  if (meeting.status === "canceled") {
+  const { calendlyEventUri, calendlyInviteeUri } = meeting;
+  if (meeting.status === "canceled" && calendlyEventUri && calendlyInviteeUri) {
     const fact = await ctx.db
       .query("calendlyBookingFacts")
       .withIndex("by_tenantId_and_eventUri_and_inviteeUri", (q) =>
         q
           .eq("tenantId", meeting.tenantId)
-          .eq("eventUri", meeting.calendlyEventUri)
-          .eq("inviteeUri", meeting.calendlyInviteeUri),
+          .eq("eventUri", calendlyEventUri)
+          .eq("inviteeUri", calendlyInviteeUri),
       )
       .unique();
     if (fact?.rescheduled === true) {
@@ -134,7 +137,7 @@ export async function missedResultRefusal(
     };
   }
 
-  if (!dealTakesResult(meeting, opportunity)) {
+  if (!await dealTakesResult(ctx, meeting, opportunity)) {
     return {
       code: "missed_result.deal_moved",
       message: `The deal has moved on since this call (now: ${describeDealState(opportunity)}), so its result can't be recorded here.`,
@@ -148,17 +151,22 @@ export async function missedResultRefusal(
  * with this meeting as its current booking, or closed lost by this meeting's
  * own miss (the system's loss, at the time of the cancellation or no-show).
  */
-function dealTakesResult(meeting: Doc<"meetings">, opportunity: Doc<"opportunities">): boolean {
-  // The rule reconcileBookingFact uses (pipeline/bookingFacts.ts).
-  const currentBooking =
-    opportunity.calendlyEventUri === meeting.calendlyEventUri ||
-    (!opportunity.calendlyEventUri && opportunity.latestMeetingId === meeting._id);
-  if (!currentBooking) return false;
+async function dealTakesResult(ctx: QueryCtx, meeting: Doc<"meetings">, opportunity: Doc<"opportunities">) {
+  if (meeting.bookingProvider === "calvana") {
+    // A bring-forward can leave the later, canceled slot as latestMeetingId.
+    // A mixed deal may also still carry an unrelated Calendly event URI.
+    if (!(await invitationCurrent(ctx, meeting))) return false;
+  } else {
+    const currentBooking =
+      (meeting.calendlyEventUri !== undefined && opportunity.calendlyEventUri === meeting.calendlyEventUri) ||
+      (!opportunity.calendlyEventUri && opportunity.latestMeetingId === meeting._id);
+    if (!currentBooking) return false;
+  }
   if (awaitsCallResult(opportunity)) return true;
   return closedByThisMiss(meeting, opportunity);
 }
 
-function closedByThisMiss(meeting: Doc<"meetings">, opportunity: Doc<"opportunities">): boolean {
+export function closedByThisMiss(meeting: Doc<"meetings">, opportunity: Doc<"opportunities">): boolean {
   const loss = isMissedMeetingLoss(opportunity);
   if (loss === null || loss !== meeting.status) return false;
   const missedAt = meeting.status === "canceled" ? meeting.canceledAt : meeting.noShowMarkedAt;

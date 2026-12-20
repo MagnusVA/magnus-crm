@@ -34,8 +34,8 @@ export const listRecentCopyEvents = query({
       rows.map(async (row) => {
         const [eventTypeConfig, bookingProgram, team, dmCloser, campaign] =
           await Promise.all([
-            ctx.db.get("eventTypeConfigs", row.eventTypeConfigId),
-            ctx.db.get("tenantPrograms", row.bookingProgramId),
+            row.eventTypeConfigId ? ctx.db.get("eventTypeConfigs", row.eventTypeConfigId) : null,
+            row.bookingProgramId ? ctx.db.get("tenantPrograms", row.bookingProgramId) : null,
             ctx.db.get("attributionTeams", row.attributionTeamId),
             ctx.db.get("dmClosers", row.dmCloserId),
             ctx.db.get("linkPortalCampaignPresets", row.campaignPresetId),
@@ -59,11 +59,11 @@ export const listRecentCopyEvents = query({
           eventTypeName:
             eventTypeConfig?.tenantId === tenantId
               ? eventTypeConfig.displayName
-              : "Unknown event type",
+              : row.calvanaFormId ? row.calvanaFormName ?? "Calvana form" : "Unknown event type",
           bookingProgramName:
             bookingProgram?.tenantId === tenantId
               ? bookingProgram.name
-              : "Unknown program",
+              : row.calvanaFormId ? "Chosen on booking" : "Unknown program",
           attributionTeamName:
             team?.tenantId === tenantId ? team.displayName : "Unknown team",
           dmCloserName:

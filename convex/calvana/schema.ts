@@ -1,0 +1,279 @@
+import { defineTable } from "convex/server";
+import { v, type Infer } from "convex/values";
+
+export const provider = v.union(v.literal("calendly"), v.literal("calvana"));
+export type BookingProvider = Infer<typeof provider>;
+
+// A bounded catalog snapshot, replaced in full. The booking pages and their host
+// pools are managed in Calvana. Approval below pins the snapshot they were read from.
+export const catalog = v.object({
+  members: v.array(
+    v.object({
+      id: v.string(),
+      name: v.string(),
+      email: v.string(),
+      active: v.boolean(),
+      takesCalls: v.boolean(),
+      pickable: v.boolean(),
+    }),
+  ),
+  calendars: v.array(
+    v.object({
+      id: v.string(),
+      name: v.string(),
+      active: v.boolean(),
+      hosts: v.array(v.string()),
+      duration: v.number(),
+      health: v.optional(v.string()),
+    }),
+  ),
+  forms: v.array(
+    v.object({
+      id: v.string(),
+      name: v.string(),
+      live: v.boolean(),
+      url: v.optional(v.string()),
+      calendars: v.array(v.string()),
+      updatedAt: v.string(),
+      questions: v.array(
+        v.object({
+          id: v.string(),
+          text: v.string(),
+          type: v.string(),
+          required: v.boolean(),
+          options: v.array(v.string()),
+          contact: v.string(),
+        }),
+      ),
+    }),
+  ),
+});
+export type Catalog = Infer<typeof catalog>;
+
+export const mappings = v.object({
+  hosts: v.array(v.object({ memberId: v.string(), userId: v.id("users") })),
+  calendars: v.array(v.object({ calendarId: v.string(), programId: v.id("tenantPrograms") })),
+  forms: v.array(
+    v.object({
+      formId: v.string(),
+      // Team-specific or explicitly shared. A return is never a public portal route.
+      teamIds: v.array(v.id("attributionTeams")),
+      shared: v.boolean(),
+      purpose: v.union(
+        v.literal("routing"),
+        v.literal("program"),
+        v.literal("personal"),
+        v.literal("return"),
+      ),
+      handleQuestion: v.optional(v.string()),
+    }),
+  ),
+  analytics: v.boolean(),
+});
+export type Mappings = Infer<typeof mappings>;
+
+export const deliveryState = v.union(
+  v.literal("pending"),
+  v.literal("applied"),
+  v.literal("ignored"),
+  v.literal("held"),
+);
+
+export const calvanaTables = {
+  calvanaSetups: defineTable({
+    tenantId: v.id("tenants"),
+    userId: v.id("users"),
+    workspaceId: v.string(),
+    name: v.string(),
+    timezone: v.string(),
+    key: v.string(),
+    routeHash: v.string(),
+    catalog,
+    expiresAt: v.number(),
+    // Only until endpoint creation is acknowledged. Replay must send the identical callback.
+    sealedCallback: v.optional(v.string()),
+    attemptedAt: v.optional(v.number()),
+    endpointId: v.optional(v.string()),
+    secret: v.optional(v.string()),
+    keyId: v.optional(v.string()),
+    generation: v.number(),
+  })
+    .index("by_tenantId", ["tenantId"])
+    .index("by_workspaceId", ["workspaceId"])
+    .index("by_routeHash", ["routeHash"])
+    .index("by_expiresAt", ["expiresAt"]),
+
+  calvanaConnections: defineTable({
+    tenantId: v.id("tenants"),
+    workspaceId: v.string(),
+    name: v.string(),
+    timezone: v.string(),
+    key: v.string(), // sealed with the workspace and tenant as associated data
+    keyId: v.optional(v.string()),
+    endpointId: v.string(),
+    secret: v.string(),
+    routeHash: v.string(),
+    generation: v.number(),
+    connectedAt: v.number(),
+    verifiedAt: v.optional(v.number()),
+    checkedAt: v.number(),
+    error: v.optional(v.string()),
+    catalog,
+    mappings: v.optional(mappings),
+    approvedAt: v.optional(v.number()),
+    approvedBy: v.optional(v.id("users")),
+    syncSince: v.optional(v.number()),
+    syncCursor: v.optional(v.string()),
+    snapshotStartedAt: v.optional(v.number()),
+    snapshotSince: v.optional(v.number()),
+    snapshotCursor: v.optional(v.string()),
+    lastSyncAt: v.optional(v.number()),
+    lastScanAt: v.optional(v.number()),
+    scanFrom: v.optional(v.number()),
+    scanCursor: v.optional(v.string()),
+    syncError: v.optional(v.string()),
+  })
+    .index("by_tenantId", ["tenantId"])
+    .index("by_workspaceId", ["workspaceId"])
+    .index("by_routeHash", ["routeHash"]),
+
+  bookingProviderChanges: defineTable({
+    tenantId: v.id("tenants"),
+    userId: v.id("users"),
+    version: v.number(),
+    previous: provider,
+    selected: provider,
+    paused: v.boolean(),
+    changedAt: v.number(),
+    reason: v.union(v.literal("connection"), v.literal("setup"), v.literal("switch"), v.literal("pause")),
+    mappings: v.optional(mappings),
+  }).index("by_tenantId_and_changedAt", ["tenantId", "changedAt"]),
+
+  // Calendly deliveries require invitee URIs. Calvana has neither invitees nor
+  // one event per slot, so its receipt key is the provider's immutable event ID.
+  calvanaReceipts: defineTable({
+    tenantId: v.id("tenants"),
+    workspaceId: v.string(),
+    eventId: v.string(),
+    subjectId: v.string(),
+    type: v.string(),
+    revision: v.number(),
+    occurredAt: v.number(),
+    receivedAt: v.number(),
+    fromLog: v.optional(v.boolean()),
+    attempts: v.optional(v.number()),
+    baseline: v.optional(v.boolean()),
+    snapshotHash: v.optional(v.string()),
+    bindingHash: v.optional(v.string()),
+    coveredBy: v.optional(v.id("calvanaReceipts")),
+    proposal: v.optional(
+      v.object({
+        fromId: v.optional(v.id("meetings")),
+        before: v.optional(v.number()),
+        beforeHost: v.optional(v.string()),
+        after: v.optional(v.number()),
+        afterHost: v.optional(v.string()),
+        program: v.optional(v.string()),
+        status: v.optional(v.string()),
+        requiresOwner: v.boolean(),
+      }),
+    ),
+    body: v.optional(v.string()), // sealed, discarded after processing
+    state: deliveryState,
+    reason: v.optional(v.string()),
+    reviewedBy: v.optional(v.id("users")),
+    reviewedAt: v.optional(v.number()),
+    meetingId: v.optional(v.id("meetings")),
+    waitingFor: v.optional(v.id("bookingCommands")),
+    identityKey: v.optional(v.string()),
+  })
+    .index("by_waitingFor", ["waitingFor"])
+    .index("by_tenantId_and_eventId", ["tenantId", "eventId"])
+    .index("by_tenantId_and_subjectId_and_revision", ["tenantId", "subjectId", "revision"])
+    .index("by_tenantId_and_state_and_receivedAt", ["tenantId", "state", "receivedAt"])
+    .index("by_tenantId_and_identityKey_and_state", ["tenantId", "identityKey", "state", "occurredAt"])
+    .index("by_tenantId_and_subjectId_and_state_and_revision", [
+      "tenantId",
+      "subjectId",
+      "state",
+      "revision",
+    ]),
+
+  // Provider cursor, never a second schedule. Each replacement advances the
+  // reference to its active meeting, even if it moved to an earlier time.
+  calvanaObjects: defineTable({
+    tenantId: v.id("tenants"),
+    workspaceId: v.string(),
+    subjectId: v.string(),
+    observed: v.number(),
+    applied: v.number(),
+    deleted: v.optional(v.boolean()),
+    meetingId: v.optional(v.id("meetings")),
+    leadId: v.optional(v.id("leads")),
+    lastEventAt: v.optional(v.number()),
+    lastType: v.optional(v.string()),
+    prospectId: v.optional(v.string()),
+    formId: v.optional(v.string()),
+    bookingId: v.optional(v.string()),
+    progress: v.optional(v.string()),
+    spam: v.optional(v.boolean()),
+    // One queue entry per unfinished submission. Never retain the private URL.
+    cancellationReviewId: v.optional(v.id("calvanaReceipts")),
+    recoveryAt: v.optional(v.number()),
+    submittedAt: v.optional(v.number()),
+    routedCalendarId: v.optional(v.string()),
+    authorId: v.optional(v.string()),
+    checkedAt: v.optional(v.number()),
+    baselineAt: v.optional(v.number()),
+    driftReceiptId: v.optional(v.id("calvanaReceipts")),
+    reviewedThrough: v.optional(v.number()),
+  })
+    .index("by_tenantId_and_subjectId", ["tenantId", "subjectId"])
+    .index("by_tenantId_and_cancellationReviewId", ["tenantId", "cancellationReviewId"])
+    .index("by_tenantId_and_recoveryAt", ["tenantId", "recoveryAt"])
+    .index("by_tenantId_and_prospectId", ["tenantId", "prospectId"])
+    .index("by_tenantId_and_leadId", ["tenantId", "leadId"]),
+
+  bookingCommands: defineTable({
+    tenantId: v.id("tenants"),
+    userId: v.id("users"),
+    provider,
+    requestId: v.string(),
+    key: v.string(),
+    fingerprint: v.string(),
+    version: v.number(),
+    generation: v.number(),
+    operation: v.string(),
+    providerBookingId: v.optional(v.string()),
+    eventId: v.optional(v.string()),
+    formId: v.optional(v.string()),
+    calendarId: v.optional(v.string()),
+    resolvedBy: v.optional(v.id("users")),
+    resolvedAt: v.optional(v.number()),
+    keyId: v.optional(v.string()),
+    request: v.optional(v.string()),
+    lock: v.optional(v.string()),
+    expectedRevision: v.optional(v.number()),
+    hostId: v.optional(v.string()),
+    start: v.optional(v.number()),
+    end: v.optional(v.number()),
+    meetingId: v.optional(v.id("meetings")),
+    opportunityId: v.optional(v.id("opportunities")),
+    followUpId: v.optional(v.id("followUps")),
+    state: v.union(v.literal("sending"), v.literal("sent"), v.literal("failed"), v.literal("uncertain")),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+    error: v.optional(v.string()),
+  })
+    .index("by_tenantId_and_requestId", ["tenantId", "requestId"])
+    .index("by_tenantId_and_lock_and_createdAt", ["tenantId", "lock", "createdAt"])
+    .index("by_tenantId_and_providerBookingId", ["tenantId", "providerBookingId"])
+    .index("by_tenantId_and_state", ["tenantId", "state"]),
+
+  calvanaBudgets: defineTable({
+    tenantId: v.id("tenants"),
+    name: v.string(),
+    count: v.number(),
+    resetAt: v.number(),
+  }).index("by_tenantId_and_name", ["tenantId", "name"]),
+};

@@ -6,10 +6,11 @@ import { reportServerError } from "@/lib/observability/report-server-error";
 import { DmLinkPortalClient } from "./_components/dm-link-portal-client";
 import {
 	addPortalLeadNote,
+	copyCalvanaForm,
+	copyProgramLink,
 	listPortalLeadNotes,
 	logoutPortal,
 	recordCloserLinkCopy,
-	recordPortalCopy,
 	searchPortalLeads,
 	unlockPortal,
 	updatePortalLeadProfile,
@@ -73,8 +74,9 @@ export default async function DmLinksPage({ params }: Props) {
 			session={session}
 			unlockPortal={unlockPortal}
 			logoutPortal={logoutPortal}
-			recordPortalCopy={recordPortalCopy}
+			copyProgramLink={copyProgramLink}
 			recordCloserLinkCopy={recordCloserLinkCopy}
+			copyCalvanaForm={copyCalvanaForm}
 			searchPortalLeads={searchPortalLeads}
 			updatePortalLeadProfile={updatePortalLeadProfile}
 			addPortalLeadNote={addPortalLeadNote}

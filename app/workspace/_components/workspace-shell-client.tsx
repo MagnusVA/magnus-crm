@@ -54,7 +54,7 @@ import { useSignOut } from "@/hooks/use-sign-out";
 import { MemberIdentity } from "./member-identity";
 import { PageAreaTransition, WORKSPACE_NAV } from "@/components/page-transitions";
 import type { MemberAvatarIdentity } from "./member-avatar";
-import { navForRole, REVIEW_HREF, reportNavItems, type NavItem } from "./workspace-nav";
+import { navForRole, REVIEW_HREF, availableReports, type NavItem } from "./workspace-nav";
 
 // Dynamic import for command palette (vercel-react-best-practices: bundle-dynamic-imports)
 const CommandPalette = dynamic(
@@ -242,6 +242,8 @@ function WorkspaceShellClientInner({
   };
 
   const navItems = navForRole(role, isAdmin, billingOpsEnabled);
+  const calvanaReports = useQuery(api.calvana.settings.analyticsStatus, isAdmin ? {} : "skip");
+  const reportNavItems = availableReports(!!calvanaReports?.enabled);
   const homeHref = homeHrefForRole(role, isAdmin);
 
   // Identify user in PostHog with full context

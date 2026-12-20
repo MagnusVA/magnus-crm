@@ -25,6 +25,7 @@ import {
   dayAndHours,
   formatDay,
   formatHours,
+  formatTime,
   offPhrase,
   possessive,
   type Unavailability,
@@ -34,6 +35,7 @@ import { ResolveStep } from "./resolve-step";
 import { ReviewStep } from "./review-step";
 
 // The confirmations load lazily; nothing stands in, since they open on a click.
+const CalvanaBookingDialog = dynamic(() => import("@/components/calvana/booking-dialog").then((m) => m.CalvanaBookingDialog));
 const MoveCallsDialog = dynamic(() => import("./confirm-dialogs").then((m) => ({ default: m.MoveCallsDialog })));
 const CancelCallDialog = dynamic(() => import("./confirm-dialogs").then((m) => ({ default: m.CancelCallDialog })));
 
@@ -112,7 +114,8 @@ export function RedistributeWizardPageClient({ unavailabilityId }: RedistributeW
   ]);
 
   // ── Derived data ──
-  const meetings = useMemo(() => data?.affectedMeetings ?? [], [data]);
+  const meetings = useMemo(() => data?.affectedMeetings.filter(m => m.bookingProvider !== "calvana") ?? [], [data]);
+  const calvana = data?.affectedMeetings.filter(m => m.bookingProvider === "calvana" && !m.alreadyReassigned) ?? [];
   const pendingMeetings = useMemo(() => meetings.filter((m) => !m.alreadyReassigned), [meetings]);
   const sortedMeetings = useMemo(() => [...meetings].sort((a, b) => a.scheduledAt - b.scheduledAt), [meetings]);
 
@@ -336,7 +339,29 @@ export function RedistributeWizardPageClient({ unavailabilityId }: RedistributeW
         <StepTabs step={step} skipped={skipped} />
       </PageBand>
 
-      {step === "review" && (
+      {calvana.length > 0 && (
+        <section className={CARD} aria-label="Calvana invitations">
+          <CardHead title="Calvana invitations" meta={String(calvana.length)} />
+          <p className="px-5 pb-3 text-sm text-muted-foreground">
+            Block this time in Calvana too. Change each invitation before declining it.
+            Each call stays here until Calvana confirms the change. If the controls are unavailable, check Integrations.
+          </p>
+          <ul className="divide-y border-t">
+            {calvana.map(call => (
+              <li key={call.meetingId} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-sm">
+                <span><span className="font-medium tabular-nums">{formatTime(call.scheduledAt)}</span>
+                  {" · "}<span translate="no">{call.leadName ?? "Unknown lead"}</span>
+                </span>
+                <CalvanaBookingDialog meetingId={call.meetingId} />
+              </li>
+            ))}
+          </ul>
+          {meetings.length === 0 && <CardFooter>
+            <Button onClick={backToTeam}>Back to Team</Button>
+          </CardFooter>}
+        </section>
+      )}
+      {step === "review" && (meetings.length > 0 || calvana.length === 0) && (
         <ReviewStep
           calls={sortedMeetings}
           pendingCount={pendingMeetings.length}

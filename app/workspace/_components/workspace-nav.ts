@@ -178,6 +178,12 @@ export const reportNavItems: NavItem[] = [
   { href: "/workspace/reports/log", label: "Log", icon: ScrollTextIcon },
 ];
 
+export function availableReports(calvanaEnabled: boolean): NavItem[] {
+  return calvanaEnabled
+    ? [...reportNavItems, {href: "/workspace/reports/calvana", label: "Calvana", icon: CalendarRangeIcon}]
+    : reportNavItems;
+}
+
 export function navForRole(
   role: CrmRole,
   isAdmin: boolean,

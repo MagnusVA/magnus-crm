@@ -30,7 +30,7 @@ import {
   OwedCard,
   ShowRateCard,
 } from "./calls-cards";
-import { attendanceRates, buildCallsDocument, CALLS_TERMS } from "./calls-data";
+import { attendanceRates, buildCallsDocument, callsSchedulingBreakdown, CALLS_TERMS } from "./calls-data";
 
 // Calls: every booked call accounted for (docs/reviews/reports-overhaul.html
 // §09). One summary answers the whole page, so the band's filters scope every
@@ -93,6 +93,7 @@ export function CallsPageClient() {
 
   const counts = summary?.counts;
   const overall = counts ? attendanceRates({ ...counts }) : null;
+  const scheduling = summary ? callsSchedulingBreakdown(summary) : undefined;
   const props = { summary, reloading: kept.reloading, phrase: kept.phrase };
 
   return (
@@ -256,9 +257,9 @@ export function CallsPageClient() {
         <LeadTimeCard {...props} />
         <NoShowCard {...props} />
       </div>
-      <div className={cn(REPORT_PAIR, "@5xl:grid-cols-[2fr_1fr]")}>
+      <div className={cn(REPORT_PAIR, scheduling === null ? "@5xl:grid-cols-1" : "@5xl:grid-cols-[2fr_1fr]")}>
         <ByDayCard {...props} />
-        <ModeCard {...props} />
+        {scheduling !== null && <ModeCard scheduling={scheduling} reloading={kept.reloading} />}
       </div>
       <OwedCard {...props} now={now} filterKey={JSON.stringify(filters)} />
       <DefinitionsCard terms={CALLS_TERMS} />

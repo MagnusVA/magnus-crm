@@ -10,7 +10,7 @@ import {
   to,
 } from "../../../tests/callsReportFixtures";
 import { expectSameAnswer, projectWarehouseRows, expectProjectionValues } from "../../../tests/analyticsParity";
-import { callFactsSql, callsReports, CALL_COLUMNS, CALL_QUERY_NAMES } from "./calls";
+import { callsReports, callsSummarySql, CALL_COLUMNS, CALL_QUERY_NAMES, CALLS_SUMMARY_COLUMNS } from "./calls";
 import { docFromRow } from "../rows";
 import { peopleCloserReports } from "./people";
 import type { Id } from "../../_generated/dataModel";
@@ -59,7 +59,7 @@ describe("Calls warehouse parity", () => {
       expect(facts.facts.at(-1)).toMatchObject({
         leadName: "Warehouse person 1000",
         dealOutcome: "won",
-        standard: true,
+        schedulingMode: "standard",
         closerName: "Ana",
       });
       expect(get.mock.calls.every(([table]) => table === "users")).toBe(true);
@@ -99,6 +99,47 @@ describe("Calls warehouse parity", () => {
         rows: projectWarehouseRows(f.rows, { meetings: CALL_COLUMNS }) });
       expect(answer.counts.held).toBeGreaterThan(0);
     }
+  });
+  it("keeps Calvana attendance in totals and reads Calendly snapshots before deal config", async () => {
+    const f = await callsReportFixture();
+    const calvanaIds = [f.redistributed, f.owed, f.canceled];
+    await f.t.run(async ctx => {
+      await ctx.db.patch("meetings", f.hostChanged, { bookingProvider: "calendly", isExtended: false });
+      await ctx.db.patch("meetings", f.rebooked, { isExtended: true });
+      await ctx.db.patch("opportunities", f.won, { latestMeetingId: f.redistributed });
+      for (const id of calvanaIds) {
+        await ctx.db.patch("meetings", id, {
+          bookingProvider: "calvana",
+          calendlyEventUri: undefined,
+          calendlyInviteeUri: undefined,
+        });
+      }
+    });
+    const rows = {
+      meetings: f.rows.meetings.map((row: Record<string, unknown>) => ({
+        ...row,
+        booking_provider: calvanaIds.some(id => row.id === id) ? "calvana" : "calendly",
+        is_extended: row.id === f.hostChanged ? 0 : row.id === f.rebooked ? 1 : null,
+      })),
+    };
+    expectProjectionValues(rows, { meetings: CALLS_SUMMARY_COLUMNS });
+    const answer = await expectSameAnswer({
+      t: f.t,
+      identity,
+      tenantId: f.tenantId,
+      reportId: "calls.summary",
+      live: api.reports.calls.getCallsSummary,
+      liveArgs: { startDate: from, endDate: to },
+      filters: { programId: null, closerId: null, callType: null },
+      range,
+      rows: projectWarehouseRows(rows, { meetings: CALLS_SUMMARY_COLUMNS }),
+    });
+    expect(answer.counts).toMatchObject({ due: 6, held: 4, notRecorded: 1, canceled: 1 });
+    expect(answer.mode).toEqual({
+      priority: { held: 1, noShow: 0, notRecorded: 0 },
+      standard: { held: 2, noShow: 1, notRecorded: 0 },
+    });
+    expect(answer.calvana).toEqual({ slots: 3, due: 2 });
   });
   it("normalizes closer keys and excludes another tenant's user from context", async () => {
     const f = await callsReportFixture();
@@ -149,17 +190,32 @@ describe("new report SQL rules", () => {
 });
 
 describe("warehouse call rows", () => {
+  it("keeps working with the current production view until the scheduling columns are synced", () => {
+    const input = {tenantId: "tenant" as Id<"tenants">, filters: {}, range};
+    try {
+      vi.stubEnv("CLICKHOUSE_MEETING_FIELDS", undefined);
+      const previous=callsReports[0].sql(input).meetings.sql;
+      expect(previous).not.toMatch(/m\.(booking_provider|is_extended)/);
+      expect(previous).toContain("isNull(m.calendly_event_uri)");
+      expect(previous).toContain("CAST(NULL AS Nullable(Bool)) AS is_extended");
+      vi.stubEnv("CLICKHOUSE_MEETING_FIELDS","1");
+      expect(callsReports[0].sql(input).meetings.sql).toEqual(callsSummarySql);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
   it("exports the exact query and meeting projections", () => {
     const definition = callsReports[0];
     expect(definition.node).toBeDefined();
     expect(Object.keys(definition.sql({ tenantId: "tenant" as Id<"tenants">, filters: {}, range }))).toEqual(CALL_QUERY_NAMES);
-    expect(callFactsSql).not.toMatch(/SELECT\s+(?:m\.)?\*/);
-    for (const column of CALL_COLUMNS) expect(callFactsSql).toContain(column);
+    expect(callsSummarySql).not.toMatch(/SELECT\s+(?:m\.)?\*/);
+    for (const column of CALLS_SUMMARY_COLUMNS) expect(callsSummarySql).toContain(column);
+    expect(callsSummarySql).toContain("ifNull(m.booking_provider, if(isNull(m.calendly_event_uri), 'calvana', 'calendly'))");
   });
   // Production ClickHouse returned `m.id`, `m.status` and
   // `m.rescheduled_from_meeting_id` when a joined subquery reused those names.
   it("never joins a column that shares a meeting column's name", () => {
-    for (const subquery of callFactsSql.split("LEFT ANY JOIN").slice(1)) {
+    for (const subquery of callsSummarySql.split("LEFT ANY JOIN").slice(1)) {
       const select = /SELECT\s+([\s\S]*?)\s+FROM/.exec(subquery)![1];
       for (const column of select.split(",").map((part) => part.trim())) {
         expect(column, column).not.toMatch(/^(id|status|rescheduled_from_meeting_id)$/);

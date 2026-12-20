@@ -25,6 +25,7 @@ const EMPTY_BOOKINGS: Record<string, number> = {};
  */
 export function PortalPageClient() {
   usePageTitle("Link portal · Booking setup");
+  const status = useQuery(api.calvana.settings.status, {});
 
   return (
     <div className="@container/portal min-w-0">
@@ -36,7 +37,22 @@ export function PortalPageClient() {
           </div>
           <PortalUsageCard />
         </div>
-        <PreviewColumn />
+        {status?.selected === "calvana" ? (
+          <aside className="space-y-3 rounded-xl border bg-card p-4 text-sm">
+            <h2 className="font-semibold">Calvana forms</h2>
+            <p className="text-muted-foreground">
+              {status.paused ? "New links are paused." : status.calvana?.issue ??
+                "Each team sees its shared and assigned forms. The booked calendar determines the program."}
+            </p>
+            {status.calvana?.mappings?.forms.filter(f=>f.purpose!=="return").map(route => (
+              <div key={route.formId} className="border-t pt-3">
+                <p className="font-medium">{status.calvana?.catalog.forms.find(f=>f.id===route.formId)?.name}</p>
+                <p className="text-muted-foreground">{status.people.teams.filter(t=>
+                  route.teamIds.includes(t.id) || (route.shared && t.shared)).map(t=>t.name).join(", ") || "No teams"}</p>
+              </div>
+            ))}
+          </aside>
+        ) : <PreviewColumn />}
       </div>
     </div>
   );

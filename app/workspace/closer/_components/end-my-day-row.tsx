@@ -34,8 +34,9 @@ export function EndMyDayRow({
   );
   if (!visible || !meetings || !summary) return null;
   const remaining = meetings.filter(
-    ({ meeting }) => meeting.status === "scheduled",
+    ({ meeting }) => !meeting.hostOnly && meeting.status === "scheduled",
   ).length;
+  const hosting = meetings.some(({ meeting }) => meeting.hostOnly && meeting.status === "scheduled");
   const ready = remaining === 0;
   const latest = summary.latestReport;
   const recentlyEnded =
@@ -61,11 +62,13 @@ export function EndMyDayRow({
             <EndDayStatus report={latest} />
           ) : ready ? (
             <>
-              <strong>Every call has a result.</strong> Your report covers{" "}
+              <strong>{hosting ? "All your results are in." : "Every call has a result."}</strong> Your report covers{" "}
               {since} to now.
             </>
           ) : (
-            `${remaining} ${remaining === 1 ? "call" : "calls"} still to go`
+            hosting
+              ? `${remaining} ${remaining === 1 ? "result" : "results"} to record`
+              : `${remaining} ${remaining === 1 ? "call" : "calls"} still to go`
           )}
         </p>
         <Button size="sm" variant="secondary" onClick={() => setOpen(true)}>

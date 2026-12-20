@@ -32,7 +32,9 @@ export async function syncOpportunityMeetingsAssignedCloser(
   for (const meeting of meetings) {
     if (meeting.tenantId !== opportunity.tenantId)
       throw new Error("Meeting tenant mismatch");
-    if (meeting.assignedCloserId === assignedCloserId) {
+    // Calvana controls the invitation for this slot. An owner change must
+    // never claim that the host changed or rewrite the original call credit.
+    if (meeting.bookingProvider === "calvana" || meeting.assignedCloserId === assignedCloserId) {
       continue;
     }
 

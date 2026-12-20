@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { useMutation } from "convex/react";
 import { api } from "@/convex/_generated/api";
-import type { Doc } from "@/convex/_generated/dataModel";
+import type { Doc, Id } from "@/convex/_generated/dataModel";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import {
@@ -26,7 +26,8 @@ type NoShowActionBarProps = {
   meeting: Doc<"meetings">;
   opportunity: Doc<"opportunities">;
   lead: Doc<"leads">;
-  onRescheduleLinkCreated?: (url: string) => void;
+  /** Gets the new task; the page reads its link live. */
+  onRescheduleLinkCreated?: (followUpId: Id<"followUps">) => void;
   /**
    * Opens the follow-up dialog, which the outcome section mounts: a link
    * moves the deal to Follow-up at once, which unmounts this bar, so a
@@ -65,7 +66,7 @@ export function NoShowActionBar({
     meeting.status === "no_show" &&
     (meeting.noShowSource === "closer" || meeting.noShowSource === "admin_manual") &&
     meeting.noShowMarkedAt !== undefined &&
-    opportunity.lostAt === meeting.noShowMarkedAt;
+    (meeting.noShowKeptOpen || opportunity.lostAt === meeting.noShowMarkedAt);
 
   const reasonLabel = meeting.noShowReason
     ? REASON_LABELS[meeting.noShowReason] ?? meeting.noShowReason
@@ -91,11 +92,11 @@ export function NoShowActionBar({
         opportunity_id: opportunity._id,
       });
 
-      // Lift the URL to page level. NoShowActionBar will unmount due to
+      // Lift the task to page level. NoShowActionBar will unmount due to
       // reactivity (the deal is now Follow-up with a pending reschedule
-      // link), but RescheduleLinkDisplay will render the link at the page
-      // level.
-      onRescheduleLinkCreated?.(result.schedulingLinkUrl);
+      // link), but RescheduleLinkDisplay will show its current link at the
+      // page level.
+      onRescheduleLinkCreated?.(result.followUpId);
 
       toast.success("Reschedule link generated. Copy and send it to the lead.");
     } catch (err) {
@@ -130,10 +131,11 @@ export function NoShowActionBar({
             <span className="font-normal text-muted-foreground"> · {reasonLabel}</span>
           </h2>
           <p className="mt-1 text-[0.8125rem] text-muted-foreground">
-            The deal closed as lost.{" "}
-            {actions === undefined
-              ? "Send a reschedule link to reopen it at Follow-up, or schedule a follow-up."
-              : null}
+            {meeting.noShowKeptOpen
+              ? "The deal is still open. A reschedule link replaces only this call."
+              : actions === undefined
+                ? "The deal closed as lost. Send a reschedule link to reopen it at Follow-up, or schedule a follow-up."
+                : "The deal closed as lost."}
           </p>
           <p className="mt-0.5 text-[0.8125rem] text-muted-foreground tabular-nums">
             <LocalTime at={meeting.scheduledAt} pattern="MMM d, h:mm a" />

@@ -1,3 +1,6 @@
+import { requireNewBooking } from "../lib/bookingProvider";
+import { randomToken } from "../lib/secretBox";
+import { buildTaskLink, returnTarget } from "../lib/taskLinks";
 import { blockBooking } from "../pipeline/blocked";
 import { v } from "convex/values";
 import type { Id } from "../_generated/dataModel";
@@ -22,7 +25,6 @@ import {
 } from "../lib/followUpStart";
 import {
   assertCoreRole,
-  personalCalendarMissing,
   provenanceMetadata,
   toCheckResult,
   WEB,
@@ -36,6 +38,43 @@ import {
   markSuggestionUsed,
   resolveSuggestionRef,
 } from "../callInsights/suggest/state";
+
+// Only Calendly creates a single-use link by an external write. Reserve it
+// before sending so a switch and a double click have a single ordering.
+export const reserveSingleUseLink = internalMutation({
+  args: {opportunityId: v.id("opportunities"), version: v.number()},
+  handler: async (ctx, args) => {
+    const {tenantId,userId} = await requireTenantUser(ctx, ["closer"]);
+    await requireNewBooking(ctx, tenantId, "calendly", args.version);
+    const deal = await ctx.db.get("opportunities",args.opportunityId);
+    if (deal?.tenantId !== tenantId || deal.assignedCloserId !== userId || !canStartFollowUp(deal)) {
+      throw new Error("This deal no longer accepts a scheduling link.");
+    }
+    const lock = "single-use:" + deal._id;
+    const now = Date.now();
+    const prior = await ctx.db.query("bookingCommands").withIndex("by_tenantId_and_lock_and_createdAt",
+      q=>q.eq("tenantId",tenantId).eq("lock",lock)).order("desc").first();
+    if (prior?.state === "sending" && now-prior.createdAt < 60_000) {
+      throw new Error("The scheduling link is already being created.");
+    }
+    const key = randomToken();
+    return ctx.db.insert("bookingCommands",{
+      tenantId,userId,provider:"calendly",requestId:key,key,lock,fingerprint:lock,
+      opportunityId:deal._id,operation:"scheduling_link",version:args.version,generation:0,
+      state:"sending",createdAt:now,updatedAt:now,
+    });
+  },
+});
+
+export const abandonSingleUseLink = internalMutation({
+  args: {id:v.id("bookingCommands")},
+  handler: async (ctx,{id}) => {
+    const row = await ctx.db.get("bookingCommands",id);
+    if (row?.provider==="calendly" && row.state==="sending") {
+      await ctx.db.patch("bookingCommands",id,{state:"failed",updatedAt:Date.now()});
+    }
+  },
+});
 
 /**
  * OUTCOME MUTATION CONTRACT
@@ -58,6 +97,7 @@ export const createFollowUpRecord = internalMutation({
     leadId: v.id("leads"),
     closerId: v.id("users"),
     schedulingLinkUrl: v.string(),
+    commandId: v.optional(v.id("bookingCommands")),
     reason: v.union(
       v.literal("closer_initiated"),
       v.literal("cancellation_follow_up"),
@@ -77,6 +117,17 @@ export const createFollowUpRecord = internalMutation({
     }
 
     const now = Date.now();
+    const command = args.commandId && await ctx.db.get("bookingCommands",args.commandId);
+    if (args.commandId && (!command || command.tenantId!==args.tenantId || command.state!=="sending" ||
+        command.userId!==args.closerId || command.opportunityId!==opportunity._id || command.provider!=="calendly" ||
+        opportunity.assignedCloserId!==args.closerId || opportunity.leadId!==args.leadId)) {
+      throw new Error("Scheduling request changed.");
+    }
+    if (command) {
+      const user = await requireTenantUser(ctx, ["closer"]);
+      if (user.tenantId!==command.tenantId || user.userId!==command.userId) throw new Error("Check your booking access.");
+    }
+    await requireNewBooking(ctx,args.tenantId,"calendly",command?.version);
     const id = await ctx.db.insert("followUps", {
       tenantId: args.tenantId,
       opportunityId: args.opportunityId,
@@ -84,6 +135,7 @@ export const createFollowUpRecord = internalMutation({
       closerId: args.closerId,
       type: "scheduling_link",
       schedulingLinkUrl: args.schedulingLinkUrl,
+      bookingProviderVersion: command?.version,
       reason: args.reason,
       status: "pending",
       createdAt: now,
@@ -114,6 +166,7 @@ export const createFollowUpRecord = internalMutation({
       actorUserId: args.closerId,
       occurredAt: now,
     });
+    if (command) await ctx.db.patch("bookingCommands",command._id,{state:"sent",followUpId:id,updatedAt:now});
     return id;
   },
 });
@@ -154,12 +207,13 @@ export const markFollowUpBooked = internalMutation({
  */
 export const createSchedulingLinkFollowUp = mutation({
   args: {
+    calvanaVersion: v.optional(v.number()),
     opportunityId: v.id("opportunities"),
     meetingId: v.optional(v.id("meetings")),
     fromSuggestion: v.optional(fromSuggestionValidator),
     expectedStatus: expectedMissedStatusValidator,
   },
-  handler: async (ctx, { opportunityId, meetingId, fromSuggestion, expectedStatus }) => {
+  handler: async (ctx, { opportunityId, meetingId, fromSuggestion, expectedStatus, calvanaVersion }) => {
     const actor = await requireTenantUser(ctx, ["closer"]);
     const { userId, tenantId, role } = actor;
     const correction = await correctMissedMeetingForResult(ctx, actor, {
@@ -169,14 +223,6 @@ export const createSchedulingLinkFollowUp = mutation({
     });
 
     const now = Date.now();
-    const user = await ctx.db.get("users", userId);
-    if (!user) {
-      throw new Error("User not found");
-    }
-    if (!user.personalEventTypeUri) {
-      throw personalCalendarMissing();
-    }
-
     const opportunity = await ctx.db.get("opportunities", opportunityId);
     if (!opportunity || opportunity.tenantId !== tenantId) {
       throw new Error("Opportunity not found");
@@ -198,7 +244,7 @@ export const createSchedulingLinkFollowUp = mutation({
     // holds two pending links from one dialog.
     const start = await resolveFollowUpStart(ctx, opportunity, meeting, "Cannot schedule follow-up");
     if (meeting) {
-      assertCanRecordMeetingOutcome({
+      await assertCanRecordMeetingOutcome(ctx, {
         meeting,
         opportunity,
         userId,
@@ -229,22 +275,11 @@ export const createSchedulingLinkFollowUp = mutation({
       createdSource: "closer",
     });
 
-    let schedulingLinkUrl: string;
-    try {
-      const bookingUrl = new URL(user.personalEventTypeUri);
-      bookingUrl.searchParams.set("utm_source", "ptdom");
-      bookingUrl.searchParams.set("utm_medium", "follow_up");
-      bookingUrl.searchParams.set("utm_campaign", opportunityId);
-      bookingUrl.searchParams.set("utm_content", followUpId);
-      bookingUrl.searchParams.set("utm_term", userId);
-      schedulingLinkUrl = bookingUrl.toString();
-    } catch {
-      throw new Error("Personal calendar URL is invalid");
-    }
-
-    await ctx.db.patch("followUps", followUpId, {
-      schedulingLinkUrl,
-    });
+    if (calvanaVersion !== undefined) await requireNewBooking(ctx,tenantId,"calvana",calvanaVersion);
+    const target = await returnTarget(ctx, opportunity, userId);
+    const link = buildTaskLink(target, opportunityId, "follow_up", followUpId);
+    const { schedulingLinkUrl } = link;
+    await ctx.db.patch("followUps", followUpId, link);
     await emitDomainEvent(ctx, {
       tenantId,
       entityType: "followUp",
@@ -391,7 +426,7 @@ async function checkCallbackTask(
     throw new Error("Reminder time must be in the future");
   }
   if (meeting) {
-    assertCanRecordMeetingOutcome({
+    await assertCanRecordMeetingOutcome(ctx, {
       meeting,
       opportunity,
       userId,

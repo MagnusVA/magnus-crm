@@ -1,15 +1,20 @@
 "use client";
 
+import dynamic from "next/dynamic";
+import { CalvanaBookingDialog } from "@/components/calvana/booking-dialog";
 import { SecondOpinionCard } from "@/components/second-opinion/meeting-card";
 import { WhatTheySaidCard } from "@/components/call-insights/what-they-said-card";
 import { CallNotesCard } from "./call-notes-card";
 
 import { useState } from "react";
+import { useMutation } from "convex/react";
+import { api } from "@/convex/_generated/api";
+import { Button } from "@/components/ui/button";
 import { format } from "date-fns";
 import { ShuffleIcon } from "lucide-react";
 import type { Doc } from "@/convex/_generated/dataModel";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogTitle, DialogHeader, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { useBreadcrumbTrail } from "@/hooks/use-breadcrumbs";
 import { useNow } from "@/hooks/use-now";
 import { useOutcomeEligibility } from "@/hooks/use-outcome-eligibility";
@@ -29,6 +34,10 @@ import { PrepCard } from "./prep-card";
 import { RescheduleChainBanner } from "./reschedule-chain-banner";
 import type { MeetingDetail, MeetingDetailMode } from "./meeting-detail-types";
 
+const CalvanaContactDialog = dynamic(() =>
+  import("@/components/calvana/contact-dialog").then(m => m.CalvanaContactDialog),
+);
+
 type MeetingDetailViewProps = {
   detail: MeetingDetail;
   mode: MeetingDetailMode;
@@ -39,8 +48,9 @@ type MeetingDetailViewProps = {
 /** "Booked via Calendly · Intro call · Rescheduled". */
 function bookedViaLine(detail: MeetingDetail): string {
   const { meeting, eventTypeName } = detail;
-  const parts = ["Booked via Calendly"];
-  if (eventTypeName) parts.push(eventTypeName);
+  const calvana = meeting.bookingProvider === "calvana";
+  const parts = [calvana ? "Booked via Calvana" : "Booked via Calendly"];
+  if (eventTypeName && !calvana) parts.push(eventTypeName);
   if (meeting.rescheduledFromMeetingId) parts.push("Rescheduled");
   else if (meeting.callClassification === "follow_up") parts.push("Follow-up call");
   return parts.join(" · ");
@@ -130,6 +140,30 @@ export function MeetingDetailView({
         programValue={paidValue(detail)}
       />
 
+      {meeting.bookingProvider === "calvana" ? (
+        <section className="flex flex-wrap items-center gap-3 rounded-lg border bg-card px-4 py-3 text-sm">
+          <div className="min-w-0 flex-1">
+            <p className="font-medium">Calvana · {meeting.calvanaConfirmed ? "Confirmed" : "Unconfirmed"}</p>
+            {meeting.calvanaFree ? (
+              <p className="text-amber-700 dark:text-amber-300">This time is open to other bookings. Check for overlapping calls.</p>
+            ) : null}
+            <p className="text-muted-foreground">
+              {meeting.calvanaEvidence?.outcome || meeting.calvanaEvidence?.attendance
+                ? "Attendance reported by Calvana · " +
+                  [meeting.calvanaEvidence.attendance, meeting.calvanaEvidence.outcome]
+                    .filter(Boolean).join(" · ").replaceAll("_", " ") + ". Record the result in Magnus."
+                : "Use your calendar invitation to join as host."}
+            </p>
+          </div>
+          {meeting.calvanaProspectId ? <CalvanaContactDialog meetingId={meeting._id} /> : null}
+          <CalvanaBookingDialog meetingId={meeting._id} />
+        </section>
+      ) : null}
+
+      {eligible && opportunity.stage==="closed" && (opportunity.outcome==="won" || opportunity.outcome==="lost") ? (
+        <AttendanceOnly key={meeting._id + opportunity.outcome} meeting={meeting} outcome={opportunity.outcome} />
+      ) : null}
+
       {potentialDuplicate ? (
         <PotentialDuplicateBanner
           duplicateLead={potentialDuplicate}
@@ -202,5 +236,45 @@ export function MeetingDetailView({
         </Dialog>
       ) : null}
     </div>
+  );
+}
+
+function AttendanceOnly({meeting,outcome}:{meeting:Doc<"meetings">;outcome:"won"|"lost"}) {
+  const record=useMutation(api.closer.meetingActions.recordAttendance);
+  const [choice,setChoice]=useState<"held"|"no_show"|null>(null);
+  const [busy,setBusy]=useState(false);
+  const [failed,setFailed]=useState(false);
+  async function submit() {
+    if (!choice || busy) return;
+    setBusy(true);
+    setFailed(false);
+    try {
+      await record({meetingId:meeting._id,scheduledAt:meeting.scheduledAt,status:choice,expectedOutcome:outcome});
+      setChoice(null);
+    } catch {setFailed(true);}
+    finally {setBusy(false);}
+  }
+  return (
+    <section className="flex flex-wrap items-center gap-2 rounded-lg border bg-card p-4">
+      <div className="grow text-sm">
+        <p className="font-medium">Record attendance only</p>
+        <p className="text-muted-foreground">The deal stays {outcome}. Any payments stay on their original call.</p>
+      </div>
+      <Button size="sm" variant="outline" onClick={()=>setChoice("no_show")}>No-show</Button>
+      <Button size="sm" onClick={()=>setChoice("held")}>Call held</Button>
+      <Dialog open={choice!==null} onOpenChange={open=>{if(!busy && !open){setChoice(null);setFailed(false);}}}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{choice==="held" ? "Mark this call as held?" : "Mark this call as a no-show?"}</DialogTitle>
+            <DialogDescription>Only attendance for this invitation will change. The deal stays {outcome}.</DialogDescription>
+          </DialogHeader>
+          {failed ? <p role="alert" className="text-sm text-destructive">Unable to save. Refresh and check the call and deal before trying again.</p> : null}
+          <DialogFooter>
+            <Button variant="outline" disabled={busy} onClick={()=>{setChoice(null);setFailed(false);}}>Cancel</Button>
+            <Button disabled={busy} onClick={submit}>Save attendance</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </section>
   );
 }

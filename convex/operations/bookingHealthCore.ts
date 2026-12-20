@@ -34,7 +34,7 @@ export async function buildBookingHealthIssues(
     )
     .take(25);
 
-  return [
+  const calendlyIssues = [
     ...failed,
     ...queued,
     ...legacy.filter((receipt) => receipt.receivedAt < cutoff),
@@ -54,4 +54,22 @@ export async function buildBookingHealthIssues(
       severity:
         receipt.status === "blocked" ? ("warning" as const) : ("error" as const),
     }));
+  const waiting = await ctx.db.query("calvanaReceipts")
+    .withIndex("by_tenantId_and_state_and_receivedAt", q =>
+      q.eq("tenantId", tenantId).eq("state", "pending").lt("receivedAt", cutoff))
+    .take(25);
+  const review = await ctx.db.query("calvanaReceipts")
+    .withIndex("by_tenantId_and_state_and_receivedAt", q =>
+      q.eq("tenantId", tenantId).eq("state", "held"))
+    .take(25);
+  // Keep vendor payloads and rejection details inside the authorized editor.
+  const calvanaIssues = [...waiting,...review].map(r=>({
+    calvanaReceiptId:r._id, receivedAt:r.receivedAt,
+    issue:r.state==="held" ? "bookings_held" as const : "unprocessed_calvana_event" as const,
+    severity:r.state==="held" ? "warning" as const : "error" as const,
+  }));
+  if (!calvanaIssues.length) return calendlyIssues;
+  return [...calendlyIssues,...calvanaIssues].sort((a,b)=>
+    Number(a.severity!=="error") - Number(b.severity!=="error") || a.receivedAt-b.receivedAt,
+  ).slice(0,25);
 }

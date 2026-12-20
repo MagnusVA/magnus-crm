@@ -1,4 +1,11 @@
 import { v } from "convex/values";
+import { internal } from "../_generated/api";
+import { sha256Hex } from "../lib/secretBox";
+import { hostedLink } from "../calvana/catalog";
+import { formLinks } from "../calvana/links";
+import { checkNewBooking } from "../lib/bookingProvider";
+import { requirePortalLead } from "./leadSession";
+import { PORTAL_LINK_COPIED, recordPortalTouch } from "./portalTouches";
 import type { Id } from "../_generated/dataModel";
 import { internalMutation, type MutationCtx } from "../_generated/server";
 import { buildCloserLinkUrl, closerCalendarUrl, isLinkCode } from "../lib/closerLinks";
@@ -13,6 +20,29 @@ import {
 } from "../lib/bookingSetup/coverageData";
 import { expectedError } from "../lib/observability/errors";
 import { log } from "../lib/observability/log";
+
+async function guardCopy(ctx: MutationCtx, tenant: Awaited<ReturnType<typeof getTenant>>, provider:"calendly"|"calvana", version?: number) {
+  try {
+    await checkNewBooking(ctx,tenant,provider,version);
+  } catch {
+    throw expectedError("link_portal.booking_changed","Booking settings changed. Refresh the portal.");
+  }
+}
+
+function getTenant(ctx: MutationCtx, tenantId:Id<"tenants">) {
+  return ctx.db.get("tenants",tenantId);
+}
+
+function tracked(base:string,source:string,medium:string,campaign:string) {
+  const link = new URL(base);
+  if (!["http:","https:"].includes(link.protocol) || link.username || link.password || source.trim().toLowerCase()==="ptdom") {
+    throw new Error("This address is not available.");
+  }
+  link.searchParams.set("utm_source",source);
+  link.searchParams.set("utm_medium",medium);
+  link.searchParams.set("utm_campaign",campaign);
+  return link;
+}
 
 // The same limits as portal notes and edits (leadMutations.ts): per DM
 // closer per minute, plus a tenant-wide flood guard.
@@ -126,6 +156,7 @@ export const insertCopyEvent = internalMutation({
       ctx.db.get("dmClosers", args.dmCloserId),
       ctx.db.get("linkPortalCampaignPresets", args.campaignPresetId),
     ]);
+    await guardCopy(ctx,tenant,"calendly");
     const onCoverage = tenant !== null && isCoverageMigrated(tenant);
 
     if (
@@ -220,6 +251,7 @@ export const insertCloserLinkCopy = internalMutation({
     publicSlug: v.string(),
     sessionVersion: v.number(),
     sessionIdHash: v.string(),
+    expectedVersion: v.optional(v.number()),
     phoneCloserUserId: v.id("users"),
     programId: v.id("tenantPrograms"),
     dmCloserId: v.id("dmClosers"),
@@ -227,6 +259,7 @@ export const insertCloserLinkCopy = internalMutation({
   },
   handler: async (ctx, args) => {
     await assertPortalSession(ctx, args);
+    await guardCopy(ctx,await getTenant(ctx,args.tenantId),"calendly",args.expectedVersion);
     const { dmCloser, team, campaign } = await loadCopyContext(ctx, args);
 
     const phoneCloser = await ctx.db.get("users", args.phoneCloserUserId);
@@ -287,5 +320,73 @@ export const insertCloserLinkCopy = internalMutation({
       linkHostUserId: phoneCloser._id,
     });
     return { copyEventId, url };
+  },
+});
+
+const issue = {
+  tenantId:v.id("tenants"), publicSlug:v.string(), sessionVersion:v.number(),
+  sessionIdHash:v.string(), dmCloserId:v.id("dmClosers"),
+  campaignPresetId:v.id("linkPortalCampaignPresets"), expectedVersion:v.number(),
+};
+
+export const issueProgram = internalMutation({
+  args:{...issue,eventTypeConfigId:v.id("eventTypeConfigs")},
+  handler:async(ctx,{expectedVersion,...args}):Promise<{url:string}>=>{
+    await guardCopy(ctx,await getTenant(ctx,args.tenantId),"calendly",expectedVersion);
+    // The existing audit validates the portal session and exact active
+    // team/program coverage inside this same transaction.
+    await ctx.runMutation(internal.linkPortal.copyMutations.insertCopyEvent,args);
+    const [{dmCloser,team,campaign},event] = await Promise.all([
+      loadCopyContext(ctx,args),ctx.db.get("eventTypeConfigs",args.eventTypeConfigId),
+    ]);
+    if (!event?.bookingBaseUrl || event.tenantId!==args.tenantId) throw new Error("Booking link unavailable.");
+    const url = tracked(event.bookingBaseUrl,team.utmSource,dmCloser.utmMedium,campaign.utmCampaign);
+    return {url:url.toString()};
+  },
+});
+
+export const issueForm = internalMutation({
+  args:{...issue,formId:v.string(),requestId:v.string(),leadId:v.optional(v.id("leads"))},
+  handler:async(ctx,args)=>{
+    await assertPortalSession(ctx,args);
+    const {tenantId,requestId,sessionIdHash,expectedVersion,leadId} = args;
+    await guardCopy(ctx,await getTenant(ctx,tenantId),"calvana",expectedVersion);
+    if (!/^[\w-]{12,128}$/.test(requestId)) throw new Error("Invalid copy request.");
+    const {dmCloser,team,campaign} = await loadCopyContext(ctx,args);
+    if (leadId) await requirePortalLead(ctx,{tenantId,leadId});
+    const form = (await formLinks(ctx,tenantId)).find(f=>
+      f.formId===args.formId && f.purpose!=="return" && f.teamIds.includes(team._id));
+    if (!form) throw expectedError("link_portal.form_unavailable","Choose a current form for this team.");
+    const base = hostedLink(form.url);
+    if (!base) throw expectedError("link_portal.form_unavailable","This booking address is unavailable.");
+    const url = tracked(base,team.utmSource,dmCloser.utmMedium,campaign.utmCampaign);
+    if (form.purpose==="personal" && form.linkCode) url.searchParams.set("utm_content",form.linkCode);
+
+    const urlFingerprint = await sha256Hex(url.toString());
+    // A reusable campaign URL has no claim token. Count a retry once and
+    // refuse to substitute an edited preset or a newly assigned program.
+    const existing = await ctx.db.query("linkPortalCopyEvents")
+      .withIndex("by_tenantId_and_sessionIdHash_and_requestId",q=>q.eq("tenantId",tenantId)
+        .eq("sessionIdHash",sessionIdHash).eq("requestId",requestId)).unique();
+    if (existing) {
+      if (existing.urlFingerprint!==urlFingerprint || existing.dmCloserId!==dmCloser._id || existing.campaignPresetId!==campaign._id ||
+          existing.attributionTeamId!==team._id || existing.calvanaFormId!==form.formId ||
+          existing.bookingProviderVersion!==expectedVersion || existing.leadId!==leadId) {
+        throw expectedError("link_portal.booking_changed","Refresh before copying this link.");
+      }
+    } else {
+      const copiedAt = await assertCopyRateLimit(ctx,args);
+      await ctx.db.insert("linkPortalCopyEvents",{
+        tenantId,sessionIdHash,requestId,urlFingerprint,calvanaFormId:form.formId,calvanaFormName:form.name,
+        bookingProviderVersion:expectedVersion,bookingProgramId:form.programId,
+        attributionTeamId:team._id,dmCloserId:dmCloser._id,linkHostUserId:form.hostId,
+        campaignPresetId:campaign._id,utmCampaign:campaign.utmCampaign,leadId,copiedAt,
+      });
+      if (leadId) await recordPortalTouch(ctx,{
+        tenantId,leadId,dmCloser,eventType:PORTAL_LINK_COPIED,at:copiedAt,
+        metadata:{formId:form.formId,programId:form.programId,campaignPresetId:campaign._id},
+      });
+    }
+    return {url:url.toString()};
   },
 });

@@ -60,6 +60,7 @@ export const getUnavailabilityWithMeetings = query({
       }
 
       affectedMeetingsById.set(meeting._id, {
+        bookingProvider: meeting.bookingProvider,
         meetingId: meeting._id,
         opportunityId: meeting.opportunityId,
         scheduledAt: meeting.scheduledAt,

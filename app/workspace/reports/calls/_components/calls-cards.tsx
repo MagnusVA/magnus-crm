@@ -38,6 +38,7 @@ import { GroupHead, RowLink } from "../../people/_components/report-parts";
 import {
   attendanceRates,
   callsLedger,
+  type callsSchedulingBreakdown,
   LEAD_TIME_LABEL,
   MARKER_LABEL,
   owedWords,
@@ -83,7 +84,7 @@ export function LedgerCard({ summary, reloading, phrase }: CardProps) {
       {!summary || !ledger ? (
         <RowsSkeleton rows={7} label="Loading where the calls went" />
       ) : ledger.slots === 0 ? (
-        <SectionEmpty title={`No calls scheduled ${phrase}.`}>Calls appear here as people book through Calendly.</SectionEmpty>
+        <SectionEmpty title={`No calls scheduled ${phrase}.`}>Calls appear here when people book.</SectionEmpty>
       ) : (
         <>
           <PartialNote summary={summary} />
@@ -231,14 +232,10 @@ export function NoShowCard({ summary, reloading, phrase }: CardProps) {
   );
 }
 
-/** Priority and Standard scheduling side by side. */
-export function ModeCard({ summary, reloading }: CardProps) {
-  const modes = summary
-    ? ([
-        ["Priority", summary.mode.priority],
-        ["Standard", summary.mode.standard],
-      ] as const)
-    : null;
+export function ModeCard({ scheduling, reloading }: {
+  scheduling?: NonNullable<ReturnType<typeof callsSchedulingBreakdown>>;
+  reloading: boolean;
+}) {
   const rows: Array<{ label: string; value: (mode: CallsSummary["mode"]["priority"]) => string; owed?: boolean }> = [
     { label: "Calls due", value: (mode) => formatCount(attendanceRates(mode).due) },
     { label: "Held", value: (mode) => formatCount(mode.held) },
@@ -248,8 +245,14 @@ export function ModeCard({ summary, reloading }: CardProps) {
     { label: "Recorded", value: (mode) => formatRate(attendanceRates(mode).recordedRate) },
   ];
   return (
-    <ReportCard title="Priority and Standard" meta="Scheduling mode of the booked event type" reloading={reloading}>
-      {!modes ? (
+    <ReportCard
+      title={scheduling?.title ?? "Priority and Standard"}
+      meta={scheduling?.calvanaCallsExcluded != null
+        ? `${plural(scheduling.calvanaCallsExcluded, "Calvana call")} excluded`
+        : "Scheduling mode of the booked event type"}
+      reloading={reloading}
+    >
+      {!scheduling ? (
         <RowsSkeleton rows={6} label="Loading scheduling modes" />
       ) : (
         <table className="w-full border-collapse">
@@ -259,7 +262,7 @@ export function ModeCard({ summary, reloading }: CardProps) {
               <th scope="col" className={cn(COLUMN_HEAD, "pl-4 text-left")}>
                 Calls
               </th>
-              {modes.map(([label]) => (
+              {scheduling.rows.map(({ label }) => (
                 <th key={label} scope="col" className={cn(COLUMN_HEAD, "text-right last:pr-4")}>
                   {label}
                 </th>
@@ -272,12 +275,12 @@ export function ModeCard({ summary, reloading }: CardProps) {
                 <th scope="row" className="py-2 pl-4 text-left font-normal">
                   {row.label}
                 </th>
-                {modes.map(([label, mode]) => (
+                {scheduling.rows.map(({ label, attendance }) => (
                   <td
                     key={label}
-                    className={cn(FIGURE_15, "px-2.5 text-right last:pr-4", row.owed && mode.notRecorded > 0 && "text-warning-ink")}
+                    className={cn(FIGURE_15, "px-2.5 text-right last:pr-4", row.owed && attendance.notRecorded > 0 && "text-warning-ink")}
                   >
-                    {row.value(mode)}
+                    {row.value(attendance)}
                   </td>
                 ))}
               </tr>

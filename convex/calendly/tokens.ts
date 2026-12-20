@@ -61,13 +61,6 @@ function getCalendlyClientSecret() {
   return env.CALENDLY_CLIENT_SECRET;
 }
 
-async function releaseRefreshLock(ctx: ActionCtx, tenantId: Id<"tenants">) {
-  await ctx.runMutation(
-    internal.calendly.tokenMutations.releaseTokenRefreshLock,
-    { tenantId },
-  );
-}
-
 async function getTenantTokenState(
   ctx: ActionCtx,
   tenantId: Id<"tenants">,
@@ -108,7 +101,7 @@ function logRefreshOutcome(
   return outcome;
 }
 
-/** The tenant was moved to `calendly_disconnected` and needs to reconnect. */
+/** The Calendly connection needs repair. The CRM remains accessible. */
 function reportDisconnected(
   tenantId: Id<"tenants">,
   startedAt: number,
@@ -172,10 +165,9 @@ export async function refreshTenantTokenCore(
   }
 
   if (!tenant.refreshToken) {
-    await ctx.runMutation(internal.tenants.updateStatus, {
-      tenantId,
-      status: "calendly_disconnected",
-    });
+    await ctx.runMutation(internal.calendly.oauthMutations.markDisconnected, {
+        tenantId, expectedToken: tenant.refreshToken,
+      });
     reportDisconnected(tenantId, startedAt, { reason: "missing_refresh_token" });
     return {
       refreshed: false,
@@ -198,12 +190,10 @@ export async function refreshTenantTokenCore(
     );
   }
 
-  const lockResult: { acquired: boolean } = await ctx.runMutation(
-    internal.calendly.tokenMutations.acquireTokenRefreshLock,
-    {
-      tenantId,
-      lockUntil: now + 30_000,
-    },
+  const lease = { tenantId, lockUntil: now + 30_000, expectedToken: tenant.refreshToken };
+  const release = () => ctx.runMutation(internal.calendly.tokenMutations.releaseTokenRefreshLock, lease);
+  const lockResult = await ctx.runMutation(
+    internal.calendly.tokenMutations.acquireTokenRefreshLock, lease,
   );
   if (!lockResult.acquired) {
     return logRefreshOutcome(
@@ -224,12 +214,18 @@ export async function refreshTenantTokenCore(
   let issuedNewTokens = false;
   try {
     const lockedTenant = await getTenantTokenState(ctx, tenantId);
+    if (lockedTenant?.refreshToken && (lockedTenant.refreshToken !== lease.expectedToken ||
+        lockedTenant.refreshLockUntil !== lease.lockUntil || lease.lockUntil <= Date.now())) {
+      await release();
+      return logRefreshOutcome(tenantId, startedAt, {
+        refreshed: false, reason: "lock_held", accessToken: lockedTenant.accessToken,
+      }, { lockRace: true });
+    }
     if (!lockedTenant?.refreshToken) {
-      await ctx.runMutation(internal.tenants.updateStatus, {
-        tenantId,
-        status: "calendly_disconnected",
+      await ctx.runMutation(internal.calendly.oauthMutations.markDisconnected, {
+        tenantId, expectedToken: tenant.refreshToken,
       });
-      await releaseRefreshLock(ctx, tenantId);
+      await release();
       reportDisconnected(tenantId, startedAt, {
         reason: "missing_refresh_token",
         afterLock: true,
@@ -265,7 +261,7 @@ export async function refreshTenantTokenCore(
       if (errorCode === "invalid_client") {
         // Our OAuth client credentials are wrong; the tenant's refresh token
         // is still good, so don't disconnect the tenant.
-        await releaseRefreshLock(ctx, tenantId);
+        await release();
         reportError(
           "calendly.token.refresh_failed",
           new Error(
@@ -290,11 +286,10 @@ export async function refreshTenantTokenCore(
       }
 
       // invalid_grant (or an unknown code): the refresh token is revoked.
-      await ctx.runMutation(internal.tenants.updateStatus, {
-        tenantId,
-        status: "calendly_disconnected",
+      await ctx.runMutation(internal.calendly.oauthMutations.markDisconnected, {
+        tenantId, expectedToken: lockedTenant.refreshToken,
       });
-      await releaseRefreshLock(ctx, tenantId);
+      await release();
       reportDisconnected(tenantId, startedAt, {
         reason: "token_revoked",
         httpStatus: response.status,
@@ -319,7 +314,7 @@ export async function refreshTenantTokenCore(
         internal.calendly.tokens.refreshTenantToken,
         { tenantId },
       );
-      await releaseRefreshLock(ctx, tenantId);
+      await release();
       return logRefreshOutcome(
         tenantId,
         startedAt,
@@ -332,7 +327,7 @@ export async function refreshTenantTokenCore(
     }
 
     if (!response.ok) {
-      await releaseRefreshLock(ctx, tenantId);
+      await release();
       // 5xx is Calendly's problem and the stale token is still returned;
       // any other unexpected status points at our request.
       reportError(
@@ -375,6 +370,7 @@ export async function refreshTenantTokenCore(
       tenantId,
       accessToken: tokens.access_token,
       refreshToken: tokens.refresh_token,
+      expectedToken: lockedTenant.refreshToken,
       tokenExpiresAt: expiresAt,
       organizationUri: lockedTenant.organizationUri,
       userUri: lockedTenant.userUri,
@@ -428,7 +424,7 @@ export async function refreshTenantTokenCore(
         errorName: error instanceof Error ? error.name : "Error",
       });
     }
-    await releaseRefreshLock(ctx, tenantId);
+    await release();
     throw error;
   }
 }

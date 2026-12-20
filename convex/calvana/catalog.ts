@@ -1,0 +1,304 @@
+import { z } from "zod";
+import { ConvexError } from "convex/values";
+import type { Doc, Id } from "../_generated/dataModel";
+import type { QueryCtx } from "../_generated/server";
+import type { Catalog, Mappings } from "./schema";
+
+type Read = (path: string, query?: Record<string, string | number | undefined>) => Promise<unknown>;
+const list = z.object({
+  data: z.array(z.unknown()),
+  has_more: z.boolean(),
+  next_cursor: z.string().nullable(),
+});
+const member = z.object({
+  id: z.string().startsWith("mem_"),
+  name: z.string(),
+  email: z.string(),
+  active: z.boolean(),
+  takes_calls: z.boolean(),
+  pickable: z.boolean(),
+});
+const calendar = z.object({
+  id: z.string().startsWith("cal_"),
+  name: z.string(),
+  active: z.boolean(),
+  hosts: z.array(z.object({ member: z.object({ id: z.string() }) })),
+  health: z.object({ state: z.string() }).nullable(),
+  duration_minutes: z.number().positive(),
+});
+const form = z.object({
+  id: z.string().startsWith("frm_"),
+  name: z.string(),
+  booking_link: z.string(),
+  live: z.boolean(),
+  calendar_ids: z.array(z.string()),
+  updated_at: z.string(),
+  questions: z.array(
+    z.object({
+      id: z.string(),
+      text: z.string(),
+      type: z.string(),
+      required: z.boolean(),
+      options: z.array(z.string()),
+      contact_field: z.string(),
+      prefill_key: z.string().optional(),
+    }),
+  ),
+});
+
+async function pages(read: Read, path: string) {
+  const rows: unknown[] = [];
+  let cursor: string | undefined;
+  for (let i = 0; i < 20; i++) {
+    const page = list.parse(await read(path, { cursor, limit: 100 }));
+    rows.push(...page.data);
+    if (!page.has_more) return rows;
+    if (!page.next_cursor || page.next_cursor === cursor) break;
+    cursor = page.next_cursor;
+  }
+  throw new ConvexError("Calvana returned an incomplete catalog. Try refreshing again.");
+}
+
+export function hostedLink(value: string, prefills: ReadonlySet<string> = new Set()): string | undefined {
+  if (!URL.canParse(value)) return;
+  const url = new URL(value);
+  if (
+    url.origin !== "https://calvana.com" ||
+    url.username ||
+    url.password ||
+    !/^\/book\/[^/]+\/[^/]+\/?$/.test(url.pathname)
+  )
+    return;
+  // Keep the approved form's routing settings. A link may arrive with tags
+  // already attached. Strip every spelling before the portal adds its own.
+  for (const key of [...url.searchParams.keys()]) {
+    if (
+      prefills.has(key.toLowerCase()) ||
+      /^(utm_(source|medium|campaign|term|content)|email|phone|phone_number|tel|name|first_name|last_name)$/i.test(
+        key,
+      )
+    ) {
+      url.searchParams.delete(key);
+    }
+  }
+  return url.origin + url.pathname + url.search;
+}
+
+export async function readCatalog(read: Read): Promise<Catalog> {
+  const [members, calendars, forms] = await Promise.all(
+    ["/members", "/calendars", "/forms"].map((path) => pages(read, path)),
+  );
+  const snapshot: Catalog = {
+    members: members.map((row) => {
+      const m = member.parse(row);
+      return {
+        id: m.id,
+        name: m.name,
+        email: m.email,
+        active: m.active,
+        takesCalls: m.takes_calls,
+        pickable: m.pickable,
+      };
+    }),
+    calendars: calendars.map((row) => {
+      const c = calendar.parse(row);
+      return {
+        id: c.id,
+        name: c.name,
+        active: c.active,
+        health: c.health?.state,
+        duration: c.duration_minutes,
+        hosts: c.hosts.map((h) => h.member.id).sort(),
+      };
+    }),
+    forms: forms.map((row) => {
+      const f = form.parse(row);
+      const prefills = new Set(
+        f.questions.flatMap((q) => (q.prefill_key ? [q.prefill_key.toLowerCase()] : [])),
+      );
+      return {
+        id: f.id,
+        name: f.name,
+        live: f.live,
+        url: hostedLink(f.booking_link, prefills),
+        calendars: f.calendar_ids.sort(),
+        updatedAt: f.updated_at,
+        questions: f.questions.map((q) => ({
+          id: q.id,
+          text: q.text,
+          type: q.type,
+          required: q.required,
+          options: q.options,
+          contact: q.contact_field,
+        })),
+      };
+    }),
+  };
+  if (new TextEncoder().encode(JSON.stringify(snapshot)).byteLength > 580_000) {
+    throw new ConvexError("The Calvana catalog exceeds the workspace setup limit.");
+  }
+  return snapshot;
+}
+
+type Reader = Pick<QueryCtx, "db">;
+export async function roster(ctx: Reader, tenantId: Id<"tenants">) {
+  const [staff, programs, teams] = await Promise.all([
+    ctx.db
+      .query("users")
+      .withIndex("by_tenantId_and_isActive", (q) => q.eq("tenantId", tenantId).eq("isActive", true))
+      .take(1000),
+    ctx.db
+      .query("tenantPrograms")
+      .withIndex("by_tenantId_and_archivedAt", (q) => q.eq("tenantId", tenantId).eq("archivedAt", undefined))
+      .take(500),
+    ctx.db
+      .query("attributionTeams")
+      .withIndex("by_tenantId", (q) => q.eq("tenantId", tenantId))
+      .take(500),
+  ]);
+  return {
+    closers: staff
+      .filter((u) => u.role === "closer" && !u.deletedAt)
+      .map((u) => ({
+        id: u._id,
+        name: u.fullName || u.email,
+        email: u.email,
+        pending: u.invitationStatus === "pending",
+      })),
+    programs: programs.map((p) => ({ id: p._id, name: p.name, linkCode: p.linkCode })),
+    teams: teams
+      .filter((t) => t.isActive)
+      .map((t) => ({
+        id: t._id,
+        name: t.displayName,
+        shared: t.usesSharedEventTypes !== false,
+      })),
+  };
+}
+type Roster = Awaited<ReturnType<typeof roster>>;
+
+function unique(keys: string[]) {
+  return new Set(keys).size === keys.length;
+}
+
+// Mapping identity is the immutable workspace member ID. Email is only a
+// suggestion in the editor. Pending invitees can be reserved but can't book.
+export function validateMappings(catalog: Catalog, setup: Mappings, people: Roster) {
+  const { hosts, calendars, forms } = setup;
+  if (
+    !unique(hosts.map((h) => h.memberId)) ||
+    !unique(hosts.map((h) => h.userId)) ||
+    !unique(calendars.map((c) => c.calendarId)) ||
+    !unique(forms.map((f) => f.formId))
+  ) {
+    throw new ConvexError("Choose one closer per member and one program per calendar.");
+  }
+  for (const h of hosts) {
+    if (
+      !catalog.members.some((m) => m.id === h.memberId && m.active && m.takesCalls) ||
+      !people.closers.some((c) => c.id === h.userId)
+    ) {
+      throw new ConvexError("Choose an active Calvana member and a closer in this workspace.");
+    }
+  }
+  for (const c of calendars) {
+    if (
+      !catalog.calendars.some((row) => row.id === c.calendarId && row.active) ||
+      !people.programs.some((p) => p.id === c.programId)
+    ) {
+      throw new ConvexError("Choose an active calendar and a program in this workspace.");
+    }
+  }
+  for (const f of forms) {
+    const entry = catalog.forms.find((row) => row.id === f.formId);
+    if (
+      !entry ||
+      !unique(f.teamIds) ||
+      f.teamIds.some((id) => !people.teams.some((t) => t.id === id)) ||
+      (f.handleQuestion && !entry.questions.some((q) => q.id === f.handleQuestion && q.type === "text"))
+    ) {
+      throw new ConvexError("Choose a form, a text question and teams from this workspace.");
+    }
+  }
+}
+
+export function routeIssue(
+  catalog: Catalog,
+  setup: Mappings,
+  people: Roster,
+  route: Mappings["forms"][number],
+): string | null {
+  const form = catalog.forms.find((f) => f.id === route.formId);
+  if (!form?.live || !form.url || !form.calendars.length)
+    return "Publish a form with a booking link and destinations.";
+  const programs = new Set<string>();
+  const hosts = new Set<string>();
+  for (const id of form.calendars) {
+    const cal = catalog.calendars.find((c) => c.id === id);
+    const programId = setup.calendars.find((c) => c.calendarId === id)?.programId;
+    const program = people.programs.find((p) => p.id === programId);
+    if (
+      !cal?.active ||
+      !cal.hosts.length ||
+      (cal.health && !["operational", "no_availability"].includes(cal.health))
+    ) {
+      return "Check calendar health and host coverage for " + (cal?.name ?? "a destination") + ".";
+    }
+    if (!program) return "Choose a program for " + cal.name + ".";
+    if (route.purpose === "personal" && !program.linkCode) return "Add a link code to " + program.name + ".";
+    programs.add(program.id);
+    for (const host of cal.hosts) {
+      const member = catalog.members.find((m) => m.id === host);
+      const mapping = setup.hosts.find((h) => h.memberId === host);
+      if (
+        !member?.active ||
+        !member.takesCalls ||
+        !member.pickable ||
+        !people.closers.some((c) => c.id === mapping?.userId && !c.pending)
+      ) {
+        return "Connect every available host on " + cal.name + " to an active closer.";
+      }
+      hosts.add(host);
+    }
+  }
+  if (route.purpose !== "routing" && programs.size !== 1) return "This link must lead to one program.";
+  if ((route.purpose === "personal" || route.purpose === "return") && hosts.size !== 1) {
+    return "Use a dedicated form that always books the same closer.";
+  }
+  if (route.purpose !== "return" && !route.shared && !route.teamIds.length) {
+    return "Choose at least one team or share this form.";
+  }
+  return null;
+}
+
+export function needsApproval(old: Doc<"calvanaConnections">, next: Catalog) {
+  if (!old.mappings) return false;
+  return old.mappings.forms.some(({ formId }) => {
+    const a = old.catalog.forms.find((f) => f.id === formId);
+    const b = next.forms.find((f) => f.id === formId);
+    return (
+      !a ||
+      !b ||
+      a.url !== b.url ||
+      a.live !== b.live ||
+      a.updatedAt !== b.updatedAt ||
+      a.calendars.join() !== b.calendars.join() ||
+      a.calendars.some(
+        (id) =>
+          old.catalog.calendars.find((c) => c.id === id)?.hosts.join() !==
+          next.calendars.find((c) => c.id === id)?.hosts.join(),
+      )
+    );
+  });
+}
+
+export const CATALOG_TTL = 20 * 60_000;
+export function approved(conn: Doc<"calvanaConnections"> | null, now = Date.now()) {
+  return (
+    !!conn?.verifiedAt &&
+    !!conn.approvedAt &&
+    !!conn.mappings &&
+    !conn.error &&
+    conn.checkedAt >= now - CATALOG_TTL
+  );
+}

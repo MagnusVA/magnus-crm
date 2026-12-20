@@ -96,6 +96,7 @@ it("protects held attendance against Calendly facts and derives follow-up outcom
     expect(needsRescheduleLinkCheck(original, followUp)).toBe(true);
     expect(deriveCallOutcomeByStage(original, followUp, false, false, false)).toBe("follow_up");
     expect(deriveCallOutcomeByStage(original, followUp, false, false, true)).toBe("scheduled");
+    if (!original.calendlyEventUri || !original.calendlyInviteeUri) throw new Error("Expected a Calendly meeting");
     for (const [index, eventType] of ["invitee_no_show.created", "invitee_no_show.deleted", "invitee.canceled"].entries()) {
       await recordBookingFact(ctx, { tenantId, eventUri: original.calendlyEventUri, inviteeUri: original.calendlyInviteeUri, eventType, occurredAt: 20 + index, payload: {} });
       await reconcileBookingFact(ctx, tenantId, original.calendlyEventUri, original.calendlyInviteeUri);

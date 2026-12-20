@@ -3,6 +3,8 @@ import { apiDimensions, apiFreshness, apiFunnel, apiMetrics, apiToday } from "./
 import { fivetranWebhook } from "./analytics/sync";
 import { authKit } from "./auth";
 import { handleCalendlyWebhook } from "./webhooks/calendly";
+import { handle as handleCalvanaWebhook } from "./calvana/inbox";
+import { WEBHOOK_PREFIX } from "./calvana/connections";
 import { slashCommand } from "./slack/commands";
 import { handleEvent } from "./slack/events";
 import { interactivity } from "./slack/interactivity";
@@ -13,6 +15,7 @@ import { CLOSER_WEBHOOK_PREFIX, handleCloserWebhook } from "./fathom/closerWebho
 
 const http = httpRouter();
 authKit.registerRoutes(http);
+http.route({pathPrefix:WEBHOOK_PREFIX, method:"POST", handler:handleCalvanaWebhook});
 // Each closer's own-recordings webhook. The team key's `/webhooks/fathom?c=`
 // route is gone: anything still posting there gets 404.
 http.route({ pathPrefix: CLOSER_WEBHOOK_PREFIX, method: "POST", handler: handleCloserWebhook });

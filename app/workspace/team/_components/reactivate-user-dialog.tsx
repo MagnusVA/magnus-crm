@@ -21,6 +21,7 @@ import { reportClientError } from "@/lib/observability/report-client-error";
 import { MemberIdentity } from "@/app/workspace/_components/member-identity";
 import type { MemberAvatarIdentity } from "@/app/workspace/_components/member-avatar";
 import { getErrorMessage } from "@/lib/errors";
+import { useCalvanaTeam } from "./calvana-team";
 
 interface ReactivateUserDialogProps {
   open: boolean;
@@ -44,6 +45,7 @@ export function ReactivateUserDialog({
   const router = useRouter();
   const [isReactivating, setIsReactivating] = useState(false);
   const reactivateUser = useAction(api.workos.userManagement.reactivateUser);
+  const calvana = useCalvanaTeam();
 
   const handleReactivate = async () => {
     setIsReactivating(true);
@@ -59,9 +61,11 @@ export function ReactivateUserDialog({
           ? `${userName} is reactivated. We sent them a new invitation to sign up.`
           : `${userName} is reactivated and can sign in again.`,
       );
-      if (result.calendly === "cleared") {
+      if (result.calendly === "cleared" && calvana.calendlyConnected) {
         toast.warning(
-          `Their old Calendly member is linked to someone else or no longer exists. Link ${userName} to a Calendly member again.`,
+          calvana.selected
+            ? `Their old Calendly member is linked to someone else or no longer exists. Link one again only if ${userName} still has Calendly meetings.`
+            : `Their old Calendly member is linked to someone else or no longer exists. Link ${userName} to a Calendly member again.`,
         );
       }
       onOpenChange(false);
@@ -85,6 +89,11 @@ export function ReactivateUserDialog({
             account. If not, we send them a new invitation.
             {isCloser
               ? " Their closer link stays out of the DM portal until you switch it on, and they reconnect Fathom themselves."
+              : null}
+            {isCloser && calvana.selected
+              ? calvana.host(userId).state === "none"
+                ? " New bookings use Calvana: assign them a Calvana host in Booking → Forms and hosts."
+                : " New bookings use Calvana: review their Calvana host in Booking → Forms and hosts."
               : null}
           </AlertDialogDescription>
         </AlertDialogHeader>

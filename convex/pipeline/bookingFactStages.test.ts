@@ -10,6 +10,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Id } from "../_generated/dataModel";
 import {
+  crmLinkTracking,
   missedMeetingHarness,
   type MissedMeetingHarness,
 } from "../../tests/missedMeetingFixtures";
@@ -90,6 +91,52 @@ describe("a Calendly fact on the deal's current booking", () => {
       ["opportunity.marked_lost", "canceled"],
     ]);
     await expectPr7Status(h, opportunityId, "canceled");
+  });
+
+  it.each([
+    {
+      eventType: "invitee.canceled",
+      status: "canceled",
+      occurredAt: "2026-10-08T09:00:00Z",
+      canceled: {},
+    },
+    {
+      eventType: "invitee_no_show.created",
+      status: "no_show",
+      occurredAt: "2026-10-09T16:00:00Z",
+    },
+  ] as const)("closes the deal when $eventType follows a held first call", async ({
+    eventType, status, occurredAt, ...cancellation
+  }) => {
+    const h = await missedMeetingHarness();
+    const { opportunityId, meetingId } = await h.book(ORIGINAL, BOOKED_AT);
+    const heldAt = "2026-10-06T15:40:00Z";
+    h.clockAt(heldAt);
+    const linkId = await h.closerActions.schedulingLink(opportunityId, meetingId);
+    const followUp = {
+      key: "follow-up",
+      start: "2026-10-09T15:00:00Z",
+      tracking: crmLinkTracking("follow_up", opportunityId, linkId),
+    };
+    const booking = await h.book(followUp, "2026-10-07T10:00:00Z");
+    expect(booking.opportunityId).toBe(opportunityId);
+    expect(await h.deal(opportunityId)).toMatchObject({ stage: "booked", outcome: "open" });
+    expect(await h.followUps(opportunityId)).toMatchObject([{ _id: linkId, status: "booked" }]);
+    expect(await h.meeting(followUp.key)).toMatchObject({ status: "scheduled" });
+
+    await h.deliver(eventType, { ...followUp, ...cancellation }, occurredAt);
+
+    expect(await h.meeting(followUp.key)).toMatchObject({ status });
+    expect(await h.meeting(ORIGINAL.key)).toMatchObject({
+      status: "held",
+      heldMarkedAt: Date.parse(heldAt),
+    });
+    expect(await h.deal(opportunityId)).toMatchObject({
+      stage: "closed",
+      outcome: "lost",
+      lostReason: status,
+      lostAt: Date.parse(occurredAt),
+    });
   });
 
   it("reopens the deal at Booked when Calendly withdraws the no-show", async () => {

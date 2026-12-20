@@ -35,6 +35,8 @@ type Env = {
   readonly AUTHKIT_DOMAIN: string | undefined;
   readonly CALENDLY_CLIENT_ID: string;
   readonly CALENDLY_CLIENT_SECRET: string;
+  readonly CALVANA_TOKEN_KEY: string | undefined;
+  readonly CLICKHOUSE_MEETING_FIELDS: string | undefined;
   readonly CLICKHOUSE_PASSWORD: string | undefined;
   readonly CLICKHOUSE_URL: string | undefined;
   readonly CLICKHOUSE_USER: string | undefined;

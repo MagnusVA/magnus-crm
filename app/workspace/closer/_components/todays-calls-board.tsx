@@ -5,7 +5,7 @@ import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useQuery } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
-import { ArrowUpRightIcon, CalendarIcon } from "lucide-react";
+import { ArrowUpRightIcon, CalendarIcon, TriangleAlertIcon } from "lucide-react";
 import { api } from "@/convex/_generated/api";
 import { EndMyDayRow } from "./end-my-day-row";
 import { dealPositionLabel } from "@/convex/opportunities/stageLabels";
@@ -372,8 +372,12 @@ const WIDE_ONLY = "hidden @3xl/board:table-cell";
 const meetingHref = (id: string) => `/workspace/closer/meetings/${id}`;
 const programOf = (entry: BoardEntry) =>
   entry.meeting.bookingProgramName ?? entry.eventTypeName ?? null;
+// A host-only call (the closer holds the calendar invitation, not the deal)
+// has no Join here: the invitation in their calendar is the way in.
 const joinUrlOf = (entry: BoardEntry) =>
-  entry.meeting.meetingJoinUrl ?? entry.meeting.zoomJoinUrl ?? null;
+  entry.meeting.hostOnly
+    ? null
+    : (entry.meeting.meetingJoinUrl ?? entry.meeting.zoomJoinUrl ?? null);
 
 // A link that covers its whole row; the row's own buttons sit above it.
 const ROW_LINK =
@@ -462,7 +466,7 @@ function BoardTableRow({
         "relative border-t border-b-0 border-board-line",
         boarding
           ? "h-14 border-transparent bg-primary text-primary-foreground hover:bg-primary short:h-12"
-          : "h-11 hover:bg-accent/50 short:h-10",
+          : cn("h-11 short:h-10", meeting.hostOnly ? "hover:bg-transparent" : "hover:bg-accent/50"),
       )}
     >
       <TableCell className="pl-[18px]">
@@ -486,28 +490,37 @@ function BoardTableRow({
       </TableCell>
       <TableCell>
         <div className="flex min-w-0 items-center gap-2">
-          <span className="min-w-0 truncate">
-            <Link
-              href={meetingHref(meeting._id)}
-              className={cn(
-                ROW_LINK,
-                "font-semibold",
-                boarding && "text-[15px] focus-visible:after:ring-board",
-                dim && "text-board-muted",
+          <div className="min-w-0">
+            <span className="block truncate">
+              {meeting.hostOnly ? (
+                <span className={cn("font-semibold", boarding && "text-[15px]", dim && "text-board-muted")}>
+                  {entry.leadName}
+                </span>
+              ) : (
+                <Link
+                  href={meetingHref(meeting._id)}
+                  className={cn(
+                    ROW_LINK,
+                    "font-semibold",
+                    boarding && "text-[15px] focus-visible:after:ring-board",
+                    dim && "text-board-muted",
+                  )}
+                >
+                  {entry.leadName}
+                </Link>
               )}
-            >
-              {entry.leadName}
-            </Link>
-            <span
-              className={cn(
-                "ml-1.5 text-[13px]",
-                boarding ? "text-primary-foreground/80" : "text-board-muted",
-                boarding && joinUrl && "hidden @3xl/board:inline",
-              )}
-            >
-              {meeting.durationMinutes} min
+              <span
+                className={cn(
+                  "ml-1.5 text-[13px]",
+                  boarding ? "text-primary-foreground/80" : "text-board-muted",
+                  boarding && joinUrl && "hidden @3xl/board:inline",
+                )}
+              >
+                {meeting.durationMinutes} min
+              </span>
             </span>
-          </span>
+            <CallNotes meeting={meeting} boarding={boarding} />
+          </div>
           {boarding && joinUrl ? (
             <span className="ml-auto shrink-0 @3xl/board:hidden">
               <JoinButton href={joinUrl} name={entry.leadName} />
@@ -580,7 +593,7 @@ function StatusWord({
           </span>
         </span>
       ) : null}
-      {status === "held" && entry.dealPosition ? (
+      {status === "held" && entry.dealPosition && !entry.meeting.hostOnly ? (
         <span className={cn("text-[13px] font-semibold", POSITION_TEXT[entry.dealPosition])}>
           {dealPositionLabel(entry.dealPosition, entry.dealSystemLoss)}
           {entry.dealPosition === "won" && entry.wonAmount
@@ -596,6 +609,41 @@ function StatusWord({
 function wholeAmount({ amountMinor, currency }: { amountMinor: number; currency: string }) {
   const formatted = formatAmountMinor(amountMinor, currency);
   return amountMinor % 100 === 0 ? formatted.replace(/\.00(?=\D*$)/, "") : formatted;
+}
+
+/**
+ * Calvana's notes on a call, one short line under the person: "Host only"
+ * when the closer has the invitation but not the deal, then an overlap with
+ * another call, else time Calvana freed. Calendly calls carry none.
+ */
+function CallNotes({ meeting, boarding }: { meeting: BoardEntry["meeting"]; boarding: boolean }) {
+  const { hostOnly, overlap, calvanaFree } = meeting;
+  if (!hostOnly && !overlap && !calvanaFree) return null;
+  const muted = boarding ? "text-primary-foreground/80" : "text-board-muted";
+  return (
+    <p className={cn("flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs leading-4", muted)}>
+      {hostOnly ? (
+        <span className="whitespace-normal font-medium" title="You are the host. Another closer owns this deal.">
+          Host only · join from calendar
+        </span>
+      ) : null}
+      {overlap ? (
+        <span
+          className={cn(
+            "inline-flex min-w-0 items-center gap-1 whitespace-normal font-semibold",
+            boarding ? "text-primary-foreground" : "text-warning-ink",
+          )}
+        >
+          <TriangleAlertIcon className="size-3" aria-hidden="true" />
+          Overlaps another call
+        </span>
+      ) : calvanaFree ? (
+        <span className="shrink-0" title="Calvana marked this call free, so its time is open to other bookings.">
+          Time freed
+        </span>
+      ) : null}
+    </p>
+  );
 }
 
 function JoinButton({ href, name }: { href: string; name: string }) {
@@ -678,20 +726,25 @@ function BoardListItem({
         </span>
       </span>
       <div className="min-w-0">
-        <Link
-          href={meetingHref(meeting._id)}
-          className={cn(
-            ROW_LINK,
-            "block truncate font-semibold",
-            boarding && "focus-visible:after:ring-board",
-            dim && "text-board-muted",
-          )}
-        >
-          {entry.leadName}
-        </Link>
+        {meeting.hostOnly ? (
+          <p className={cn("truncate font-semibold", dim && "text-board-muted")}>{entry.leadName}</p>
+        ) : (
+          <Link
+            href={meetingHref(meeting._id)}
+            className={cn(
+              ROW_LINK,
+              "block truncate font-semibold",
+              boarding && "focus-visible:after:ring-board",
+              dim && "text-board-muted",
+            )}
+          >
+            {entry.leadName}
+          </Link>
+        )}
         <p className={cn("truncate text-[13px]", boarding ? "text-primary-foreground/80" : "text-board-muted")}>
           {detail}
         </p>
+        <CallNotes meeting={meeting} boarding={boarding} />
       </div>
       <div className="flex max-w-[11rem] flex-col items-end gap-1.5">
         <StatusWord
@@ -729,7 +782,7 @@ function BoardEmpty({
           </Link>
         </p>
       ) : (
-        <p className="mt-1 text-board-muted">Calls appear here as people book through Calendly.</p>
+        <p className="mt-1 text-board-muted">Calls appear here as people book.</p>
       )}
     </div>
   );

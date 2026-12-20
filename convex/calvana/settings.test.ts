@@ -1,0 +1,939 @@
+import { registerComponents } from "../../tests/bookingHarness";
+import { createHmac } from "node:crypto";
+import { convexTest } from "convex-test";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { api, internal } from "../_generated/api";
+import type { Doc, Id } from "../_generated/dataModel";
+import { requireNewBooking } from "../lib/bookingProvider";
+import { SYSTEM_ADMIN_ORG_ID } from "../lib/constants";
+import schema from "../schema";
+import { convexTestModules } from "../test.setup";
+import { open } from "./api";
+import type { BookingProvider, Mappings } from "./schema";
+
+const NOW = Date.parse("2026-12-11T12:00:00Z");
+const SITE = "https://test.convex.site";
+const KEY = "calvana_fixture_key";
+const REPLACEMENT_KEY = "calvana_fixture_replacement";
+const WORKSPACE = "wsp_test";
+const { settings, connections, analytics } = api.calvana;
+
+vi.mock("../lib/constants", () => ({ SYSTEM_ADMIN_ORG_ID: "org_system" }));
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(NOW);
+  vi.stubEnv("CONVEX_SITE_URL", SITE);
+  vi.stubEnv("CALVANA_TOKEN_KEY", Buffer.alloc(32, 7).toString("base64"));
+  vi.stubEnv("WORKOS_CLIENT_ID", "client_test");
+  vi.stubEnv("WORKOS_API_KEY", "sk_test");
+  vi.stubEnv("WORKOS_WEBHOOK_SECRET", "whsec_test");
+});
+
+afterEach(() => {
+  vi.clearAllTimers();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+function fakeCalvana({ loseCreationResponse = false, rollKey = false, disappearOnDelete = false } = {}) {
+  const workspace = { id: WORKSPACE, name: "Sales", timezone: "UTC" };
+  const form = {
+    id: "frm_strategy",
+    name: "Strategy",
+    live: true,
+    booking_link: "https://calvana.com/book/sales/strategy",
+    calendar_ids: ["cal_primary", "cal_secondary"],
+    updated_at: new Date(NOW).toISOString(),
+    questions: [],
+  };
+  type Endpoint = { id: string; url: string; secret: string; enabled: boolean; ownerAuthorization: string };
+  const endpoints: Endpoint[] = [];
+  const deleted = new Set<string>();
+  const creations = new Map<string, { index: number; body: string }>();
+  const scopes = { submissionsRead: true };
+  let keyRolled = false;
+  const list = (data: unknown[] = []) => Response.json({ data, has_more: false, next_cursor: null });
+  const notFound = () => Response.json({ code: "resource_not_found" }, { status: 404 });
+  const fetch = vi.fn(async (input: string, init: RequestInit) => {
+    const url = new URL(input);
+    expect(url.origin).toBe("https://api.calvana.com");
+    const headers = new Headers(init.headers);
+    const authorization = headers.get("Authorization") ?? "";
+    expect([`Bearer ${KEY}`, `Bearer ${REPLACEMENT_KEY}`]).toContain(authorization);
+    if (rollKey && authorization === `Bearer ${REPLACEMENT_KEY}`) keyRolled = true;
+    if (keyRolled && authorization === `Bearer ${KEY}`) {
+      return Response.json({ code: "invalid_credentials" }, { status: 401 });
+    }
+    const path = url.pathname;
+    if (path === "/v1/workspace") return Response.json(workspace);
+    if (path === "/v1/forms") return list([form]);
+    if (path === "/v1/members") {
+      return list(
+        ["primary", "secondary"].map((name) => ({
+          id: `mem_${name}`,
+          name,
+          email: `${name}@calvana.example`,
+          active: true,
+          takes_calls: true,
+          pickable: true,
+        })),
+      );
+    }
+    if (path === "/v1/calendars") {
+      return list(
+        ["primary", "secondary"].map((name) => ({
+          id: `cal_${name}`,
+          name,
+          active: true,
+          health: { state: "operational" },
+          duration_minutes: 30,
+          hosts: [{ member: { id: `mem_${name}` } }],
+        })),
+      );
+    }
+    if (path === "/v1/webhook_endpoints" && init.method === "POST") {
+      const body = String(init.body);
+      const payload = JSON.parse(body);
+      expect(payload).toMatchObject({ event_types: ["*"], filters: { changed_by: "any" } });
+      expect(payload.url).toMatch(/^https:\/\/test\.convex\.site\/webhooks\/calvana\/c\//);
+      const key = headers.get("Idempotency-Key");
+      expect(key).toMatch(/^connect-/);
+      const requestKey = `${authorization}:${key}`;
+      const replay = creations.get(requestKey);
+      if (replay && replay.body !== body)
+        return Response.json({ code: "idempotency_key_reused" }, { status: 422 });
+      const index = replay?.index ?? endpoints.length;
+      const n = index + 1;
+      if (!replay) {
+        endpoints.push({
+          id: `whe_${n}`,
+          url: String(payload.url),
+          secret: `whsec_${Buffer.alloc(32, n).toString("base64")}`,
+          enabled: true,
+          ownerAuthorization: authorization,
+        });
+        creations.set(requestKey, { index, body });
+        if (loseCreationResponse) {
+          loseCreationResponse = false;
+          throw new TypeError("Connection dropped after Calvana stored the endpoint");
+        }
+      }
+      const { id, url: callback, enabled, secret } = endpoints[index];
+      return Response.json(
+        {
+          id,
+          url: callback,
+          enabled,
+          secret,
+          owner: { api_key_id: `key_${n}` },
+          event_types: ["*"],
+          filters: { calendar_ids: [], form_ids: [], changed_by: "any" },
+        },
+        { status: 201, headers: replay ? { "Idempotent-Replayed": "true" } : undefined },
+      );
+    }
+    for (const [i, endpoint] of endpoints.entries()) {
+      if (path === `/v1/webhook_endpoints/${endpoint.id}/test`) {
+        expect(init.method).toBe("POST");
+        expect(JSON.parse(String(init.body))).toEqual({ type: "booking.created" });
+        expect(headers.get("Idempotency-Key")).toMatch(/^verify-/);
+        return Response.json({ id: `whd_${i + 1}`, status: "pending" }, { status: 202 });
+      }
+      if (path === `/v1/webhook_endpoints/${endpoint.id}`) {
+        if (deleted.has(endpoint.id)) return notFound();
+        const ownsEndpoint =
+          authorization === (keyRolled ? `Bearer ${REPLACEMENT_KEY}` : endpoint.ownerAuthorization);
+        if (init.method === "PATCH" && (!init.body || init.body === "{}")) {
+          return Response.json({ code: "invalid_request" }, { status: 400 });
+        }
+        if ((init.method === "PATCH" || init.method === "DELETE") && !ownsEndpoint) {
+          return Response.json({ code: "not_endpoint_owner" }, { status: 403 });
+        }
+        if (init.method === "DELETE") {
+          deleted.add(endpoint.id);
+          return disappearOnDelete ? notFound() : new Response(null, { status: 204 });
+        }
+        if (init.method === "PATCH") {
+          expect(JSON.parse(String(init.body))).toEqual({ enabled: false });
+          endpoint.enabled = false;
+        }
+        return Response.json({
+          id: endpoint.id,
+          enabled: endpoint.enabled,
+          url: ownsEndpoint ? endpoint.url : `${SITE}/***`,
+          owner: { api_key_id: `key_${i + 1}` },
+          event_types: ["*"],
+          filters: { calendar_ids: [], form_ids: [], changed_by: "any" },
+        });
+      }
+    }
+    if (
+      ["/v1/bookings", "/v1/prospects", "/v1/submissions", "/v1/events", "/v1/webhook_endpoints"].includes(
+        path,
+      )
+    ) {
+      expect(init.method).toBe("GET");
+      expect(url.searchParams.get("limit")).toBe("1");
+      if (path === "/v1/submissions" && !scopes.submissionsRead) {
+        return Response.json(
+          { code: "insufficient_scope", status: 403, detail: "Missing submissions:read" },
+          {
+            status: 403,
+            headers: { "Content-Type": "application/problem+json" },
+          },
+        );
+      }
+      return list();
+    }
+    throw new Error(`Unexpected Calvana request ${init.method} ${url}`);
+  });
+  vi.stubGlobal("fetch", fetch);
+  return { workspace, form, endpoints, fetch, scopes };
+}
+
+async function fixture(status: Doc<"tenants">["status"] = "active") {
+  const t = convexTest({ schema, modules: convexTestModules, transactionLimits: true });
+  registerComponents(t);
+  const ids = await t.run(async ({ db }) => {
+    const tenant = (org: string, status: Doc<"tenants">["status"]) =>
+      db.insert("tenants", {
+        companyName: org,
+        contactEmail: "owner@example.com",
+        workosOrgId: org,
+        status,
+        inviteExpiresAt: NOW + 60_000,
+        createdBy: "test",
+      });
+    const tenantId = await tenant("org_first", status);
+    const otherId = await tenant("org_other", "active");
+    const user = (tenantId: Id<"tenants">, workosUserId: string, role: Doc<"users">["role"]) =>
+      db.insert("users", {
+        tenantId,
+        workosUserId,
+        email: `${workosUserId}@magnus.example`,
+        role,
+        isActive: true,
+      });
+    const ownerId = await user(tenantId, "user_owner", "tenant_master");
+    await user(tenantId, "user_other_master", "tenant_master");
+    const adminId = await user(tenantId, "user_admin", "tenant_admin");
+    const closerId = await user(tenantId, "user_closer", "closer");
+    const pendingId = await user(tenantId, "user_pending", "closer");
+    await user(otherId, "user_other_admin", "tenant_admin");
+    const otherCloserId = await user(otherId, "user_other_closer", "closer");
+    await db.patch("tenants", tenantId, { tenantOwnerId: ownerId });
+    await db.patch("users", pendingId, { invitationStatus: "pending" });
+    const programId = await db.insert("tenantPrograms", {
+      tenantId,
+      name: "Strategy",
+      normalizedName: "strategy",
+      linkCode: "strategy",
+      createdByUserId: ownerId,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    return { tenantId, ownerId, adminId, closerId, pendingId, programId, otherCloserId };
+  });
+  const as = (subject: string, org_id = "org_first") => t.withIdentity({ subject, org_id });
+  const admin = as("user_admin");
+  const mappings: Mappings = {
+    hosts: [
+      { memberId: "mem_primary", userId: ids.closerId },
+      { memberId: "mem_secondary", userId: ids.pendingId },
+    ],
+    calendars: ["cal_primary", "cal_secondary"].map((calendarId) => ({
+      calendarId,
+      programId: ids.programId,
+    })),
+    forms: [{ formId: "frm_strategy", purpose: "routing", shared: true, teamIds: [] }],
+    analytics: false,
+  };
+  async function save(next = mappings) {
+    const { calvana, version } = await admin.query(settings.status);
+    if (!calvana) throw new Error("Calvana fixture is unverified");
+    return admin.mutation(settings.saveMappings, {
+      checkedAt: calvana.checkedAt,
+      expectedVersion: version,
+      mappings: next,
+    });
+  }
+  return {
+    t,
+    ...ids,
+    admin,
+    mappings,
+    save,
+    owner: as("user_owner"),
+    closer: as("user_closer"),
+    other: as("user_other_admin", "org_other"),
+    wrongOrg: as("user_admin", "org_other"),
+    otherMaster: as("user_other_master"),
+    status: () => admin.query(settings.status),
+    connect: (apiKey = KEY) => admin.action(connections.connect, { apiKey }),
+    connection: () => t.query(internal.calvana.connections.current, { tenantId: ids.tenantId }),
+    activateCloser: () =>
+      t.run(({ db }) => db.patch("users", ids.pendingId, { invitationStatus: "accepted" })),
+  };
+}
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+type Endpoint = ReturnType<typeof fakeCalvana>["endpoints"][number];
+
+function delivery(changes: Partial<{ id: string; workspace_id: string; type: string; test: boolean }> = {}) {
+  return {
+    id: "evt_fixture",
+    workspace_id: WORKSPACE,
+    object: "event",
+    api_version: "v1",
+    type: "booking.created",
+    test: true,
+    timestamp: new Date(NOW).toISOString(),
+    revision: 1,
+    data: { object: { object: "booking", id: "bkg_fixture", prospect: { id: "pro_fixture", name: "Zoë" } } },
+    ...changes,
+  };
+}
+
+async function deliver(
+  t: Fixture["t"],
+  endpoint: Endpoint,
+  event = delivery(),
+  options: { tamper?: boolean; headerId?: string } = {},
+) {
+  const body = JSON.stringify(event, null, 2) + "\n";
+  const id = options.headerId ?? event.id;
+  const time = String(Math.floor(Date.now() / 1000));
+  const signature = createHmac("sha256", Buffer.from(endpoint.secret.slice("whsec_".length), "base64"))
+    .update(`${id}.${time}.`)
+    .update(body)
+    .digest("base64");
+  return (
+    await t.fetch(new URL(endpoint.url).pathname, {
+      method: "POST",
+      body: options.tamper ? body.trim() : body,
+      headers: { "webhook-id": id, "webhook-timestamp": time, "webhook-signature": `v1,${signature}` },
+    })
+  ).status;
+}
+
+function resetCleanup(f: Fixture) {
+  const args = { tenantId: f.tenantId };
+  const admin = f.t.withIdentity({ subject: "user_system", org_id: SYSTEM_ADMIN_ORG_ID });
+  const action = internal.calvana.connections.cleanupForReset;
+  return {
+    run: () => admin.action(action, args),
+    suspend: () => f.t.mutation(internal.admin.tenantsMutations.suspendTenantForTeardown, args),
+    rows: () =>
+      f.t.run(async ({ db }) => ({
+        connection: await db
+          .query("calvanaConnections")
+          .withIndex("by_tenantId", (q) => q.eq("tenantId", f.tenantId))
+          .unique(),
+        setup: await db
+          .query("calvanaSetups")
+          .withIndex("by_tenantId", (q) => q.eq("tenantId", f.tenantId))
+          .unique(),
+      })),
+  };
+}
+
+function cleanupRequests(remote: ReturnType<typeof fakeCalvana>) {
+  return remote.fetch.mock.calls.map(([url, init]) => ({
+    path: new URL(url).pathname,
+    method: init.method,
+    authorization: new Headers(init.headers).get("Authorization"),
+  }));
+}
+
+it("requires a system administrator for reset cleanup and skips an unconnected suspended workspace", async () => {
+  const f = await fixture();
+  const remote = fakeCalvana();
+  const reset = resetCleanup(f);
+  const action = internal.calvana.connections.cleanupForReset;
+  const args = { tenantId: f.tenantId };
+  await reset.suspend();
+
+  await expect(f.t.action(action, args)).rejects.toThrow("Not authenticated");
+  await expect(f.owner.action(action, args)).rejects.toThrow("Not authorized");
+  await reset.run();
+  expect(remote.fetch).not.toHaveBeenCalled();
+});
+
+it("verifies and deletes both registered endpoints with their own keys and accepts 404 on retry", async () => {
+  const f = await fixture();
+  const remote = fakeCalvana({ disappearOnDelete: true });
+  const reset = resetCleanup(f);
+  await f.connect();
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+  await f.connect(REPLACEMENT_KEY);
+  expect(remote.endpoints).toHaveLength(2);
+  const rowsBefore = await reset.rows();
+  remote.fetch.mockClear();
+
+  await expect(reset.run()).rejects.toThrow("Suspend the workspace");
+  expect(remote.fetch).not.toHaveBeenCalled();
+  await reset.suspend();
+  await reset.run();
+
+  const requests = cleanupRequests(remote);
+  expect(requests).toHaveLength(4);
+  for (const [index, endpoint] of remote.endpoints.entries()) {
+    const path = `/v1/webhook_endpoints/${endpoint.id}`;
+    const authorization = `Bearer ${[KEY, REPLACEMENT_KEY][index]}`;
+    expect(requests.filter((request) => request.path === path)).toEqual([
+      { path, method: "GET", authorization },
+      { path, method: "DELETE", authorization },
+    ]);
+  }
+  remote.fetch.mockClear();
+  await reset.run();
+  expect(cleanupRequests(remote)).toHaveLength(2);
+  expect(cleanupRequests(remote).map((request) => request.method)).toEqual(["GET", "GET"]);
+  expect(await reset.rows()).toEqual(rowsBefore);
+});
+
+it("deletes a shared endpoint once with the pending key during a key roll", async () => {
+  const f = await fixture();
+  const remote = fakeCalvana({ rollKey: true });
+  const reset = resetCleanup(f);
+  await f.connect();
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+  await f.connect(REPLACEMENT_KEY);
+  const [endpoint] = remote.endpoints;
+  expect(remote.endpoints).toHaveLength(1);
+  expect((await reset.rows()).setup?.endpointId).toBe(endpoint.id);
+  await reset.suspend();
+  remote.fetch.mockClear();
+
+  await reset.run();
+  const path = `/v1/webhook_endpoints/${endpoint.id}`;
+  const authorization = `Bearer ${REPLACEMENT_KEY}`;
+  expect(cleanupRequests(remote)).toEqual([
+    { path, method: "GET", authorization },
+    { path, method: "DELETE", authorization },
+  ]);
+});
+
+it("finds the exact callback after a lost endpoint creation response", async () => {
+  const f = await fixture();
+  const remote = fakeCalvana({ loseCreationResponse: true });
+  const reset = resetCleanup(f);
+  await expect(f.connect()).rejects.toThrow("network_error");
+  const [endpoint] = remote.endpoints;
+  const rowsBefore = await reset.rows();
+  expect(rowsBefore.setup).not.toHaveProperty("endpointId");
+  await reset.suspend();
+  remote.fetch.mockClear();
+  await expect(reset.run()).rejects.toThrow("Retry the reset shortly");
+  expect(remote.fetch).not.toHaveBeenCalled();
+
+  vi.setSystemTime(NOW + 16_000);
+  remote.fetch.mockImplementationOnce(async (input) => {
+    expect(new URL(input).searchParams.get("limit")).toBe("200");
+    return Response.json({
+      data: [
+        { id: "whe_other", url: `${SITE}/webhooks/calvana/c/different` },
+        { id: endpoint.id, url: endpoint.url },
+      ],
+      has_more: false,
+      next_cursor: null,
+    });
+  });
+  await reset.run();
+  const authorization = `Bearer ${KEY}`;
+  const path = `/v1/webhook_endpoints/${endpoint.id}`;
+  expect(cleanupRequests(remote)).toEqual([
+    { path: "/v1/webhook_endpoints", method: "GET", authorization },
+    { path, method: "GET", authorization },
+    { path, method: "DELETE", authorization },
+  ]);
+  expect(await reset.rows()).toEqual(rowsBefore);
+});
+
+it.each([
+  {
+    problem: "a substituted callback",
+    method: "GET",
+    changed: { url: `${SITE}/webhooks/calvana/c/different` },
+  },
+  { problem: "a substituted endpoint id", method: "GET", changed: { id: "whe_other" } },
+  { problem: "a forbidden lookup", method: "GET" },
+  { problem: "a forbidden deletion", method: "DELETE" },
+])("rejects reset cleanup for $problem", async ({ method, changed }) => {
+  const f = await fixture();
+  const remote = fakeCalvana();
+  const reset = resetCleanup(f);
+  await f.connect();
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+  await reset.suspend();
+  const rowsBefore = await reset.rows();
+  const fetch = remote.fetch.getMockImplementation()!;
+  remote.fetch.mockClear().mockImplementation(async (input, init) => {
+    if (init.method !== method) return fetch(input, init);
+    if (!changed) return Response.json({ code: "insufficient_scope" }, { status: 403 });
+    const response = await fetch(input, init);
+    return Response.json({ ...(await response.json()), ...changed });
+  });
+
+  const message = changed ? "changed Calvana webhook address" : "insufficient_scope";
+  await expect(reset.run()).rejects.toThrow(message);
+  expect(cleanupRequests(remote).map((request) => request.method)).toEqual(
+    method === "GET" ? ["GET"] : ["GET", "DELETE"],
+  );
+  expect(await reset.rows()).toEqual(rowsBefore);
+});
+
+it("onboards the owner only after the signed workspace test and stores a live receipt once", async () => {
+  const f = await fixture("pending_calendly");
+  const remote = fakeCalvana();
+  await expect(f.t.query(settings.status)).rejects.toThrow("Not authenticated");
+  await expect(f.wrongOrg.query(settings.status)).rejects.toThrow("Organization mismatch");
+  await expect(f.closer.action(connections.connect, { apiKey: KEY })).rejects.toThrow(
+    "Insufficient permissions",
+  );
+  await expect(f.connect()).rejects.toThrow("This workspace cannot connect");
+  await expect(f.otherMaster.action(connections.connect, { apiKey: KEY })).rejects.toThrow(
+    "This workspace cannot connect",
+  );
+  expect(remote.fetch).not.toHaveBeenCalled();
+
+  await f.owner.action(connections.connect, { apiKey: ` ${KEY} ` });
+  const [endpoint] = remote.endpoints;
+  const status = () => f.owner.query(settings.status);
+  expect(await status()).toMatchObject({ selected: null, pending: true, version: 0, calvana: null });
+  expect(await deliver(f.t, endpoint, delivery(), { tamper: true })).toBe(401);
+  expect(await deliver(f.t, endpoint, delivery(), { headerId: "evt_mismatch" })).toBe(403);
+  expect(await deliver(f.t, endpoint, delivery({ workspace_id: "wsp_other" }))).toBe(403);
+  expect(await deliver(f.t, endpoint, delivery({ type: "booking.updated" }))).toBe(204);
+  expect(await deliver(f.t, endpoint, delivery({ test: false }))).toBe(503);
+  expect(await status()).toMatchObject({ selected: null, pending: true, version: 0 });
+  expect(await deliver(f.t, endpoint)).toBe(204);
+  expect(await deliver(f.t, endpoint)).toBe(204);
+  const connectedStatus = await f.status();
+  expect(connectedStatus).toMatchObject({
+    selected: "calvana",
+    version: 1,
+    pending: false,
+    calvana: { verified: true, ready: false },
+  });
+  expect(await f.t.run(({ db }) => db.get("tenants", f.tenantId))).toMatchObject({
+    tenantOwnerId: f.ownerId,
+    status: "active",
+    onboardingCompletedAt: NOW,
+  });
+  expect(await f.t.run(({ db }) => db.query("calvanaReceipts").take(1))).toEqual([]);
+  const conn = (await f.connection())!;
+  expect(conn.key).not.toContain(KEY);
+  expect(await open(conn, "key", conn.key)).toBe(KEY);
+  expect(await open(conn, "secret", conn.secret)).toBe(endpoint.secret);
+  for (const field of ["key", "secret", "routeHash"])
+    expect(connectedStatus.calvana).not.toHaveProperty(field);
+
+  const event = delivery({ id: "evt_live", test: false });
+  expect(await deliver(f.t, endpoint, event)).toBe(204);
+  expect(await deliver(f.t, endpoint, event)).toBe(204);
+  // Leave scheduled projection work queued. This test owns HTTP receipt durability only.
+  const [receipt, ...duplicates] = await f.t.run(({ db }) => db.query("calvanaReceipts").take(2));
+  expect(duplicates).toEqual([]);
+  expect(receipt).toMatchObject({
+    tenantId: f.tenantId,
+    eventId: event.id,
+    subjectId: "bkg_fixture",
+    state: "pending",
+  });
+  expect(receipt.body).not.toContain("Zoë");
+  expect(JSON.parse(await open(conn, `event:${event.id}`, receipt.body!))).toEqual(event);
+  expect(await f.t.run(({ db }) => db.system.query("_scheduled_functions").take(2))).toMatchObject([
+    { name: "calvana/inbox:process", state: { kind: "pending" } },
+  ]);
+});
+
+it("isolates pending and verified workspace claims and retains the live key until replacement verification", async () => {
+  const f = await fixture();
+  const remote = fakeCalvana();
+  await f.connect();
+  await expect(f.other.action(connections.connect, { apiKey: KEY })).rejects.toThrow(
+    "test is already pending",
+  );
+  expect(remote.endpoints).toHaveLength(1);
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+  await expect(f.other.action(connections.connect, { apiKey: KEY })).rejects.toThrow(
+    "cannot be connected here",
+  );
+  expect(await f.other.query(settings.status)).toMatchObject({
+    selected: "calendly",
+    calvana: null,
+    pending: false,
+  });
+  expect(remote.endpoints).toHaveLength(1);
+
+  const original = (await f.connection())!;
+  await f.connect(REPLACEMENT_KEY);
+  await expect(f.connect(REPLACEMENT_KEY)).rejects.toThrow("test is already pending");
+  expect(await f.status()).toMatchObject({ selected: "calendly", version: 1, pending: true });
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+  expect(await f.connection()).toEqual(original);
+  expect(remote.endpoints[0].enabled).toBe(true);
+  expect(await deliver(f.t, remote.endpoints[1])).toBe(204);
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(404);
+  const replacement = (await f.connection())!;
+  expect(replacement).toMatchObject({
+    generation: 2,
+    endpointId: remote.endpoints[1].id,
+    connectedAt: original.connectedAt,
+  });
+  expect(await open(replacement, "key", replacement.key)).toBe(REPLACEMENT_KEY);
+  expect(await f.status()).toMatchObject({ selected: "calendly", version: 2, pending: false });
+
+  remote.fetch.mockClear();
+  await f.t.finishAllScheduledFunctions(vi.runAllTimers);
+  const path = `/v1/webhook_endpoints/${original.endpointId}`;
+  const authorization = `Bearer ${KEY}`;
+  expect(cleanupRequests(remote)).toEqual([
+    { path, method: "GET", authorization },
+    { path, method: "PATCH", authorization },
+  ]);
+  expect(remote.endpoints.map((endpoint) => endpoint.enabled)).toEqual([false, true]);
+});
+
+it("replays webhook creation after its response is lost and still requires the signed test", async () => {
+  const f = await fixture("pending_calendly");
+  const remote = fakeCalvana({ loseCreationResponse: true });
+  const connect = (apiKey = KEY) => f.owner.action(connections.connect, { apiKey });
+  const creates = () =>
+    remote.fetch.mock.calls
+      .filter(([url, init]) => new URL(url).pathname === "/v1/webhook_endpoints" && init.method === "POST")
+      .map(([url, init]) => ({
+        url,
+        body: init.body,
+        key: new Headers(init.headers).get("Idempotency-Key"),
+      }));
+
+  await expect(connect()).rejects.toThrow("network_error");
+  expect(remote.endpoints).toHaveLength(1);
+  expect(creates()).toHaveLength(1);
+  const [endpoint] = remote.endpoints;
+  expect(remote.fetch.mock.calls.some(([url]) => url.endsWith("/test"))).toBe(false);
+  expect(await f.owner.query(settings.status)).toMatchObject({
+    selected: null,
+    pending: false,
+    calvana: null,
+  });
+  await expect(f.other.action(connections.connect, { apiKey: KEY })).rejects.toThrow(
+    "test is already pending",
+  );
+  await expect(connect(REPLACEMENT_KEY)).rejects.toThrow("Retry with the same key");
+  expect(creates()).toHaveLength(1);
+
+  await connect();
+  expect(creates()).toHaveLength(2);
+  expect(creates()[1]).toEqual(creates()[0]);
+  expect(remote.endpoints).toHaveLength(1);
+  expect(
+    remote.fetch.mock.calls.filter(([url]) => url.endsWith(`/webhook_endpoints/${endpoint.id}/test`)),
+  ).toHaveLength(1);
+  expect(await f.owner.query(settings.status)).toMatchObject({
+    selected: null,
+    pending: true,
+    calvana: null,
+  });
+  await expect(connect()).rejects.toThrow("test is already pending");
+  expect(creates()).toHaveLength(2);
+  expect(await deliver(f.t, endpoint)).toBe(204);
+  expect(await f.status()).toMatchObject({
+    selected: "calvana",
+    pending: false,
+    calvana: { verified: true },
+  });
+  expect(await f.connection()).toMatchObject({ endpointId: endpoint.id, generation: 1 });
+});
+
+it("requires every form destination to resolve to a program and an active closer from the workspace", async () => {
+  const f = await fixture();
+  const remote = fakeCalvana();
+  await f.connect();
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+  for (const userId of [f.adminId, f.otherCloserId]) {
+    const hosts = [f.mappings.hosts[0], { memberId: "mem_secondary", userId }];
+    await expect(f.save({ ...f.mappings, hosts })).rejects.toThrow("a closer in this workspace");
+  }
+  await f.save({ ...f.mappings, calendars: f.mappings.calendars.slice(0, 1) });
+  expect((await f.status()).calvana).toMatchObject({
+    ready: false,
+    issue: "Choose a program for secondary.",
+  });
+  const version = await f.save();
+  await expect(
+    f.admin.mutation(settings.select, { provider: "calvana", expectedVersion: version }),
+  ).rejects.toThrow("Connect every available host on secondary");
+  await f.activateCloser();
+  expect((await f.status()).calvana).toMatchObject({ ready: true });
+});
+
+it("versions switches in both directions and rejects paused or stale booking requests", async () => {
+  const f = await fixture();
+  const remote = fakeCalvana();
+  await f.connect();
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+  await f.activateCloser();
+  const version = await f.save();
+  const select = (provider: BookingProvider, expectedVersion: number) =>
+    f.admin.mutation(settings.select, { provider, expectedVersion });
+  const pause = (paused: boolean, expectedVersion: number) =>
+    f.admin.mutation(settings.pause, { paused, expectedVersion });
+  const book = (provider: BookingProvider, expectedVersion: number) =>
+    f.t.run((ctx) => requireNewBooking(ctx, f.tenantId, provider, expectedVersion));
+  await expect(select("calvana", version - 1)).rejects.toThrow("Someone changed booking settings");
+  expect(await select("calvana", version)).toBe(version + 1);
+  await expect(book("calendly", version)).rejects.toThrow("Booking settings changed");
+  await expect(select("calendly", version + 1)).rejects.toThrow("Connect Calendly, link a closer");
+  await f.t.run(async ({ db }) => {
+    await db.patch("users", f.closerId, { calendlyUserUri: "https://api.calendly.com/users/fixture" });
+    await db.insert("tenantCalendlyConnections", {
+      tenantId: f.tenantId,
+      connectionStatus: "connected",
+      calendlyRefreshToken: "fixture_refresh_token",
+      calendlyWebhookSigningKey: "fixture_webhook_secret",
+      calendlyWebhookUri: "https://api.calendly.com/webhook_subscriptions/fixture",
+    });
+    await db.insert("eventTypeConfigs", {
+      tenantId: f.tenantId,
+      displayName: "Strategy",
+      createdAt: NOW,
+      calendlyEventTypeUri: "https://api.calendly.com/event_types/fixture",
+      bookingProgramId: f.programId,
+      bookingBaseUrl: "https://calendly.com/sales/strategy",
+    });
+  });
+  expect(await pause(true, version + 1)).toBe(version + 2);
+  await expect(book("calvana", version + 2)).rejects.toThrow("New bookings are paused");
+  await expect(pause(false, version + 1)).rejects.toThrow("Someone changed booking settings");
+  await expect(select("calendly", version + 2)).rejects.toThrow("Verify the Calendly webhook");
+  await f.t.run(async ({ db }) => {
+    const grant = await db
+      .query("tenantCalendlyConnections")
+      .withIndex("by_tenantId", (q) => q.eq("tenantId", f.tenantId))
+      .unique();
+    await db.patch("tenantCalendlyConnections", grant!._id, { lastWebhookVerifiedAt: Date.now() });
+    await db.patch("tenantPrograms", f.programId, { archivedAt: Date.now() });
+  });
+  await expect(select("calendly", version + 2)).rejects.toThrow("configure a program link");
+  await f.t.run(({ db }) => db.patch("tenantPrograms", f.programId, { archivedAt: undefined }));
+  expect(await select("calendly", version + 2)).toBe(version + 3);
+  await expect(book("calendly", version + 3)).rejects.toThrow("New bookings are paused");
+  expect(await pause(false, version + 3)).toBe(version + 4);
+  await expect(book("calendly", version + 3)).rejects.toThrow("Booking settings changed");
+  await expect(book("calendly", version + 4)).resolves.toMatchObject({ _id: f.tenantId });
+  expect(await f.status()).toMatchObject({
+    selected: "calendly",
+    paused: false,
+    version: version + 4,
+    calendly: { connected: true, ready: true },
+    calvana: { verified: true, ready: true },
+  });
+  const history = await f.t.run(({ db }) => db.query("bookingProviderChanges").take(7));
+  expect(
+    history.map(({ reason, previous, selected, paused }) => [reason, previous, selected, paused]),
+  ).toEqual([
+    ["connection", "calendly", "calendly", false],
+    ["setup", "calendly", "calendly", false],
+    ["switch", "calendly", "calvana", false],
+    ["pause", "calvana", "calvana", true],
+    ["switch", "calvana", "calendly", true],
+    ["pause", "calendly", "calendly", false],
+  ]);
+});
+
+it("requires analytics opt-in and invalidates a stale catalog approval", async () => {
+  const f = await fixture();
+  const remote = fakeCalvana();
+  await f.connect();
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+  await f.activateCloser();
+  const report = { input: '{"panel":"options"}' };
+  await f.save();
+  expect(await f.admin.query(settings.analyticsStatus)).toBeNull();
+  await expect(f.admin.action(analytics.read, report)).rejects.toThrow("Enable workspace analytics");
+  const approved = { ...f.mappings, analytics: true };
+  const version = await f.save(approved);
+  expect(await f.admin.query(settings.analyticsStatus)).toEqual({ enabled: true, timezone: "UTC" });
+  expect(await f.other.query(settings.analyticsStatus)).toBeNull();
+  await expect(f.closer.action(analytics.read, report)).rejects.toThrow("Insufficient permissions");
+
+  const checkedAt = (await f.status()).calvana!.checkedAt;
+  vi.setSystemTime(NOW + 1);
+  remote.form.updated_at = new Date(NOW + 1).toISOString();
+  await f.admin.action(connections.refresh);
+  expect((await f.status()).calvana).toMatchObject({
+    ready: false,
+    issue: "Refresh Calvana and confirm the current forms and hosts.",
+  });
+  await expect(
+    f.admin.mutation(settings.saveMappings, { checkedAt, expectedVersion: version, mappings: approved }),
+  ).rejects.toThrow("Refresh Calvana before confirming");
+  await f.save(approved);
+  expect((await f.status()).calvana).toMatchObject({ ready: true });
+
+  remote.endpoints[0].enabled = false;
+  await expect(f.admin.action(connections.refresh)).rejects.toThrow("Restore the Calvana endpoint");
+  expect(await f.admin.query(settings.analyticsStatus)).toBeNull();
+  await expect(f.admin.action(analytics.read, report)).rejects.toThrow("Enable workspace analytics");
+  expect(remote.fetch.mock.calls.some(([url]) => url.includes("/analytics/"))).toBe(false);
+});
+
+it("detects loss of submissions scope and replays retained events after access is restored", async () => {
+  const f = await fixture();
+  const remote = fakeCalvana();
+  await f.connect();
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+  await f.activateCloser();
+  await f.save();
+  const conn = (await f.connection())!;
+  await f.t.run(({ db }) =>
+    db.patch("calvanaConnections", conn._id, {
+      syncCursor: "previous-tail",
+      syncSince: NOW - 1,
+    }),
+  );
+  vi.setSystemTime(NOW + 1_000);
+  await f.admin.action(connections.refresh);
+  expect((await f.connection())?.syncCursor).toBe("previous-tail");
+
+  vi.setSystemTime(NOW + 2_000);
+  remote.scopes.submissionsRead = false;
+  await expect(f.admin.action(connections.refresh)).rejects.toThrow("insufficient_scope");
+  expect(await f.connection()).toMatchObject({ error: "insufficient_scope", endpointId: conn.endpointId });
+  expect((await f.status()).calvana).toMatchObject({ verified: true, ready: false });
+
+  vi.setSystemTime(NOW + 3_000);
+  remote.scopes.submissionsRead = true;
+  await f.admin.action(connections.refresh);
+  const repaired = await f.connection();
+  expect(repaired?.error).toBeUndefined();
+  expect(repaired?.syncCursor).toBeUndefined();
+  expect((await f.status()).calvana).toMatchObject({ verified: true, ready: true });
+
+  // The in-flight page observed the empty cursor before either refresh.
+  await f.t.mutation(internal.calvana.sync.checkpoint, {
+    tenantId: f.tenantId,
+    generation: conn.generation,
+    checkedAt: conn.checkedAt,
+    which: "events",
+    previous: conn.syncCursor,
+    from: conn.connectedAt - 1,
+    at: NOW + 500,
+    more: false,
+    next: "filtered-tail",
+  });
+  expect((await f.connection())?.syncCursor).toBeUndefined();
+
+  const retained = {
+    ...delivery({ id: "evt_retained", type: "submission.completed", test: false }),
+    timestamp: new Date(NOW + 2_500).toISOString(),
+    data: { object: { object: "submission", id: "sub_retained", status: "completed" } },
+  };
+  remote.fetch.mockImplementationOnce(async (input, init) => {
+    const url = new URL(input);
+    expect(init.method).toBe("GET");
+    expect(url.pathname).toBe("/v1/events");
+    expect(url.searchParams.has("cursor")).toBe(false);
+    expect(Date.parse(url.searchParams.get("created_after") ?? "")).toBeLessThan(
+      Date.parse(retained.timestamp),
+    );
+    return Response.json({ data: [retained], has_more: true, next_cursor: "replayed" });
+  });
+  await f.t.action(internal.calvana.sync.pull, { tenantId: f.tenantId });
+  expect(await f.t.run(({ db }) => db.query("calvanaReceipts").take(2))).toMatchObject([
+    { eventId: retained.id, type: retained.type, subjectId: "sub_retained", fromLog: true },
+  ]);
+  expect((await f.connection())?.syncCursor).toBe("replayed");
+});
+
+it("fences a pending signed callback when its tenant is suspended", async () => {
+  const f = await fixture("pending_calendly");
+  const remote = fakeCalvana();
+  await f.owner.action(connections.connect, { apiKey: KEY });
+  await f.t.run(({ db }) => db.patch("tenants", f.tenantId, { status: "suspended" }));
+  remote.fetch.mockClear();
+  await expect(f.owner.action(connections.connect, { apiKey: KEY })).rejects.toThrow(
+    "This workspace cannot connect",
+  );
+  await expect(f.owner.query(settings.analyticsStatus)).rejects.toThrow("Workspace unavailable");
+  await expect(f.owner.mutation(settings.pause, { paused: true, expectedVersion: 0 })).rejects.toThrow(
+    "This workspace cannot connect",
+  );
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+  expect(remote.fetch).not.toHaveBeenCalled();
+  const { tenant, connected, changes } = await f.t.run(async ({ db }) => ({
+    tenant: await db.get("tenants", f.tenantId),
+    connected: await db.query("calvanaConnections").first(),
+    changes: await db.query("bookingProviderChanges").first(),
+  }));
+  expect(tenant?.status).toBe("suspended");
+  expect(connected).toBeNull();
+  expect(changes).toBeNull();
+});
+
+it.each(["remove", "demote"] as const)(
+  "releases a Calvana host on %s and requires a new confirmation after returning",
+  async (action) => {
+    const f = await fixture();
+    const remote = fakeCalvana();
+    await f.connect();
+    expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+    await f.activateCloser();
+    const version = await f.save();
+    const users = internal.workos.userMutations;
+    if (action === "remove") {
+      await f.t.mutation(users.removeUser, { userId: f.closerId });
+      await f.t.mutation(users.reactivateUser, { userId: f.closerId, actorUserId: f.adminId });
+    } else {
+      await f.t.mutation(users.updateRole, { userId: f.closerId, role: "lead_generator" });
+      await f.t.mutation(users.updateRole, { userId: f.closerId, role: "closer" });
+    }
+    const status = await f.status();
+    expect(status.version).toBeGreaterThan(version);
+    expect(status.calvana?.ready).toBe(false);
+    expect(status.calvana?.mappings?.hosts).toEqual([f.mappings.hosts[1]]);
+    await expect(
+      f.admin.mutation(settings.saveMappings, {
+        expectedVersion: version,
+        checkedAt: status.calvana!.checkedAt,
+        mappings: f.mappings,
+      }),
+    ).rejects.toThrow("changed");
+    await f.save();
+    expect((await f.status()).calvana?.ready).toBe(true);
+  },
+);
+
+it("does not revert a Calvana activation or a newer provisioning attempt after a stale Calendly scan", async () => {
+  const f = await fixture("provisioning_webhooks");
+  const startedAt = NOW - 60 * 60_000;
+  const connection = await f.t.run(({ db }) =>
+    db.insert("tenantCalendlyConnections", {
+      tenantId: f.tenantId,
+      webhookProvisioningStartedAt: startedAt,
+    }),
+  );
+  const jobs = internal.calendly.healthCheckMutations;
+  expect(await f.t.query(jobs.listStuckProvisioningTenants, {})).toMatchObject([
+    { tenantId: f.tenantId, startedAt },
+  ]);
+  const args = { tenantId: f.tenantId, startedAt };
+  await f.t.run(({ db }) =>
+    db.patch("tenantCalendlyConnections", connection, { webhookProvisioningStartedAt: startedAt + 1 }),
+  );
+  expect(await f.t.mutation(jobs.revertIfStillStuck, args)).toBe(false);
+  expect(await f.t.mutation(jobs.revertIfStillStuck, { ...args, startedAt: startedAt + 1 })).toBe(true);
+  const remote = fakeCalvana();
+  await f.owner.action(connections.connect, { apiKey: KEY });
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+  expect(await f.t.mutation(jobs.revertIfStillStuck, args)).toBe(false);
+  expect(await f.t.run(({ db }) => db.get("tenants", f.tenantId))).toMatchObject({
+    status: "active",
+    bookingProvider: "calvana",
+  });
+});

@@ -1,6 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { useQuery } from "convex/react";
+import { api } from "@/convex/_generated/api";
 import { useRouter } from "next/navigation";
 import {
   CommandDialog,
@@ -24,7 +26,7 @@ import { useRole } from "@/components/auth/role-context";
 import { WORKSPACE_NAV } from "@/components/page-transitions";
 import {
   navForRole,
-  reportNavItems,
+  availableReports,
   type NavItem,
 } from "@/app/workspace/_components/workspace-nav";
 
@@ -70,6 +72,8 @@ export function CommandPalette({
 
   // The sidebar's pages in its order, so ⌘1 to ⌘4 match the shell's shortcuts.
   const nav = navForRole(role, isAdmin, billingOpsEnabled);
+  const calvanaReports = useQuery(api.calvana.settings.analyticsStatus, isAdmin ? {} : "skip");
+  const reportNavItems = availableReports(!!calvanaReports?.enabled);
   const allowed = (page: NavItem) => page.href !== RESPARK_HREF || hasPermission("lead-gen:respark");
   const pages = [...nav, ...(isAdmin ? adminExtras : []), profilePage].filter(allowed);
   // Operations, Team and Booking setup list their sub-pages under their own name.

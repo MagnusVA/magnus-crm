@@ -114,6 +114,15 @@ export function toRecordingView(
 }
 export type RecordingView = ReturnType<typeof toRecordingView> & { recordedByName?: string };
 
+// A Calvana host transfer can precede the CRM handoff. Until the two
+// assignments agree, only an admin may read or match a recording here.
+async function calvanaHandoffPending(ctx:QueryCtx,actor:RecordingActor,meeting:Doc<"meetings">) {
+  if (actor.role!=="closer" || meeting.bookingProvider!=="calvana") return false;
+  const deal=await ctx.db.get("opportunities",meeting.opportunityId);
+  return meeting.assignedCloserId!==actor.userId || !deal ||
+    deal.tenantId!==actor.tenantId || deal.assignedCloserId!==actor.userId;
+}
+
 export async function requireRecordingMeeting(
   ctx: QueryCtx | MutationCtx,
   actor: RecordingActor,
@@ -124,6 +133,7 @@ export async function requireRecordingMeeting(
     !meeting ||
     meeting.tenantId !== actor.tenantId ||
     actor.role === "lead_generator" ||
+    await calvanaHandoffPending(ctx,actor,meeting) ||
     (actor.role === "closer" && meeting.assignedCloserId !== actor.userId)
   ) {
     throw rejectRequest(
@@ -156,6 +166,7 @@ export async function requireRecordingReader(
     !meeting ||
     meeting.tenantId !== actor.tenantId ||
     actor.role === "lead_generator" ||
+    await calvanaHandoffPending(ctx,actor,meeting) ||
     (actor.role === "closer" &&
       meeting.assignedCloserId !== actor.userId &&
       recording?.recordedByUserId !== actor.userId)

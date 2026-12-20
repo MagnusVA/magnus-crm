@@ -1,3 +1,5 @@
+import { canReturnToOpenDeal, checkOtherCalls, protectsDeal } from "../lib/bookingSlots";
+import { buildTaskLink, returnTarget } from "../lib/taskLinks";
 import { v, type Infer } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import { mutation, type MutationCtx, type QueryCtx } from "../_generated/server";
@@ -99,7 +101,7 @@ async function checkAdminMarkLost(
 
   const now = Date.now();
   if (meeting) {
-    assertCanRecordMeetingOutcome({
+    await assertCanRecordMeetingOutcome(ctx, {
       meeting,
       opportunity,
       userId,
@@ -113,6 +115,7 @@ async function checkAdminMarkLost(
       `Cannot mark as lost: the deal is "${describeDealState(opportunity)}"`,
     );
   }
+  await checkOtherCalls(ctx,opportunity,meeting);
   return { opportunity, meeting, now };
 }
 
@@ -341,21 +344,16 @@ export async function adminCreateFollowUpCore(
     return { followUpId, schedulingLinkUrl: null };
   }
 
-  // Resolve the assigned closer's Calendly URI
+  // Check the assigned closer and the current booking provider.
   const closerId = opportunity.assignedCloserId;
   if (!closerId) {
     throw new Error("No closer assigned to this opportunity");
   }
-  const closer = await ctx.db.get("users", closerId);
-  if (!closer || !closer.personalEventTypeUri) {
-    throw new Error(
-      "Assigned closer has no personal event type URI configured",
-    );
-  }
+  const target = await returnTarget(ctx, opportunity, closerId, true);
 
   const now = Date.now();
   if (meeting) {
-    assertCanRecordMeetingOutcome({
+    await assertCanRecordMeetingOutcome(ctx, {
       meeting,
       opportunity,
       userId,
@@ -386,17 +384,9 @@ export async function adminCreateFollowUpCore(
     createdSource: "admin",
   });
 
-  // Build scheduling link URL with UTM params
-  const baseUrl = closer.personalEventTypeUri;
-  const url = new URL(baseUrl);
-  url.searchParams.set("utm_source", "ptdom");
-  url.searchParams.set("utm_medium", "follow_up");
-  url.searchParams.set("utm_campaign", args.opportunityId);
-  url.searchParams.set("utm_content", followUpId);
-  url.searchParams.set("utm_term", closerId);
-  const schedulingLinkUrl = url.toString();
-
-  await ctx.db.patch("followUps", followUpId, { schedulingLinkUrl });
+  const link = buildTaskLink(target, args.opportunityId, "follow_up", followUpId);
+  const { schedulingLinkUrl } = link;
+  await ctx.db.patch("followUps", followUpId, link);
 
   await emitDomainEvent(ctx, {
     tenantId,
@@ -565,7 +555,7 @@ async function checkAdminManualReminder(
     throw new Error("Reminder must be scheduled in the future");
   }
   if (meeting) {
-    assertCanRecordMeetingOutcome({
+    await assertCanRecordMeetingOutcome(ctx, {
       meeting,
       opportunity,
       userId,
@@ -738,8 +728,8 @@ async function checkAdminMarkNoShow(
   }
 
   const now = Date.now();
-  // A deal awaiting its call's result, which a no-show always closes.
-  assertCanRecordMeetingOutcome({
+  // Check this call independently of the other appointments on its deal.
+  await assertCanRecordMeetingOutcome(ctx, {
     meeting,
     opportunity,
     userId,
@@ -797,15 +787,17 @@ export async function adminMarkNoShowCore(
 
   const normalizedNote = normalizeOptionalString(args.note);
 
-  // Booked (or Call held) -> Closed lost: a missed meeting's loss names no person.
-  await transitionOpportunity(ctx, opportunity._id, {
-    to: { stage: "closed", outcome: "lost" },
-    fields: { updatedAt: now, ...missedMeetingLoss("no_show", now) },
-    source: "admin",
-    actorUserId: userId,
-    reason: args.reason,
-    occurredAt: now,
-  });
+  const keepOpen = await protectsDeal(ctx,meeting);
+  if (!keepOpen) {
+    await transitionOpportunity(ctx, opportunity._id, {
+      to: { stage: "closed", outcome: "lost" },
+      fields: { updatedAt: now, ...missedMeetingLoss("no_show", now) },
+      source: "admin",
+      actorUserId: userId,
+      reason: args.reason,
+      occurredAt: now,
+    });
+  }
   await completeMeetingForOutcome(ctx, {
     meetingId: meeting._id,
     opportunityId: opportunity._id,
@@ -813,6 +805,7 @@ export async function adminMarkNoShowCore(
     recordedAt: now,
     extraMeetingPatch: {
       noShowMarkedAt: now,
+      noShowKeptOpen: keepOpen || undefined,
       noShowReason: args.reason,
       noShowNote: normalizedNote,
       noShowMarkedByUserId: userId,
@@ -880,11 +873,12 @@ async function checkAdminRescheduleLink(
     throw new Error("Opportunity not found");
   }
 
-  if (!canSendRescheduleLink(opportunity)) {
+  const meeting = await ctx.db.get("meetings", args.meetingId);
+  const keepOpen = !!meeting && await canReturnToOpenDeal(ctx,opportunity,meeting);
+  if (!canSendRescheduleLink(opportunity) && !keepOpen) {
     throw new Error("Can only create reschedule links for no-show opportunities");
   }
 
-  const meeting = await ctx.db.get("meetings", args.meetingId);
   if (
     !meeting ||
     meeting.tenantId !== tenantId ||
@@ -894,18 +888,13 @@ async function checkAdminRescheduleLink(
     throw new Error("Invalid meeting for reschedule");
   }
 
-  // Resolve the assigned closer's Calendly URI
+  // Check the assigned closer and the current booking provider.
   const closerId = opportunity.assignedCloserId;
   if (!closerId) {
     throw new Error("No closer assigned to this opportunity");
   }
-  const closer = await ctx.db.get("users", closerId);
-  if (!closer || !closer.personalEventTypeUri) {
-    throw new Error(
-      "Assigned closer has no personal event type URI configured",
-    );
-  }
-  return { opportunity, meeting, closerId, personalEventTypeUri: closer.personalEventTypeUri };
+  const target = await returnTarget(ctx, opportunity, closerId, true);
+  return { opportunity, meeting, closerId, target, keepOpen };
 }
 
 /** Whether `adminCreateRescheduleLinkCore` would create a link, without writing. */
@@ -944,7 +933,7 @@ export async function adminCreateRescheduleLinkCore(
   provenance: Provenance,
 ): Promise<{ schedulingLinkUrl: string; followUpId: Id<"followUps"> }> {
   const { tenantId, userId } = actor;
-  const { opportunity, closerId, personalEventTypeUri } = await checkAdminRescheduleLink(
+  const { opportunity, closerId, target, keepOpen } = await checkAdminRescheduleLink(
     ctx,
     actor,
     args,
@@ -952,14 +941,8 @@ export async function adminCreateRescheduleLinkCore(
 
   const now = Date.now();
 
-  // Build scheduling link URL with no-show-specific UTM params
-  const url = new URL(personalEventTypeUri);
-  url.searchParams.set("utm_source", "ptdom");
-  url.searchParams.set("utm_medium", "noshow_resched");
-  url.searchParams.set("utm_campaign", args.opportunityId);
-  url.searchParams.set("utm_content", args.meetingId);
-  url.searchParams.set("utm_term", closerId);
-  const schedulingLinkUrl = url.toString();
+  const link = buildTaskLink(target, args.opportunityId, "noshow_resched", args.meetingId);
+  const { schedulingLinkUrl } = link;
 
   const followUpId = await ctx.db.insert("followUps", {
     tenantId,
@@ -969,7 +952,7 @@ export async function adminCreateRescheduleLinkCore(
     type: "scheduling_link",
     reason: "no_show_follow_up",
     status: "pending",
-    schedulingLinkUrl,
+    ...link,
     sourceMeetingId: args.meetingId,
     createdAt: now,
     createdByUserId: userId,
@@ -978,7 +961,7 @@ export async function adminCreateRescheduleLinkCore(
 
   // Closed lost (no-show) -> Follow-up, after the link: the status reads it
   // as `reschedule_link_sent`.
-  await transitionOpportunity(ctx, args.opportunityId, {
+  if (!keepOpen) await transitionOpportunity(ctx, args.opportunityId, {
     to: { stage: "follow_up" },
     fields: { updatedAt: now },
     exception: "missed_meeting_next_step",

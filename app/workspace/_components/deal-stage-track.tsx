@@ -111,6 +111,7 @@ export const TOUCH_CHANNEL_LABELS = {
   dm_portal: "DM portal",
   slack: "Slack",
   calendly: "Calendly",
+  calvana: "Calvana",
   side_deal: "Side deal",
 } as const;
 
@@ -189,4 +190,3 @@ export function DealCreditLine({
     </p>
   );
 }
-

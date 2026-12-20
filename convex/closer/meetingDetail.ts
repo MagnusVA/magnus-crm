@@ -1,3 +1,4 @@
+import { ownsMeeting } from "../lib/outcomeEligibility";
 import { meetingDetailValidator } from "./meetingDetailValidator";
 import { v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
@@ -15,6 +16,7 @@ import {
   resolveLegacyCompatibleRecordedByUserId,
 } from "../lib/paymentTypes";
 import { requireTenantUser, type TenantUserResult } from "../requireTenantUser";
+import { canReturnToOpenDeal } from "../lib/bookingSlots";
 import { loadActiveFollowUpSummary } from "../lib/activeFollowUp";
 import { loadPendingRescheduleLink } from "../opportunities/dealState";
 import { dealLabelOf, meetingDealLabelOf } from "../opportunities/stageLabels";
@@ -128,7 +130,7 @@ export async function buildMeetingDetail(
     }
 
     // Authorization: Closers can only see their own meetings
-    if (role === "closer" && opportunity.assignedCloserId !== userId) {
+    if (role === "closer" && !ownsMeeting(meeting, opportunity, userId)) {
       throw new Error("Not your meeting");
     }
 
@@ -187,7 +189,7 @@ export async function buildMeetingDetail(
       meeting.rescheduledFromMeetingId
         ? ctx.db.get("meetings", meeting.rescheduledFromMeetingId)
         : Promise.resolve(null),
-      loadActiveFollowUpSummary(ctx, opportunity._id),
+      loadActiveFollowUpSummary(ctx, opportunity._id, meetingId),
       // The meeting's own booking, or the deal's first when it was never
       // resolved (docs/plans/phase-3-attribution.md §6.5).
       resolveBookingDmAttribution(ctx, { tenantId, opportunity, meeting }),
@@ -218,6 +220,8 @@ export async function buildMeetingDetail(
       .flatMap((historicalMeeting) => {
         // Every meeting read here is on one of the person's deals above.
         const historicalDeal = opportunityById.get(historicalMeeting.opportunityId);
+        if (role === "closer" && historicalMeeting.bookingProvider === "calvana" &&
+            (!historicalDeal || !ownsMeeting(historicalMeeting,historicalDeal,userId))) return [];
         return historicalDeal
           ? [
               {
@@ -230,8 +234,9 @@ export async function buildMeetingDetail(
       })
       .sort((a, b) => b.scheduledAt - a.scheduledAt);
 
-    const eventTypeName = eventTypeConfig?.displayName ?? null;
-    const paymentLinks = eventTypeConfig?.paymentLinks ?? null;
+    const calvana = meeting.bookingProvider === "calvana";
+    const eventTypeName = calvana ? null : eventTypeConfig?.displayName ?? null;
+    const paymentLinks = calvana ? null : eventTypeConfig?.paymentLinks ?? null;
 
     const paymentUserIds = [
       ...new Set(
@@ -429,6 +434,7 @@ export async function buildMeetingDetail(
       dmCloserIdentity: dmAttribution.dmCloserIdentity,
       dealAttribution,
       activeFollowUp,
+      canReturnToOpenDeal: await canReturnToOpenDeal(ctx,opportunity,meeting),
       missedResult: await loadMissedResult(ctx, { userId, role }, { meeting, opportunity }),
     };
 }

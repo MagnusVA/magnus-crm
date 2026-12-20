@@ -44,6 +44,12 @@ export function mergeCallsSummary(
       priority: addCounts(history.mode.priority, today.mode.priority),
       standard: addCounts(history.mode.standard, today.mode.standard),
     },
+    ...(history.calvana || today.calvana ? {
+      calvana: {
+        slots: (history.calvana?.slots ?? 0) + (today.calvana?.slots ?? 0),
+        due: (history.calvana?.due ?? 0) + (today.calvana?.due ?? 0),
+      },
+    } : {}),
     recordMinutes: [...history.recordMinutes, ...today.recordMinutes],
     byDay: mergeRows(
       history.byDay,

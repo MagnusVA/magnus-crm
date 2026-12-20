@@ -11,6 +11,7 @@ import {
   type Provenance,
   provenanceMetadata,
 } from "../lib/outcomeCores";
+import { hasCalvanaInvitation } from "../lib/bookingSlots";
 import { syncOpportunityMeetingsAssignedCloser } from "../lib/syncOpportunityMeetingsAssignedCloser";
 import { getEffectiveRange, type UnavailabilityReason } from "../lib/unavailabilityValidation";
 import {
@@ -225,6 +226,11 @@ export async function loadCoverageInput(
       skipped.push({ opportunityId, reason: "The deal belongs to another closer" });
       continue;
     }
+    if (await hasCalvanaInvitation(ctx, opportunityId)) {
+      budget.add(1);
+      skipped.push({ opportunityId, reason: "Change active Calvana invitations in Manage booking." });
+      continue;
+    }
     const meetings = await dealMeetings(ctx, opportunityId, COVERAGE_CAPS.meetings - moving + 1);
     budget.add(meetings.length);
     moving += meetings.length;
@@ -372,6 +378,9 @@ export async function checkCoveragePlan(
     if (deal.assignedCloserId !== args.closerId) return refuse("coverage.stale", "A deal in this plan has moved to another closer.");
     const current = await dealMeetings(ctx, d.opportunityId, COVERAGE_CAPS.meetings + 1);
     budget.add(current.length + 1);
+    if (current.some(m => m.bookingProvider === "calvana" && m.status === "scheduled")) {
+      return refuse("coverage.stale", "Change active Calvana invitations in Manage booking.");
+    }
     const frozen = new Map(d.meetings.map((m) => [m.meetingId, m]));
     const drifted =
       current.length !== frozen.size ||

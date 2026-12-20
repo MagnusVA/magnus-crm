@@ -1,4 +1,4 @@
-import { buildBookingUrl } from "./build-booking-url";
+import type { Id } from "@/convex/_generated/dataModel";
 import {
 	eventTypesForTeam,
 	groupBookablePrograms,
@@ -11,9 +11,7 @@ export type LinkTile = {
 	/** `programId|mode|eventTypeConfigId`, stable across campaigns. */
 	key: string;
 	mode: SchedulingMode;
-	eventTypeConfigId: string;
-	eventTypeDisplayName: string;
-	bookingBaseUrl: string;
+	eventTypeConfigId: Id<"eventTypeConfigs">;
 	/**
 	 * Set when a program has more than one event type in this mode for the
 	 * team, so the closer can tell the tiles apart.
@@ -22,7 +20,7 @@ export type LinkTile = {
 };
 
 export type LinkSheetProgram = {
-	programId: string;
+	programId: Id<"tenantPrograms">;
 	programName: string;
 	tiles: LinkTile[];
 };
@@ -33,20 +31,9 @@ function modeOf(eventType: BookableProgramEventType): SchedulingMode {
 	return eventType.isExtended ? "extended" : "normal";
 }
 
-function hasUsableBaseUrl(bookingBaseUrl: string) {
-	try {
-		const url = new URL(bookingBaseUrl);
-		return url.protocol === "https:" || url.protocol === "http:";
-	} catch {
-		return false;
-	}
-}
-
 /**
- * Concept C's one sheet of links: every program the closer's team can book,
- * Priority first and Standard second. The server already sends only the
- * event types the team's coverage gives it (`teamIds`); a booking URL that
- * can't be parsed is hidden here rather than failing at copy time.
+ * Calendly programs available to the closer's team, with Priority and
+ * Standard event types ordered separately. The server builds the link on copy.
  */
 export function buildLinkSheet(
 	eventTypes: BookableProgramEventType[],
@@ -54,11 +41,8 @@ export function buildLinkSheet(
 ): LinkSheetProgram[] {
 	return groupBookablePrograms(eventTypesForTeam(eventTypes, closer))
 		.map((program) => {
-			const usable = program.eventTypes.filter((eventType) =>
-				hasUsableBaseUrl(eventType.bookingBaseUrl),
-			);
 			const tiles = MODE_ORDER.flatMap((mode) => {
-				const inMode = usable
+				const inMode = program.eventTypes
 					.filter((eventType) => modeOf(eventType) === mode)
 					.sort((left, right) =>
 						left.eventTypeDisplayName.localeCompare(right.eventTypeDisplayName),
@@ -68,8 +52,6 @@ export function buildLinkSheet(
 						key: `${program.bookingProgramId}|${mode}|${eventType.eventTypeConfigId}`,
 						mode,
 						eventTypeConfigId: eventType.eventTypeConfigId,
-						eventTypeDisplayName: eventType.eventTypeDisplayName,
-						bookingBaseUrl: eventType.bookingBaseUrl,
 						eventTypeHint:
 							inMode.length > 1 ? eventType.eventTypeDisplayName : null,
 					}),
@@ -82,19 +64,6 @@ export function buildLinkSheet(
 			};
 		})
 		.filter((program) => program.tiles.length > 0);
-}
-
-export function buildTileUrl(
-	tile: LinkTile,
-	closer: Pick<PortalCloser, "teamUtmSource" | "utmMedium">,
-	campaign: Pick<PortalCampaign, "utmCampaign">,
-) {
-	return buildBookingUrl({
-		bookingBaseUrl: tile.bookingBaseUrl,
-		teamUtmSource: closer.teamUtmSource,
-		closerUtmMedium: closer.utmMedium,
-		campaign: campaign.utmCampaign,
-	});
 }
 
 export function defaultCampaign(campaigns: PortalCampaign[]) {

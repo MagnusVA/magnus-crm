@@ -21,18 +21,28 @@ const RECOVERY_PATH = "/workspace/operations/booked-calls/attribution?section=di
  * nowhere and the panel still lists the booking.
  */
 export const post = internalAction({
-  args: { deliveryId: v.id("webhookDeliveries") },
+  args: {
+    deliveryId: v.optional(v.id("webhookDeliveries")),
+    receiptId: v.optional(v.id("calvanaReceipts")),
+  },
   returns: v.null(),
-  handler: async (ctx, { deliveryId }) => {
+  handler: async (ctx, args) => {
     const kind = "held_booking" as const;
-    const alert = await ctx.runQuery(internal.pipeline.heldBookings.getForAlert, { deliveryId });
+    const deliveryId = args.receiptId ?? args.deliveryId;
+    if (!deliveryId || (args.receiptId && args.deliveryId)) throw new Error("Expected one held booking ID.");
+    const alert = args.receiptId
+      ? await ctx.runQuery(internal.calvana.inbox.heldAlert, { id: args.receiptId })
+      : await ctx.runQuery(internal.pipeline.heldBookings.getForAlert, { deliveryId: args.deliveryId! });
     if (!alert) {
       log.info("slack.notify.skipped", { kind, deliveryId, reason: "delivery_missing" });
       return null;
     }
-    const { tenantId, booking } = alert;
+    const { tenantId } = alert;
     // Settled, given a review, or already posted since this was scheduled.
-    if (booking.status !== "blocked" || booking.reviewId || alert.heldAlertedAt !== undefined) {
+    if (
+      "booking" in alert &&
+      (alert.booking.status !== "blocked" || alert.booking.reviewId || alert.heldAlertedAt !== undefined)
+    ) {
       logSlackNotifySkipped("not_needed", { tenantId, kind, deliveryId });
       return null;
     }
@@ -48,7 +58,22 @@ export const post = internalAction({
       reportSlackNotifyFailed("app_url_not_configured", attrs);
       return null;
     }
-    const url = new URL(RECOVERY_PATH, appUrl.replace(/\/$/, "")).toString();
+    const path = "booking" in alert ? RECOVERY_PATH : "/workspace/settings?tab=integrations";
+    const url = new URL(path, appUrl.replace(/\/$/, "")).toString();
+    const booking =
+      "booking" in alert
+        ? alert.booking
+        : {
+            eventName: "a Calvana call",
+            inviteeName: undefined,
+            closerName: undefined,
+            hostName: undefined,
+            startTime: alert.start,
+            explanation: {
+              cause: "Check the original booking time and provider.",
+              nextStep: "Review the call in Settings → Integrations.",
+            },
+          };
     const invitee = escapeSlackMrkdwn(booking.inviteeName ?? "Someone");
     const call = [
       booking.eventName && `*${escapeSlackMrkdwn(booking.eventName)}*`,
@@ -88,7 +113,9 @@ export const post = internalAction({
       reportSlackNotifyFailed(response.error ?? "unknown", attrs);
       return null;
     }
-    await ctx.runMutation(internal.pipeline.heldBookings.markAlerted, { deliveryId });
+    if (args.deliveryId) {
+      await ctx.runMutation(internal.pipeline.heldBookings.markAlerted, { deliveryId: args.deliveryId });
+    }
     logSlackNotifyPosted(attrs);
     return null;
   },

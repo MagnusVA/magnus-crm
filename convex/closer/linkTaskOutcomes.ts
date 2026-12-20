@@ -1,3 +1,4 @@
+import { checkOtherCalls } from "../lib/bookingSlots";
 import { v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
@@ -128,6 +129,8 @@ export const markLinkTaskLost = mutation({
       ...(trimmedReason ? { completionNote: trimmedReason } : {}),
     });
 
+    await checkOtherCalls(ctx,opportunity,followUp.sourceMeetingId ?
+      await ctx.db.get("meetings",followUp.sourceMeetingId) : null);
     if (!canMarkLost(opportunity, await loadDealTasks(ctx, opportunity._id))) {
       throw new Error(`Cannot mark lost: the deal is "${describeDealState(opportunity)}"`);
     }

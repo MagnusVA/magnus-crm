@@ -6,6 +6,7 @@ export const touchChannelValidator = v.union(
   v.literal("dm_portal"),
   v.literal("slack"),
   v.literal("calendly"),
+  v.literal("calvana"),
   v.literal("side_deal"),
 );
 

@@ -1,7 +1,9 @@
+import { OUTCOME_LEAD_MS } from "../lib/outcomeEligibility";
+import { checkOtherCalls, expireSalesTasks } from "../lib/bookingSlots";
 import { v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
-import { mutation } from "../_generated/server";
+import { mutation, query } from "../_generated/server";
 import { recordCloserReassignment } from "../lib/attribution/dealAttributions";
 import { emitDomainEvent } from "../lib/domainEvents";
 import { syncPersonEnrollments } from "../lib/enrollments";
@@ -141,8 +143,26 @@ async function loadPendingReminderForPayment(
   return { followUp, opportunity, tenantId, userId, role };
 }
 
+// A legacy task may have no source call. Default those payments to the
+// deal and allow an explicit earlier call. Never choose by latestMeetingId.
+export const paymentTargets = query({
+  args: {followUpId:v.id("followUps")},
+  handler: async (ctx,{followUpId}) => {
+    const actor = await requireTenantUser(ctx,[...TASK_PAYMENT_ROLES]);
+    const task = await ctx.db.get("followUps",followUpId);
+    if (!task || task.tenantId !== actor.tenantId || task.type!=="manual_reminder" ||
+        task.status!=="pending" || (actor.role==="closer" && task.closerId!==actor.userId)) return null;
+    const calls = await ctx.db.query("meetings").withIndex("by_opportunityId_and_scheduledAt",
+      q=>q.eq("opportunityId",task.opportunityId).lte("scheduledAt",task.createdAt+OUTCOME_LEAD_MS))
+      .order("desc").take(50);
+    return {source:task.sourceMeetingId,calls:calls.filter(m=>m.tenantId===actor.tenantId &&
+      m.status==="held").map(m=>({id:m._id, at:m.scheduledAt}))};
+  },
+});
+
 export const logReminderPayment = mutation({
   args: {
+    meetingId: v.optional(v.id("meetings")),
     followUpId: v.id("followUps"),
     amount: v.number(),
     currency: v.string(),
@@ -157,6 +177,7 @@ export const logReminderPayment = mutation({
 });
 
 export type TaskPaymentArgs = {
+  meetingId?: Id<"meetings">;
   followUpId: Id<"followUps">;
   /** In major units, as the dialog takes it. */
   amount: number;
@@ -194,7 +215,15 @@ async function checkTaskPayment(
   const paymentType = resolvePaymentType(args.paymentType);
   const now = Date.now();
   const amountMinor = toAmountMinor(args.amount);
-  const meetingId = opportunity.latestMeetingId ?? undefined;
+  const meetingId = followUp.sourceMeetingId ?? args.meetingId;
+  if (meetingId) {
+    const call = await ctx.db.get("meetings",meetingId);
+    if (!call || call.tenantId!==tenantId || call.opportunityId!==opportunity._id ||
+        (args.meetingId && args.meetingId!==meetingId) ||
+        (!followUp.sourceMeetingId && (call.status!=="held" || call.scheduledAt>followUp.createdAt+OUTCOME_LEAD_MS))) {
+      throw new Error("Choose an earlier held call on this deal, or record the payment on the deal.");
+    }
+  }
   const attributedCloserId =
     role === "closer" ? userId : followUp.closerId;
   const origin: PaymentOrigin =
@@ -327,8 +356,9 @@ export async function recordTaskPayment(
     programName: program.name,
   });
 
-  const reassignsCloser =
-    role !== "closer" && opportunity.assignedCloserId !== followUp.closerId;
+  const reassignsCloser = role !== "closer" && opportunity.assignedCloserId !== followUp.closerId &&
+    (await ctx.db.query("meetings").withIndex("by_opportunityId",q=>q.eq("opportunityId",opportunity._id))
+      .take(2)).length < 2;
   await transitionOpportunity(ctx, opportunity._id, {
     to: { stage: "closed", outcome: "won" },
     fields: {
@@ -341,6 +371,7 @@ export async function recordTaskPayment(
     metadata: { paymentId, followUpId: args.followUpId },
     occurredAt: now,
   });
+  await expireSalesTasks(ctx, opportunity, userId, now, args.followUpId);
   if (reassignsCloser) {
     // The deal moves to the reminder's closer: a reassignment of the deal,
     // not of a meeting (docs/plans/phase-3-attribution.md §4.6).
@@ -445,6 +476,8 @@ async function checkTaskLoss(
   if (!canMarkLost(opportunity, await loadDealTasks(ctx, opportunity._id))) {
     throw new Error(`Cannot mark lost: the deal is "${describeDealState(opportunity)}"`);
   }
+  await checkOtherCalls(ctx,opportunity,followUp.sourceMeetingId ?
+    await ctx.db.get("meetings",followUp.sourceMeetingId) : null);
   return { opportunity, tenantId, userId, followUp };
 }
 
@@ -553,7 +586,7 @@ export const markReminderNoResponse = mutation({
   },
   handler: async (ctx, { followUpId, nextStep, note, newReminder }) => {
     const actor = await requireTenantUser(ctx, ["closer"]);
-    const { opportunity, tenantId, userId } = await loadOwnedPendingReminder(
+    const { opportunity, tenantId, userId, followUp } = await loadOwnedPendingReminder(
       ctx,
       actor,
       followUpId,
@@ -583,6 +616,8 @@ export const markReminderNoResponse = mutation({
     }
 
     if (nextStep === "give_up") {
+      await checkOtherCalls(ctx,opportunity,followUp.sourceMeetingId ?
+        await ctx.db.get("meetings",followUp.sourceMeetingId) : null);
       if (!canMarkLost(opportunity, await loadDealTasks(ctx, opportunity._id))) {
         throw new Error(`Cannot mark lost: the deal is "${describeDealState(opportunity)}"`);
       }
@@ -639,6 +674,7 @@ export const markReminderNoResponse = mutation({
         leadId: opportunity.leadId,
         closerId: userId,
         type: "manual_reminder",
+        sourceMeetingId: followUp.sourceMeetingId,
         contactMethod: nextReminder.contactMethod,
         reminderScheduledAt: nextReminder.reminderScheduledAt,
         reminderNote: normalizeOptionalString(nextReminder.reminderNote),

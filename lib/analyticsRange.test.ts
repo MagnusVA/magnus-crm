@@ -319,6 +319,14 @@ describe("resolveDashboardRange", () => {
     expect(datesAt("today", Date.UTC(2027, 2, 14, 6, 0), newYork)).toEqual(span("2027-03-14", "2027-03-14"));
   });
 
+  it("applies the Calvana date floor only when selected by the report", () => {
+    const range = { startBusinessDate: "2010-12-31", endBusinessDateInclusive: "2011-01-02" };
+    const minDate = "2011-01-01";
+    expect(validateCustomDashboardRange(range)).toBeNull();
+    expect(validateCustomDashboardRange(range, { minDate })).toContain(minDate);
+    expect(validateCustomDashboardRange({ ...range, startBusinessDate: minDate }, { minDate })).toBeNull();
+  });
+
   it("gives the server and the other client helpers the same dates for every day of a year", () => {
     // Noon UTC each day of 2026 and 2027, in two business-day definitions.
     for (const day of [tegucigalpa, { timeZone: "Asia/Tokyo", dayStartHour: 6 }]) {

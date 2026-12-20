@@ -142,10 +142,11 @@ export async function moveOpportunityToLead(
 
     // Receipts have no lead index. The processor writes `leadId` only on a
     // receipt whose invitee URI is its meeting's, so the invitee finds them.
-    const deliveries = await ctx.db
+    const inviteeUri = meeting.calendlyInviteeUri;
+    const deliveries = !inviteeUri ? [] : await ctx.db
       .query("webhookDeliveries")
       .withIndex("by_tenantId_and_inviteeUri_and_status", (q) =>
-        q.eq("tenantId", tenantId).eq("inviteeUri", meeting.calendlyInviteeUri),
+        q.eq("tenantId", tenantId).eq("inviteeUri", inviteeUri),
       )
       .take(ROW_LIMIT);
     noteBound(result.boundsHit, "webhook_deliveries", deliveries);
@@ -356,10 +357,12 @@ export async function moveMeetingToOpportunity(
     result.formResponses += 1;
   }
 
-  const deliveries = await ctx.db
+  const inviteeUri = meeting.calendlyInviteeUri;
+
+  const deliveries = !inviteeUri ? [] : await ctx.db
     .query("webhookDeliveries")
     .withIndex("by_tenantId_and_inviteeUri_and_status", (q) =>
-      q.eq("tenantId", tenantId).eq("inviteeUri", meeting.calendlyInviteeUri),
+      q.eq("tenantId", tenantId).eq("inviteeUri", inviteeUri),
     )
     .take(ROW_LIMIT + 1);
   requireComplete(deliveries, meetingId, "webhook receipts");
@@ -423,6 +426,14 @@ export async function moveRemainingLeadRows(
     hasMoreTouches: false,
     boundsHit: [],
   };
+
+  const linked = await ctx.db.query("calvanaObjects")
+    .withIndex("by_tenantId_and_leadId",q=>q.eq("tenantId",tenantId).eq("leadId",fromLeadId))
+    .take(ROW_LIMIT);
+  noteBound(result.boundsHit,"calvana_objects",linked);
+  for (const row of linked) {
+    await ctx.db.patch("calvanaObjects",row._id,{leadId:toLeadId});
+  }
 
   const notes = await ctx.db
     .query("leadNotes")

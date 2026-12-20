@@ -6,7 +6,7 @@ import {
   adminCaller,
   seedAdminTenant,
 } from "../../../../tests/mcpAdminFixtures";
-import { testCaller } from "../../../../tests/mcpHarness";
+import { callTool, testCaller } from "../../../../tests/mcpHarness";
 import { insertDeal } from "../../../../tests/dealStageFixtures";
 import { insertCloserMeeting } from "../../../../tests/closerPipelineFixtures";
 import {
@@ -568,6 +568,155 @@ describe("admin read projections", () => {
         meetingId: f.meetingId,
       }),
     ).rejects.toThrow(/cannot access/);
+  });
+});
+
+describe("Calvana booking setup and health", () => {
+  const calendarId = "cal_strategy";
+  const formId = "frm_strategy";
+  const workspaceId = "wsp_admin_reads";
+
+  async function calvanaFixture() {
+    const f = await fixture();
+    await f.t.run(async (ctx) => {
+      await ctx.db.patch("tenants", f.tenantId, { bookingProvider: "calvana" });
+      await ctx.db.insert("calvanaConnections", {
+        tenantId: f.tenantId,
+        workspaceId,
+        name: "Coaching workspace",
+        timezone: "America/Tegucigalpa",
+        key: "never-return-calvana-key",
+        secret: "never-return-calvana-secret",
+        routeHash: "never-return-calvana-route",
+        endpointId: "whe_admin_reads",
+        generation: 1,
+        connectedAt: f.now - 1000,
+        verifiedAt: f.now - 500,
+        checkedAt: f.now,
+        approvedAt: f.now,
+        approvedBy: f.adminId,
+        lastSyncAt: f.now,
+        lastScanAt: f.now,
+        catalog: {
+          members: [{
+            id: "mem_alex",
+            name: "Alex Rivera",
+            email: EMAIL,
+            active: true,
+            takesCalls: true,
+            pickable: true,
+          }],
+          calendars: [{
+            id: calendarId,
+            name: "Strategy calendar",
+            active: true,
+            hosts: ["mem_alex"],
+            duration: 30,
+          }],
+          forms: [{
+            id: formId,
+            name: "Strategy form",
+            live: true,
+            url: "https://calvana.com/book/example/strategy",
+            calendars: [calendarId],
+            updatedAt: new Date(f.now).toISOString(),
+            questions: [],
+          }],
+        },
+        mappings: {
+          hosts: [{ memberId: "mem_alex", userId: f.closerId }],
+          calendars: [{ calendarId, programId: f.programId }],
+          forms: [{ formId, shared: true, purpose: "routing", teamIds: [] }],
+          analytics: false,
+        },
+      });
+    });
+    return f;
+  }
+
+  it("reports the selected provider by default and accepts an explicit Calvana area over MCP", async () => {
+    const f = await calvanaFixture();
+    const expected = {
+      area: "calvana",
+      status: "ok",
+      reasonCodes: [],
+      observedAt: expect.any(String),
+    };
+    const health = await f.t.query(reads.health.run, { caller: f.caller });
+    expect(health.rows.map((row) => row.area)).not.toContain("calendly");
+    expect(health.rows.find((row) => row.area === "calvana")).toMatchObject(expected);
+    const explicit = await callTool(f.t, f.adminToken, f.adminSession, "magnus_health", {
+      area: "calvana",
+    });
+    expect(explicit.isError).toBe(false);
+    expect(explicit.data).toMatchObject({ rows: [expected] });
+    privateAbsent(health);
+    privateAbsent(explicit.data);
+  });
+
+  it("reports held Calvana deliveries for the caller's workspace", async () => {
+    const f = await calvanaFixture();
+    const other = await seedAdminTenant(f.t, { orgId: "org_other", prefix: "o_" });
+    const receipt = {
+      eventId: "evt_held",
+      subjectId: "bkg_held",
+      type: "booking.created",
+      revision: 1,
+      occurredAt: f.now,
+      receivedAt: f.now,
+      state: "held" as const,
+      reason: `raw Calvana error ${EMAIL}`,
+      body: "never-return-receipt-body",
+    };
+    await f.t.run((ctx) => ctx.db.insert("calvanaReceipts", {
+      ...receipt,
+      tenantId: other.tenantId,
+      workspaceId: "wsp_other",
+    }));
+    const read = () => f.t.query(reads.health.run, {
+      caller: f.caller,
+      area: "booking_deliveries",
+    });
+    expect((await read()).rows).toMatchObject([{ status: "ok", reasonCodes: [] }]);
+    await f.t.run((ctx) => ctx.db.insert("calvanaReceipts", {
+      ...receipt,
+      tenantId: f.tenantId,
+      workspaceId,
+    }));
+    const result = await read();
+    expect(result.rows).toMatchObject([{
+      area: "booking_deliveries",
+      status: "warning",
+      reasonCodes: ["bookings_held"],
+    }]);
+    privateAbsent(result);
+  });
+
+  it("lists Calvana calendars and forms without Calendly scheduling modes", async () => {
+    const f = await calvanaFixture();
+    await f.t.run((ctx) => ctx.db.insert("eventTypeConfigs", {
+      tenantId: f.tenantId,
+      calendlyEventTypeUri: "uri",
+      displayName: "Calendly event type",
+      createdAt: f.now,
+    }));
+    const [eventTypes, coverage] = await Promise.all([
+      f.t.query(reads.setup.run, { caller: f.caller, area: "event_types" }),
+      f.t.query(reads.setup.run, { caller: f.caller, area: "coverage" }),
+    ]);
+    expect(eventTypes.items).toMatchObject([{
+      id: calendarId,
+      title: { text: "Strategy calendar" },
+      values: { programId: f.programId },
+    }]);
+    expect(coverage.items).toMatchObject([{
+      id: formId,
+      title: { text: "Strategy form" },
+    }]);
+    expect(coverage.items[0].values).not.toHaveProperty("mode");
+    expect(JSON.stringify(coverage)).not.toMatch(/Priority|Standard/);
+    privateAbsent(eventTypes);
+    privateAbsent(coverage);
   });
 });
 

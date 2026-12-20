@@ -4,6 +4,7 @@ export const PERMISSIONS = {
   "team:update-role": ["tenant_master"],
   "pipeline:view-all": ["tenant_master", "tenant_admin"],
   "pipeline:view-own": ["tenant_master", "tenant_admin", "closer"],
+  "booking:create": ["tenant_master", "tenant_admin", "closer"],
   "settings:manage": ["tenant_master", "tenant_admin"],
   "meeting:view-own": ["tenant_master", "tenant_admin", "closer"],
   "meeting:manage-own": ["closer"],

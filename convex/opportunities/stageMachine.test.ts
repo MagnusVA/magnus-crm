@@ -113,6 +113,20 @@ describe("the named exceptions", () => {
       refuses: [BY_PERSON("no_show"), BY_PERSON("canceled"), SYSTEM("stale"), BY_PERSON("budget"), BY_PERSON(), {}],
     },
     {
+      exception: "calvana_restored",
+      from: "lost",
+      to: "booked",
+      allows: [SYSTEM("canceled")],
+      refuses: [SYSTEM("no_show"), BY_PERSON("canceled"), SYSTEM("stale"), BY_PERSON("budget"), {}],
+    },
+    {
+      exception: "sibling_already_booked",
+      from: "lost",
+      to: "booked",
+      allows: [SYSTEM("no_show"), SYSTEM("canceled")],
+      refuses: [BY_PERSON("no_show"), BY_PERSON("canceled"), SYSTEM("stale"), BY_PERSON("budget"), {}],
+    },
+    {
       exception: "no_show_withdrawn",
       from: "lost",
       to: "booked",
@@ -142,9 +156,11 @@ describe("the named exceptions", () => {
     },
   ];
 
-  it("has the four in the plan, the no-show undo and the recorded missed calls, and no Calendly flip", () => {
+  it("permits only the named lifecycle exceptions", () => {
     expect(EXCEPTIONS.sort()).toEqual(
       [
+        "calvana_restored",
+        "sibling_already_booked",
         "canceled_call_recorded",
         "missed_meeting_next_step",
         "no_show_call_recorded",

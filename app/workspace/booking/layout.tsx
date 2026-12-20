@@ -1,6 +1,6 @@
 import { Suspense } from "react";
 import { requireRole } from "@/lib/auth";
-import { BookingBand } from "./_components/booking-band";
+import { BookingWorkspace } from "./_components/booking-workspace";
 import { BOOKING_ROOT_CLASS } from "./_components/booking-layout";
 import { BookingPageSkeleton } from "./_components/booking-page-skeleton";
 
@@ -22,8 +22,7 @@ export default function BookingLayout({ children }: { children: React.ReactNode 
         }
       >
         <AdminOnly>
-          <BookingBand />
-          {children}
+          <BookingWorkspace>{children}</BookingWorkspace>
         </AdminOnly>
       </Suspense>
     </div>

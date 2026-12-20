@@ -34,6 +34,7 @@ const missedMeetingValidator = v.union(v.literal("no_show"), v.literal("canceled
 
 const dealSourceValidator = v.union(
   v.literal("calendly"),
+  v.literal("calvana"),
   v.literal("slack_qualified"),
   v.literal("side_deal"),
 );

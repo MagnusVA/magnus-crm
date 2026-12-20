@@ -3,7 +3,9 @@ import type { Id } from "@/convex/_generated/dataModel";
 import type { CallsSummary } from "@/convex/reports/calls";
 import {
   buildCallsDocument,
+  callsFigures,
   callsLedger,
+  callsSchedulingBreakdown,
   owedWords,
   recordTiming,
   showRateWays,
@@ -132,5 +134,33 @@ describe("Calls page shaping", () => {
   it("marks a partial answer in the export's filters line", () => {
     const document = buildCallsDocument({ summary: summary({ partial: true }), period: "", boundary: "", filters: "x", generatedAt: 0 });
     expect(document.filters).toBe("x · Partial: some calls couldn't be read");
+  });
+
+  it("labels the Calendly modes and exports the number of excluded Calvana calls", () => {
+    const mixed = summary({
+      counts: { ...summary().counts, scheduled: 6, moved: 0, due: 6, held: 6, noShow: 0, notRecorded: 0 },
+      mode: { priority: attendance(2, 0, 0), standard: attendance(1, 0, 0) },
+      calvana: { slots: 3, due: 3 },
+    });
+    const document = buildCallsDocument({ summary: mixed, period: "", boundary: "", filters: "", generatedAt: 0 });
+    expect(document.tables.find(table => table.title === "Calendly scheduling mode")?.rows).toMatchObject([
+      { mode: "Priority", held: 2 },
+      { mode: "Standard", held: 1 },
+    ]);
+    const csv = new TextDecoder().decode(renderSummaryCsv(document));
+    expect(csv).toContain("Calvana calls excluded from scheduling mode,3");
+    expect(callsFigures(mixed).callsDue).toBe(6);
+  });
+
+  it("hides the scheduling mode report for an upcoming Calvana-only slot", () => {
+    const onlyCalvana = summary({
+      counts: { ...summary().counts, scheduled: 1, moved: 0, upcoming: 1, due: 0, held: 0, noShow: 0, notRecorded: 0 },
+      mode: { priority: attendance(0, 0, 0), standard: attendance(0, 0, 0) },
+      calvana: { slots: 1, due: 0 },
+    });
+    const document = buildCallsDocument({ summary: onlyCalvana, period: "", boundary: "", filters: "", generatedAt: 0 });
+    expect(callsSchedulingBreakdown(onlyCalvana)).toBeNull();
+    expect(callsFigures(onlyCalvana).mode).toBeNull();
+    expect(document.tables.some(table => /scheduling mode|priority/iu.test(table.title))).toBe(false);
   });
 });

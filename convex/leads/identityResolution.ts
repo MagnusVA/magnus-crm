@@ -29,6 +29,7 @@ import { buildLeadSearchText } from "./searchTextBuilder";
 
 type IdentifierSource =
   | "calendly_booking"
+  | "calvana_booking"
   | "manual_entry"
   | "merge"
   | "side_deal"
@@ -527,7 +528,7 @@ export async function resolveLeadIdentity(
     const lead = await findLeadByIdentifier(ctx, { tenantId: args.tenantId, type: "phone", value: normalizedPhone });
     if (lead) matches.push({ lead, via: "phone" });
   }
-  const isBooking = args.identifierSource === "calendly_booking";
+  const isBooking = args.identifierSource === "calendly_booking" || args.identifierSource === "calvana_booking";
   const booking: BookingIdentifiers = {
     ...(args.fullName?.trim() && { name: args.fullName.trim() }),
     ...(identityEmail && { email: identityEmail }),

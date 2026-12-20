@@ -1,3 +1,4 @@
+import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { isPlaceholderEmail, normalizeEmail } from "../lib/normalization";
@@ -51,7 +52,8 @@ export async function holdKeyFor(
 }
 
 /** Booking order: when it happened, then when it arrived. */
-function isBefore(a: Doc<"webhookDeliveries">, b: Doc<"webhookDeliveries">) {
+type OrderedReceipt = Doc<"webhookDeliveries"> | Doc<"calvanaReceipts">;
+function isBefore(a: OrderedReceipt, b: OrderedReceipt) {
   if (a.occurredAt !== b.occurredAt) return a.occurredAt < b.occurredAt;
   if (a.receivedAt !== b.receivedAt) return a.receivedAt < b.receivedAt;
   return a._creationTime < b._creationTime;
@@ -73,7 +75,7 @@ function holdsOthersBack(row: Doc<"webhookDeliveries">) {
  */
 export async function earlierBookingWaiting(
   ctx: QueryCtx,
-  receipt: Doc<"webhookDeliveries">,
+  receipt: OrderedReceipt,
   holdKey: string,
 ): Promise<{ waitingOn?: Id<"webhookDeliveries">; overflow: boolean } | null> {
   // Ties on occurredAt sort by creation time in the index, not by arrival, so
@@ -92,7 +94,17 @@ export async function earlierBookingWaiting(
   );
   if (earlier.length > EARLIER_LIMIT) return { overflow: true };
   const waiting = earlier.find(holdsOthersBack);
-  return waiting ? { waitingOn: waiting._id, overflow: false } : null;
+  if (waiting) return { waitingOn: waiting._id, overflow: false };
+  // An earlier booking can still be in either queue while a tenant changes
+  // providers. Both use the same tenant-bound, normalized identity hash.
+  for (const state of ["pending", "held"] as const) {
+    const prior = await ctx.db.query("calvanaReceipts")
+      .withIndex("by_tenantId_and_identityKey_and_state", q => q.eq("tenantId", receipt.tenantId)
+        .eq("identityKey", holdKey).eq("state", state).lte("occurredAt", receipt.occurredAt))
+      .take(EARLIER_LIMIT + 1);
+    if (prior.some(row => row.type === "booking.created" && isBefore(row, receipt))) return { overflow: false };
+  }
+  return null;
 }
 
 /**
@@ -125,9 +137,17 @@ export async function holdIfEarlierBookingWaiting(
  */
 export async function releaseNextHeldBooking(
   ctx: MutationCtx,
-  settled: Doc<"webhookDeliveries">,
+  settled: OrderedReceipt,
   holdKey: string,
 ) {
+  const queued = await ctx.db.query("calvanaReceipts")
+    .withIndex("by_tenantId_and_identityKey_and_state", q => q.eq("tenantId", settled.tenantId)
+      .eq("identityKey", holdKey).eq("state", "held"))
+    .first();
+  if (queued?.reason === WAITING_FOR_EARLIER_BOOKING) {
+    await ctx.db.patch("calvanaReceipts",queued._id,{state:"pending",reason:undefined});
+    await ctx.scheduler.runAfter(0,internal.calvana.inbox.process,{id:queued._id});
+  }
   const rows = await ctx.db
     .query("webhookDeliveries")
     .withIndex("by_tenantId_and_holdKey_and_occurredAt", (q) =>

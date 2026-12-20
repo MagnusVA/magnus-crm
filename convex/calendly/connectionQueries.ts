@@ -17,6 +17,8 @@ export const getTenantConnectionContext = internalQuery({
       companyName: tenant.companyName,
       workosOrgId: tenant.workosOrgId,
       tenantStatus: tenant.status,
+      bookingProvider: tenant.bookingProvider ?? "calendly",
+      bookingProviderVersion: tenant.bookingProviderVersion ?? 0,
       accessToken: connection?.accessToken,
       refreshToken: connection?.refreshToken,
       tokenExpiresAt: connection?.tokenExpiresAt,

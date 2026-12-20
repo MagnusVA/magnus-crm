@@ -35,6 +35,9 @@ const calendarMeetingValidator = v.object({
     meetingLocationType: v.optional(v.string()),
     // The program booked: the meeting's own, else the deal's first booking's.
     bookingProgramName: v.optional(v.string()),
+    calvanaFree: v.optional(v.boolean()),
+    hostOnly: v.optional(v.boolean()),
+    overlap: v.optional(v.boolean()),
   }),
   leadName: v.string(),
   eventTypeName: v.union(v.string(), v.null()),
@@ -121,6 +124,20 @@ export async function readCloserCalendarMeetings(
     byteBudget,
   );
   const myMeetings = read.rows;
+  // The index delivers calls in start order. A freed invitation still needs
+  // a host even when Calvana allows another call to occupy the same time.
+  const overlaps = new Set<Id<"meetings">>();
+  let active: Doc<"meetings">[] = [];
+  for (const slot of myMeetings) {
+    if (slot.status !== "scheduled") continue;
+    active = active.filter(m => m.scheduledAt + m.durationMinutes * 60_000 > slot.scheduledAt);
+    for (const prior of active) {
+      if (prior.bookingProvider !== "calvana" && slot.bookingProvider !== "calvana") continue;
+      overlaps.add(prior._id);
+      overlaps.add(slot._id);
+    }
+    active.push(slot);
+  }
 
   const opportunityIds = [
     ...new Set(myMeetings.map((meeting) => meeting.opportunityId)),
@@ -147,11 +164,13 @@ export async function readCloserCalendarMeetings(
     }
   }
 
+  const readable = new Set(myMeetings.filter(m=>m.bookingProvider!=="calvana" ||
+    opportunityById.get(m.opportunityId)?.assignedCloserId===userId).map(m=>m.opportunityId));
   const wonAmountByOpportunityId = await readWonAmounts(
     ctx,
     tenantId,
     [...opportunityById.values()].filter(
-      (opportunity) => meetingDealLabelOf(opportunity).dealPosition === "won",
+      (opportunity) => readable.has(opportunity._id) && meetingDealLabelOf(opportunity).dealPosition === "won",
     ),
   );
 
@@ -173,7 +192,9 @@ export async function readCloserCalendarMeetings(
 
   const meetings = myMeetings.map((meeting) => {
     const opportunity = opportunityById.get(meeting.opportunityId);
-    const eventTypeName = opportunity?.eventTypeConfigId
+    const calvana = meeting.bookingProvider === "calvana";
+    const hostOnly = calvana && opportunity?.assignedCloserId !== userId;
+    const eventTypeName = !calvana && opportunity?.eventTypeConfigId
       ? (eventTypeNameById.get(opportunity.eventTypeConfigId) ?? null)
       : null;
 
@@ -184,16 +205,19 @@ export async function readCloserCalendarMeetings(
         scheduledAt: meeting.scheduledAt,
         durationMinutes: meeting.durationMinutes,
         status: meeting.status,
-        meetingJoinUrl: meeting.meetingJoinUrl,
-        zoomJoinUrl: meeting.zoomJoinUrl,
-        meetingLocationType: meeting.meetingLocationType,
+        meetingJoinUrl: hostOnly ? undefined : meeting.meetingJoinUrl,
+        zoomJoinUrl: hostOnly ? undefined : meeting.zoomJoinUrl,
+        meetingLocationType: hostOnly ? undefined : meeting.meetingLocationType,
+        ...(hostOnly ? {hostOnly:true} : {}),
+        ...(meeting.calvanaFree ? { calvanaFree: true } : {}),
+        ...(overlaps.has(meeting._id) ? { overlap: true } : {}),
         bookingProgramName:
-          meeting.bookingProgramName ?? opportunity?.firstBookingProgramName,
+          meeting.bookingProgramName ?? (hostOnly ? undefined : opportunity?.firstBookingProgramName),
       },
       leadName: meeting.leadName ?? "Unknown",
       eventTypeName,
-      ...(opportunity ? meetingDealLabelOf(opportunity) : NO_DEAL),
-      ...(wonAmountByOpportunityId.has(meeting.opportunityId)
+      ...(opportunity && !hostOnly ? meetingDealLabelOf(opportunity) : NO_DEAL),
+      ...(!hostOnly && wonAmountByOpportunityId.has(meeting.opportunityId)
         ? { wonAmount: wonAmountByOpportunityId.get(meeting.opportunityId) }
         : {}),
     };

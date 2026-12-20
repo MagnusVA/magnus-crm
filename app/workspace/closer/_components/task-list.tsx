@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { useConvex } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
-import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
 import { dealPositionLabel } from "@/convex/opportunities/stageLabels";
 import {
@@ -15,6 +14,7 @@ import { opensTaskPage, type TaskGroupKey } from "@/lib/closer-tasks";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useCopyTaskLink } from "@/app/workspace/_components/task-link";
 import { formatClock, formatShortDate } from "./today-time";
 
 // The rows of the closer's task lists: Today's Tasks card and the queue on
@@ -201,26 +201,20 @@ function dueLabel(task: CloserTask, group: TaskGroupKey, today: string, setting:
 }
 
 function TaskAction({ task, primary }: { task: CloserTask; primary: boolean }) {
+  const copyTaskLink = useCopyTaskLink();
   const variant = primary ? "default" : "outline";
   const className = "h-6 px-2 text-xs font-semibold";
 
   if (task.type === "scheduling_link") {
-    if (!task.schedulingLinkUrl) return null;
-    const url = task.schedulingLinkUrl;
+    // The row reads no link: Copy asks for the task's current one at the
+    // click, so a row from before a booking-settings change never copies it.
     return (
       <Button
         variant={variant}
         size="xs"
         className={className}
         aria-label={`Copy the scheduling link for ${task.leadName}`}
-        onClick={async () => {
-          try {
-            await navigator.clipboard.writeText(url);
-            toast.success("Link copied");
-          } catch {
-            toast.error("Couldn't copy the link. Open the task to copy it.");
-          }
-        }}
+        onClick={() => void copyTaskLink(task._id)}
       >
         Copy link
       </Button>
