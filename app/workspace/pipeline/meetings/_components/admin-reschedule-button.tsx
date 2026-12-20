@@ -23,7 +23,7 @@ export function AdminRescheduleButton({
 }: {
   opportunityId: Id<"opportunities">;
   meetingId: Id<"meetings">;
-  onRescheduleLinkCreated: (url: string) => void;
+  onRescheduleLinkCreated: (followUpId: Id<"followUps">) => void;
 }) {
   const [isLoading, setIsLoading] = useState(false);
   const createRescheduleLink = useMutation(
@@ -37,7 +37,7 @@ export function AdminRescheduleButton({
         opportunityId,
         meetingId,
       });
-      onRescheduleLinkCreated(result.schedulingLinkUrl);
+      onRescheduleLinkCreated(result.followUpId);
       posthog.capture("admin_reschedule_link_created", {
         opportunity_id: opportunityId,
         meeting_id: meetingId,

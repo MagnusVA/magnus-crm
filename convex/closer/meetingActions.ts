@@ -1,3 +1,6 @@
+import { emitDomainEvent } from "../lib/domainEvents";
+import { ownsMeeting, isMeetingOutcomeEligible } from "../lib/outcomeEligibility";
+import { checkOtherCalls, invitationCurrent } from "../lib/bookingSlots";
 import { v } from "convex/values";
 import type { Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
@@ -119,7 +122,7 @@ async function checkMeetingLoss(
   // Validate the transition
   const now = Date.now();
   if (meeting) {
-    assertCanRecordMeetingOutcome({
+    await assertCanRecordMeetingOutcome(ctx, {
       meeting,
       opportunity,
       userId,
@@ -130,6 +133,7 @@ async function checkMeetingLoss(
   if (!canMarkLost(opportunity, await loadDealTasks(ctx, opportunityId))) {
     throw new Error(`Cannot mark as lost: the deal is "${describeDealState(opportunity)}"`);
   }
+  await checkOtherCalls(ctx,opportunity,meeting);
   return { userId, opportunity, meeting, now };
 }
 
@@ -233,7 +237,7 @@ export const saveFathomLink = mutation({
       tenantId,
     );
 
-    if (role === "closer" && opportunity.assignedCloserId !== userId) {
+    if (role === "closer" && !ownsMeeting(meeting, opportunity, userId)) {
       throw new Error("Not your meeting");
     }
 
@@ -254,6 +258,50 @@ export const saveFathomLink = mutation({
       meetingId,
       opportunityId: opportunity._id,
       replacedExisting: Boolean(meeting.fathomLink),
+    });
+  },
+});
+
+/** A paid or lost deal can still have another invitation outstanding. The
+ * closer records what happened on that call without reopening the sale. */
+export const recordAttendance = mutation({
+  args: {
+    meetingId: v.id("meetings"),
+    status: v.union(v.literal("held"),v.literal("no_show")),
+    expectedOutcome: v.union(v.literal("won"), v.literal("lost")),
+    scheduledAt: v.number(),
+  },
+  handler: async (ctx, {meetingId,status,expectedOutcome,scheduledAt}) => {
+    const {userId,tenantId,role} = await requireTenantUser(ctx, ["tenant_master","tenant_admin","closer"]);
+    const {meeting,opportunity} = await loadMeetingContext(ctx,meetingId,tenantId);
+    const now = Date.now();
+    const tenant = await ctx.db.get("tenants",tenantId);
+    if (tenant?.status!=="active" || (role==="closer" && !ownsMeeting(meeting,opportunity,userId))) {
+      throw new Error("Not your meeting");
+    }
+    if (opportunity.stage!=="closed" || opportunity.outcome!==expectedOutcome ||
+        meeting.scheduledAt!==scheduledAt || !isMeetingOutcomeEligible(meeting,now)) {
+      throw new Error("This call is not eligible for attendance only.");
+    }
+    if (!(await invitationCurrent(ctx, meeting))) {
+      throw new Error("Review the updated invitation before recording attendance.");
+    }
+    if (!meeting.calvanaBookingId && await ctx.db.query("meetings")
+        .withIndex("by_rescheduledFromMeetingId", q=>q.eq("rescheduledFromMeetingId",meetingId)).first()) {
+      throw new Error("Review the current invitation before recording attendance.");
+    }
+    const source = role==="closer" ? "closer" : "admin";
+    await completeMeetingForOutcome(ctx, {
+      meetingId,opportunityId:opportunity._id,toMeetingStatus:status,recordedAt:now,
+      extraMeetingPatch:status==="no_show" ? {
+        noShowMarkedAt:now, noShowMarkedByUserId:userId, noShowKeptOpen:true,
+        noShowSource:source==="admin" ? "admin_manual" : "closer",
+      } : undefined,
+    });
+    await emitDomainEvent(ctx,{
+      tenantId,actorUserId:userId,entityType:"meeting",entityId:meetingId,eventType:"meeting."+status,
+      source,fromStatus:"scheduled",toStatus:status,occurredAt:now,
+      metadata:{attendanceOnly:true,opportunityId:opportunity._id,dealOutcome:expectedOutcome},
     });
   },
 });

@@ -62,6 +62,8 @@ import {
 	normalizePhone,
 } from "../lib/normalization";
 import type { IdentifierType, SocialPlatformType } from "../lib/normalization";
+import { hasCalvanaInvitation } from "../lib/bookingSlots";
+import { issuedWhileSelected } from "../lib/bookingProvider";
 import { syncOpportunityMeetingsAssignedCloser } from "../lib/syncOpportunityMeetingsAssignedCloser";
 import { buildLeadSearchText } from "../leads/searchTextBuilder";
 import {
@@ -358,7 +360,7 @@ async function upsertLeadIdentifier(
 		type: IdentifierType;
 		value: string;
 		rawValue: string;
-		source: "calendly_booking" | "manual_entry" | "merge";
+		source: "calendly_booking" | "calvana_booking" | "manual_entry" | "merge";
 		sourceMeetingId?: Id<"meetings">;
 		confidence: "verified" | "inferred" | "suggested";
 		createdAt: number;
@@ -422,7 +424,7 @@ async function updateLeadSocialHandles(
 	});
 }
 
-async function syncLeadFromBooking(
+export async function syncLeadFromBooking(
 	ctx: MutationCtx,
 	lead: Doc<"leads">,
 	{
@@ -478,6 +480,7 @@ async function createLeadIdentifiers(
 		| { rawValue: string; platform: SocialPlatformType }
 		| undefined,
 	now: number,
+	source: "calendly_booking" | "calvana_booking" = "calendly_booking",
 ): Promise<void> {
 	// Prepare all identifier operations (will run in parallel)
 	const identifierOperations: Promise<LeadIdentifierUpsertResult>[] = [];
@@ -492,7 +495,7 @@ async function createLeadIdentifiers(
 				type: "email",
 				value: normalizedEmail,
 				rawValue: rawEmail ?? normalizedEmail,
-				source: "calendly_booking",
+				source,
 				sourceMeetingId: meetingId,
 				confidence: "verified",
 				createdAt: now,
@@ -511,7 +514,7 @@ async function createLeadIdentifiers(
 					type: "phone",
 					value: normalizedPhone,
 					rawValue: phone,
-					source: "calendly_booking",
+					source,
 					sourceMeetingId: meetingId,
 					confidence: "verified",
 					createdAt: now,
@@ -535,7 +538,7 @@ async function createLeadIdentifiers(
 				type: socialHandle.platform,
 				value: normalizedHandle,
 				rawValue: socialHandle.rawValue,
-				source: "calendly_booking",
+				source,
 				sourceMeetingId: meetingId,
 				confidence: "inferred",
 				createdAt: now,
@@ -879,6 +882,11 @@ export const process = internalMutation({
 		);
 		const assignedCloserId = assignedCloserResolution.assignedCloserId;
 
+		// A moved invitation inherits the original link's tracking. Only a
+		// fresh booking can redeem that link. Moves follow old_invitee below.
+		const oldInvitee = getString(payload, "old_invitee");
+		const isReturnLink = !oldInvitee && utmParams?.utm_source === "ptdom";
+
 		// A link the CRM sent that no longer waits on the person (canceled,
 		// closed with the deal marked lost, or already used) still works in
 		// Calendly. The booking is real, so it goes the ordinary way below: it
@@ -886,7 +894,7 @@ export const process = internalMutation({
 		// the closer whose calendar the link is, takes it. It never reopens a
 		// lost deal. A link with no provenance still blocks.
 		const closedLink =
-			utmParams?.utm_source === "ptdom" && utmParams.utm_campaign
+			isReturnLink && utmParams.utm_campaign
 				? await closedBookingLink(ctx, {
 						tenantId,
 						utmMedium: utmParams.utm_medium,
@@ -906,25 +914,49 @@ export const process = internalMutation({
 
 		// Resolve the opportunity before rejecting the host: a follow-up or
 		// reschedule can retain the opportunity's already assigned closer.
-		if (utmParams?.utm_source === "ptdom" && utmParams.utm_campaign && !closedLink) {
+		if (isReturnLink && utmParams.utm_campaign && !closedLink) {
 
 			const targetOpportunityId = ctx.db.normalizeId("opportunities", utmParams.utm_campaign);
       if (!targetOpportunityId) blockBooking("invalid_booking_link");
 			const isNoShowRescheduleUtm =
 				utmParams.utm_medium === "noshow_resched";
-			const targetFollowUpId =
+			let targetFollowUpId =
 				!isNoShowRescheduleUtm && utmParams.utm_content
 					? (ctx.db.normalizeId("followUps", utmParams.utm_content) ?? blockBooking("invalid_booking_link"))
 					: undefined;
 			const targetOpportunity = await ctx.db.get("opportunities", targetOpportunityId);
       if (!targetOpportunity || targetOpportunity.tenantId !== tenantId) blockBooking("invalid_booking_link");
       if (targetOpportunity.updatedAt > now) blockBooking("historical_booking_requires_review");
+      // A no-show URL names the missed meeting, not the task. With another
+      // live invitation we cannot use the deal-wide "first pending" fallback.
+      if (isNoShowRescheduleUtm && positionOf(targetOpportunity) === "booked") {
+        const sourceId = ctx.db.normalizeId("meetings", utmParams.utm_content ?? "");
+        const source = sourceId && await ctx.db.get("meetings", sourceId);
+        if (!source || source.tenantId !== tenantId || source.opportunityId !== targetOpportunityId ||
+            source.status !== "no_show" || !source.noShowKeptOpen) blockBooking("invalid_booking_link");
+        const pending = await ctx.db.query("followUps")
+          .withIndex("by_opportunityId_and_status_and_reason", q => q.eq("opportunityId", targetOpportunityId)
+            .eq("status", "pending").eq("reason", "no_show_follow_up"))
+          .take(65);
+        const matches = pending.filter(t => t.sourceMeetingId === source._id && t.createdAt <= now);
+        if (pending.length > 64 || matches.length !== 1 ||
+            await ctx.db.query("meetings").withIndex("by_rescheduledFromMeetingId", q =>
+              q.eq("rescheduledFromMeetingId", source._id)).first()) blockBooking("invalid_booking_link");
+        targetFollowUpId = matches[0]._id;
+      }
+      // A pending callback can coexist with another live appointment. The
+      // invitation still has to name the exact task and the original person.
+      const parallelTask = positionOf(targetOpportunity) === "booked" && targetFollowUpId
+        ? await ctx.db.get("followUps", targetFollowUpId) : null;
+      const parallelReturn = parallelTask?.status === "pending" && parallelTask.type === "scheduling_link" &&
+        parallelTask.opportunityId === targetOpportunityId && parallelTask.tenantId === tenantId &&
+        parallelTask.closerId === targetOpportunity.assignedCloserId && parallelTask.leadId === targetOpportunity.leadId;
 
 			if (
 				targetOpportunity &&
 				targetOpportunity.tenantId === tenantId &&
-				isBookingLinkTarget(targetOpportunity) &&
-				stageMoveAllowed(targetOpportunity, { stage: "booked" })
+				(parallelReturn || (isBookingLinkTarget(targetOpportunity) &&
+				stageMoveAllowed(targetOpportunity, { stage: "booked" })))
 			) {
 				// Read before the move and the link's booking change the deal and its tasks.
 				const previousTargetPosition = positionOf(targetOpportunity);
@@ -1002,21 +1034,28 @@ export const process = internalMutation({
 						blockBooking("host_not_linked");
 					}
 
-					// Follow-up -> Booked.
-					await transitionOpportunity(ctx, targetOpportunityId, {
-						to: { stage: "booked" },
-						fields: {
-							calendlyEventUri,
-							assignedCloserId: nextAssignedCloserId,
-							hostCalendlyUserUri: hostUserUri,
-							hostCalendlyEmail,
-							hostCalendlyName,
-							eventTypeConfigId: effectiveEventTypeConfigId,
-							updatedAt: now,
-						},
-						source: "pipeline",
-						occurredAt: now,
-					});
+					if (closerChanged && (parallelReturn || await hasCalvanaInvitation(ctx,targetOpportunityId))) {
+						blockBooking("booking_target_requires_review");
+					}
+					const returnFields = {
+						calendlyEventUri,
+						assignedCloserId: nextAssignedCloserId,
+						hostCalendlyUserUri: hostUserUri,
+						hostCalendlyEmail,
+						hostCalendlyName,
+						eventTypeConfigId: effectiveEventTypeConfigId,
+						updatedAt: now,
+					};
+					if (parallelReturn) {
+						await patchOpportunityLifecycle(ctx,targetOpportunityId,returnFields);
+					} else {
+						await transitionOpportunity(ctx, targetOpportunityId, {
+							to: { stage: "booked" },
+							fields: returnFields,
+							source: "pipeline",
+							occurredAt: now,
+						});
+					}
 					if (closerChanged) {
 						await syncOpportunityMeetingsAssignedCloser(
 							ctx,
@@ -1097,6 +1136,7 @@ export const process = internalMutation({
 					const relinkBookingProgram = bookedProgramPatch(effectiveEventTypeConfig);
 
 					const meetingId = await ctx.db.insert("meetings", {
+						isExtended: !!effectiveEventTypeConfig?.isExtended,
 						tenantId,
 						opportunityId: targetOpportunityId,
 						assignedCloserId: nextAssignedCloserId,
@@ -1227,7 +1267,6 @@ export const process = internalMutation({
 		// its host would give the original booking. Only a closer's booking is
 		// genuinely missing. Checked before lead resolution so an ignored
 		// reschedule writes nothing.
-		const oldInvitee = getString(payload, "old_invitee");
 		const previousMeeting = oldInvitee
 			? await ctx.db
 					.query("meetings")
@@ -1236,6 +1275,17 @@ export const process = internalMutation({
 					)
 					.unique()
 			: null;
+		// Returns already matched above and moves with a known predecessor
+		// belong to their original provider, even after switching. An old
+		// public URL can also produce a brand new, unexpected invitation.
+		if (!previousMeeting && !ownDelivery?.providerApprovedAt) {
+			const workspace = await ctx.db.get("tenants",tenantId);
+			const createdAt = Date.parse(getString(payload,"created_at") ?? "");
+			if (workspace && !await issuedWhileSelected(ctx,workspace,"calendly",
+				Number.isFinite(createdAt) ? createdAt : now)) {
+				blockBooking("inactive_booking_provider");
+			}
+		}
 		if (oldInvitee && !previousMeeting) {
 			const hostOutcome = bookingHostOutcome(
 				assignedCloserResolution,
@@ -1383,6 +1433,8 @@ export const process = internalMutation({
 				blockBooking("host_not_linked");
 			}
 
+			const parallelCalvana = await hasCalvanaInvitation(ctx,reschedOpportunityId);
+			if (parallelCalvana && closerChanged) blockBooking("booking_target_requires_review");
 			const rebookFields = {
 				calendlyEventUri,
 				assignedCloserId: nextAssignedCloserId,
@@ -1403,15 +1455,6 @@ export const process = internalMutation({
 				);
 			}
 
-			await ctx.runMutation(
-				internal.closer.followUpMutations.markFollowUpBooked,
-				{
-					opportunityId: reschedOpportunityId,
-					calendlyEventUri,
-          occurredAt: now,
-				},
-			);
-
 			const meetingLocation = extractMeetingLocation(scheduledEvent.location);
 			const meetingNotes = getString(scheduledEvent, "meeting_notes_plain");
 			const effectiveEventTypeConfig = await loadEventTypeConfig(
@@ -1429,6 +1472,7 @@ export const process = internalMutation({
 				replacedMeeting: explicitSourceMeeting,
 			});
 			const meetingId = await ctx.db.insert("meetings", {
+				isExtended: !!effectiveEventTypeConfig?.isExtended,
 				tenantId,
 				opportunityId: reschedOpportunityId,
 				assignedCloserId: nextAssignedCloserId,
@@ -1773,6 +1817,7 @@ export const process = internalMutation({
 		}
 
 		const meetingId = await ctx.db.insert("meetings", {
+			isExtended: !!meetingEventTypeConfig?.isExtended,
 			tenantId,
 			opportunityId,
 			assignedCloserId: meetingAssignedCloserId,
@@ -1797,77 +1842,13 @@ export const process = internalMutation({
 			...meetingBookingProgram,
 			...resolutionPatch(resolvedAttribution),
 		});
-		await recordMeetingBookingAttribution(ctx, meetingId, resolvedAttribution);
-		await patchFirstExternalBookingCaches(ctx, {
-			opportunity: opportunityForFirstBooking,
-			meetingId,
-			scheduledAt,
-			bookingProgram: meetingBookingProgram,
-			utmParams,
+		await recordInsertedBooking(ctx, {
+			provider: "calendly", tenantId, opportunityForFirstBooking, meetingId,
+			scheduledAt, meetingBookingProgram, utmParams, resolvedAttribution,
+			lead, leadIdentifiers, socialHandle: extractedIdentifiers.socialHandle,
+			meetingEventTypeConfigId, bookingQuestionsAndAnswers,
+			createdOpportunityId, slackJoinEventOpportunityId, receivedAt: rawEvent.receivedAt, now,
 		});
-		await insertMeetingAggregate(ctx, meetingId);
-		await recordMeeting(ctx, meetingId);
-		await syncMeetingFormResponsesForBooking(ctx, {
-			tenantId,
-			meetingId,
-			opportunityId,
-			leadId: lead._id,
-			eventTypeConfigId: meetingEventTypeConfigId,
-			questionsAndAnswers: bookingQuestionsAndAnswers,
-			capturedAt: rawEvent.receivedAt,
-		});
-		await emitDomainEvent(ctx, {
-			tenantId,
-			entityType: "meeting",
-			entityId: meetingId,
-			eventType: "meeting.created",
-			source: "pipeline",
-			toStatus: "scheduled",
-			metadata: {
-				opportunityId,
-			},
-			occurredAt: now,
-		});
-		// A new Calendly deal's snapshot includes the booking that created it,
-		// so it runs after meeting.created. A deal this booking joined keeps
-		// the one it got when it was created.
-		if (createdOpportunityId) {
-			await recordDealCreation(ctx, createdOpportunityId);
-		}
-		if (slackJoinEventOpportunityId) {
-			await emitDomainEvent(ctx, {
-				tenantId,
-				entityType: "opportunity",
-				entityId: slackJoinEventOpportunityId,
-				eventType: "slack_qualified_lead_booked",
-				source: "pipeline",
-				// transitionOpportunity recorded the status change.
-				metadata: {
-					leadId: lead._id,
-					meetingId,
-				},
-				occurredAt: now,
-			});
-		}
-
-		// Update denormalized meeting refs on opportunity for efficient queries
-		await updateOpportunityMeetingRefs(ctx, opportunityId);
-		await rebuildQualificationRowsForOpportunity(ctx, opportunityId);
-
-		// === Feature E: Create leadIdentifier records ===
-		await createLeadIdentifiers(
-			ctx,
-			tenantId,
-			lead._id,
-			meetingId,
-			leadIdentifiers.email,
-			leadIdentifiers.rawEmail,
-			leadIdentifiers.phone,
-			extractedIdentifiers.socialHandle,
-			now,
-		);
-		await updateLeadSearchText(ctx, lead._id);
-		// === End Feature E ===
 
 		await syncKnownCustomFieldKeys(
 			ctx,
@@ -1896,3 +1877,111 @@ export const process = internalMutation({
 		});
 	},
 });
+
+/**
+ * Side effects shared by both scheduling providers, after assigning the call
+ * and resolving its deal. A move retains the first booking's deal credit.
+ */
+export async function recordInsertedBooking(
+	ctx: MutationCtx,
+	args: {
+		provider: "calendly" | "calvana";
+		tenantId: Id<"tenants">;
+		opportunityForFirstBooking: Doc<"opportunities">;
+		meetingId: Id<"meetings">;
+		scheduledAt: number;
+		meetingBookingProgram: BookedProgram;
+		utmParams: ReturnType<typeof extractUtmParams>;
+		resolvedAttribution: ResolvedAttribution;
+		lead: Doc<"leads">;
+		leadIdentifiers: { email?: string; rawEmail?: string; phone?: string };
+		socialHandle?: { rawValue: string; platform: SocialPlatformType };
+		meetingEventTypeConfigId?: Id<"eventTypeConfigs">;
+		bookingQuestionsAndAnswers: ReturnType<typeof extractQuestionsAndAnswers>;
+		createdOpportunityId?: Id<"opportunities">;
+		slackJoinEventOpportunityId?: Id<"opportunities">;
+		receivedAt: number;
+		now: number;
+	},
+) {
+	const {
+		provider, tenantId, opportunityForFirstBooking, meetingId, scheduledAt,
+		meetingBookingProgram, utmParams, resolvedAttribution, lead, leadIdentifiers,
+		socialHandle, meetingEventTypeConfigId, bookingQuestionsAndAnswers,
+		createdOpportunityId, slackJoinEventOpportunityId, receivedAt, now,
+	} = args;
+	const opportunityId = opportunityForFirstBooking._id;
+	await recordMeetingBookingAttribution(ctx, meetingId, resolvedAttribution);
+	await patchFirstExternalBookingCaches(ctx, {
+		opportunity: opportunityForFirstBooking,
+		meetingId,
+		scheduledAt,
+		bookingProgram: meetingBookingProgram,
+		utmParams,
+	});
+	await insertMeetingAggregate(ctx, meetingId);
+	await recordMeeting(ctx, meetingId);
+	await syncMeetingFormResponsesForBooking(ctx, {
+		tenantId,
+		meetingId,
+		opportunityId,
+		leadId: lead._id,
+		eventTypeConfigId: meetingEventTypeConfigId,
+		questionsAndAnswers: bookingQuestionsAndAnswers,
+		capturedAt: receivedAt,
+	});
+	await emitDomainEvent(ctx, {
+		tenantId,
+		entityType: "meeting",
+		entityId: meetingId,
+		eventType: "meeting.created",
+		source: "pipeline",
+		toStatus: "scheduled",
+		metadata: {
+			opportunityId,
+			...(provider === "calvana" ? { source: provider } : {}),
+		},
+		occurredAt: now,
+	});
+	// A new deal's snapshot includes the booking that created it,
+	// so it runs after meeting.created. A deal this booking joined keeps
+	// the one it got when it was created.
+	if (createdOpportunityId) {
+		await recordDealCreation(ctx, createdOpportunityId);
+	}
+	if (slackJoinEventOpportunityId) {
+		await emitDomainEvent(ctx, {
+			tenantId,
+			entityType: "opportunity",
+			entityId: slackJoinEventOpportunityId,
+			eventType: "slack_qualified_lead_booked",
+			source: "pipeline",
+			// transitionOpportunity recorded the status change.
+			metadata: {
+				leadId: lead._id,
+				meetingId,
+			},
+			occurredAt: now,
+		});
+	}
+
+	// Update denormalized meeting refs on opportunity for efficient queries
+	await updateOpportunityMeetingRefs(ctx, opportunityId);
+	await rebuildQualificationRowsForOpportunity(ctx, opportunityId);
+
+	// === Feature E: Create leadIdentifier records ===
+	await createLeadIdentifiers(
+		ctx,
+		tenantId,
+		lead._id,
+		meetingId,
+		leadIdentifiers.email,
+		leadIdentifiers.rawEmail,
+		leadIdentifiers.phone,
+		socialHandle,
+		now,
+		provider === "calvana" ? "calvana_booking" : "calendly_booking",
+	);
+	await updateLeadSearchText(ctx, lead._id);
+	// === End Feature E ===
+}

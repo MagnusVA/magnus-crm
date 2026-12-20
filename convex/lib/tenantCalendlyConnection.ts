@@ -35,6 +35,8 @@ export type TenantCalendlyConnectionState = {
   webhookSecret?: string;
   connectionStatus?: StoredCalendlyConnectionStatus;
   lastHealthCheckAt?: number;
+  lastWebhookVerifiedAt?: number;
+  deliveryGapAt?: number;
   webhookProvisioningStartedAt?: number;
   eventTypeSyncLockUntil?: number;
   lastEventTypeSyncStartedAt?: number;
@@ -58,6 +60,7 @@ export type TenantCalendlyConnectionPatch = {
   webhookSecret?: string | undefined;
   connectionStatus?: StoredCalendlyConnectionStatus | undefined;
   lastHealthCheckAt?: number | undefined;
+  deliveryGapAt?: number | undefined;
   webhookProvisioningStartedAt?: number | undefined;
   eventTypeSyncLockUntil?: number | undefined;
   lastEventTypeSyncStartedAt?: number | undefined;
@@ -192,6 +195,8 @@ function mapStoredConnection(
       connectionStatus: connection.connectionStatus,
     }),
     lastHealthCheckAt: connection.lastHealthCheckAt,
+    lastWebhookVerifiedAt: connection.lastWebhookVerifiedAt,
+    deliveryGapAt: connection.deliveryGapAt,
     webhookProvisioningStartedAt: connection.webhookProvisioningStartedAt,
     eventTypeSyncLockUntil: connection.eventTypeSyncLockUntil,
     lastEventTypeSyncStartedAt: connection.lastEventTypeSyncStartedAt,
@@ -234,6 +239,7 @@ export function toStoredPatch(
   }
   if ("webhookUri" in patch) {
     storedPatch.calendlyWebhookUri = patch.webhookUri;
+    storedPatch.lastWebhookVerifiedAt = undefined;
   }
   if ("webhookSecret" in patch) {
     storedPatch.calendlyWebhookSigningKey = patch.webhookSecret;
@@ -244,6 +250,7 @@ export function toStoredPatch(
   if ("lastHealthCheckAt" in patch) {
     storedPatch.lastHealthCheckAt = patch.lastHealthCheckAt;
   }
+  if ("deliveryGapAt" in patch) storedPatch.deliveryGapAt = patch.deliveryGapAt;
   if ("webhookProvisioningStartedAt" in patch) {
     storedPatch.webhookProvisioningStartedAt =
       patch.webhookProvisioningStartedAt;
@@ -273,6 +280,13 @@ export function toStoredPatch(
   }
 
   return storedPatch;
+}
+
+// Provisioning makes at most four HTTP calls with a 30-second timeout each.
+// A stopped action must not block reconnect or workspace teardown forever.
+export function webhookSetupInProgress(connection: { webhookProvisioningStartedAt?: number } | null) {
+  const started = connection?.webhookProvisioningStartedAt;
+  return started !== undefined && Date.now() - started < 150_000;
 }
 
 export async function getStoredTenantCalendlyConnection(

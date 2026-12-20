@@ -13,6 +13,7 @@ export const MAX_DASHBOARD_CUSTOM_DAYS = 120;
 export type DashboardRangeValidationOptions = {
 	/** `null` permits an unbounded calendar range for a snapshot-backed view. */
 	maxDays?: number | null;
+	minDate?: string;
 };
 
 export const OPERATIONS_DASHBOARD_RANGE_VALIDATION: DashboardRangeValidationOptions =
@@ -105,6 +106,9 @@ export function validateCustomDashboardRange(args: {
 		args.endBusinessDateInclusive,
 	);
 	if (days === null) return "Choose valid calendar dates.";
+	if (options.minDate && args.startBusinessDate < options.minDate) {
+		return `Choose a start date on or after ${options.minDate}.`;
+	}
 	const maxDays =
 		options.maxDays === undefined
 			? MAX_DASHBOARD_CUSTOM_DAYS

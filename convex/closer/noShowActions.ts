@@ -1,3 +1,6 @@
+import { ownsMeeting } from "../lib/outcomeEligibility";
+import { canReturnToOpenDeal, protectsDeal } from "../lib/bookingSlots";
+import { buildTaskLink, returnTarget } from "../lib/taskLinks";
 import { v, type Infer } from "convex/values";
 import type { Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
@@ -13,7 +16,6 @@ import { rejectRequest } from "../lib/observability/errors";
 import { validateMeetingTransition } from "../lib/statusTransitions";
 import {
   assertCoreRole,
-  personalCalendarMissing,
   provenanceMetadata,
   toCheckResult,
   WEB,
@@ -88,8 +90,8 @@ async function checkNoShow(
     throw new Error("Opportunity not found");
   }
   const now = Date.now();
-  // A deal awaiting its call's result, which a no-show always closes.
-  assertCanRecordMeetingOutcome({
+  // Check this call independently of the other appointments on its deal.
+  await assertCanRecordMeetingOutcome(ctx, {
     meeting,
     opportunity,
     userId,
@@ -155,15 +157,17 @@ export async function recordNoShow(
 
   const normalizedNote = normalizeOptionalString(note);
 
-  // Booked (or Call held) -> Closed lost: a missed meeting's loss names no person.
-  await transitionOpportunity(ctx, opportunity._id, {
-    to: { stage: "closed", outcome: "lost" },
-    fields: { updatedAt: now, ...missedMeetingLoss("no_show", now) },
-    source: "closer",
-    actorUserId: userId,
-    reason,
-    occurredAt: now,
-  });
+  const keepOpen = await protectsDeal(ctx,meeting);
+  if (!keepOpen) {
+    await transitionOpportunity(ctx, opportunity._id, {
+      to: { stage: "closed", outcome: "lost" },
+      fields: { updatedAt: now, ...missedMeetingLoss("no_show", now) },
+      source: "closer",
+      actorUserId: userId,
+      reason,
+      occurredAt: now,
+    });
+  }
   await completeMeetingForOutcome(ctx, {
     meetingId: meeting._id,
     opportunityId: opportunity._id,
@@ -171,6 +175,7 @@ export async function recordNoShow(
     recordedAt: now,
     extraMeetingPatch: {
       noShowMarkedAt: now,
+      noShowKeptOpen: keepOpen || undefined,
       noShowReason: reason,
       noShowNote: normalizedNote,
       noShowMarkedByUserId: userId,
@@ -224,7 +229,7 @@ async function checkUndoNoShow(
   if (!opportunity || opportunity.tenantId !== tenantId) {
     throw new Error("Opportunity not found");
   }
-  if (role === "closer" && opportunity.assignedCloserId !== userId) {
+  if (role === "closer" && !ownsMeeting(meeting, opportunity, userId)) {
     throw rejectRequest("no_show.undo_not_yours", "Not your meeting.", {
       meetingId: meeting._id,
     });
@@ -249,9 +254,9 @@ async function checkUndoNoShow(
   // a follow-up or a newer booking has moved the deal on. Marking a no-show
   // writes the deal's `lostAt` and the meeting's `noShowMarkedAt` at once.
   if (
-    !canSendRescheduleLink(opportunity) ||
     meeting.noShowMarkedAt === undefined ||
-    opportunity.lostAt !== meeting.noShowMarkedAt
+    (meeting.noShowKeptOpen ? !await canReturnToOpenDeal(ctx, opportunity, meeting) :
+      !canSendRescheduleLink(opportunity) || opportunity.lostAt !== meeting.noShowMarkedAt)
   ) {
     throw rejectRequest(
       "no_show.undo_deal_moved",
@@ -292,6 +297,7 @@ export async function undoNoShowCore(
     noShowNote: undefined,
     noShowMarkedByUserId: undefined,
     noShowSource: undefined,
+    noShowKeptOpen: undefined,
   });
   await emitDomainEvent(ctx, {
     tenantId,
@@ -305,6 +311,7 @@ export async function undoNoShowCore(
     metadata: provenanceMetadata(provenance),
     occurredAt: now,
   });
+  if (meeting.noShowKeptOpen) return;
   // Closed lost (no-show) -> Booked: the call's result is owed again.
   await transitionOpportunity(ctx, opportunity._id, {
     to: { stage: "booked" },
@@ -345,14 +352,6 @@ export const createNoShowRescheduleLink = mutation({
   handler: async (ctx, { opportunityId, meetingId }) => {
     const { userId, tenantId } = await requireTenantUser(ctx, ["closer"]);
 
-    const user = await ctx.db.get("users", userId);
-    if (!user) {
-      throw new Error("User not found");
-    }
-    if (!user.personalEventTypeUri) {
-      throw personalCalendarMissing();
-    }
-
     const opportunity = await ctx.db.get("opportunities", opportunityId);
     if (!opportunity || opportunity.tenantId !== tenantId) {
       throw new Error("Opportunity not found");
@@ -360,17 +359,18 @@ export const createNoShowRescheduleLink = mutation({
     if (opportunity.assignedCloserId !== userId) {
       throw new Error("Not your opportunity");
     }
-    if (!canSendRescheduleLink(opportunity)) {
+    const meeting = await ctx.db.get("meetings", meetingId);
+    const keepOpen = !!meeting && await canReturnToOpenDeal(ctx, opportunity, meeting);
+    if (!canSendRescheduleLink(opportunity) && !keepOpen) {
       throw new Error(
         `Reschedule is only available on a deal a no-show closed (current: "${describeDealState(opportunity)}")`,
       );
     }
 
-    const meeting = await ctx.db.get("meetings", meetingId);
     if (
       !meeting ||
       meeting.tenantId !== tenantId ||
-      meeting.opportunityId !== opportunityId
+      meeting.opportunityId !== opportunityId || !ownsMeeting(meeting, opportunity, userId)
     ) {
       throw new Error("Meeting not found or does not belong to this opportunity");
     }
@@ -380,18 +380,9 @@ export const createNoShowRescheduleLink = mutation({
       );
     }
 
-    let schedulingLinkUrl: string;
-    try {
-      const bookingUrl = new URL(user.personalEventTypeUri);
-      bookingUrl.searchParams.set("utm_source", "ptdom");
-      bookingUrl.searchParams.set("utm_medium", "noshow_resched");
-      bookingUrl.searchParams.set("utm_campaign", opportunityId);
-      bookingUrl.searchParams.set("utm_content", meetingId);
-      bookingUrl.searchParams.set("utm_term", userId);
-      schedulingLinkUrl = bookingUrl.toString();
-    } catch {
-      throw new Error("Personal calendar URL is invalid");
-    }
+    const target = await returnTarget(ctx, opportunity, userId);
+    const link = buildTaskLink(target, opportunityId, "noshow_resched", meetingId);
+    const { schedulingLinkUrl } = link;
 
     const now = Date.now();
     const followUpId = await ctx.db.insert("followUps", {
@@ -400,7 +391,7 @@ export const createNoShowRescheduleLink = mutation({
       leadId: opportunity.leadId,
       closerId: userId,
       type: "scheduling_link",
-      schedulingLinkUrl,
+      ...link,
       reason: "no_show_follow_up",
       status: "pending",
       sourceMeetingId: meetingId,
@@ -411,7 +402,7 @@ export const createNoShowRescheduleLink = mutation({
 
     // Closed lost (no-show) -> Follow-up, after the link: the status reads it
     // as `reschedule_link_sent`.
-    await transitionOpportunity(ctx, opportunityId, {
+    if (!keepOpen) await transitionOpportunity(ctx, opportunityId, {
       to: { stage: "follow_up" },
       fields: { updatedAt: now },
       exception: "missed_meeting_next_step",

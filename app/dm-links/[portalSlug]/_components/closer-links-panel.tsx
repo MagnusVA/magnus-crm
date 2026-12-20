@@ -1,8 +1,9 @@
 "use client";
 
 import { CheckIcon, ChevronRightIcon, CopyIcon } from "lucide-react";
+import { TranslatableText } from "@/components/translatable-text";
 import { cn } from "@/lib/utils";
-import type { PortalPhoneCloser } from "./portal-types";
+import type { PortalPhoneCloser, PortalProgram } from "./portal-types";
 import { CloserInitials, PORTAL_LABEL } from "./portal-ui";
 
 export type LinkMode = "programs" | "closers";
@@ -10,9 +11,11 @@ export type LinkMode = "programs" | "closers";
 /** "Program links" or "Closer links", on the dark header under the greeting. */
 export function LinkModeSwitch({
 	mode,
+	disabled,
 	onChange,
 }: {
 	mode: LinkMode;
+	disabled: boolean;
 	onChange: (mode: LinkMode) => void;
 }) {
 	return (
@@ -33,9 +36,10 @@ export function LinkModeSwitch({
 						key={value}
 						type="button"
 						aria-pressed={on}
+						disabled={disabled}
 						onClick={() => onChange(value)}
 						className={cn(
-							"h-[30px] flex-1 rounded-[6px] font-condensed text-[13px] leading-none font-semibold tracking-[0.04em] text-board-muted outline-none focus-visible:ring-2 focus-visible:ring-primary/60 sm:h-[26px] sm:text-[12.5px]",
+							"h-[30px] flex-1 rounded-[6px] font-condensed text-[13px] leading-none font-semibold tracking-[0.04em] text-board-muted outline-none focus-visible:ring-2 focus-visible:ring-primary/60 disabled:opacity-60 sm:h-[26px] sm:text-[12.5px]",
 							on && "bg-board-foreground text-board",
 						)}
 					>
@@ -58,17 +62,17 @@ export function CloserLinksPanel({
 	onSelect,
 	flashKey,
 	disabled,
-	error,
+	selectionDisabled,
 	onCopy,
 }: {
 	phoneClosers: PortalPhoneCloser[];
-	programs: Array<{ id: string; name: string }>;
+	programs: PortalProgram[];
 	selected: PortalPhoneCloser | null;
 	onSelect: (closer: PortalPhoneCloser | null) => void;
 	flashKey: string | null;
 	disabled: boolean;
-	error: string | null;
-	onCopy: (closer: PortalPhoneCloser, program: { id: string; name: string }) => void;
+	selectionDisabled: boolean;
+	onCopy: (closer: PortalPhoneCloser, program: PortalProgram) => void;
 }) {
 	if (!selected) {
 		return (
@@ -78,6 +82,7 @@ export function CloserLinksPanel({
 					<button
 						key={closer.id}
 						type="button"
+					disabled={selectionDisabled}
 						onClick={() => onSelect(closer)}
 						className="flex min-h-[48px] items-center gap-2.5 rounded-[7px] border border-input bg-card px-2.5 py-2 text-left outline-none hover:border-foreground focus-visible:border-foreground focus-visible:ring-2 focus-visible:ring-ring/40"
 					>
@@ -102,50 +107,68 @@ export function CloserLinksPanel({
 				</div>
 				<button
 					type="button"
+					disabled={selectionDisabled}
 					onClick={() => onSelect(null)}
-					className="text-[12.5px] font-medium whitespace-nowrap text-primary-ink underline underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+					className="text-[12.5px] font-medium whitespace-nowrap text-primary-ink underline underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
 				>
 					Change
 				</button>
 			</div>
-			{error ? (
-				<p role="alert" className="rounded-[7px] border border-danger-ink/30 bg-card px-2.5 py-2 text-[12.5px] text-danger-ink">
-					{error}
-				</p>
-			) : null}
 			<h2 className={cn(PORTAL_LABEL, "px-0.5 pt-1.5")}>Which program?</h2>
-			{programs.map((program) => {
-				const key = `${selected.id}:${program.id}`;
-				const copied = flashKey === key;
-				return (
-					<button
-						key={program.id}
-						type="button"
-						onClick={() => onCopy(selected, program)}
-						disabled={disabled}
-						aria-label={`Copy ${selected.displayName}'s ${program.name} link`}
-						className={cn(
-							"flex min-h-[48px] min-w-0 items-center justify-between gap-1.5 rounded-[7px] border border-input bg-card py-1.5 pr-2.5 pl-2.5 text-left transition-colors duration-150 outline-none hover:border-foreground focus-visible:border-foreground focus-visible:ring-2 focus-visible:ring-ring/40 active:scale-[0.99] disabled:cursor-default disabled:opacity-55 disabled:hover:border-input sm:min-h-[42px]",
-							copied && "border-primary bg-primary text-board hover:border-primary",
-						)}
-					>
-						<span className="flex min-w-0 flex-col">
-							<span className="truncate text-[14px] leading-tight font-semibold sm:text-[13.5px]">
-								{program.name}
-							</span>
-							<span className={cn("mt-[3px] text-[12px]", copied ? "text-board" : "text-muted-foreground")}>
-								{copied ? "Copied" : "Tap to copy"}
-							</span>
-						</span>
-						{copied ? (
-							<CheckIcon aria-hidden className="size-[15px] flex-none" />
-						) : (
-							<CopyIcon aria-hidden className="size-[15px] flex-none" />
-						)}
-					</button>
-				);
-			})}
+			{programs.map((program) => (
+				<CopyLinkRow
+					key={program.id}
+					name={program.name}
+					label={`Copy ${selected.displayName}'s ${program.name} link`}
+					copied={flashKey === `${selected.id}:${program.id}`}
+					disabled={disabled}
+					onCopy={() => onCopy(selected, program)}
+				/>
+			))}
 		</section>
+	);
+}
+
+export function CopyLinkRow({
+	name,
+	detail,
+	label,
+	copied,
+	disabled,
+	onCopy,
+}: {
+	name: string;
+	detail?: string;
+	label?: string;
+	copied: boolean;
+	disabled: boolean;
+	onCopy: () => void;
+}) {
+	return (
+		<button
+			type="button"
+			onClick={onCopy}
+			disabled={disabled}
+			aria-label={label ?? `Copy ${name} link${detail ? `, ${detail}` : ""}`}
+			className={cn(
+				"flex min-h-[48px] w-full min-w-0 items-center justify-between gap-1.5 rounded-[7px] border border-input bg-card py-1.5 pr-2.5 pl-2.5 text-left transition-colors duration-150 outline-none hover:border-foreground focus-visible:border-foreground focus-visible:ring-2 focus-visible:ring-ring/40 active:scale-[0.99] disabled:cursor-default disabled:opacity-55 disabled:hover:border-input sm:min-h-[42px]",
+				copied && "border-primary bg-primary text-board hover:border-primary",
+			)}
+		>
+			<span className="flex min-w-0 flex-col">
+				<span className="truncate text-[14px] leading-tight font-semibold sm:text-[13.5px]">
+					{name}
+				</span>
+				<span className={cn("mt-[3px] text-[12px]", copied ? "text-board" : "text-muted-foreground")}>
+					<TranslatableText>{copied ? "Copied" : (detail ?? "Tap to copy")}</TranslatableText>
+				</span>
+			</span>
+			{copied ? (
+				<CheckIcon aria-hidden className="size-[15px] flex-none" />
+			) : (
+				<CopyIcon aria-hidden className="size-[15px] flex-none" />
+			)}
+		</button>
 	);
 }
 
@@ -159,14 +182,15 @@ export async function copyServerLink(
 	link: Promise<string | null>,
 ): Promise<"copied" | "manual" | "refused"> {
 	if (typeof ClipboardItem !== "undefined" && typeof navigator.clipboard?.write === "function") {
+		const text = link.then((url) => {
+			if (url === null) throw new Error("Link refused");
+			return new Blob([url], { type: "text/plain" });
+		});
+		// A browser can reject the clipboard request before reading the item.
+		void text.catch(() => {});
 		try {
 			await navigator.clipboard.write([
-				new ClipboardItem({
-					"text/plain": link.then((url) => {
-						if (url === null) throw new Error("refused");
-						return new Blob([url], { type: "text/plain" });
-					}),
-				}),
+				new ClipboardItem({ "text/plain": text }),
 			]);
 			return "copied";
 		} catch {

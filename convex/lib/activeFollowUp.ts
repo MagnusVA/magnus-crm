@@ -1,3 +1,4 @@
+import { pendingLink } from "./taskLinks";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { awaitsCallResult, describeDealState } from "../opportunities/dealGuards";
@@ -58,8 +59,16 @@ export function toActiveFollowUpSummary(
 export async function loadActiveFollowUpSummary(
   ctx: QueryCtx | MutationCtx,
   opportunityId: Id<"opportunities">,
+  meetingId?: Id<"meetings">,
 ): Promise<ActiveFollowUpSummary | null> {
-  return toActiveFollowUpSummary(await loadActiveFollowUpDoc(ctx, opportunityId));
+  const pending = await ctx.db.query("followUps")
+    .withIndex("by_opportunityId_and_status_and_reason",q=>q.eq("opportunityId", opportunityId)
+      .eq("status","pending")).take(50);
+  const followUp = pending.filter(t => !meetingId || !t.sourceMeetingId || t.sourceMeetingId === meetingId)
+    .sort((a,b) => b.createdAt - a.createdAt)[0];
+  if (!followUp) return null;
+  const link = await pendingLink(ctx, followUp);
+  return toActiveFollowUpSummary({...followUp, schedulingLinkUrl:link?.url});
 }
 
 /**

@@ -87,6 +87,7 @@ export const meetingDetailValidator = v.object({
   dmCloser: v.union(schema.doc("dmClosers"), v.null()),
   dmCloserIdentity: v.union(member, v.null()),
   dealAttribution: dealAttributionValidator,
+  canReturnToOpenDeal: v.boolean(),
   activeFollowUp: v.union(
     v.object({
       _id: v.id("followUps"),

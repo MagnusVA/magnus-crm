@@ -6,6 +6,11 @@ import type { DataModel, Doc, Id } from "../_generated/dataModel";
 import { internalMutation, internalQuery, type MutationCtx } from "../_generated/server";
 
 import { deleteLeadGenDealAggregate } from "../leadGen/leadGenDealsAggregate";
+import {
+  getTenantCalendlyConnectionState,
+  updateTenantCalendlyConnection,
+  webhookSetupInProgress,
+} from "../lib/tenantCalendlyConnection";
 import { rejectRequest } from "../lib/observability/errors";
 import { resparkResultsByWorker } from "../lib/respark/items";
 import { deleteResparkPoolEntry } from "../lib/respark/state";
@@ -16,6 +21,13 @@ const DOMAIN_EVENT_CLEANUP_BATCH_SIZE = 40;
 
 // Each tenant-scoped table, with an index whose first field is tenantId.
 const TENANT_INDEX_BY_TABLE = {
+  calvanaConnections: "by_tenantId",
+  calvanaSetups: "by_tenantId",
+  calvanaObjects: "by_tenantId_and_subjectId",
+  calvanaReceipts: "by_tenantId_and_eventId",
+  bookingCommands: "by_tenantId_and_requestId",
+  bookingProviderChanges: "by_tenantId_and_changedAt",
+  calvanaBudgets: "by_tenantId_and_name",
   calendlyOrgMembers: "by_tenantId_and_calendlyUserUri",
   billingExportEvents: "by_tenantId_and_createdAt",
   billingOpsReadinessChecks: "by_tenantId_and_checkedAt",
@@ -78,10 +90,20 @@ function requireCleanedFathomGrant(grant: Doc<"fathomGrants">) {
 }
 
 export const suspendTenantForTeardown = internalMutation({
-  args: { tenantId: v.id("tenants") },
+  args: { tenantId: v.id("tenants"), deletedWebhookUri: v.optional(v.string()) },
   returns: v.null(),
-  handler: async (ctx, { tenantId }) => {
-    // The OAuth start and activation mutations read this tenant in their writes.
+  handler: async (ctx, { tenantId, deletedWebhookUri }) => {
+    // Teardown and new subscription/refresh attempts read the same two rows.
+    // Never revoke a stale grant or drop a replacement endpoint on the floor.
+    const conn = await getTenantCalendlyConnectionState(ctx, tenantId);
+    if (webhookSetupInProgress(conn) || (conn?.refreshLockUntil ?? 0) > Date.now() ||
+        conn?.webhookUri !== deletedWebhookUri) {
+      throw new Error("Calendly setup or refresh is in progress. Retry workspace removal shortly.");
+    }
+    if (deletedWebhookUri) {
+      // A later Calvana or Fathom cleanup may need to retry after token expiry.
+      await updateTenantCalendlyConnection(ctx, tenantId, { webhookUri: undefined });
+    }
     await ctx.db.patch("tenants", tenantId, { status: "suspended" });
     return null;
   },

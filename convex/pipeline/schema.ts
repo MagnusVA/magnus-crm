@@ -180,6 +180,9 @@ export const pipelineTables = {
     holdKey: v.optional(v.string()),
     // When Slack was told about a held booking that has no review.
     heldAlertedAt: v.optional(v.number()),
+    // Only an explicit recovery attempt for an off-provider booking can
+    // admit this one invitation. The recovery log identifies the admin.
+    providerApprovedAt: v.optional(v.number()),
   })
     .index("by_tenantId_and_key", ["tenantId", "key"])
     .index("by_rawEventId", ["rawEventId"])

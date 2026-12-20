@@ -16,13 +16,15 @@ import {
 } from "../lib/workosUserId";
 import { requireIdentity } from "../requireIdentity";
 import { internal } from "../_generated/api";
+import { sha256Hex } from "../lib/secretBox";
 import { ensureUserTeamMember } from "../lib/teamMembers";
 
 export const redeemInviteAndCreateUser = mutation({
   args: {
     workosOrgId: v.string(),
+    inviteToken: v.optional(v.string()),
   },
-  handler: async (ctx, { workosOrgId }) => {
+  handler: async (ctx, { workosOrgId, inviteToken }) => {
     const orgIdValidation = validateRequiredString(workosOrgId, {
       fieldName: "WorkOS organization ID",
     });
@@ -58,6 +60,12 @@ export const redeemInviteAndCreateUser = mutation({
       throw new Error("No tenant found for this organization");
     }
 
+    if (tenant.status === "invite_expired" ||
+        (tenant.status === "pending_signup" && Date.now() > tenant.inviteExpiresAt)) {
+      throw new Error("This invitation has expired. Request a new invite.");
+    }
+    if (tenant.status === "suspended") throw new Error("This workspace is suspended.");
+
     let existingUser = null;
     for (const candidateWorkosUserId of getWorkosUserIdCandidates(workosUserId)) {
       existingUser = await ctx.db
@@ -69,6 +77,24 @@ export const redeemInviteAndCreateUser = mutation({
       }
     }
 
+    // React can retry redemption after the original invite has expired. Only
+    // the same active owner may resume an already-claimed setup.
+    if (tenant.status !== "pending_signup" || tenant.inviteRedeemedAt !== undefined || tenant.tenantOwnerId) {
+      if (!existingUser || existingUser.tenantId !== tenant._id || !existingUser.isActive ||
+          existingUser.deletedAt || existingUser._id !== tenant.tenantOwnerId || existingUser.role !== "tenant_master") {
+        throw new Error("Only the workspace owner can resume this setup.");
+      }
+      return { tenantId: tenant._id, companyName: tenant.companyName, alreadyRedeemed: true, status: tenant.status };
+    }
+
+    // A WorkOS access token can omit email. In that case require possession
+    // of the original invitation, including across the sign-up redirect.
+    const matchesInvite = identity.email
+      ? identity.email.trim().toLowerCase() === tenant.contactEmail.trim().toLowerCase()
+      : !!inviteToken && inviteToken.length <= 4096 && await sha256Hex(inviteToken) === tenant.inviteTokenHash;
+    if (!matchesInvite) {
+      throw new Error("Sign in with the invited email to claim this workspace.");
+    }
     let userId: Id<"users">;
 
     if (!existingUser) {
@@ -128,50 +154,30 @@ export const redeemInviteAndCreateUser = mutation({
       role: existingUser?.role ?? "tenant_master",
     });
 
-    let nextTenantStatus = tenant.status;
-    const tenantPatch: {
-      tenantOwnerId?: Id<"users">;
-      inviteRedeemedAt?: number;
-      status?: typeof tenant.status;
-    } = {};
-
-    if (tenant.tenantOwnerId !== userId) {
-      tenantPatch.tenantOwnerId = userId;
-    }
-
-    if (tenant.status === "pending_signup") {
-      tenantPatch.inviteRedeemedAt = Date.now();
-      tenantPatch.status = "pending_calendly";
-      nextTenantStatus = "pending_calendly";
-    }
-
-    if (Object.keys(tenantPatch).length > 0) {
-      await ctx.db.patch("tenants", tenant._id, tenantPatch);
-    }
-
-    const roleAssignmentScheduled =
-      tenant.status === "pending_signup" || tenant.tenantOwnerId !== userId;
-    if (roleAssignmentScheduled) {
-      await ctx.scheduler.runAfter(0, internal.workos.roles.assignRoleToMembership, {
-        workosUserId,
-        organizationId: tenant.workosOrgId,
-        roleSlug: "owner",
-      });
-    }
+    await ctx.db.patch("tenants", tenant._id, {
+      tenantOwnerId: userId,
+      inviteRedeemedAt: Date.now(),
+      status: "pending_calendly",
+    });
+    await ctx.scheduler.runAfter(0, internal.workos.roles.assignRoleToMembership, {
+      workosUserId,
+      organizationId: tenant.workosOrgId,
+      roleSlug: "owner",
+    });
 
     log.info("onboarding.invite_redeemed", {
       tenantId: tenant._id,
       userId,
       userCreated: !existingUser,
-      alreadyRedeemed: tenant.status !== "pending_signup",
-      status: nextTenantStatus,
-      roleAssignmentScheduled,
+      alreadyRedeemed: false,
+      status: "pending_calendly" as const,
+      roleAssignmentScheduled: true,
     });
     return {
       tenantId: tenant._id,
       companyName: tenant.companyName,
-      alreadyRedeemed: tenant.status !== "pending_signup",
-      status: nextTenantStatus,
+      alreadyRedeemed: false,
+      status: "pending_calendly" as const,
     };
   },
 });

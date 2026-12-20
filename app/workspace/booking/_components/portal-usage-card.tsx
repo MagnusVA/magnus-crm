@@ -104,7 +104,7 @@ export function PortalUsageCard() {
                     <span aria-hidden className="flex-none">
                       ·
                     </span>
-                    <CalendlyDot color={colorById.get(event.eventTypeConfigId)} />
+                    {event.eventTypeConfigId && <CalendlyDot color={colorById.get(event.eventTypeConfigId)} />}
                     <span className="truncate">{event.eventTypeName}</span>
                   </div>
                 </div>

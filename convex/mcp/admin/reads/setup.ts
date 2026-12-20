@@ -1,5 +1,7 @@
 import { v } from "convex/values";
 import { internalQuery } from "../../../_generated/server";
+import { getCalvana } from "../../../lib/bookingProvider";
+import { approved, roster, routeIssue } from "../../../calvana/catalog";
 import { listProgramsForTenant } from "../../../tenantPrograms/shared";
 import { buildCoverage } from "../../../bookingSetup/queriesCore";
 import { buildSlackInstallationStatus } from "../../../slack/channelsCore";
@@ -102,6 +104,28 @@ export const run = internalQuery({
         ),
       );
       isPartial = programs.length >= 200;
+    } else if ((area==="event_types" || area==="coverage") &&
+        (await ctx.db.get("tenants",me.tenantId))?.bookingProvider==="calvana") {
+      editor="/workspace/booking";
+      const conn=await getCalvana(ctx,me.tenantId);
+      const mappings=conn?.mappings;
+      if (conn && area==="event_types") {
+        items=conn.catalog.calendars.map(calendar=>{
+          const program=mappings?.calendars.find(c=>c.calendarId===calendar.id)?.programId;
+          return entry(calendar.id,calendar.name,!calendar.active?"gone":program?"sorted":"unsorted",
+            {provider:"calvana",programId:program??null,durationMinutes:calendar.duration,
+              hostCount:calendar.hosts.length},editor,"integration");
+        });
+      } else if (conn && mappings) {
+        const people=await roster(ctx,me.tenantId);
+        items=mappings.forms.map(route=>{
+          const form=conn.catalog.forms.find(f=>f.id===route.formId);
+          const ready=approved(conn) && !routeIssue(conn.catalog,mappings,people,route);
+          return entry(route.formId,form?.name ?? "Missing form",ready?"ready":"needs_review",
+            {provider:"calvana",purpose:route.purpose,shared:route.shared,
+              teams:route.teamIds.length,destinations:form?.calendars.length ?? 0},editor,"integration");
+        });
+      }
     } else if (area === "event_types") {
       editor = "/workspace/booking/event-types";
       const scan = await readLiveQueryRows(

@@ -1,0 +1,477 @@
+import { v } from "convex/values";
+import { internal } from "../_generated/api";
+import { internalMutation, type MutationCtx } from "../_generated/server";
+import type { Doc, Id } from "../_generated/dataModel";
+import { getCalvana, issuedWhileSelected } from "../lib/bookingProvider";
+import { heldWhileBooked, hasOtherScheduledCall, hasPayment, hasPendingWork } from "../lib/bookingSlots";
+import { patchMeetingLifecycle } from "../lib/meetingLifecycle";
+import { emitDomainEvent } from "../lib/domainEvents";
+import { missedMeetingLoss, transitionOpportunity } from "../lib/opportunityActivity";
+import { systemLossReasonOf } from "../opportunities/stages";
+import { requestMeetingProjection } from "../operations/meetingStats";
+import { positionOf } from "../pipeline/bookingTargets";
+import { book, evidence, hold, mappedHost } from "./bookings";
+import { contact, parseCalvanaEvent, type CalvanaEvent } from "./events";
+import { resolveExistingLeadIdentity } from "../leads/identityResolution";
+import { assertContactMatches } from "./contacts";
+import { objectState } from "./inbox";
+
+type BookingEvent = Pick<
+  Extract<CalvanaEvent, { kind: "booking" }>,
+  "type" | "booking" | "timestamp" | "previous"
+>;
+type ObjectState = Doc<"calvanaObjects">;
+type Applied = { meetingId?: Id<"meetings">; leadId?: Id<"leads">; ignored?: boolean; deleted?: boolean };
+
+function checkSlot(m: Doc<"meetings">, event: BookingEvent) {
+  const { booking, previous, type } = event;
+  const moved = type === "booking.rescheduled" || type === "booking.brought_forward";
+  const transfer = type === "booking.host_changed";
+  const restore = type === "booking.restored";
+  if (
+    !booking.host ||
+    !booking.startAt ||
+    !booking.endAt ||
+    booking.calendar?.id !== m.calvanaCalendarId ||
+    booking.prospect?.id !== m.calvanaProspectId ||
+    booking.form?.id !== m.calvanaFormId ||
+    booking.endAt <= booking.startAt
+  ) {
+    hold("The booking details do not match the original person and calendar.");
+  }
+  const start = moved
+    ? previous?.startAt
+    : restore
+      ? (previous?.startAt ?? booking.startAt)
+      : booking.startAt;
+  const end = moved ? previous?.endAt : restore ? (previous?.endAt ?? booking.endAt) : booking.endAt;
+  // Same-host moves omit the unchanged host from data.previous.
+  const host = transfer
+    ? previous?.host?.id
+    : moved || restore
+      ? (previous?.host?.id ?? booking.host.id)
+      : booking.host.id;
+  if (
+    start !== m.scheduledAt ||
+    !end ||
+    Math.round((end - start) / 60_000) !== m.durationMinutes ||
+    host !== m.calvanaHostId
+  )
+    hold("A prior move or transfer is missing. Replay the booking history.");
+  const expected =
+    type === "booking.cancelled"
+      ? "cancelled"
+      : restore || moved || transfer
+        ? "scheduled"
+        : m.status === "canceled"
+          ? "cancelled"
+          : "scheduled";
+  if (booking.status !== expected) hold("Review a missing change to the booking status.");
+  if (previous?.status && previous.status !== (m.status === "canceled" ? "cancelled" : "scheduled")) {
+    hold("The previous booking status does not match the current slot.");
+  }
+}
+
+export async function applySlot(
+  ctx: MutationCtx,
+  conn: Doc<"calvanaConnections">,
+  object: ObjectState,
+  row: Doc<"calvanaReceipts">,
+  event: BookingEvent,
+  staffCreate: boolean,
+): Promise<Applied> {
+  const { tenantId } = conn;
+  const { type, booking: b, timestamp: at } = event;
+  if (
+    !row.baseline &&
+    object.baselineAt !== undefined &&
+    at <= object.baselineAt &&
+    type !== "booking.created"
+  ) {
+    hold("This change predates a reviewed import. Reconcile the history before applying it.");
+  }
+  if (!object.meetingId) {
+    if (type !== "booking.created") hold("The original booking is missing. Sync its history first.");
+    const created = await book(ctx, conn, row, b, undefined, staffCreate);
+    await ctx.db.patch("calvanaObjects", object._id, { prospectId: b.prospect?.id, formId: b.form?.id });
+    return created;
+  }
+  if (type === "booking.created") return { meetingId: object.meetingId, ignored: true };
+  const m = await ctx.db.get("meetings", object.meetingId);
+  if (!m || m.tenantId !== tenantId || m.calvanaBookingId !== b.id) hold("Original slot not found.");
+  const deal = await ctx.db.get("opportunities", m.opportunityId);
+  if (!deal || deal.tenantId !== tenantId) hold("The original deal was removed or merged.");
+  checkSlot(m, event);
+  const current = { meetingId: m._id, leadId: deal.leadId };
+  const info = evidence(b, row.receivedAt);
+  const restore = type === "booking.restored";
+  const cancel = type === "booking.cancelled";
+  const move = type === "booking.rescheduled" || type === "booking.brought_forward";
+  if (!restore && !move && !cancel && type !== "booking.host_changed") {
+    // Never manufacture a result, Fathom match, suggestion or proof exception.
+    await ctx.db.patch("meetings", m._id, info);
+    return current;
+  }
+  const settled = positionOf(deal) === "won" || (await hasPayment(ctx, deal._id));
+  // A sale on a sibling leaves this invitation live. Keep following its
+  // signed moves, transfers and cancellation without changing the sale.
+  if (
+    (restore ? m.status !== "canceled" : m.status !== "scheduled") ||
+    (settled && (restore || row.baseline))
+  ) {
+    hold("The call has a result, payment or later decision. Review it before applying this change.");
+  }
+  const siblings = await hasOtherScheduledCall(ctx, m);
+  const tasks = await hasPendingWork(ctx, deal._id);
+  if (restore) {
+    if (object.cancellationReviewId) {
+      await ctx.db.patch("calvanaObjects", object._id, { cancellationReviewId: undefined });
+    }
+    if (m.calvanaCancellationLoss) {
+      if (
+        systemLossReasonOf(deal) !== "canceled" ||
+        m.canceledAt !== deal.lostAt ||
+        siblings ||
+        tasks ||
+        deal.updatedAt > (m.canceledAt ?? 0)
+      ) {
+        hold("The cancellation no longer owns this deal's loss.");
+      }
+      await transitionOpportunity(ctx, deal._id, {
+        to: { stage: "booked" },
+        exception: "calvana_restored",
+        fields: { updatedAt: at, cancellationReason: undefined },
+        source: "pipeline",
+        occurredAt: at,
+      });
+    } else if (positionOf(deal) === "lost") hold("A different decision closed this deal.");
+    if (b.startAt !== m.scheduledAt || b.endAt !== m.scheduledAt + m.durationMinutes * 60_000) {
+      const newSlot = await book(ctx, conn, row, b, m);
+      await requestMeetingProjection(ctx, tenantId, m._id);
+      return newSlot;
+    }
+  }
+  if (move || cancel) {
+    const lost =
+      cancel &&
+      !settled &&
+      !!m.assignedCloserId &&
+      m.assignedCloserId === deal.assignedCloserId &&
+      !siblings &&
+      !tasks &&
+      positionOf(deal) === "booked" &&
+      !(await heldWhileBooked(ctx, m));
+    await patchMeetingLifecycle(ctx, m._id, {
+      status: "canceled",
+      canceledAt: at,
+      calvanaCancellationLoss: lost,
+      ...(cancel ? info : {}),
+    });
+    await emitDomainEvent(ctx, {
+      tenantId,
+      entityType: "meeting",
+      entityId: m._id,
+      eventType: "meeting.canceled",
+      source: "pipeline",
+      fromStatus: "scheduled",
+      toStatus: "canceled",
+      occurredAt: at,
+      metadata: { source: "calvana", opportunityId: deal._id, moved: move },
+    });
+    // The slot really was cancelled. Surface the remaining owner decision
+    // without holding back further changes to the provider's invitation.
+    if (cancel && !lost && !settled && !siblings && !tasks && positionOf(deal) === "booked") {
+      await ctx.db.patch("calvanaObjects", object._id, { cancellationReviewId: row._id });
+    }
+    if (lost) {
+      await transitionOpportunity(ctx, deal._id, {
+        to: { stage: "closed", outcome: "lost" },
+        fields: { updatedAt: Math.max(at, deal.updatedAt), ...missedMeetingLoss("canceled", at) },
+        source: "pipeline",
+        occurredAt: at,
+      });
+    }
+    if (move) {
+      const replacement = await book(ctx, conn, row, b, m);
+      await requestMeetingProjection(ctx, tenantId, m._id);
+      return replacement;
+    }
+    return current;
+  }
+  const newHostId = b.host?.id;
+  if (
+    !newHostId ||
+    !conn.catalog.calendars.find((c) => c.id === m.calvanaCalendarId)?.hosts.includes(newHostId)
+  ) {
+    hold("Review this calendar's new host.");
+  }
+  const closer = await mappedHost(ctx, conn, newHostId);
+  await patchMeetingLifecycle(ctx, m._id, {
+    ...info,
+    assignedCloserId: closer._id,
+    calvanaHostId: newHostId,
+    ...(closer._id !== m.assignedCloserId ? { reassignedFromCloserId: m.assignedCloserId } : {}),
+    ...(restore
+      ? { status: "scheduled" as const, canceledAt: undefined, calvanaCancellationLoss: undefined }
+      : {}),
+  });
+  // Calvana controls the invitation. Only an authorized handoff in Magnus
+  // can transfer access to the deal, payments and the rest of its meetings.
+  await emitDomainEvent(ctx, {
+    tenantId,
+    entityType: "meeting",
+    entityId: m._id,
+    eventType: restore ? "meeting.restored" : "meeting.reassigned",
+    source: "pipeline",
+    fromStatus: m.status,
+    toStatus: "scheduled",
+    occurredAt: at,
+    metadata: {
+      source: "calvana",
+      opportunityId: deal._id,
+      fromCloserId: m.assignedCloserId,
+      toCloserId: closer._id,
+    },
+  });
+  return current;
+}
+
+// One submission can be copied to many replacement slots. Keep the deletion
+// marker forever and clear bounded batches, including long custom forms.
+async function removeAnswers(ctx: MutationCtx, obj: ObjectState, cursor: string | null = null) {
+  const page = await ctx.db
+    .query("meetings")
+    .withIndex("by_tenantId_and_calvanaSubmissionId", (q) =>
+      q.eq("tenantId", obj.tenantId).eq("calvanaSubmissionId", obj.subjectId),
+    )
+    .paginate({ cursor, numItems: 8 });
+  let repeat = false;
+  for (const meeting of page.page) {
+    const answers = await ctx.db
+      .query("meetingFormResponses")
+      .withIndex("by_meetingId", (q) => q.eq("meetingId", meeting._id))
+      .take(65);
+    for (const answer of answers.slice(0, 64)) {
+      if (answer.tenantId !== obj.tenantId) hold("Review the submission's tenant before removing answers.");
+      await ctx.db.delete("meetingFormResponses", answer._id);
+    }
+    repeat ||= answers.length > 64;
+  }
+  if (repeat || !page.isDone) {
+    await ctx.scheduler.runAfter(0, internal.calvana.apply.clearDeletedAnswers, {
+      id: obj._id,
+      cursor: repeat ? cursor : page.continueCursor,
+    });
+  }
+}
+
+export const clearDeletedAnswers = internalMutation({
+  args: { id: v.id("calvanaObjects"), cursor: v.union(v.string(), v.null()) },
+  handler: async (ctx, { id, cursor }): Promise<void> => {
+    const object = await ctx.db.get("calvanaObjects", id);
+    if (object?.deleted && object.subjectId.startsWith("sub_")) await removeAnswers(ctx, object, cursor);
+  },
+});
+
+async function applyActivity(
+  ctx: MutationCtx,
+  conn: Doc<"calvanaConnections">,
+  object: ObjectState,
+  e: Exclude<CalvanaEvent, { kind: "booking" }>,
+  details: ReturnType<typeof contact>,
+): Promise<Applied> {
+  if (e.kind === "unknown" || object.deleted) return { ignored: true };
+  if (e.type === "submission.deleted" || e.type === "note.deleted") {
+    if (e.kind === "submission") await removeAnswers(ctx, object);
+    await ctx.db.patch("calvanaObjects", object._id, {
+      authorId: undefined,
+      progress: undefined,
+      prospectId: undefined,
+      bookingId: undefined,
+      recoveryAt: undefined,
+      submittedAt: undefined,
+      routedCalendarId: undefined,
+      formId: undefined,
+      leadId: undefined,
+    });
+    return { deleted: true };
+  }
+  const prospectId =
+    e.kind === "prospect" ? e.subjectId : e.kind === "note" ? e.note.prospectId : e.submission.prospectId;
+  if (!prospectId) return { ignored: true };
+  const meeting = await ctx.db
+    .query("meetings")
+    .withIndex("by_tenantId_and_calvanaProspectId_and_createdAt", (q) =>
+      q.eq("tenantId", conn.tenantId).eq("calvanaProspectId", prospectId),
+    )
+    .order("desc")
+    .first();
+  const deal = meeting && (await ctx.db.get("opportunities", meeting.opportunityId));
+  let leadId = deal?.tenantId === conn.tenantId ? deal.leadId : object.leadId;
+  if (e.kind === "submission") {
+    const sub = e.submission;
+    const route = conn.mappings?.forms.find((f) => f.formId === sub.form?.id);
+    if (!route || !conn.approvedAt) {
+      if (object.recoveryAt) await ctx.db.patch("calvanaObjects", object._id, { recoveryAt: undefined });
+      return { ignored: true };
+    }
+    const form = conn.catalog.forms.find((f) => f.id === route.formId);
+    if (sub.routedCalendar && !form?.calendars.includes(sub.routedCalendar.id))
+      hold("Review the destination of this form.");
+    if (e.type === "submission.booked" && !sub.bookingId) hold("This submission is missing its booking.");
+    if (sub.bookingId) {
+      const booking = await objectState(ctx, conn.tenantId, sub.bookingId);
+      const slot = booking?.meetingId && (await ctx.db.get("meetings", booking.meetingId));
+      if (
+        slot &&
+        (slot.calvanaSubmissionId !== sub.id ||
+          slot.calvanaProspectId !== prospectId ||
+          slot.calvanaFormId !== sub.form?.id ||
+          slot.tenantId !== conn.tenantId ||
+          (sub.routedCalendar && slot.calvanaCalendarId !== sub.routedCalendar.id))
+      )
+        hold("Submission and call do not match.");
+    }
+    const submittedAt = sub.createdAt ?? object.submittedAt ?? sub.updatedAt ?? e.timestamp;
+    if (!sub.bookingId) {
+      const tenant = await ctx.db.get("tenants", conn.tenantId);
+      if (
+        !tenant ||
+        submittedAt < conn.connectedAt ||
+        !(await issuedWhileSelected(ctx, tenant, "calvana", submittedAt))
+      ) {
+        // Keep the receipt without prospecting on another provider's time.
+        await ctx.db.patch("calvanaObjects", object._id, { submittedAt, recoveryAt: undefined });
+        return { ignored: true };
+      }
+    }
+    const eligible =
+      sub.status === "partial" &&
+      !sub.bookingId &&
+      sub.qualified !== false &&
+      e.type === "submission.abandoned" &&
+      route.purpose !== "return" &&
+      (!meeting || meeting.createdAt < submittedAt) &&
+      !(await objectState(ctx, conn.tenantId, prospectId))?.spam;
+    // No person is created from an incomplete form. Strong evidence may
+    // record a single touch on an existing person, never a sale or DM credit.
+    if (
+      !object.leadId &&
+      !sub.bookingId &&
+      (sub.status === "partial" || sub.status === "completed") &&
+      sub.qualified !== false &&
+      details &&
+      (details.email || details.phone) &&
+      !(await objectState(ctx, conn.tenantId, prospectId))?.spam
+    ) {
+      const linked = await resolveExistingLeadIdentity(ctx, {
+        tenantId: conn.tenantId,
+        email: details.email,
+        phone: details.phone,
+        fullName: details.name,
+        identifierSource: "calvana_booking",
+        createdAt: submittedAt,
+      });
+      if (linked) {
+        if (linked.conflicts?.length || (leadId && linked.leadId !== leadId))
+          hold("Review conflicting form identifiers.");
+        leadId = linked.leadId;
+        await emitDomainEvent(ctx, {
+          tenantId: conn.tenantId,
+          entityType: "lead",
+          entityId: leadId,
+          eventType: "lead.calvana_form",
+          source: "pipeline",
+          occurredAt: submittedAt,
+          skipAnalytics: true,
+        });
+      }
+    }
+    await ctx.db.patch("calvanaObjects", object._id, {
+      prospectId,
+      formId: sub.form?.id,
+      progress: sub.status,
+      bookingId: sub.bookingId ?? undefined,
+      routedCalendarId: sub.routedCalendar?.id,
+      submittedAt,
+      recoveryAt: eligible ? e.timestamp : undefined,
+    });
+  } else if (e.kind === "prospect") {
+    if (!leadId) {
+      const linked = await ctx.db
+        .query("calvanaObjects")
+        .withIndex("by_tenantId_and_prospectId", (q) =>
+          q.eq("tenantId", conn.tenantId).eq("prospectId", prospectId),
+        )
+        .first();
+      if (!linked && e.prospect.spam !== true) return { ignored: true };
+      leadId = linked?.leadId;
+    }
+    if (leadId && details && !e.prospect.spam) {
+      try {
+        await assertContactMatches(ctx, conn.tenantId, leadId, details);
+      } catch {
+        hold("Review conflicting identifiers before using this Calvana contact.");
+      }
+    }
+    await ctx.db.patch("calvanaObjects", object._id, { prospectId, spam: e.prospect.spam });
+  } else {
+    if (!leadId) return { ignored: true };
+    await ctx.db.patch("calvanaObjects", object._id, { prospectId, authorId: e.note.authorId ?? undefined });
+  }
+  return { leadId };
+}
+
+export const event = internalMutation({
+  args: {
+    id: v.id("calvanaReceipts"),
+    raw: v.string(),
+    generation: v.number(),
+    commandId: v.optional(v.id("bookingCommands")),
+  },
+  handler: async (ctx, { id, raw, generation, commandId }): Promise<Applied> => {
+    const row = await ctx.db.get("calvanaReceipts", id);
+    const payload = JSON.parse(raw);
+    const e = parseCalvanaEvent(payload);
+    if (
+      !row ||
+      e.test ||
+      row.eventId !== e.id ||
+      row.workspaceId !== e.workspaceId ||
+      row.revision !== e.revision ||
+      row.subjectId !== (e.subjectId ?? e.id) ||
+      row.state !== "pending"
+    ) {
+      throw new Error("Invalid event receipt");
+    }
+    const conn = await getCalvana(ctx, row.tenantId);
+    const object = await objectState(ctx, row.tenantId, row.subjectId);
+    if (
+      !conn ||
+      conn.workspaceId !== row.workspaceId ||
+      conn.generation !== generation ||
+      !object ||
+      object.applied >= e.revision
+    )
+      throw new Error("Obsolete delivery");
+    if (e.kind !== "booking")
+      return applyActivity(
+        ctx,
+        conn,
+        object,
+        e,
+        e.kind === "submission"
+          ? contact(payload.data.object.prospect)
+          : e.kind === "prospect"
+            ? contact(payload.data.object)
+            : undefined,
+      );
+    const command = commandId && (await ctx.db.get("bookingCommands", commandId));
+    const staffCreate =
+      command?.tenantId === conn.tenantId &&
+      command.operation === "create" &&
+      command.eventId === e.id &&
+      command.providerBookingId === e.booking.id;
+    return applySlot(ctx, conn, object, row, e, staffCreate);
+  },
+});

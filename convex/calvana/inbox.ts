@@ -1,0 +1,552 @@
+import { ConvexError, v } from "convex/values";
+import type { Doc, Id } from "../_generated/dataModel";
+import { internal } from "../_generated/api";
+import {
+  httpAction,
+  internalAction,
+  internalMutation,
+  internalQuery,
+  mutation,
+  type ActionCtx,
+  type MutationCtx,
+  type QueryCtx,
+} from "../_generated/server";
+import { getCalvana, requireBookingAdmin } from "../lib/bookingProvider";
+import { sha256Hex } from "../lib/secretBox";
+import { open, request, seal } from "./api";
+import { WEBHOOK_PREFIX } from "./connections";
+import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaEvent } from "./events";
+import { verifyCalvanaSignature } from "./signature";
+import { z } from "zod";
+import { normalizeEmail, normalizePhone, isPlaceholderEmail } from "../lib/normalization";
+import { correlate } from "./commands";
+import { blockedReason } from "../pipeline/blocked";
+import { LATE_BOOKING, OUTSIDE_BOOKING_WINDOW } from "./bookings";
+import {
+  earlierBookingWaiting,
+  releaseNextHeldBooking,
+  WAITING_FOR_EARLIER_BOOKING,
+} from "../pipeline/holdOrder";
+
+type Scope = Pick<Doc<"calvanaConnections">, "tenantId" | "workspaceId" | "generation">;
+const receiptArg = { id: v.id("calvanaReceipts") };
+type Receipt = Doc<"calvanaReceipts">;
+const maxSize = 320 * 1024;
+
+export async function ingest(ctx: ActionCtx, scope: Scope, raw: string, fromLog: boolean): Promise<void> {
+  const event = parseCalvanaEvent(JSON.parse(raw));
+  if (event.test || event.workspaceId !== scope.workspaceId) throw new Error("Unexpected Calvana event");
+  const { tenantId, workspaceId, generation } = scope;
+  const created = event.kind === "booking" && event.type === "booking.created" ? event.booking : undefined;
+  const identity = created?.prospect;
+  const email = identity?.email && normalizeEmail(identity.email);
+  const strong =
+    email && !isPlaceholderEmail(email) ? email : identity?.phone && normalizePhone(identity.phone);
+  const identityKey = strong ? await sha256Hex(tenantId + ":" + strong) : undefined;
+  await ctx.runMutation(internal.calvana.inbox.receive, {
+    tenantId,
+    workspaceId,
+    generation,
+    fromLog,
+    identityKey,
+    eventId: event.id,
+    type: event.type,
+    subjectId: event.subjectId ?? event.id,
+    revision: event.revision,
+    occurredAt: created?.bookedAt ?? event.timestamp,
+    body: await seal(scope, "event:" + event.id, raw),
+  });
+}
+
+export const handle = httpAction(async (ctx, req) => {
+  const key = new URL(req.url).pathname.slice(WEBHOOK_PREFIX.length);
+  const reject = (status: number) => new Response(null, { status });
+  if (!/^[a-zA-Z0-9_-]{32,128}$/.test(key)) return reject(404);
+  if (Number(req.headers.get("content-length")) > maxSize) return reject(413);
+  const routeHash = await sha256Hex(key);
+  const scope = await ctx.runQuery(internal.calvana.connections.route, { routeHash });
+  if (!scope) return reject(404);
+  if (!scope.secret) return reject(503);
+  const bytes = await req.arrayBuffer();
+  if (bytes.byteLength > maxSize) return reject(413);
+  let raw: string;
+  try {
+    raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return reject(400);
+  }
+  const secret = await open(scope, "secret", scope.secret);
+  if (!(await verifyCalvanaSignature(raw, req.headers, [secret]))) return reject(401);
+  let event: CalvanaEvent;
+  try {
+    event = parseCalvanaEvent(JSON.parse(raw));
+  } catch {
+    return reject(400);
+  }
+  if (event.workspaceId !== scope.workspaceId || event.id !== req.headers.get("webhook-id"))
+    return reject(403);
+  if (event.test) {
+    if (scope.setupId && event.type === "booking.created") {
+      await ctx.runMutation(internal.calvana.connections.verify, {
+        id: scope.setupId,
+        routeHash,
+        workspaceId: scope.workspaceId,
+      });
+    }
+    return reject(204);
+  }
+  if (!scope.live) return reject(503);
+  // Never acknowledge a delivery until both the receipt and job are durable.
+  await ingest(ctx, scope, raw, false);
+  return reject(204);
+});
+
+export function objectState(ctx: Pick<QueryCtx, "db">, tenantId: Id<"tenants">, subjectId: string) {
+  return ctx.db
+    .query("calvanaObjects")
+    .withIndex("by_tenantId_and_subjectId", (q) => q.eq("tenantId", tenantId).eq("subjectId", subjectId))
+    .unique();
+}
+
+async function schedule(ctx: MutationCtx, id: Id<"calvanaReceipts">, delay = 0) {
+  await ctx.scheduler.runAfter(delay, internal.calvana.inbox.process, { id });
+}
+
+export const receive = internalMutation({
+  args: {
+    tenantId: v.id("tenants"),
+    workspaceId: v.string(),
+    generation: v.number(),
+    eventId: v.string(),
+    subjectId: v.string(),
+    type: v.string(),
+    revision: v.number(),
+    occurredAt: v.number(),
+    body: v.string(),
+    identityKey: v.optional(v.string()),
+    fromLog: v.boolean(),
+  },
+  handler: async (ctx, { generation, ...entry }) => {
+    const { tenantId, workspaceId, subjectId, eventId, revision } = entry;
+    const conn = await getCalvana(ctx, tenantId);
+    if (!conn || conn.generation !== generation || conn.workspaceId !== workspaceId) {
+      throw new Error("Calvana connection changed");
+    }
+    const duplicate = await ctx.db
+      .query("calvanaReceipts")
+      .withIndex("by_tenantId_and_eventId", (q) => q.eq("tenantId", tenantId).eq("eventId", eventId))
+      .unique();
+    if (duplicate) {
+      if (entry.fromLog && !duplicate.fromLog && duplicate.state === "pending") {
+        await ctx.db.patch("calvanaReceipts", duplicate._id, { fromLog: true });
+      }
+      return;
+    }
+    const obj = await objectState(ctx, tenantId, subjectId);
+    const old = !!obj && revision <= obj.applied;
+    if (!obj) {
+      await ctx.db.insert("calvanaObjects", {
+        tenantId,
+        workspaceId,
+        subjectId,
+        observed: revision,
+        applied: -1,
+      });
+    } else if (revision > obj.observed) {
+      await ctx.db.patch("calvanaObjects", obj._id, { observed: revision });
+    }
+    const id = await ctx.db.insert("calvanaReceipts", {
+      ...entry,
+      receivedAt: Date.now(),
+      state: old ? "ignored" : "pending",
+      body: old ? undefined : entry.body,
+    });
+    if (!old) await schedule(ctx, id);
+  },
+});
+
+export const pending = internalQuery({
+  args: receiptArg,
+  handler: async (ctx, { id }) => {
+    const row = await ctx.db.get("calvanaReceipts", id);
+    if (!row || (!row.body && !row.baseline) || row.state !== "pending") return null;
+    const tenant = await ctx.db.get("tenants", row.tenantId);
+    const conn = await getCalvana(ctx, row.tenantId);
+    const baselineAt =
+      row.type.startsWith("booking.") && !row.baseline
+        ? (await objectState(ctx, row.tenantId, row.subjectId))?.baselineAt
+        : undefined;
+    return tenant?.status === "active" && conn?.workspaceId === row.workspaceId
+      ? { row, conn, baselineAt }
+      : null;
+  },
+});
+
+// A worker can receive revision 8 before 3. Re-read the provider log in
+// publication order. Numbers may skip, so never wait for a literal revision 7.
+async function predecessors(ctx: ActionCtx, conn: Doc<"calvanaConnections">, row: Receipt) {
+  let cursor: string | undefined;
+  let sawCreate = false;
+  for (let page = 0; page < 10; page++) {
+    const result = (await request(ctx, conn, "/events", {
+      query: { object_id: row.subjectId, limit: 100, cursor },
+    })) as { data: unknown[]; has_more: boolean; next_cursor?: string };
+    for (const value of result.data) {
+      const event = parseCalvanaEvent(value);
+      if (event.id === row.eventId || event.revision >= row.revision) return sawCreate;
+      if (event.subjectId !== row.subjectId) throw new Error("Unexpected event object");
+      await ingest(ctx, conn, JSON.stringify(value), true);
+      if (event.type === "booking.created") sawCreate = true;
+    }
+    if (!result.has_more) return sawCreate;
+    if (!result.next_cursor || result.next_cursor === cursor) break;
+    cursor = result.next_cursor;
+  }
+  throw new Error("Incomplete event history");
+}
+
+export const missingBooking = internalQuery({
+  args: { tenantId: v.id("tenants"), bookingId: v.string() },
+  handler: async (ctx, { tenantId, bookingId }) => {
+    if ((await objectState(ctx, tenantId, bookingId))?.meetingId) return false;
+    const first = await ctx.db
+      .query("calvanaReceipts")
+      .withIndex("by_tenantId_and_subjectId_and_revision", (q) =>
+        q.eq("tenantId", tenantId).eq("subjectId", bookingId).gte("revision", 0),
+      )
+      .first();
+    return first?.type !== "booking.created";
+  },
+});
+
+// A submission can arrive before its booking or survive a lost delivery.
+// Only real booking events, or an approved current snapshot, can write calls.
+async function findBooking(ctx: ActionCtx, conn: Doc<"calvanaConnections">, row: Receipt, raw: string) {
+  const event = parseCalvanaEvent(JSON.parse(raw));
+  if (
+    event.kind !== "submission" ||
+    !event.submission.bookingId ||
+    !conn.mappings?.forms.some((f) => f.formId === event.submission.form?.id)
+  )
+    return;
+  const { tenantId, generation } = conn;
+  const bookingId = event.submission.bookingId;
+  if (!(await ctx.runQuery(internal.calvana.inbox.missingBooking, { tenantId, bookingId }))) return;
+  if (await predecessors(ctx, conn, { ...row, subjectId: bookingId, revision: Number.MAX_SAFE_INTEGER }))
+    return;
+  const at = Date.now();
+  const value = await request(ctx, conn, "/bookings/" + bookingId);
+  const booking = parseCalvanaBooking(value);
+  if (
+    booking.id !== bookingId ||
+    booking.submissionId !== event.subjectId ||
+    booking.prospect?.id !== event.submission.prospectId ||
+    booking.form?.id !== event.submission.form?.id
+  ) {
+    throw new Error("Submission does not match the current booking");
+  }
+  await ctx.runMutation(internal.calvana.sync.observe, {
+    tenantId,
+    generation,
+    raw: JSON.stringify(value),
+    at,
+  });
+}
+
+// Fetch only the missing answers. A later snapshot may have a new host or
+// time and has no event revision, so it must never replace the signed slot.
+const answerLabel = z.looseObject({ question_id: z.string(), question_text: z.string().nullish() });
+const fullAnswers = z.object({
+  object: z.literal("submission"),
+  id: z.string(),
+  booking_id: z.string(),
+  prospect: z.object({ id: z.string() }),
+  form: z.object({ id: z.string() }),
+  answers: z.array(answerLabel),
+});
+async function completeAnswers(ctx: ActionCtx, conn: Doc<"calvanaConnections">, raw: string) {
+  const envelope = JSON.parse(raw);
+  const event = parseCalvanaEvent(envelope);
+  if (event.kind !== "booking" || !event.booking.truncated || !event.booking.submissionId) return raw;
+  const b = event.booking;
+  const sub = fullAnswers.parse(await request(ctx, conn, "/submissions/" + b.submissionId));
+  if (
+    sub.id !== b.submissionId ||
+    sub.prospect.id !== b.prospect?.id ||
+    sub.booking_id !== b.id ||
+    sub.form.id !== b.form?.id
+  )
+    throw new Error("Mismatched submission");
+  const captured = z.array(answerLabel).parse(envelope.data.object.answers);
+  const labels = new Map(captured.map((a) => [a.question_id, a.question_text]));
+  envelope.data.object.answers = sub.answers.map((answer) => ({
+    ...answer,
+    question_text: labels.get(answer.question_id) ?? answer.question_text,
+  }));
+  return JSON.stringify(envelope);
+}
+
+export const process = internalAction({
+  args: receiptArg,
+  handler: async (ctx, { id }): Promise<void> => {
+    const work = await ctx.runQuery(internal.calvana.inbox.pending, { id });
+    if (!work) return;
+    const { row, conn } = work;
+    try {
+      if (row.baseline) {
+        if (row.proposal?.requiresOwner) {
+          // Discover any missing predecessors before attempting a correction.
+          await predecessors(ctx, conn, { ...row, revision: Number.MAX_SAFE_INTEGER });
+        }
+        const fresh = await request(ctx, conn, "/bookings/" + row.subjectId);
+        await ctx.runMutation(internal.calvana.sync.adopt, {
+          id,
+          raw: JSON.stringify(fresh),
+          generation: conn.generation,
+        });
+        return;
+      }
+      let raw = await open(conn, "event:" + row.eventId, work.row.body!);
+      if (row.type === "booking.created") raw = await completeAnswers(ctx, conn, raw);
+      if (row.type === "submission.booked") await findBooking(ctx, conn, row, raw);
+      if (!row.fromLog && row.type.startsWith("booking.") && row.type !== "booking.created") {
+        await predecessors(ctx, conn, row);
+      }
+      // An accepted snapshot has no event revision. Publication time alone
+      // cannot establish which side of the repair a delayed event belongs to.
+      let verifiedBaselineAt;
+      if (work.baselineAt !== undefined && row.occurredAt > work.baselineAt) {
+        const event = parseCalvanaEvent(JSON.parse(raw));
+        if (event.kind === "booking") {
+          const latest = parseCalvanaBooking(await request(ctx, conn, "/bookings/" + row.subjectId));
+          const b = event.booking;
+          if (
+            latest.id === b.id &&
+            latest.status === b.status &&
+            latest.startAt === b.startAt &&
+            latest.endAt === b.endAt &&
+            latest.host?.id === b.host?.id &&
+            latest.form?.id === b.form?.id &&
+            latest.calendar?.id === b.calendar?.id &&
+            latest.prospect?.id === b.prospect?.id
+          ) {
+            verifiedBaselineAt = work.baselineAt;
+          }
+        }
+      }
+      await ctx.runMutation(internal.calvana.inbox.commit, {
+        id,
+        raw,
+        generation: conn.generation,
+        verifiedBaselineAt,
+      });
+    } catch {
+      // Failed actions are not retried by the scheduler. Keep encrypted evidence
+      // and turn repeated failures into an operator-visible inbox entry.
+      await ctx.runMutation(internal.calvana.inbox.failed, { id });
+    }
+  },
+});
+
+export const failed = internalMutation({
+  args: receiptArg,
+  handler: async (ctx, { id }) => {
+    const row = await ctx.db.get("calvanaReceipts", id);
+    if (row?.state !== "pending") return;
+    const attempts = (row.attempts ?? 0) + 1;
+    const held = attempts >= 4;
+    await ctx.db.patch("calvanaReceipts", id, {
+      attempts,
+      ...(held
+        ? {
+            state: "held" as const,
+            reason: "Processing failed. Check the connection and retry.",
+          }
+        : {}),
+    });
+    if (!held) await schedule(ctx, id, attempts * 30_000);
+  },
+});
+
+async function first(ctx: MutationCtx, row: Receipt, state: "held" | "pending") {
+  return ctx.db
+    .query("calvanaReceipts")
+    .withIndex("by_tenantId_and_subjectId_and_state_and_revision", (q) =>
+      q.eq("tenantId", row.tenantId).eq("subjectId", row.subjectId).eq("state", state).gte("revision", 0),
+    )
+    .first();
+}
+
+export const commit = internalMutation({
+  args: {
+    ...receiptArg,
+    raw: v.string(),
+    generation: v.number(),
+    verifiedBaselineAt: v.optional(v.number()),
+  },
+  handler: async (ctx, { id, raw, generation, verifiedBaselineAt }) => {
+    const row = await ctx.db.get("calvanaReceipts", id);
+    if (!row || row.state !== "pending") return;
+    const { tenantId, subjectId } = row;
+    const tenant = await ctx.db.get("tenants", tenantId);
+    const conn = await getCalvana(ctx, tenantId);
+    const object = await objectState(ctx, tenantId, subjectId);
+    if (
+      tenant?.status !== "active" ||
+      !conn ||
+      conn.workspaceId !== row.workspaceId ||
+      conn.generation !== generation ||
+      !object
+    )
+      throw new Error("Stale worker");
+    if ((await first(ctx, row, "pending"))?._id !== id) return;
+    if (row.revision <= object.applied) {
+      await ctx.db.patch("calvanaReceipts", id, { state: "ignored", body: undefined });
+    } else {
+      const earlier = await first(ctx, row, "held");
+      if (earlier && earlier.revision < row.revision) return;
+      const event = parseCalvanaEvent(JSON.parse(raw));
+      if (
+        event.id !== row.eventId ||
+        event.workspaceId !== row.workspaceId ||
+        event.revision !== row.revision ||
+        event.test ||
+        (event.subjectId ?? event.id) !== subjectId
+      )
+        throw new Error("Invalid receipt");
+      if (
+        event.kind === "booking" &&
+        object.baselineAt !== undefined &&
+        event.timestamp > object.baselineAt &&
+        verifiedBaselineAt !== object.baselineAt
+      ) {
+        await ctx.db.patch("calvanaReceipts", id, {
+          state: "held",
+          reason: "The current invitation differs from this change after a reviewed import.",
+        });
+        return;
+      }
+      const match = event.kind === "booking" ? await correlate(ctx, row, event) : undefined;
+      if (match?.waiting) return;
+      // Competing echoes of the same staff create must all reach correlation,
+      // so an operator can attach the verified response without a queue cycle.
+      if (
+        !match?.command &&
+        row.identityKey &&
+        row.type === "booking.created" &&
+        (await earlierBookingWaiting(ctx, row, row.identityKey))
+      ) {
+        await ctx.db.patch("calvanaReceipts", id, { state: "held", reason: WAITING_FOR_EARLIER_BOOKING });
+        return;
+      }
+      // A subtransaction rolls back all CRM side effects if a later lifecycle
+      // guard holds the booking. The parent still records the reason.
+      try {
+        const applied: {
+          meetingId?: Id<"meetings">;
+          leadId?: Id<"leads">;
+          ignored?: boolean;
+          deleted?: boolean;
+        } = await ctx.runMutation(internal.calvana.apply.event, {
+          id,
+          raw,
+          generation,
+          commandId: match?.command?._id,
+        });
+        await ctx.db.patch("calvanaObjects", object._id, {
+          applied: row.revision,
+          lastType: row.type,
+          lastEventAt: row.occurredAt,
+          meetingId: applied.meetingId ?? object.meetingId,
+          leadId: applied.deleted ? undefined : (applied.leadId ?? object.leadId),
+          deleted: applied.deleted ?? object.deleted,
+        });
+        await ctx.db.patch("calvanaReceipts", id, {
+          state: applied.ignored ? "ignored" : "applied",
+          body: undefined,
+          meetingId: applied.meetingId,
+        });
+      } catch (error) {
+        const reason =
+          blockedReason(error) ??
+          (error instanceof ConvexError && typeof error.data === "string" && error.data.startsWith("Hold: ")
+            ? error.data.slice(6, 206)
+            : undefined);
+        if (!reason) throw error;
+        const historical = reason === OUTSIDE_BOOKING_WINDOW || reason === LATE_BOOKING;
+        if (historical && event.kind === "booking" && !row.proposal) {
+          const b = event.booking;
+          const mapped = conn.mappings?.calendars.find((c) => c.calendarId === b.calendar?.id);
+          const program = mapped && (await ctx.db.get("tenantPrograms", mapped.programId));
+          await ctx.db.patch("calvanaReceipts", id, {
+            proposal: {
+              after: b.startAt,
+              afterHost: conn.catalog.members.find((m) => m.id === b.host?.id)?.name ?? "Unmapped host",
+              program: program?.tenantId === tenantId ? program.name : "Unmapped program",
+              status: b.status,
+              requiresOwner: false,
+            },
+          });
+          // The proposal and the single opt-in alert commit together. A
+          // webhook retry, replay or unsuccessful review cannot notify twice.
+          await ctx.scheduler.runAfter(0, internal.slack.heldBookingNotify.post, { receiptId: id });
+        }
+        await ctx.db.patch("calvanaReceipts", id, {
+          state: "held",
+          reason,
+          ...(historical ? { identityKey: undefined } : {}),
+        });
+        if (historical && row.identityKey) await releaseNextHeldBooking(ctx, row, row.identityKey);
+        return;
+      }
+    }
+    if (row.identityKey) await releaseNextHeldBooking(ctx, row, row.identityKey);
+    const next = await first(ctx, row, "pending");
+    if (next) await schedule(ctx, next._id);
+  },
+});
+
+export const heldAlert = internalQuery({
+  args: receiptArg,
+  handler: async (ctx, { id }) => {
+    const row = await ctx.db.get("calvanaReceipts", id);
+    if (!row?.proposal || row.type !== "booking.created" || row.state !== "held" || row.reviewedAt)
+      return null;
+    const tenant = await ctx.db.get("tenants", row.tenantId);
+    if (tenant?.status !== "active") return null;
+    return { tenantId: row.tenantId, start: row.proposal.after };
+  },
+});
+
+export const review = mutation({
+  args: { ...receiptArg, decision: v.union(v.literal("retry"), v.literal("dismiss")) },
+  handler: async (ctx, { id, decision }) => {
+    const { tenant, userId } = await requireBookingAdmin(ctx);
+    const row = await ctx.db.get("calvanaReceipts", id);
+    if (!row || row.tenantId !== tenant._id || row.state !== "held" || tenant.status !== "active") {
+      throw new ConvexError("This item is no longer available.");
+    }
+    if (row.proposal?.requiresOwner) {
+      const reviewer = await ctx.db.get("users", userId);
+      if (reviewer?.role !== "tenant_master")
+        throw new ConvexError("Only the workspace owner can approve this repair.");
+      if (decision === "dismiss") throw new ConvexError("Reconcile this invitation before releasing it.");
+    }
+    if (row.waitingFor) throw new ConvexError("Resolve the pending request first.");
+    const retry = decision === "retry";
+    await ctx.db.patch("calvanaReceipts", id, {
+      state: retry ? "pending" : "ignored",
+      attempts: 0,
+      body: retry ? row.body : undefined,
+      reviewedBy: userId,
+      reviewedAt: Date.now(),
+      reason: retry ? undefined : row.reason,
+    });
+    if (retry) await schedule(ctx, id);
+    else {
+      if (row.identityKey) await releaseNextHeldBooking(ctx, row, row.identityKey);
+      const next = await first(ctx, row, "pending");
+      if (next) await schedule(ctx, next._id);
+    }
+  },
+});

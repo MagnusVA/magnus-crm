@@ -1,5 +1,5 @@
 import { v } from "convex/values";
-import type { Id } from "../_generated/dataModel";
+import type { Doc, Id } from "../_generated/dataModel";
 import { internalQuery, query, type QueryCtx } from "../_generated/server";
 import {
 	buildPortalEventTypeRouting,
@@ -15,6 +15,8 @@ import {
 import { log } from "../lib/observability/log";
 import { isInPortal, listActivePhoneClosers, readCloserLinkState } from "../lib/closerLinkData";
 import { publicDmCloserIdentity, publicPhoneCloserIdentity } from "../lib/memberIdentity";
+import { portalForms } from "../calvana/links";
+import { calendlyDisconnected, selectedProvider } from "../lib/bookingProvider";
 import { verifyPortalSessionToken } from "./sessionToken";
 
 /**
@@ -54,10 +56,26 @@ async function loadPortalBootstrap(
 	}
 
 	const tenant = await ctx.db.get("tenants", tenantId);
-	if (!tenant) {
+	if (!tenant || tenant.status !== "active") {
 		throw new Error("Portal session is no longer valid.");
 	}
 
+	const provider = selectedProvider(tenant);
+	const paused = !!tenant.newBookingsPaused || (provider === "calendly" && await calendlyDisconnected(ctx, tenantId));
+	return {
+		...await portalOptions(ctx, tenant, provider === "calendly" && !paused),
+		tenantName: tenant.companyName,
+		bookingProvider: provider,
+		bookingProviderVersion: tenant.bookingProviderVersion ?? 0,
+		newBookingsPaused: paused,
+		calvanaForms: provider === "calvana" && !paused ? await portalForms(ctx, tenantId) : [],
+	};
+}
+
+// The switch preview and the signed portal must agree on actual team routes,
+// including legacy coverage, disabled event types and named closer links.
+export async function portalOptions(ctx: QueryCtx, tenant: Doc<"tenants">, calendly: boolean) {
+	const tenantId = tenant._id;
 	const migrated = isCoverageMigrated(tenant);
 	const [teams, closers, campaignPresets, eventTypeConfigs, teamRoutes, sharedRoutes, activePrograms] =
 		await Promise.all([
@@ -89,7 +107,7 @@ async function loadPortalBootstrap(
 				)
 				.take(200),
 		]);
-		const phoneClosers = await loadPortalPhoneClosers(ctx, tenantId);
+	const phoneClosers = calendly ? await loadPortalPhoneClosers(ctx, tenantId) : [];
 
 	const activeTeamById = new Map(
 		teams.filter((team) => team.isActive).map((team) => [team._id, team]),
@@ -137,7 +155,6 @@ async function loadPortalBootstrap(
 	}
 
 	return {
-		tenantName: tenant.companyName,
 		campaignPresets: campaignPresets
 			.sort((left, right) => left.sortOrder - right.sortOrder)
 			.map((campaign) => ({
@@ -164,14 +181,13 @@ async function loadPortalBootstrap(
 					teamUtmSource: team.utmSource,
 				};
 			}),
-		bookablePrograms: bookable
+		bookablePrograms: (calendly ? bookable : [])
 			.filter((config) => config.bookingProgramId !== undefined)
 			.map((config) => ({
 				eventTypeConfigId: config._id,
 				eventTypeDisplayName: config.displayName,
 				bookingProgramId: config.bookingProgramId!,
 				bookingProgramName: config.bookingProgramName ?? config.displayName,
-				bookingBaseUrl: config.bookingBaseUrl!,
 				isExtended: config.isExtended === true,
 				// Active teams whose DM closers get this event type.
 				teamIds: teamIdsByEventType.get(config._id) ?? [],
@@ -180,7 +196,7 @@ async function loadPortalBootstrap(
 		// Ready, and the programs with a link code. The link itself is built
 		// on the server at copy time.
 		phoneClosers,
-		closerLinkPrograms: activePrograms
+		closerLinkPrograms: (calendly ? activePrograms : [])
 			.filter((program) => program.linkCode !== undefined)
 			.sort((left, right) => left.name.localeCompare(right.name))
 			.map((program) => ({ id: program._id, name: program.name })),

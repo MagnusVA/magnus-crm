@@ -3,6 +3,7 @@ import type { PaymentOrigin } from "./paymentTypes";
 
 export type OpportunitySource =
   | "calendly"
+  | "calvana"
   | "side_deal"
   | "slack_qualified";
 

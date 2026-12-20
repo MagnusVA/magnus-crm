@@ -11,6 +11,7 @@ import { cn } from "@/lib/utils";
 
 const SOURCE_WORDS = {
   calendly: "Booked through Calendly",
+  calvana: "Booked through Calvana",
   slack_qualified: "Qualified through Slack",
   side_deal: "Logged as a side deal",
 } as const;

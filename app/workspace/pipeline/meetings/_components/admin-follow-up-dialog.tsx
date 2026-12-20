@@ -34,7 +34,7 @@ type AdminFollowUpDialogProps = {
 /**
  * The admin's follow-up, set for the deal's closer: the same two paths as
  * the closer's dialog, on admin mutations that use the assigned closer's
- * Calendly event type.
+ * booking page on the workspace's selected provider.
  */
 export function AdminFollowUpDialog({
   opportunityId,
@@ -62,10 +62,10 @@ export function AdminFollowUpDialog({
       meetingId={meetingId}
       leadName={leadName}
       copy={{
-        linkChoice: "A link on the closer’s Calendly for the lead to book.",
+        linkChoice: "A link to the closer’s booking page for the lead to book.",
         reminderChoice: "A task for the closer to call or text the lead.",
         linkNote:
-          "Creates a scheduling link on the assigned closer’s Calendly. A booking through it moves the deal to Booked.",
+          "Creates a scheduling link to the assigned closer’s booking page. A booking through it moves the deal to Booked.",
         linkReady:
           "The deal is in Follow-up. Copy the link and send it; it waits as a task for the closer until a call is booked through it.",
       }}
@@ -78,7 +78,7 @@ export function AdminFollowUpDialog({
           ...(fromSuggestion ? { fromSuggestion } : {}),
           ...(expectedStatus ? { expectedStatus } : {}),
         });
-        return result.schedulingLinkUrl;
+        return result.followUpId;
       }}
       onLinkCreated={() => {
         // The deal moved with the link. A failing refresh isn't a failed link.
@@ -91,9 +91,7 @@ export function AdminFollowUpDialog({
           ...(linkFromCall.current ? { from_suggestion: true } : {}),
         });
       }}
-      copyLink={async (url) => {
-        await navigator.clipboard.writeText(url);
-        toast.success("Scheduling link copied to clipboard");
+      onLinkCopied={() => {
         posthog.capture("admin_follow_up_link_copied", {
           opportunity_id: opportunityId,
         });

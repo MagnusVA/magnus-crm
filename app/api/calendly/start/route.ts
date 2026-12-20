@@ -60,12 +60,6 @@ export async function GET(request: NextRequest) {
     request.nextUrl.searchParams.get("mode") === "reconnect" ? "reconnect" : "connect";
 
   try {
-    if (mode === "reconnect") {
-      await convex.action(api.calendly.oauth.prepareReconnect, {
-        tenantId: tenantId as Id<"tenants">,
-      });
-    }
-
     const { authorizeUrl } = await convex.action(api.calendly.oauth.startOAuth, {
       tenantId: tenantId as Id<"tenants">,
     });

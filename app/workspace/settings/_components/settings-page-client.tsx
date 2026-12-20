@@ -68,7 +68,12 @@ function SettingsContent({ preloadedSlackStatus }: SettingsPageClientProps) {
   const calendlyStatus = useQuery(api.calendly.oauthQueries.getConnectionStatus, isAdmin ? {} : "skip");
   const slackStatus = usePreloadedQuery(preloadedSlackStatus);
   const now = useNow();
-  const owed = [calendlyStatus ? calendlyState(calendlyStatus, now) : null, slackState(slackStatus)].filter(
+  const booking = useQuery(api.calvana.settings.status, canManageSettings ? {} : "skip");
+  const bookingIssue = booking?.held.length || booking?.calendly.deliveryGapAt ? { tone: "warning" }
+    : booking?.selected === "calvana"
+    ? booking.calvana?.ready && !booking.paused ? null : { tone: "warning" }
+    : calendlyStatus ? calendlyState(calendlyStatus, now) : null;
+  const owed = [bookingIssue, slackState(slackStatus)].filter(
     (state) => state !== null && state.tone !== "ok",
   );
   const owedTone = owed.some((state) => state?.tone === "danger") ? "danger" : "warning";

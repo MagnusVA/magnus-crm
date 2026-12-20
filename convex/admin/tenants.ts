@@ -253,7 +253,6 @@ async function cleanupCalendlyTokens(
 }
 
 async function cleanupFathomGrants(ctx: ActionCtx, tenantId: Id<"tenants">) {
-  await ctx.runMutation(internal.admin.tenantsMutations.suspendTenantForTeardown, { tenantId });
   let cursor: string | null = null;
   while (true) {
     const batch: { grantIds: Id<"fathomGrants">[]; continueCursor: string; isDone: boolean } =
@@ -642,6 +641,10 @@ export const resetTenantForReonboarding = action({
       throw new Error(webhookCleanup.message);
     }
 
+    // Freeze grants before taking the final token snapshot for revocation.
+    await ctx.runMutation(internal.admin.tenantsMutations.suspendTenantForTeardown, {
+      tenantId, deletedWebhookUri: tenant.webhookUri,
+    });
     const refreshedTenant = await ctx.runQuery(
       internal.admin.tenantsQueries.getTenantInternal,
       { tenantId },
@@ -650,6 +653,7 @@ export const resetTenantForReonboarding = action({
       throw new Error("Tenant not found after Calendly webhook cleanup");
     }
 
+    await ctx.runAction(internal.calvana.connections.cleanupForReset, { tenantId });
     await cleanupFathomGrants(ctx, tenantId);
     const tokenCleanup = await cleanupCalendlyTokens(refreshedTenant);
     const workosCleanup = await cleanupWorkOSOrganization(refreshedTenant);

@@ -3,6 +3,7 @@
 import { randomBytes } from "crypto";
 import { v } from "convex/values";
 import { internal } from "../_generated/api";
+import type { Id } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
 import { internalAction } from "../_generated/server";
 import { log } from "../lib/observability/log";
@@ -225,8 +226,8 @@ export async function provisionWebhookSubscription(args: ProvisionWebhookArgs) {
       organizationUri: args.organizationUri,
       callbackUrl,
     });
-    // Calendly returned 409; recover by deleting the existing subscription
-    // and creating it again.
+    // A reconnect reuses its known signing key. Keep a healthy subscription
+    // live throughout the exchange, including a failed callback.
     log.warn("calendly.webhook.conflict", {
       tenantId: args.tenantId,
       httpStatus: 409,
@@ -239,6 +240,9 @@ export async function provisionWebhookSubscription(args: ProvisionWebhookArgs) {
       );
     }
 
+    if (existingWebhook.state === "active" && args.signingSecret) {
+      return { webhookUri: existingWebhook.uri, signingSecret: args.signingSecret };
+    }
     const deleteResult = await deleteWebhookSubscription({
       accessToken: args.accessToken,
       webhookUri: existingWebhook.uri,
@@ -255,6 +259,18 @@ export async function provisionWebhookSubscription(args: ProvisionWebhookArgs) {
   }
 }
 
+// Both automatic and legacy queued repairs must reserve the same grant as OAuth.
+export async function repairWebhook(ctx: ActionCtx, options: Omit<ProvisionWebhookArgs, "signingSecret" | "tenantId"> & { tenantId: Id<"tenants"> }) {
+  const { tenantId, accessToken, organizationUri } = options;
+  const { startedAt, signingSecret: current } = await ctx.runMutation(
+    internal.calendly.webhookSetupMutations.reserveRepair, { tenantId, accessToken, organizationUri },
+  );
+  const { webhookUri, signingSecret } = await provisionWebhookSubscription({ ...options, signingSecret: current });
+  await ctx.runMutation(internal.calendly.webhookSetupMutations.storeWebhookAndActivate, {
+    tenantId, startedAt, webhookUri, webhookSecret: signingSecret,
+  });
+}
+
 export const provisionWebhooks = internalAction({
   args: {
     tenantId: v.id("tenants"),
@@ -262,37 +278,5 @@ export const provisionWebhooks = internalAction({
     organizationUri: v.string(),
     convexSiteUrl: v.string(),
   },
-  handler: async (
-    ctx: ActionCtx,
-    { tenantId, accessToken, organizationUri, convexSiteUrl },
-  ) => {
-    const tenant = await ctx.runQuery(
-      internal.calendly.connectionQueries.getTenantConnectionContext,
-      { tenantId },
-    );
-    if (!tenant) {
-      log.warn("calendly.webhook_setup.rejected", {
-        reason: "tenant_not_found",
-        tenantId,
-      });
-      throw new Error("Tenant not found");
-    }
-
-    const { webhookUri, signingSecret } = await provisionWebhookSubscription({
-      tenantId,
-      accessToken,
-      organizationUri,
-      convexSiteUrl,
-      signingSecret: tenant.webhookSecret ?? undefined,
-    });
-
-    await ctx.runMutation(
-      internal.calendly.webhookSetupMutations.storeWebhookAndActivate,
-      {
-        tenantId,
-        webhookUri,
-        webhookSecret: signingSecret,
-      },
-    );
-  },
+  handler: repairWebhook,
 });

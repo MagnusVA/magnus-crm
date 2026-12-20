@@ -41,6 +41,7 @@ async function bookedDeal(harness: EnrollmentHarness) {
 async function pendingReminder(
   harness: EnrollmentHarness,
   deal: { opportunityId: Id<"opportunities">; leadId: Id<"leads"> },
+  sourceMeetingId?: Id<"meetings">,
 ) {
   return await harness.t.run((ctx) =>
     ctx.db.insert("followUps", {
@@ -51,6 +52,7 @@ async function pendingReminder(
       type: "manual_reminder",
       contactMethod: "call",
       reminderScheduledAt: CALL_LOGGED - 60_000,
+      sourceMeetingId,
       reason: "closer_initiated",
       status: "pending",
       createdAt: CALL_LOGGED - DAY_MS,
@@ -105,7 +107,8 @@ describe("web paths write what they wrote before the split", () => {
   it("logReminderPayment, as the closer", async () => {
     const harness = await enrollmentHarness();
     const deal = await bookedDeal(harness);
-    const followUpId = await pendingReminder(harness, deal);
+    // This fixture records a payment against a particular call.
+    const followUpId = await pendingReminder(harness, deal, deal.meetingId);
     const proofFileId = await storeProofFile(harness.t, { contents: "task receipt" });
     const { written } = await writes(harness, () =>
       harness.closer.mutation(api.closer.reminderOutcomes.logReminderPayment, {
@@ -123,7 +126,8 @@ describe("web paths write what they wrote before the split", () => {
   it("logReminderPayment, as an admin", async () => {
     const harness = await enrollmentHarness();
     const deal = await bookedDeal(harness);
-    const followUpId = await pendingReminder(harness, deal);
+    // This fixture records a payment against a particular call.
+    const followUpId = await pendingReminder(harness, deal, deal.meetingId);
     const { written } = await writes(harness, () =>
       harness.admin.mutation(api.closer.reminderOutcomes.logReminderPayment, {
         followUpId,

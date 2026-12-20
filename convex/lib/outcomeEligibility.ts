@@ -1,5 +1,6 @@
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { invitationCurrent } from "./bookingSlots";
 import { isPart, sliceServed } from "../fathom/slices";
 import { canRecordMeetingOutcome, describeDealState } from "../opportunities/dealGuards";
 
@@ -72,13 +73,22 @@ export async function isMissedMeetingWithConfirmedRecording(
   );
 }
 
-export function assertCanRecordMeetingOutcome(args: {
+/** The invitation host alone does not get access to another closer's deal.
+ * A different Calvana host also puts this call's actions in admin review. */
+export function ownsMeeting(
+  meeting: Doc<"meetings">, deal: Doc<"opportunities">, userId: Id<"users">,
+): boolean {
+  return deal.assignedCloserId === userId &&
+    (meeting.bookingProvider !== "calvana" || meeting.assignedCloserId === userId);
+}
+
+export async function assertCanRecordMeetingOutcome(ctx: Pick<QueryCtx, "db">, args: {
   meeting: Doc<"meetings">;
   opportunity: Doc<"opportunities">;
   userId: Id<"users">;
   role: Doc<"users">["role"];
   now: number;
-}): void {
+}): Promise<void> {
   const isAdmin =
     args.role === "tenant_master" || args.role === "tenant_admin";
 
@@ -97,10 +107,13 @@ export function assertCanRecordMeetingOutcome(args: {
       `The deal isn't Booked (current: ${describeDealState(args.opportunity)})`,
     );
   }
-  if (!isAdmin && args.opportunity.assignedCloserId !== args.userId) {
+  if (!isAdmin && !ownsMeeting(args.meeting, args.opportunity, args.userId)) {
     throw new Error("Not your meeting");
   }
   if (!isAdmin && !isMeetingOutcomeEligible(args.meeting, args.now)) {
     throw new Error("Outcome actions open 5 minutes before the scheduled time.");
+  }
+  if (!(await invitationCurrent(ctx, args.meeting))) {
+    throw new Error("Review the updated invitation before recording a result.");
   }
 }

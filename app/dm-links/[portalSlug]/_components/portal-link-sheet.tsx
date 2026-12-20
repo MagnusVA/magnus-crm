@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import posthog from "@/lib/posthog-browser";
 import {
@@ -11,7 +11,7 @@ import {
 	RefreshCwIcon,
 	XIcon,
 } from "lucide-react";
-import type { PortalCopyResult, PortalLeadRow } from "../actions";
+import type { BookingCopySelection, BookingLinkCopyResult, PortalLeadRow } from "../actions";
 import {
 	Sheet,
 	SheetContent,
@@ -20,45 +20,50 @@ import {
 	SheetTitle,
 } from "@/components/ui/sheet";
 import { Spinner } from "@/components/ui/spinner";
-import { isPostHogEnabled } from "@/lib/posthog-config";
+import { TranslatableText } from "@/components/translatable-text";
 import { reportClientError } from "@/lib/observability/report-client-error";
 import { SCHEDULING_MODE_LABEL } from "@/lib/scheduling-mode";
 import { cn } from "@/lib/utils";
 import {
 	buildLinkSheet,
-	buildTileUrl,
 	defaultCampaign,
 	firstName,
 	type LinkSheetProgram,
 	type LinkTile,
 } from "./link-sheet-model";
-import { CloserLinksPanel, copyServerLink, LinkModeSwitch } from "./closer-links-panel";
+import { CloserLinksPanel, CopyLinkRow, copyServerLink, LinkModeSwitch } from "./closer-links-panel";
 import { useRememberedLinkMode, useRememberedPhoneCloser } from "./device-memory";
 import { PortalHeader, SignOutButton } from "./portal-header";
 import { PortalLeadsPanel } from "./portal-leads-panel";
 import type {
 	PortalActions,
 	PortalBootstrap,
+	PortalCalvanaForm,
 	PortalCampaign,
 	PortalCloser,
 	PortalPhoneCloser,
+	PortalProgram,
 } from "./portal-types";
 import { PortalColumn } from "./portal-ui";
 
 /** How long a tile reads "Copied" after a tap. */
 const FLASH_MS = 1600;
 
-type CopyStatus = "logging" | "logged" | "rate_limited" | "failed" | "manual";
-
 type Copied = {
-	tileKey: string;
-	programName: string;
-	/** What the link is besides its program: "Priority", "Standard", or the phone closer's name. */
 	label: string;
 	url: string;
 	campaign: PortalCampaign;
-	status: CopyStatus;
+	status: "copied" | "manual";
 };
+
+type CopyDetails = {
+	key: string;
+	label: string;
+	event: "dm_link_copied" | "dm_closer_link_copied";
+	properties: Record<string, string | boolean>;
+};
+
+type CopyIssue = { message: string; refresh?: "required" | "available" };
 
 type NoteState = "idle" | "saving" | "saved" | { error: string };
 
@@ -69,12 +74,7 @@ export function leadHandle(row: Pick<PortalLeadRow, "socialHandles" | "displayNa
 	return handle ? `@${handle.replace(/^@/, "")}` : row.displayName;
 }
 
-/**
- * Concept C's one sheet of links: "Hi <name>", campaign chips, then every
- * program the closer's team can book with Priority and Standard side by
- * side. Tap to copy; each copy goes through the logged copy action, which
- * re-checks on the server that the team can use the event type.
- */
+/** Booking links for the selected provider, team and campaign. */
 export function PortalLinkSheet({
 	portalSlug,
 	bootstrap,
@@ -94,6 +94,10 @@ export function PortalLinkSheet({
 		() => buildLinkSheet(bootstrap.bookablePrograms, closer),
 		[bootstrap.bookablePrograms, closer],
 	);
+	const usesCalvana = bootstrap.bookingProvider === "calvana";
+	const forms = bootstrap.calvanaForms.filter((form) =>
+		form.purpose !== "return" && form.teamIds.includes(closer.teamId),
+	);
 	const [campaignId, setCampaignId] = useState<string | null>(null);
 	const campaign =
 		bootstrap.campaignPresets.find((preset) => preset.id === campaignId) ??
@@ -104,18 +108,25 @@ export function PortalLinkSheet({
 	const [lead, setLead] = useState<PortalLeadRow | null>(null);
 	const [leadsOpen, setLeadsOpen] = useState(false);
 	const [note, setNote] = useState<NoteState>("idle");
+	const [copyPending, setCopyPending] = useState(false);
+	const [copyIssue, setCopyIssue] = useState<CopyIssue | null>(null);
 	const flashTimer = useRef<number | null>(null);
-	const copyRun = useRef(0);
+	const activeCopy = useRef<symbol | null>(null);
 	const router = useRouter();
+	const [refreshing, startRefresh] = useTransition();
 	// Closer links show only when an admin put a closer in the portal.
 	const closerLinksOffered =
-		bootstrap.phoneClosers.length > 0 && bootstrap.closerLinkPrograms.length > 0;
+		!usesCalvana && bootstrap.phoneClosers.length > 0 && bootstrap.closerLinkPrograms.length > 0;
 	const [rememberedMode, setLinkMode] = useRememberedLinkMode(portalSlug);
 	const linkMode = closerLinksOffered ? rememberedMode : "programs";
 	const [phoneCloserId, setPhoneCloserId] = useRememberedPhoneCloser(portalSlug);
 	// A remembered closer who left the portal falls back to the closer list.
 	const phoneCloser = bootstrap.phoneClosers.find((row) => row.id === phoneCloserId) ?? null;
-	const [closerError, setCloserError] = useState<string | null>(null);
+	const visibleCopyIssue: CopyIssue | null = bootstrap.newBookingsPaused
+		? { message: "New bookings are paused. Contact your administrator.", refresh: "required" }
+		: copyIssue;
+	const copyDisabled = !campaign || sessionEnd !== null || copyPending ||
+		refreshing || visibleCopyIssue?.refresh === "required";
 
 	// The session cookie ends at a fixed time; stop offering links then, so
 	// nothing gets copied that the server would refuse to log.
@@ -124,146 +135,77 @@ export function PortalLinkSheet({
 		// Already past: fires on the next tick. setTimeout can't wait longer
 		// than ~24.8 days; sessions are at most 24 hours.
 		const remaining = Math.max(0, sessionExpiresAt - Date.now());
-		const timer = window.setTimeout(() => setSessionEnd("expired"), remaining);
+		const timer = window.setTimeout(() => {
+			activeCopy.current = null;
+			setCopyPending(false);
+			setSessionEnd("expired");
+		}, remaining);
 		return () => window.clearTimeout(timer);
 	}, [sessionExpiresAt]);
 
 	useEffect(
 		() => () => {
+			activeCopy.current = null;
 			if (flashTimer.current) window.clearTimeout(flashTimer.current);
 		},
 		[],
 	);
 
-	async function copyTile(program: LinkSheetProgram, tile: LinkTile) {
-		if (!campaign || sessionEnd) return;
-		let url: string;
-		try {
-			url = buildTileUrl(tile, closer, campaign);
-		} catch {
-			return; // buildLinkSheet already hides URLs that don't parse.
-		}
-		const run = ++copyRun.current;
-		const base: Omit<Copied, "status"> = {
-			tileKey: tile.key,
-			programName: program.programName,
-			label: SCHEDULING_MODE_LABEL[tile.mode],
-			url,
-			campaign,
-		};
+	async function copyBookingLink(
+		details: CopyDetails,
+		request: (selection: BookingCopySelection) => Promise<BookingLinkCopyResult>,
+	) {
+		if (!campaign || copyDisabled || activeCopy.current) return;
+		const run = Symbol();
+		activeCopy.current = run;
+		setCopyPending(true);
+		setCopyIssue(null);
+		setCopied(null);
+		setFlash(null);
 		setNote("idle");
 
 		try {
-			await navigator.clipboard.writeText(url);
-		} catch {
-			// No clipboard access (old browser, iframe): show the link to copy by hand.
-			setCopied({ ...base, status: "manual" });
-			return;
-		}
-
-		setFlash(tile.key);
-		if (flashTimer.current) window.clearTimeout(flashTimer.current);
-		flashTimer.current = window.setTimeout(() => setFlash(null), FLASH_MS);
-		setCopied({ ...base, status: "logging" });
-
-		let result: PortalCopyResult = { recorded: false, reason: "failed" };
-		try {
-			result = await actions.recordPortalCopy(portalSlug, {
-				eventTypeConfigId: tile.eventTypeConfigId,
+			const pending = request({
 				dmCloserId: closer.id,
 				campaignPresetId: campaign.id,
+				expectedVersion: bootstrap.bookingProviderVersion,
+			}).catch((error: unknown): BookingLinkCopyResult => {
+				reportClientError(error, { flow: "link_portal_booking_copy" });
+				return { status: "failed" };
 			});
-		} catch (error) {
-			reportClientError(error, { flow: "link_portal_copy_audit" });
-		}
-		if (!result.recorded && result.reason === "logged_out") {
-			setSessionEnd("logged_out");
-		}
-		if (run === copyRun.current) {
-			const status: CopyStatus = result.recorded
-				? "logged"
-				: result.reason === "rate_limited"
-					? "rate_limited"
-					: "failed";
-			setCopied({ ...base, status });
-		}
+			const clipboard = await copyServerLink(
+				pending.then((result) =>
+					result.status === "ok" && activeCopy.current === run ? result.url : null,
+				),
+			);
+			const result = await pending;
+			if (activeCopy.current !== run) return;
 
-		if (isPostHogEnabled()) {
-			posthog.capture("dm_link_copied", {
-				event_type_config_id: tile.eventTypeConfigId,
-				booking_program_id: program.programId,
-				dm_closer_id: closer.id,
-				team_id: closer.teamId,
-				campaign_preset_id: campaign.id,
-				campaign: campaign.utmCampaign,
-				scheduling_mode: tile.mode,
-				lead_pinned: lead !== null,
-				copy_audit_attempted: true,
-				copy_audit_recorded: result.recorded,
-			});
-		}
-	}
-
-	function flashKey(key: string) {
-		setFlash(key);
-		if (flashTimer.current) window.clearTimeout(flashTimer.current);
-		flashTimer.current = window.setTimeout(() => setFlash(null), FLASH_MS);
-	}
-
-	async function copyCloserLink(target: PortalPhoneCloser, program: { id: string; name: string }) {
-		if (!campaign || sessionEnd) return;
-		const run = ++copyRun.current;
-		setNote("idle");
-		setCloserError(null);
-
-		// The server checks the closer and the program, logs the copy and builds
-		// the link; nothing is copied unless it does.
-		const request = actions
-			.recordCloserLinkCopy(portalSlug, {
-				phoneCloserUserId: target.id,
-				programId: program.id,
-				dmCloserId: closer.id,
-				campaignPresetId: campaign.id,
-			})
-			.catch((error: unknown) => {
-				reportClientError(error, { flow: "link_portal_closer_link_copy" });
-				return { status: "failed" as const };
-			});
-		const clipboard = await copyServerLink(
-			request.then((result) => (result.status === "ok" ? result.url : null)),
-		);
-		const result = await request;
-		if (run !== copyRun.current) return;
-
-		if (result.status !== "ok") {
-			if (result.status === "logged_out") setSessionEnd("logged_out");
-			else if (result.status === "rate_limited") {
-				setCloserError("Too many links in the last minute. Wait a minute, then try again.");
-			} else if (result.status === "unavailable") {
-				setCloserError(`${result.message} Nothing was copied.`);
-				// The closer or program left the portal: reload the lists.
-				router.refresh();
-			} else {
-				setCloserError("Could not get the link. Nothing was copied. Try again in a moment.");
+			if (result.status !== "ok") {
+				if (result.status === "logged_out") setSessionEnd("logged_out");
+				else if (result.status === "rate_limited") {
+					setCopyIssue({ message: "Too many links in the last minute. Wait a minute, then try again." });
+				} else if (result.status === "booking_changed" || result.status === "unavailable") {
+					setCopyIssue({
+						message: result.message,
+						refresh: result.status === "booking_changed" ? "required" : "available",
+					});
+				} else {
+					setCopyIssue({ message: "Could not get the link. Try again in a moment." });
+				}
+				return;
 			}
-			return;
-		}
 
-		const key = `${target.id}:${program.id}`;
-		if (clipboard === "copied") flashKey(key);
-		setCopied({
-			tileKey: key,
-			programName: program.name,
-			label: target.displayName,
-			url: result.url,
-			campaign,
-			status: clipboard === "copied" ? "logged" : "manual",
-		});
-
-		if (isPostHogEnabled()) {
-			posthog.capture("dm_closer_link_copied", {
-				booking_program_id: program.id,
-				phone_closer_user_id: target.id,
+			if (clipboard === "refused") return;
+			if (clipboard === "copied") {
+				setFlash(details.key);
+				if (flashTimer.current) window.clearTimeout(flashTimer.current);
+				flashTimer.current = window.setTimeout(() => setFlash(null), FLASH_MS);
+			}
+			setCopied({ label: details.label, url: result.url, campaign, status: clipboard });
+			posthog.capture(details.event, {
+				...details.properties,
+				booking_provider: bootstrap.bookingProvider,
 				dm_closer_id: closer.id,
 				team_id: closer.teamId,
 				campaign_preset_id: campaign.id,
@@ -271,7 +213,69 @@ export function PortalLinkSheet({
 				lead_pinned: lead !== null,
 				clipboard,
 			});
+		} finally {
+			if (activeCopy.current === run) {
+				activeCopy.current = null;
+				setCopyPending(false);
+			}
 		}
+	}
+
+	function copyTile(program: LinkSheetProgram, tile: LinkTile) {
+		return copyBookingLink(
+			{
+				key: tile.key,
+				label: `${program.programName} · ${SCHEDULING_MODE_LABEL[tile.mode]}`,
+				event: "dm_link_copied",
+				properties: {
+					event_type_config_id: tile.eventTypeConfigId,
+					booking_program_id: program.programId,
+					scheduling_mode: tile.mode,
+					copy_audit_attempted: true,
+					copy_audit_recorded: true,
+				},
+			},
+			(selection) => actions.copyProgramLink(portalSlug, {
+				...selection,
+				eventTypeConfigId: tile.eventTypeConfigId,
+			}),
+		);
+	}
+
+	function copyCloserLink(target: PortalPhoneCloser, program: PortalProgram) {
+		return copyBookingLink(
+			{
+				key: `${target.id}:${program.id}`,
+				label: `${program.name} · ${target.displayName}`,
+				event: "dm_closer_link_copied",
+				properties: { booking_program_id: program.id, phone_closer_user_id: target.id },
+			},
+			(selection) => actions.recordCloserLinkCopy(portalSlug, {
+				...selection,
+				phoneCloserUserId: target.id,
+				programId: program.id,
+			}),
+		);
+	}
+
+	function copyCalvanaLink(form: PortalCalvanaForm) {
+		return copyBookingLink(
+			{
+				key: form.formId,
+				label: [form.name, calvanaFormDetails(form)].filter(Boolean).join(" · "),
+				event: "dm_link_copied",
+				properties: { calvana_form_id: form.formId, form_purpose: form.purpose },
+			},
+			async (selection) => actions.copyCalvanaForm(portalSlug, {
+				...selection,
+				formId: form.formId,
+				requestId: crypto.randomUUID?.() ?? Array.from(
+					crypto.getRandomValues(new Uint32Array(4)),
+					(part) => part.toString(16).padStart(8, "0"),
+				).join(""),
+				leadId: lead?.leadId,
+			}),
+		);
 	}
 
 	async function noteOnLead() {
@@ -281,7 +285,7 @@ export function PortalLinkSheet({
 			const result = await actions.addPortalLeadNote(portalSlug, {
 				dmCloserId: closer.id,
 				leadId: lead.leadId,
-				content: `Sent the ${copied.programName} · ${copied.label} booking link (${copied.campaign.label}).`,
+				content: `Sent the ${copied.label} booking link (${copied.campaign.label}).`,
 			});
 			if (result.status === "ok") setNote("saved");
 			else if (result.status === "logged_out") {
@@ -315,7 +319,10 @@ export function PortalLinkSheet({
 					</div>
 					<button
 						type="button"
-						onClick={onNotYou}
+						onClick={() => {
+							activeCopy.current = null;
+							onNotYou();
+						}}
 						className="text-[12px] whitespace-nowrap text-board-muted underline underline-offset-2 outline-none hover:text-board-foreground focus-visible:ring-2 focus-visible:ring-primary/50"
 					>
 						Not you?
@@ -324,10 +331,10 @@ export function PortalLinkSheet({
 				{closerLinksOffered ? (
 					<LinkModeSwitch
 						mode={linkMode}
+						disabled={copyPending}
 						onChange={(next) => {
 							setLinkMode(next);
 							setCopied(null);
-							setCloserError(null);
 						}}
 					/>
 				) : null}
@@ -351,12 +358,13 @@ export function PortalLinkSheet({
 									key={preset.id}
 									type="button"
 									aria-pressed={on}
+									disabled={copyPending}
 									onClick={() => {
 										setCampaignId(preset.id);
 										setCopied(null);
 									}}
 									className={cn(
-										"h-[30px] flex-none rounded-[6px] border border-board-foreground/15 bg-board-raised px-[10px] font-condensed text-[13px] leading-none font-semibold tracking-[0.04em] whitespace-nowrap text-board-foreground outline-none focus-visible:ring-2 focus-visible:ring-primary/60 sm:h-[26px] sm:px-[9px] sm:text-[12.5px]",
+										"h-[30px] flex-none rounded-[6px] border border-board-foreground/15 bg-board-raised px-[10px] font-condensed text-[13px] leading-none font-semibold tracking-[0.04em] whitespace-nowrap text-board-foreground outline-none focus-visible:ring-2 focus-visible:ring-primary/60 disabled:opacity-60 sm:h-[26px] sm:px-[9px] sm:text-[12.5px]",
 										on && "border-board-foreground bg-board-foreground text-board",
 									)}
 								>
@@ -388,9 +396,7 @@ export function PortalLinkSheet({
 					>
 						<div className="min-w-0 flex-1">
 							<b className="font-semibold">You were signed out.</b>{" "}
-							{sessionEnd === "expired"
-								? "Your session ended. Enter the password again to keep copying links."
-								: "The last link was copied but not logged. Enter the password again."}
+							Enter the password again to keep copying links.
 						</div>
 						<button
 							type="button"
@@ -403,7 +409,37 @@ export function PortalLinkSheet({
 					</div>
 				) : null}
 
-				{linkMode === "closers" ? (
+				{visibleCopyIssue && !sessionEnd ? (
+					<div
+						role="alert"
+						className="flex items-center gap-2.5 border-b border-border bg-warning-surface px-3.5 py-3 text-[13px] text-warning-ink"
+					>
+						<p className="min-w-0 flex-1"><TranslatableText>{visibleCopyIssue.message}</TranslatableText></p>
+						{visibleCopyIssue.refresh ? (
+							<button
+								type="button"
+								disabled={refreshing}
+								onClick={() => {
+									setCopyIssue(null);
+									setCopied(null);
+									startRefresh(() => router.refresh());
+								}}
+								className="inline-flex h-7 flex-none items-center gap-1.5 rounded-[5.6px] border border-warning-ink/30 bg-card px-2 text-[12.5px] font-medium text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+							>
+								<RefreshCwIcon aria-hidden className="size-3.5" />
+								Refresh links
+							</button>
+						) : null}
+					</div>
+				) : null}
+				{copyPending || refreshing ? (
+					<p role="status" className="flex items-center gap-1.5 border-b border-border px-3.5 py-2 text-[12px] text-muted-foreground">
+						<Spinner className="size-3" />
+						<TranslatableText>{copyPending ? "Getting your link…" : "Refreshing links…"}</TranslatableText>
+					</p>
+				) : null}
+
+				{bootstrap.newBookingsPaused ? null : linkMode === "closers" ? (
 					<CloserLinksPanel
 						phoneClosers={bootstrap.phoneClosers}
 						programs={bootstrap.closerLinkPrograms}
@@ -411,19 +447,34 @@ export function PortalLinkSheet({
 						onSelect={(next) => {
 							setPhoneCloserId(next?.id ?? null);
 							setCopied(null);
-							setCloserError(null);
 						}}
 						flashKey={flash}
-						disabled={!campaign || sessionEnd !== null}
-						error={closerError}
+						disabled={copyDisabled}
+						selectionDisabled={copyPending}
 						onCopy={(target, program) => void copyCloserLink(target, program)}
 					/>
-				) : programs.length === 0 ? (
+				) : (usesCalvana ? forms.length : programs.length) === 0 ? (
 					<p className="px-[18px] py-7 text-center text-[13px] text-muted-foreground">
 						No links yet for {closer.teamDisplayName}.
 						<br />
 						Ask your admin to set up its booking links.
 					</p>
+				) : usesCalvana ? (
+					<ul aria-label="Booking links" className="flex flex-col gap-1.5 px-3 pt-3 pb-1">
+						{forms.map((form) => (
+							<li key={form.formId}>
+								<CopyLinkRow
+									name={form.name}
+									detail={calvanaFormDetails(form) ?? (
+										form.purpose === "routing" && !form.programName ? "Program chosen at booking" : undefined
+									)}
+									copied={flash === form.formId}
+									disabled={copyDisabled}
+									onCopy={() => void copyCalvanaLink(form)}
+								/>
+							</li>
+						))}
+					</ul>
 				) : (
 					<ul aria-label="Booking links">
 						{programs.map((program) => (
@@ -448,7 +499,7 @@ export function PortalLinkSheet({
 													program={program}
 													tile={tile}
 													copied={flash === tile.key}
-													disabled={!campaign || sessionEnd !== null}
+													disabled={copyDisabled}
 													onCopy={() => void copyTile(program, tile)}
 												/>
 											))}
@@ -461,12 +512,16 @@ export function PortalLinkSheet({
 				)}
 
 				<p className="px-3.5 pt-2.5 pb-4 text-center text-[12px] text-muted-foreground">
-					{linkMode === "closers"
-						? "Tap a program to copy the closer's link for it. It carries your name, so the booking credits you."
-						: "Tap a link to copy it. Each link carries your name, so the booking credits you."}
+					{!bootstrap.newBookingsPaused && !sessionEnd ? (
+						<TranslatableText>{usesCalvana
+							? "Tap a form to copy its link. You can reuse it with other prospects."
+							: linkMode === "closers"
+								? "Tap a program to copy the closer's link for it. It carries your name, so the booking credits you."
+								: "Tap a link to copy it. Each link carries your name, so the booking credits you."}</TranslatableText>
+					) : null}
 					{sessionExpiresAt && !sessionEnd ? (
 						<>
-							<br />
+							{!bootstrap.newBookingsPaused ? <br /> : null}
 							Signed in until <SessionEnd at={sessionExpiresAt} />.
 						</>
 					) : null}
@@ -516,6 +571,12 @@ export function PortalLinkSheet({
 			</Sheet>
 		</main>
 	);
+}
+
+function calvanaFormDetails(form: PortalCalvanaForm) {
+	const program = form.programName === form.name ? undefined : form.programName;
+	const host = form.hostName ? `Book with ${form.hostName}` : undefined;
+	return [program, host].filter(Boolean).join(" · ") || undefined;
 }
 
 /** Priority tiles in one column and Standard in the other, side by side. */
@@ -648,12 +709,12 @@ const PARAM_TONE: Record<string, string> = {
 };
 
 function ColoredUrl({ url }: { url: string }) {
-	const [base, query = ""] = url.split("?");
-	const params = query ? query.split("&") : [];
+	const queryStart = url.indexOf("?");
+	if (queryStart === -1) return url;
+	const params = url.slice(queryStart + 1).split("&");
 	return (
 		<>
-			{(base ?? "").replace(/^https?:\/\//, "")}
-			{params.length ? "?" : ""}
+			{url.slice(0, queryStart + 1)}
 			{params.map((param, index) => {
 				const tone = PARAM_TONE[param.split("=")[0] ?? ""];
 				return (
@@ -684,7 +745,6 @@ function CopiedSheet({
 }) {
 	const urlRef = useRef<HTMLDivElement>(null);
 	const manual = copied.status === "manual";
-	const mode = copied.label;
 
 	// Without clipboard access, select the link so a long-press copies it.
 	useEffect(() => {
@@ -695,24 +755,6 @@ function CopiedSheet({
 		selection?.removeAllRanges();
 		selection?.addRange(range);
 	}, [manual, copied.url]);
-
-	const status =
-		copied.status === "logging" ? (
-			<span className="inline-flex items-center gap-1.5">
-				<Spinner className="size-3" /> Logging the copy…
-			</span>
-		) : copied.status === "logged" ? (
-			"Logged in your admin’s recent link copies."
-		) : copied.status === "rate_limited" ? (
-			<span className="text-danger-ink">
-				Copied, but not logged: too many links in the last minute. Wait a minute
-				before the next one.
-			</span>
-		) : copied.status === "failed" ? (
-			<span className="text-danger-ink">Copied, but not logged. The link still works.</span>
-		) : (
-			"Your browser blocked copying. Press and hold the link to copy it."
-		);
 
 	return (
 		<div
@@ -728,7 +770,7 @@ function CopiedSheet({
 						<CheckIcon aria-hidden className="size-[15px] flex-none" />
 					)}
 					<span className="min-w-0 truncate">
-						{manual ? "Copy this link" : "Copied"} · {copied.programName} · {mode}
+						<TranslatableText>{`${manual ? "Copy this link" : "Copied"} · ${copied.label}`}</TranslatableText>
 					</span>
 				</div>
 				<div
@@ -739,7 +781,9 @@ function CopiedSheet({
 					<ColoredUrl url={copied.url} />
 				</div>
 				<p className="mb-2 text-[12px] text-muted-foreground">
-					{status}
+					<TranslatableText>{manual
+						? "Your browser blocked copying. Press and hold the link to copy it."
+						: "Logged in your admin’s recent link copies."}</TranslatableText>
 					{/\s/.test(closer.utmMedium) ? (
 						<b className="ml-1 text-warning-ink">Your utm_medium has a space; tell your admin.</b>
 					) : null}

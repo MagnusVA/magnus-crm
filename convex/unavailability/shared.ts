@@ -14,6 +14,7 @@ const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 type TenantContext = QueryCtx | MutationCtx;
 
 export type AffectedMeeting = {
+  bookingProvider?: Doc<"meetings">["bookingProvider"];
   meetingId: Id<"meetings">;
   opportunityId: Id<"opportunities">;
   scheduledAt: number;
@@ -103,6 +104,7 @@ export async function listAffectedMeetingsForCloserInRange(
     }
 
     affectedMeetings.push({
+      bookingProvider: meeting.bookingProvider,
       meetingId: meeting._id,
       opportunityId: meeting.opportunityId,
       scheduledAt: meeting.scheduledAt,

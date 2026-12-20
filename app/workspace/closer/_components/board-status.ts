@@ -114,7 +114,7 @@ export type NextCall = { meetingId: string; leadName: string; scheduledAt: numbe
 export function nextCall(
   todayCalls:
     | Array<{
-        meeting: { _id: string; status: MeetingStatus; scheduledAt: number; durationMinutes: number };
+        meeting: { _id: string; status: MeetingStatus; scheduledAt: number; durationMinutes: number; hostOnly?: boolean };
         leadName: string;
       }>
     | undefined,
@@ -128,7 +128,7 @@ export function nextCall(
   now: number,
 ): NextCall | null {
   const today = todayCalls?.find(
-    ({ meeting }) => meetingAttendanceDisplay(meeting, now) === "scheduled",
+    ({ meeting }) => !meeting.hostOnly && meetingAttendanceDisplay(meeting, now) === "scheduled",
   );
   if (today) {
     return {

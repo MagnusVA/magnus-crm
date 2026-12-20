@@ -30,4 +30,28 @@ describe("Calls split merge", () => {
       2 * result.whole.recordMinutes.length,
     );
   });
+  it("adds Calvana slots and due calls across the historical and live windows", async () => {
+    const f = await callsReportFixture();
+    await f.t.run(async ctx => {
+      for (const id of [f.noShow, f.owed, f.canceled]) {
+        await ctx.db.patch("meetings", id, {
+          bookingProvider: "calvana",
+          calendlyEventUri: undefined,
+          calendlyInviteeUri: undefined,
+        });
+      }
+    });
+    const { history, today, whole } = await expectMergedAnswer({
+      t: f.t,
+      identity,
+      live: api.reports.calls.getCallsSummary,
+      ...windows,
+      merge: mergeCallsSummary,
+    });
+    expect(history.calvana).toEqual({ slots: 1, due: 1 });
+    expect(today.calvana).toEqual({ slots: 2, due: 1 });
+    expect(whole.calvana).toEqual({ slots: 3, due: 2 });
+    expect(whole.counts).toMatchObject({ noShow: 1, notRecorded: 1 });
+    expect(whole.mode.standard).toEqual({ held: 4, noShow: 0, notRecorded: 0 });
+  });
 });

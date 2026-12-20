@@ -2,6 +2,7 @@ import { v } from "convex/values";
 
 export const opportunitySourceValidator = v.union(
   v.literal("calendly"),
+  v.literal("calvana"),
   v.literal("side_deal"),
   v.literal("slack_qualified"),
 );

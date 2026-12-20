@@ -1,5 +1,7 @@
 "use client";
 
+import { useCalvanaTeam } from "./calvana-team";
+
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAction } from "convex/react";
@@ -41,6 +43,7 @@ export function RemoveUserDialog({
 }: RemoveUserDialogProps) {
   const router = useRouter();
   const [isRemoving, setIsRemoving] = useState(false);
+  const hasHost = useCalvanaTeam().host(userId).state !== "none";
   const removeUser = useAction(api.workos.userManagement.removeUser);
 
   const handleRemove = async () => {
@@ -74,6 +77,7 @@ export function RemoveUserDialog({
             Are you sure you want to deactivate <strong>{userName}</strong>?
             They will lose access to the workspace. Their historical data
             (meetings, payments, opportunities) will be preserved.
+            {hasHost ? " Move their upcoming calls and remove them from routing in Calvana. Deactivating them here releases their host mapping in Magnus only." : null}
           </AlertDialogDescription>
         </AlertDialogHeader>
         {userIdentity ? <MemberIdentity identity={userIdentity} /> : null}

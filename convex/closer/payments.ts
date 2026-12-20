@@ -1,3 +1,4 @@
+import { expireSalesTasks } from "../lib/bookingSlots";
 import { v } from "convex/values";
 import type { Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
@@ -127,7 +128,7 @@ async function checkMeetingPayment(
   }
   const now = Date.now();
   // A deal awaiting its call's result, which can always take a payment.
-  assertCanRecordMeetingOutcome({
+  await assertCanRecordMeetingOutcome(ctx, {
     meeting,
     opportunity,
     userId,
@@ -300,6 +301,7 @@ export async function recordMeetingPayment(
     metadata: { paymentId },
     occurredAt: now,
   });
+  await expireSalesTasks(ctx, opportunity, userId, now);
   await completeMeetingForOutcome(ctx, {
     meetingId: meeting._id,
     opportunityId: opportunity._id,

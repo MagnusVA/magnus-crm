@@ -12,8 +12,19 @@ import { Suspense, useEffect, useState } from "react";
 
 import { api } from "@/convex/_generated/api";
 import { Button } from "@/components/ui/button";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { Spinner } from "@/components/ui/spinner";
 import { PageBand } from "@/app/workspace/_components/page-band";
+import { SectionErrorBoundary } from "@/app/workspace/_components/section-error-boundary";
 import { CARD, LABEL } from "@/app/workspace/team/_components/team-ui";
+import {
+  CalvanaKeyForm,
+  CalvanaTestLine,
+  calvanaTestPhase,
+  type CalvanaTest,
+  type CalvanaTestPhase,
+} from "@/app/workspace/settings/_components/integrations/booking-provider-calvana";
+import { useNow } from "@/hooks/use-now";
 import { SYSTEM_ADMIN_ORG_ID } from "@/lib/system-admin-org";
 import { cn } from "@/lib/utils";
 
@@ -46,7 +57,7 @@ type RedeemState =
 // ---------------------------------------------------------------------------
 
 export default function ConnectCalendlyPage() {
-  usePageTitle("Connect Calendly");
+  usePageTitle("Connect a scheduler");
   return (
     <Suspense
       fallback={
@@ -115,10 +126,14 @@ function ConnectCalendlyPageContent() {
       return;
     }
 
-    void redeemInvite({ workosOrgId: orgId })
+    void redeemInvite({
+      workosOrgId: orgId,
+      inviteToken: sessionStorage.getItem("onboarding_inviteToken") ?? undefined,
+    })
       .then((result) => {
         if (!active) return;
 
+        sessionStorage.removeItem("onboarding_inviteToken");
         sessionStorage.removeItem("onboarding_orgId");
         sessionStorage.removeItem("onboarding_companyName");
 
@@ -214,7 +229,7 @@ function SetupBlocked({ message }: { message: string }) {
 }
 
 // ---------------------------------------------------------------------------
-// Connect Calendly
+// Choose and connect a scheduler
 // ---------------------------------------------------------------------------
 
 const CALENDLY_READS = [
@@ -222,6 +237,22 @@ const CALENDLY_READS = [
   "Event types and availability",
   "Live updates through webhooks",
 ] as const;
+
+const CALVANA_READS = [
+  "Members, calendars and booking forms",
+  "Bookings, prospects and form answers",
+  "Live updates through signed webhooks",
+] as const;
+
+type Scheduler = "calendly" | "calvana";
+
+const SCHEDULERS: { value: Scheduler; name: string; detail: string }[] = [
+  { value: "calendly", name: "Calendly", detail: "Sign in with the company’s Calendly account." },
+  { value: "calvana", name: "Calvana", detail: "Paste an API key from the company’s Calvana workspace." },
+];
+
+// Calvana drops an unanswered connection test after five minutes.
+const CALVANA_TEST_MS = 5.5 * 60_000;
 
 type Step = {
   name: string;
@@ -243,12 +274,47 @@ function ConnectCard({
   calendlyStatus: string | null;
   calendlyError: string | null;
 }) {
+  // Coming back from Calendly's sign-in keeps Calendly chosen.
+  const [scheduler, setScheduler] = useState<Scheduler | null>(
+    calendlyStatus !== null || calendlyError !== null ? "calendly" : null,
+  );
+  const [calvanaTest, setCalvanaTest] = useState<CalvanaTest>(null);
+  const now = useNow();
+  const calvanaTesting = calvanaTest !== null && now - calvanaTest.since <= CALVANA_TEST_MS;
+
   const calendlyConnected = calendlyStatus === "connected";
   const errorCode = calendlyError ?? "";
   const errorMessage = calendlyConnected ? null : (CALENDLY_ERROR_MESSAGES[errorCode] ?? null);
   const connectHref = `/api/calendly/start?tenantId=${encodeURIComponent(tenantId)}`;
   const needsUpgrade = errorMessage !== null && UPGRADE_REQUIRED_ERRORS.has(errorCode);
   const isRetryable = errorMessage !== null && RETRYABLE_ERRORS.has(errorCode);
+
+  const schedulerStep: Step =
+    scheduler === "calvana"
+      ? {
+          name: "Calvana",
+          detail: "Connect the company’s Calvana workspace",
+          done: false,
+          word: calvanaTesting
+            ? { text: "Testing", tone: "ink" }
+            : calvanaTest
+              ? { text: "Failed", tone: "danger" }
+              : { text: "Next", tone: "ink" },
+        }
+      : scheduler === "calendly"
+        ? {
+            name: "Calendly",
+            detail: calendlyConnected ? "Bookings now come in live" : "Connect the company’s Calendly account",
+            done: calendlyConnected,
+            word: calendlyConnected
+              ? { text: "Connected", tone: "ink" }
+              : needsUpgrade
+                ? { text: "Plan needed", tone: "warning" }
+                : errorMessage
+                  ? { text: "Failed", tone: "danger" }
+                  : { text: "Next", tone: "ink" },
+          }
+        : { name: "Scheduler", detail: "Choose Calendly or Calvana", done: false, word: { text: "Next", tone: "ink" } };
 
   const steps: Step[] = [
     {
@@ -257,21 +323,10 @@ function ConnectCard({
       done: true,
       word: { text: "Done", tone: "muted" },
     },
-    {
-      name: "Calendly",
-      detail: calendlyConnected ? "Bookings now come in live" : "Connect the company’s Calendly account",
-      done: calendlyConnected,
-      word: calendlyConnected
-        ? { text: "Connected", tone: "ink" }
-        : needsUpgrade
-          ? { text: "Plan needed", tone: "warning" }
-          : errorMessage
-            ? { text: "Failed", tone: "danger" }
-            : { text: "Next", tone: "ink" },
-    },
+    schedulerStep,
     {
       name: "Workspace",
-      detail: calendlyConnected ? "Ready to open" : "Opens once Calendly is connected",
+      detail: calendlyConnected ? "Ready to open" : "Opens once the scheduler is connected",
       done: false,
       word: calendlyConnected ? { text: "Ready", tone: "ink" } : undefined,
     },
@@ -284,62 +339,170 @@ function ConnectCard({
         description={
           calendlyConnected
             ? "Calendly is connected. Open the workspace to start."
-            : "Connect Calendly to bring in your calls and your team."
+            : "Connect the scheduler your team books calls with."
         }
       />
 
       <section aria-label="Setup" className={CARD}>
         <ol aria-label="Setup steps" className="divide-y divide-border">
           {steps.map((step, index) => (
-            <StepRow key={step.name} number={index + 1} step={step} />
+            <StepRow key={index} number={index + 1} step={step} />
           ))}
         </ol>
 
-        {errorMessage ? (
-          <p
-            role="alert"
-            className={cn(
-              "border-t border-border px-4 py-2.5 text-[13px] leading-[1.45] text-pretty",
-              needsUpgrade ? "text-warning-ink" : "text-danger-ink",
-            )}
-          >
-            {errorMessage}
-          </p>
+        {calendlyConnected ? null : (
+          <section aria-labelledby="scheduler-choice" className="border-t border-border pt-2.5 pb-1">
+            <h2 id="scheduler-choice" className={cn(LABEL, "px-4 pb-1")}>
+              Where your team books calls
+            </h2>
+            <RadioGroup
+              value={scheduler ?? ""}
+              onValueChange={(value) => setScheduler(SCHEDULERS.find((s) => s.value === value)?.value ?? null)}
+              disabled={calvanaTesting}
+              className="gap-0"
+            >
+              {SCHEDULERS.map((option) => (
+                <label
+                  key={option.value}
+                  htmlFor={`scheduler-${option.value}`}
+                  className="flex min-h-11 cursor-pointer items-start gap-3 px-4 py-2 has-disabled:cursor-not-allowed"
+                >
+                  <RadioGroupItem id={`scheduler-${option.value}`} value={option.value} className="mt-0.5" />
+                  <span className="min-w-0">
+                    <span className="block text-sm font-medium">{option.name}</span>
+                    <span className="block text-[13px] text-muted-foreground">{option.detail}</span>
+                  </span>
+                </label>
+              ))}
+            </RadioGroup>
+          </section>
+        )}
+
+        {scheduler === "calvana" ? (
+          <SectionErrorBoundary sectionName="Calvana connection">
+            <CalvanaPanel test={calvanaTest} onTest={setCalvanaTest} />
+          </SectionErrorBoundary>
+        ) : scheduler === "calendly" ? (
+          <>
+            {errorMessage ? (
+              <p
+                role="alert"
+                className={cn(
+                  "border-t border-border px-4 py-2.5 text-[13px] leading-[1.45] text-pretty",
+                  needsUpgrade ? "text-warning-ink" : "text-danger-ink",
+                )}
+              >
+                {errorMessage}
+              </p>
+            ) : null}
+
+            <section aria-labelledby="calendly-reads" className="border-t border-border pt-2.5 pb-2">
+              <h2 id="calendly-reads" className={cn(LABEL, "px-4 pb-1")}>
+                What Magnus reads from Calendly
+              </h2>
+              <ul>
+                {CALENDLY_READS.map((read) => (
+                  <li key={read} className="flex min-h-8 items-center px-4 text-sm">
+                    {read}
+                  </li>
+                ))}
+              </ul>
+            </section>
+
+            <CardFooter aside={calendlyConnected ? null : "Needed to start the workspace."}>
+              {needsUpgrade ? (
+                <Button asChild variant="outline">
+                  <a href="https://calendly.com/pricing" target="_blank" rel="noopener noreferrer">
+                    See Calendly plans <span aria-hidden="true">↗</span>
+                    <span className="sr-only"> (opens in a new tab)</span>
+                  </a>
+                </Button>
+              ) : null}
+              {calendlyConnected ? (
+                <Button asChild className="font-semibold">
+                  <Link href="/">Open workspace</Link>
+                </Button>
+              ) : (
+                <Button asChild className="font-semibold">
+                  <a href={connectHref}>{isRetryable ? "Try again" : "Connect Calendly"}</a>
+                </Button>
+              )}
+            </CardFooter>
+          </>
         ) : null}
-
-        <section aria-labelledby="calendly-reads" className="border-t border-border pt-2.5 pb-2">
-          <h2 id="calendly-reads" className={cn(LABEL, "px-4 pb-1")}>
-            What Magnus reads from Calendly
-          </h2>
-          <ul>
-            {CALENDLY_READS.map((read) => (
-              <li key={read} className="flex min-h-8 items-center px-4 text-sm">
-                {read}
-              </li>
-            ))}
-          </ul>
-        </section>
-
-        <CardFooter aside={calendlyConnected ? null : "Needed to start the workspace."}>
-          {needsUpgrade ? (
-            <Button asChild variant="outline">
-              <a href="https://calendly.com/pricing" target="_blank" rel="noopener noreferrer">
-                See Calendly plans <span aria-hidden="true">↗</span>
-                <span className="sr-only"> (opens in a new tab)</span>
-              </a>
-            </Button>
-          ) : null}
-          {calendlyConnected ? (
-            <Button asChild className="font-semibold">
-              <Link href="/">Open workspace</Link>
-            </Button>
-          ) : (
-            <Button asChild className="font-semibold">
-              <a href={connectHref}>{isRetryable ? "Try again" : "Connect Calendly"}</a>
-            </Button>
-          )}
-        </CardFooter>
       </section>
+    </>
+  );
+}
+
+/**
+ * Calvana for a new workspace: the owner pastes a key, Magnus checks the
+ * workspace and waits for Calvana's signed test delivery. That test activates
+ * the workspace with Calvana selected, and the page then opens it.
+ */
+function CalvanaPanel({ test, onTest }: { test: CalvanaTest; onTest: (test: NonNullable<CalvanaTest>) => void }) {
+  const status = useQuery(api.calvana.settings.status);
+  const now = useNow();
+
+  if (status === undefined) {
+    return (
+      <div role="status" className="flex min-h-11 items-center gap-2.5 border-t border-border px-4 py-2.5 text-sm">
+        <Spinner aria-hidden="true" className="text-muted-foreground" />
+        Checking Calvana&hellip;
+      </div>
+    );
+  }
+
+  const phase: CalvanaTestPhase = calvanaTestPhase(status, test, now);
+  return (
+    <>
+      <section aria-labelledby="calvana-reads" className="border-t border-border pt-2.5 pb-2">
+        <h2 id="calvana-reads" className={cn(LABEL, "px-4 pb-1")}>
+          What Magnus reads from Calvana
+        </h2>
+        <ul>
+          {CALVANA_READS.map((read) => (
+            <li key={read} className="flex min-h-8 items-center px-4 text-sm">
+              {read}
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <div className="border-t border-border">
+        {!status.configured ? (
+          <p className="px-4 py-3 text-[13px] leading-[1.45] text-muted-foreground">
+            Calvana isn’t available on this deployment yet. Connect Calendly, or ask your Magnus contact to enable
+            Calvana.
+          </p>
+        ) : phase === "waiting" || phase === "verified" ? (
+          <div className="px-4 py-3">
+            <CalvanaTestLine phase={phase} />
+          </div>
+        ) : (
+          <>
+            {phase === "timeout" ? (
+              <div className="px-4 pt-3">
+                <CalvanaTestLine phase={phase} />
+              </div>
+            ) : null}
+            <CalvanaKeyForm
+              status={status}
+              onStarted={onTest}
+              primary
+              submitLabel={phase === "timeout" ? "Try again" : "Connect Calvana"}
+            />
+          </>
+        )}
+      </div>
+
+      <CardFooter aside="After the test, connect hosts, calendars and forms in Settings before sending booking links.">
+        {phase === "verified" ? (
+          <Button asChild className="font-semibold">
+            <Link href="/">Open workspace</Link>
+          </Button>
+        ) : null}
+      </CardFooter>
     </>
   );
 }

@@ -94,6 +94,7 @@ export const backfillMeetingLinks = internalMutation({
         continue;
       }
 
+      if (!meeting.calendlyEventUri) continue;
       const normalized = locationByScheduledEventUri.get(meeting.calendlyEventUri);
       if (!normalized) {
         continue;

@@ -95,6 +95,9 @@ export function ReminderPaymentDialog({
   prefill,
 }: Props) {
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const targets = useQuery(api.closer.reminderOutcomes.paymentTargets, open ? {followUpId} : "skip");
+  const [callId, setCallId] = useState<string>("");
+  const selectedCall = targets?.calls.find(c=>c.id===callId);
   const [submitError, setSubmitError] = useState<string | null>(null);
   // Closers must attach proof; the payment mutations refuse a payment without it.
   const proofRequired = useProofRequired();
@@ -124,6 +127,7 @@ export function ReminderPaymentDialog({
   });
 
   const resetForm = () => {
+    setCallId("");
     form.reset({
       amount: "",
       currency: bookedCurrency ?? "USD",
@@ -194,6 +198,7 @@ export function ReminderPaymentDialog({
       const selectedProgram = programs.find((program) => program._id === values.programId);
       const paymentId = await logReminderPayment({
         followUpId,
+        meetingId: targets?.source ?? selectedCall?.id,
         amount: parsedAmount,
         currency: values.currency,
         programId: values.programId as Id<"tenantPrograms">,
@@ -263,7 +268,8 @@ export function ReminderPaymentDialog({
                 actingFor
                   ? `Adds the payment to Billing’s Needs review, credited to ${actingFor}.`
                   : "Adds the payment to Billing’s Needs review, credited to the task’s closer.",
-                actingFor ? `Closes the deal as won, with ${actingFor} as its closer.` : "Closes the deal as won.",
+                "Closes the deal as won and expires its other open sales tasks.",
+                ...(selectedCall ? ["Applies to the call on " + new Date(selectedCall.at).toLocaleString() + "."] : []),
                 "Completes this task.",
                 programName ? `Makes ${firstName} a customer of ${programName}.` : `Makes ${firstName} a customer.`,
               ]}
@@ -286,6 +292,17 @@ export function ReminderPaymentDialog({
                   : "Recording it closes the deal as won and closes this task."
               }
             />
+            {targets && !targets.source && targets.calls.length ? (
+              <label className="mx-5 mb-3 grid gap-1.5 text-sm">
+                Apply payment to
+                <select className="rounded-md border bg-background px-3 py-2" value={callId} onChange={e=>setCallId(e.target.value)}>
+                  <option value="">Deal only</option>
+                  {targets.calls.map(call=><option key={call.id} value={call.id}>
+                    Held call · {new Date(call.at).toLocaleString()}
+                  </option>)}
+                </select>
+              </label>
+            ) : null}
             <FormProvider {...form}>
               <PaymentFormStep
                 onSubmit={form.handleSubmit((values) => {

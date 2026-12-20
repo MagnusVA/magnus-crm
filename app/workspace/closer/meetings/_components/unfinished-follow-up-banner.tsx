@@ -2,18 +2,14 @@
 
 import { useState } from "react";
 import { useMutation } from "convex/react";
-import { CalendarClockIcon, CheckIcon, CopyIcon } from "lucide-react";
+import { CalendarClockIcon } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
 import type { ActiveFollowUpSummary } from "@/convex/lib/activeFollowUp";
 import { Button } from "@/components/ui/button";
-import {
-  InputGroup,
-  InputGroupAddon,
-  InputGroupInput,
-} from "@/components/ui/input-group";
 import { Spinner } from "@/components/ui/spinner";
 import { getErrorMessage } from "@/lib/errors";
+import { TaskLinkField } from "@/app/workspace/_components/task-link";
 import { useLocalFormat } from "./local-time";
 
 type UnfinishedFollowUpBannerProps = {
@@ -36,7 +32,6 @@ export function UnfinishedFollowUpBanner({
 }: UnfinishedFollowUpBannerProps) {
   const [canceling, setCanceling] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
   const format = useLocalFormat();
 
   const closerCancel = useMutation(
@@ -67,14 +62,6 @@ export function UnfinishedFollowUpBanner({
     } finally {
       setCanceling(false);
     }
-  };
-
-  const handleCopy = async () => {
-    if (!followUp.schedulingLinkUrl) return;
-    await navigator.clipboard.writeText(followUp.schedulingLinkUrl);
-    setCopied(true);
-    toast.success("Scheduling link copied to clipboard");
-    setTimeout(() => setCopied(false), 2000);
   };
 
   const createdAt = format(followUp.createdAt, "MMM d, h:mm a");
@@ -113,32 +100,8 @@ export function UnfinishedFollowUpBanner({
           </p>
         </div>
       </div>
-      {followUp.schedulingLinkUrl ? (
-        <InputGroup className="sm:ml-11 sm:w-auto">
-          <InputGroupInput
-            value={followUp.schedulingLinkUrl}
-            readOnly
-            className="font-mono text-xs"
-            aria-label="Scheduling link"
-          />
-          <InputGroupAddon align="inline-end">
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={handleCopy}
-              aria-label={
-                copied ? "Link copied to clipboard" : "Copy scheduling link"
-              }
-            >
-              {copied ? (
-                <CheckIcon data-icon="inline-start" />
-              ) : (
-                <CopyIcon data-icon="inline-start" />
-              )}
-              {copied ? "Copied" : "Copy"}
-            </Button>
-          </InputGroupAddon>
-        </InputGroup>
+      {isLink ? (
+        <TaskLinkField followUpId={followUp._id} className="sm:ml-11 sm:w-auto" />
       ) : null}
       {error ? (
         <p role="alert" className="text-danger-ink sm:ml-11">

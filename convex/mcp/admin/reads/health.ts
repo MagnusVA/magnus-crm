@@ -1,5 +1,7 @@
 import { v } from "convex/values";
 import { internalQuery, type QueryCtx } from "../../../_generated/server";
+import { getCalvana } from "../../../lib/bookingProvider";
+import { approved, roster, routeIssue } from "../../../calvana/catalog";
 import { buildCalendlyConnectionStatus } from "../../../calendly/oauthQueriesCore";
 import { buildSlackInstallationStatus } from "../../../slack/channelsCore";
 import { closerConnectionRows } from "../../../fathom/closerConnections";
@@ -17,6 +19,7 @@ import type { Admin } from "./common";
 
 export const healthArea = v.union(
   v.literal("calendly"),
+  v.literal("calvana"),
   v.literal("slack"),
   v.literal("fathom"),
   v.literal("booking_deliveries"),
@@ -40,6 +43,7 @@ export const healthRowValidator = v.object({
 });
 type Area =
   | "calendly"
+  | "calvana"
   | "slack"
   | "fathom"
   | "booking_deliveries"
@@ -73,7 +77,25 @@ export async function buildHealth(ctx: QueryCtx, me: Admin, area?: Area) {
       allowedActions: ["magnus_health"],
       openInMagnus: appLink(path),
     });
-  if (wants("calendly")) {
+  const tenant = wants("calendly") || wants("calvana") ? await ctx.db.get("tenants",me.tenantId) : null;
+  const selected=tenant?.bookingProvider ?? "calendly";
+  if (area === "calvana" || (!area && selected === "calvana")) {
+    const conn = await getCalvana(ctx,me.tenantId);
+    const codes:string[]=[];
+    if (!conn?.verifiedAt) codes.push("not_connected");
+    else {
+      if (conn.error) codes.push("reconnect_required");
+      if (conn.syncError) codes.push("sync_failed");
+      const mappings=conn.mappings;
+      const people=await roster(ctx,me.tenantId);
+      if (!approved(conn) || !mappings?.forms.some(f=>f.purpose!=="return") ||
+          mappings.forms.some(f=>routeIssue(conn.catalog,mappings,people,f))) codes.push("setup_incomplete");
+    }
+    if (selected==="calvana" && tenant?.newBookingsPaused) codes.push("bookings_paused");
+    push("calvana",!conn?.verifiedAt?"unknown":conn.error?"error":codes.length?"warning":"ok",
+      codes,conn?.lastSyncAt ?? conn?.checkedAt ?? null,"/workspace/booking");
+  }
+  if (area === "calendly" || (!area && selected === "calendly")) {
     const c = await buildCalendlyConnectionStatus(ctx, me.tenantId);
     const connection = await getTenantCalendlyConnectionState(ctx, me.tenantId);
     const observations = [c?.lastEventTypeSyncCompletedAt, c?.lastTokenRefresh, connection?.lastHealthCheckAt].filter((at): at is number => typeof at === "number");
@@ -199,7 +221,7 @@ export async function buildHealth(ctx: QueryCtx, me: Admin, area?: Area) {
       const failed = work.queues.some(
         (q) => q.kind === "webhooks:failed" && q.count > 0,
       );
-      const held = work.queues.some(
+      const held = issues.some(issue=>issue.issue==="bookings_held") || work.queues.some(
         (q) => q.kind === "webhooks:blocked" && q.count > 0,
       );
       const stale = issues.some(

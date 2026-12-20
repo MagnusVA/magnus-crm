@@ -27,7 +27,7 @@ export function BookingAnswersCard() {
   const answers = Object.entries(lead.customFields ?? {}).filter(
     ([, value]) => value.trim() !== "" && !contacts.has(contactKey(value)),
   );
-  const booked = firstTouch?.channel === "calendly" ? firstTouch : null;
+  const booked = firstTouch?.channel === "calendly" || firstTouch?.channel === "calvana" ? firstTouch : null;
 
   return (
     <DetailCard

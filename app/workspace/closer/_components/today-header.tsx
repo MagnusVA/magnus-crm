@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { CalvanaBookingDialog } from "@/components/calvana/booking-dialog";
 import { useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { useBusinessDay } from "@/hooks/use-business-day";
@@ -45,7 +46,10 @@ export function TodayHeader({ setting }: { setting: BusinessDaySetting }) {
 
   return (
     <header className="grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-6 gap-y-1">
-      <h1 className="text-[26px] leading-[1.1] font-semibold tracking-[-0.01em]">Today</h1>
+      <div className="flex flex-wrap items-center gap-3">
+        <h1 className="text-[26px] leading-[1.1] font-semibold tracking-[-0.01em]">Today</h1>
+        <CalvanaBookingDialog />
+      </div>
       <time
         dateTime={new Date(now).toISOString()}
         className="text-right font-condensed text-[26px] leading-[1.1] font-semibold tabular-nums"

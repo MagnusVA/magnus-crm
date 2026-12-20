@@ -1,3 +1,4 @@
+import { protectsDeal } from "../lib/bookingSlots";
 import { isHeldStatus } from "../lib/meetingAttendance";
 import type { Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
@@ -9,6 +10,7 @@ import {
 } from "../lib/opportunityActivity";
 import { emitDomainEvent } from "../lib/domainEvents";
 import { getString, isRecord } from "../lib/payloadExtraction";
+import { closedByThisMiss } from "../lib/missedMeetingResult";
 import { bookingFactMove } from "./bookingTargets";
 
 export async function recordBookingFact(
@@ -156,14 +158,16 @@ export async function reconcileBookingFact(
   if (status === "canceled" && fact.rescheduled) return;
   // An old booking's cancellation must not cancel a newer reschedule or a sale.
   const currentBooking =
-    opportunity.calendlyEventUri === eventUri ||
+    (meeting.bookingProvider !== "calvana" && !!eventUri && opportunity.calendlyEventUri === eventUri) ||
     (!opportunity.calendlyEventUri &&
       opportunity.latestMeetingId === meeting._id);
   // The facts move a Booked deal (or a side deal's Call held) and one a
   // missed meeting closed, when the deal doesn't already say what the
   // meeting now says, in whatever order the facts arrive (§4.3, §4.4).
   const move = currentBooking ? bookingFactMove(opportunity, status) : null;
-  if (!move) return;
+  // A Calvana return can close a deal that still carries a Calendly URI.
+  // Only undo or amend a loss caused by this invitation's own prior result.
+  if (!move || (move !== "close" && !closedByThisMiss(meeting, opportunity))) return;
   const fields = {
     cancellationReason:
       status === "canceled"
@@ -186,6 +190,7 @@ export async function reconcileBookingFact(
   // `status` is the no-show or the cancellation here.
   const reason = status === "canceled" ? "canceled" : "no_show";
   if (move === "close") {
+    if (await protectsDeal(ctx,meeting)) return;
     // Booked (or Call held) -> Closed lost, by the system.
     await transitionOpportunity(ctx, opportunity._id, {
       to: { stage: "closed", outcome: "lost" },

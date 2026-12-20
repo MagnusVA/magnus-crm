@@ -43,6 +43,7 @@ export const CHANNEL_LABELS: Record<string, string> = {
   dm_portal: "DM portal",
   slack: "Slack",
   calendly: "Calendly",
+  calvana: "Calvana",
   side_deal: "Side deal",
   unknown: "No first touch",
 };

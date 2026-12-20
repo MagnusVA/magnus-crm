@@ -1,3 +1,5 @@
+import { objectState } from "../calvana/inbox";
+import { pendingLink } from "../lib/taskLinks";
 import { v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
@@ -203,8 +205,9 @@ export const getReminderDetail = query({
       ? { _id: followed._id, scheduledAt: followed.scheduledAt, status: followed.status }
       : null;
 
+    const visibleTask: Doc<"followUps"> = { ...followUp, schedulingLinkUrl: (await pendingLink(ctx, followUp))?.url };
     return {
-      followUp,
+      followUp: visibleTask,
       // The deal badge and the page's analytics read the stage and outcome
       // (docs/plans/phase-5-deal-status.md §6.1).
       opportunity: { ...opportunity, ...dealLabelOf(opportunity) },
@@ -231,8 +234,15 @@ async function loadBookedMeeting(
   tenantId: Id<"tenants">,
   followUp: Doc<"followUps">,
 ): Promise<{ _id: Id<"meetings">; scheduledAt: number } | null> {
+  if (followUp.type !== "scheduling_link" || followUp.status !== "booked") return null;
+  if (followUp.calvanaBookingId) {
+    const state = await objectState(ctx,tenantId,followUp.calvanaBookingId);
+    const slot = state?.meetingId && await ctx.db.get("meetings",state.meetingId);
+    return slot && slot.tenantId===tenantId && slot.opportunityId===followUp.opportunityId &&
+      slot.calvanaBookingId===followUp.calvanaBookingId ? {_id:slot._id,scheduledAt:slot.scheduledAt} : null;
+  }
   const eventUri = followUp.calendlyEventUri;
-  if (followUp.type !== "scheduling_link" || followUp.status !== "booked" || !eventUri) {
+  if (!eventUri) {
     return null;
   }
   const meeting = await ctx.db

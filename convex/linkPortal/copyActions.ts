@@ -45,6 +45,7 @@ export const recordCloserLinkCopy = action({
   args: {
     portalSlug: v.string(),
     sessionToken: v.string(),
+    expectedVersion: v.optional(v.number()),
     phoneCloserUserId: v.id("users"),
     programId: v.id("tenantPrograms"),
     dmCloserId: v.id("dmClosers"),
@@ -63,11 +64,40 @@ export const recordCloserLinkCopy = action({
         publicSlug: args.portalSlug,
         sessionVersion: session.sessionVersion,
         sessionIdHash: hashSessionId(session.jti),
+        expectedVersion: args.expectedVersion,
         phoneCloserUserId: args.phoneCloserUserId,
         programId: args.programId,
         dmCloserId: args.dmCloserId,
         campaignPresetId: args.campaignPresetId,
       },
     );
+  },
+});
+
+const issue = {
+  portalSlug:v.string(),sessionToken:v.string(),dmCloserId:v.id("dmClosers"),
+  campaignPresetId:v.id("linkPortalCampaignPresets"),expectedVersion:v.number(),
+};
+
+function copySession(portalSlug:string, session:Awaited<ReturnType<typeof verifyPortalSessionToken>>) {
+  return {tenantId:session.tenantId,publicSlug:portalSlug,sessionVersion:session.sessionVersion,
+    sessionIdHash:hashSessionId(session.jti)};
+}
+
+export const copyProgramLink = action({
+  args:{...issue,eventTypeConfigId:v.id("eventTypeConfigs")},
+  handler:async(ctx,{portalSlug,sessionToken,...args}):Promise<{url:string}>=>{
+    const verified = await verifyPortalSessionToken(sessionToken,portalSlug);
+    const session = copySession(portalSlug,verified);
+    return ctx.runMutation(internal.linkPortal.copyMutations.issueProgram,{...session,...args});
+  },
+});
+
+export const copyCalvanaForm = action({
+  args:{...issue,formId:v.string(),requestId:v.string(),leadId:v.optional(v.id("leads"))},
+  handler:async(ctx,{portalSlug,sessionToken,...args}):Promise<{url:string}>=>{
+    const verified = await verifyPortalSessionToken(sessionToken,portalSlug);
+    const session = copySession(portalSlug,verified);
+    return ctx.runMutation(internal.linkPortal.copyMutations.issueForm,{...session,...args});
   },
 });

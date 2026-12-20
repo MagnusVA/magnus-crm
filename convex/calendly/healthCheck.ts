@@ -1,13 +1,15 @@
 "use node";
 
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
+import { requireTenantUserFromAction } from "../requireTenantUserFromAction";
+import { PERMISSIONS } from "../lib/permissions";
 import { internal } from "../_generated/api";
-import { internalAction, env } from "../_generated/server";
+import { action, internalAction, env } from "../_generated/server";
 import type { Id } from "../_generated/dataModel";
 import { log, reportError } from "../lib/observability/log";
 import { CALENDLY_FETCH_TIMEOUT_MS, calendlyHttpError } from "./apiErrors";
-import { provisionWebhookSubscription } from "./webhookSetup";
-import { refreshTenantTokenCore } from "./tokens";
+import { repairWebhook } from "./webhookSetup";
+import { getValidAccessToken, refreshTenantTokenCore } from "./tokens";
 
 /** Report at most this many tenant ids on one stuck-provisioning report. */
 const MAX_REPORTED_TENANT_IDS = 10;
@@ -62,6 +64,7 @@ async function introspectAccessToken(
 async function getWebhookSubscriptionState(
   accessToken: string,
   webhookUri: string,
+  expectedCallback?: string,
 ) {
   const webhookUuid = new URL(webhookUri).pathname.split("/").filter(Boolean).pop();
   if (!webhookUuid) {
@@ -87,13 +90,33 @@ async function getWebhookSubscriptionState(
   }
 
   const data = (await response.json()) as {
-    resource?: { state?: "active" | "disabled" };
+    resource?: { state?: "active" | "disabled"; callback_url?: string; uri?: string };
   };
-
-  return data.resource?.state === "disabled"
-    ? ("disabled" as const)
-    : ("active" as const);
+  if (expectedCallback && (data.resource?.uri !== webhookUri || data.resource.callback_url !== expectedCallback)) {
+    return "missing" as const;
+  }
+  return data.resource?.state === "active" ? "active" as const : "disabled" as const;
 }
+
+export const verifyForSwitch = action({
+  args: {},
+  handler: async (ctx): Promise<void> => {
+    const { tenantId } = await requireTenantUserFromAction(ctx, [...PERMISSIONS["settings:manage"]]);
+    const accessToken = await getValidAccessToken(ctx, tenantId);
+    const connection = await ctx.runQuery(internal.calendly.connectionQueries.getTenantConnectionContext, { tenantId });
+    const webhookUri = connection?.webhookUri;
+    if (!accessToken || !webhookUri || connection?.connectionStatus !== "connected") {
+      throw new ConvexError("Reconnect Calendly before enabling new bookings.");
+    }
+    const callback = `${env.CONVEX_SITE_URL}/webhooks/calendly?tenantId=${tenantId}`;
+    const state = await getWebhookSubscriptionState(accessToken, webhookUri, callback);
+    if (!await ctx.runMutation(internal.calendly.healthCheckMutations.recordSwitchCheck, {
+      tenantId, accessToken, webhookUri, verified: state === "active",
+    })) {
+      throw new ConvexError("Check Calendly's webhook and try again. The booking provider has not changed.");
+    }
+  },
+});
 
 async function runTenantHealthCheck(
   ctx: Parameters<typeof refreshTenantTokenCore>[0],
@@ -151,22 +174,12 @@ async function runTenantHealthCheck(
     : "missing";
 
   if (webhookState !== "active") {
-    const { webhookUri, signingSecret } = await provisionWebhookSubscription({
+    await repairWebhook(ctx, {
       tenantId,
       accessToken,
       organizationUri: tenant.organizationUri,
       convexSiteUrl: env.CONVEX_SITE_URL,
-      signingSecret: tenant.webhookSecret ?? undefined,
     });
-
-    await ctx.runMutation(
-      internal.calendly.webhookSetupMutations.storeWebhookAndActivate,
-      {
-        tenantId,
-        webhookUri,
-        webhookSecret: signingSecret,
-      },
-    );
     // A disabled or missing subscription means Calendly stopped delivering
     // bookings, which were lost until now.
     reportError(
@@ -241,13 +254,11 @@ export const runHealthCheck = internalAction({
 
     // Revert each tenant independently, so one failure doesn't stop the rest.
     const revertedTenantIds: Array<Id<"tenants">> = [];
-    for (const { tenantId } of stuckTenants) {
+    for (const { tenantId, startedAt } of stuckTenants) {
       try {
-        await ctx.runMutation(internal.tenants.updateStatus, {
-          tenantId,
-          status: "pending_calendly",
-        });
-        revertedTenantIds.push(tenantId);
+        if (await ctx.runMutation(internal.calendly.healthCheckMutations.revertIfStillStuck, {
+          tenantId, startedAt,
+        })) revertedTenantIds.push(tenantId);
       } catch (error) {
         reportError("calendly.onboarding.provisioning_revert_failed", error, {
           severity: "error",

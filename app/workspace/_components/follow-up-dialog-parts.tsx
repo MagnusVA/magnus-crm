@@ -9,6 +9,7 @@ import type { Id } from "@/convex/_generated/dataModel";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { DayDefinition } from "@/app/workspace/_components/day-definition";
@@ -25,6 +26,7 @@ import {
   SubmitError,
 } from "@/app/workspace/_components/action-dialog";
 import { getErrorMessage } from "@/lib/errors";
+import { TASK_LINK_UNAVAILABLE, useTaskLink } from "@/app/workspace/_components/task-link";
 import { cn } from "@/lib/utils";
 import {
   ReadingChangedNotice,
@@ -197,7 +199,7 @@ export function FollowUpDialogShell({
   copy,
   createLink,
   onLinkCreated,
-  copyLink,
+  onLinkCopied,
   createReminder,
   suggestion,
 }: {
@@ -208,12 +210,12 @@ export function FollowUpDialogShell({
   meetingId?: Id<"meetings">;
   leadName?: string | null;
   copy: FollowUpCopy;
-  /** Runs the link mutation and returns the link. */
-  createLink: () => Promise<string>;
+  /** Runs the link mutation and returns its task; the link is read live from it. */
+  createLink: () => Promise<Id<"followUps">>;
   /** After the link exists: the refresh and the event. */
   onLinkCreated: () => void;
-  /** Writes the link to the clipboard, with its toast and event. */
-  copyLink: (url: string) => Promise<void>;
+  /** After the current link reached the clipboard: the event. */
+  onLinkCopied: () => void;
   /** Runs the reminder mutation, the refresh, the event and the toast. */
   createReminder: (reminder: NewReminder) => Promise<void>;
   /**
@@ -311,7 +313,7 @@ export function FollowUpDialogShell({
               setLinkGenerated(true);
               onLinkCreated();
             }}
-            copyLink={copyLink}
+            onCopied={onLinkCopied}
             onPendingChange={setPending}
             onBack={back}
             onClose={close}
@@ -356,42 +358,38 @@ function ChoiceRow({ title, consequence, onSelect }: { title: string; consequenc
 /**
  * The scheduling link: create it, then copy it. Creating it moves the deal at
  * once, so Done only closes the dialog. The meeting page keeps the dialog
- * mounted while the deal moves underneath it.
+ * mounted while the deal moves underneath it. The link shown and copied is
+ * the task's current one (task-link.tsx), hidden when it can't be sent.
  */
 function LinkStep({
   note,
   createLink,
   onCreated,
-  copyLink,
+  onCopied,
   onPendingChange,
   onBack,
   onClose,
 }: {
   note: string;
-  createLink: () => Promise<string>;
+  createLink: () => Promise<Id<"followUps">>;
   onCreated: () => void;
-  copyLink: (url: string) => Promise<void>;
+  onCopied: () => void;
   onPendingChange: (pending: boolean) => void;
   onBack: () => void;
   onClose: () => void;
 }) {
   const ids = useId();
   const [state, setState] = useState<"idle" | "loading" | "success" | "error">("idle");
-  const [url, setUrl] = useState<string | null>(null);
+  const [taskId, setTaskId] = useState<Id<"followUps"> | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
-  const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => {
-    if (copiedTimer.current) clearTimeout(copiedTimer.current);
-  }, []);
+  const { link, copied, copy } = useTaskLink(taskId);
 
   const generate = async () => {
     setState("loading");
     onPendingChange(true);
     setError(null);
     try {
-      const link = await createLink();
-      setUrl(link);
+      setTaskId(await createLink());
       onCreated();
       setState("success");
     } catch (err: unknown) {
@@ -402,22 +400,28 @@ function LinkStep({
     }
   };
 
-  const copy = async () => {
-    if (!url) return;
-    await copyLink(url);
-    setCopied(true);
-    if (copiedTimer.current) clearTimeout(copiedTimer.current);
-    copiedTimer.current = setTimeout(() => setCopied(false), 2000);
-  };
-
-  if (state === "success" && url) {
+  if (state === "success" && taskId) {
+    if (!link) {
+      return (
+        <div className={ACTION_FORM}>
+          {link === null ? (
+            <DialogNote>{TASK_LINK_UNAVAILABLE}</DialogNote>
+          ) : (
+            <Skeleton role="status" aria-label="Loading the link" className="mx-4 h-9" />
+          )}
+          <ActionDialogFooter>
+            <CancelButton onClick={onClose}>Done</CancelButton>
+          </ActionDialogFooter>
+        </div>
+      );
+    }
     return (
       <div className={ACTION_FORM}>
         <FormRows>
           <FormRow label="Link" htmlFor={`${ids}-link`}>
             <Input
               id={`${ids}-link`}
-              value={url}
+              value={link.url}
               readOnly
               onFocus={(event) => event.currentTarget.select()}
               className="font-mono text-xs"
@@ -431,7 +435,9 @@ function LinkStep({
             type="button"
             pending={false}
             pendingLabel="Copying…"
-            onClick={() => void copy()}
+            onClick={async () => {
+              if (await copy()) onCopied();
+            }}
           >
             <CopyIcon data-icon="inline-start" aria-hidden />
             <span aria-live="polite">{copied ? "Copied" : "Copy link"}</span>

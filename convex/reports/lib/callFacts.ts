@@ -11,6 +11,7 @@ import { getUserDisplayName } from "../../reporting/lib/helpers";
 // transaction's index-range budget, and tell the page when a day is partial.
 export const CALL_READ_CAP = 300;
 export type CallType = "new" | "follow_up";
+export type CallSchedulingMode = "priority" | "standard";
 export type CallStatus =
   | "held"
   | "no_show"
@@ -32,10 +33,19 @@ export type CallFact = CallEvidence & {
   status: CallStatus;
   due: boolean;
   recordMinutes: number | null;
-  standard: boolean;
+  schedulingMode: CallSchedulingMode | null;
   dealOutcome: Doc<"opportunities">["outcome"] | null;
 };
 export type CallFacts = { facts: CallFact[]; partial: boolean };
+
+export function callSchedulingMode(
+  meeting: Pick<Doc<"meetings">, "bookingProvider" | "isExtended">,
+  legacyIsExtended: boolean | undefined,
+): CallSchedulingMode | null {
+  if (meeting.bookingProvider === "calvana") return null;
+  // Older Calendly rows predate the slot's mode snapshot.
+  return (meeting.isExtended ?? legacyIsExtended) ? "standard" : "priority";
+}
 
 export function closerAtTheTime(
   meeting: Doc<"meetings">,
@@ -178,9 +188,12 @@ export async function loadCallFacts(
   );
   const configIds = [
     ...new Set(
-      deals.rows.flatMap((d) =>
-        d.eventTypeConfigId ? [d.eventTypeConfigId] : [],
-      ),
+      included.flatMap((meeting) => {
+        if (meeting.bookingProvider === "calvana" || meeting.isExtended !== undefined)
+          return [];
+        const configId = dealById.get(meeting.opportunityId)?.eventTypeConfigId;
+        return configId ? [configId] : [];
+      }),
     ),
   ];
   const configs = await readLiveDocuments(
@@ -228,10 +241,11 @@ export async function loadCallFacts(
           (deal ? leadById.get(deal.leadId)?.fullName : null) ??
           "Unknown person",
         programName: meeting.bookingProgramName ?? "Unknown program",
-        // Scheduling mode follows the deal's latest event type.
-        standard: !!(
-          deal?.eventTypeConfigId &&
-          configById.get(deal.eventTypeConfigId)?.isExtended
+        schedulingMode: callSchedulingMode(
+          meeting,
+          deal?.eventTypeConfigId
+            ? configById.get(deal.eventTypeConfigId)?.isExtended
+            : undefined,
         ),
         dealOutcome: deal?.outcome ?? null,
       };

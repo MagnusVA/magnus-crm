@@ -30,6 +30,19 @@ export function attendanceRates(row: Attendance & { due?: number }) {
   };
 }
 
+export function callsSchedulingBreakdown(summary: CallsSummary) {
+  const { calvana, counts, mode } = summary;
+  if (calvana && calvana.slots === counts.scheduled + counts.moved) return null;
+  return {
+    title: calvana ? "Calendly scheduling mode" : "Priority and Standard",
+    calvanaCallsExcluded: calvana?.due ?? null,
+    rows: [
+      { label: "Priority", attendance: mode.priority },
+      { label: "Standard", attendance: mode.standard },
+    ],
+  };
+}
+
 export type ShowRateWay = {
   key: "overall" | "floor" | "first" | "followUp";
   label: string;
@@ -220,6 +233,7 @@ export function buildCallsDocument(input: {
     return { held: row.held, noShow: row.noShow, notRecorded: row.notRecorded, showRate: rates.showRate, recorded: rates.recordedRate };
   };
   const timing = recordTiming(summary.recordMinutes);
+  const scheduling = callsSchedulingBreakdown(summary);
   const tables: ReportTable[] = [
     {
       title: "Where every call went",
@@ -275,14 +289,11 @@ export function buildCallsDocument(input: {
       ],
       rows: summary.noShowReasons.map((row) => ({ reason: reasonLabel(row.reason), noShows: row.count })),
     },
-    {
-      title: "Priority and Standard",
+    ...(scheduling ? [{
+      title: scheduling.title,
       columns: [{ key: "mode", label: "Scheduling mode" }, ...attendanceColumns],
-      rows: [
-        { mode: "Priority", ...attendanceCells(summary.mode.priority) },
-        { mode: "Standard", ...attendanceCells(summary.mode.standard) },
-      ],
-    },
+      rows: scheduling.rows.map(({ label, attendance }) => ({ mode: label, ...attendanceCells(attendance) })),
+    }] : []),
     {
       title: "Rebooked and time to record",
       columns: [
@@ -341,7 +352,15 @@ export function buildCallsDocument(input: {
     generatedAt: input.generatedAt,
     boundary: input.boundary,
     filters: summary.partial ? `${input.filters} · Partial: some calls couldn't be read` : input.filters,
-    summary: callsSummaryFigures(summary),
+    summary: [
+      ...callsSummaryFigures(summary),
+      ...(scheduling && scheduling.calvanaCallsExcluded !== null
+        ? [{
+            label: "Calvana calls excluded from scheduling mode",
+            value: formatCount(scheduling.calvanaCallsExcluded),
+          }]
+        : []),
+    ],
     tables,
   };
 }
@@ -361,7 +380,9 @@ export function callsFigures(summary: CallsSummary) {
     followUpShowRate: attendanceRates(summary.byType.follow_up).showRate,
     attendanceByType: { new: rates(summary.byType.new), follow_up: rates(summary.byType.follow_up) }, ledger: callsLedger(summary.counts),
     leadTime: summary.leadTime.map(row => ({ bucket: row.bucket, ...rates(row) })),
-    mode: Object.fromEntries(Object.entries(summary.mode).map(([key, row]) => [key, rates(row)])),
+    mode: callsSchedulingBreakdown(summary)
+      ? { priority: rates(summary.mode.priority), standard: rates(summary.mode.standard) }
+      : null,
     rebookRate: rate(summary.counts.rebookedHeld, summary.counts.rebookedHeld + summary.counts.rebookedNoShow),
     timeToRecord: timing.median, recordingSamples: timing.count, resultsAtLeastOneDayLate: timing.late,
   };

@@ -117,7 +117,7 @@ export function OutcomeSection({
   // doing that early means a pick opens its dialog at once.
   const idle = useIdle();
   const shown = (key: OutcomeDialog) => idle || mounted.has(key);
-  const [rescheduleLinkUrl, setRescheduleLinkUrl] = useState<string | null>(null);
+  const [rescheduleTaskId, setRescheduleTaskId] = useState<Id<"followUps"> | null>(null);
 
   const viewerIsCloser = viewerRole === "closer";
   const viewerIsAdmin =
@@ -181,12 +181,12 @@ export function OutcomeSection({
   });
 
   let body: React.ReactNode;
-  if (rescheduleLinkUrl) {
+  if (rescheduleTaskId) {
     body = (
       <RescheduleLinkDisplay
-        url={rescheduleLinkUrl}
+        followUpId={rescheduleTaskId}
         leadName={firstName}
-        onDismiss={() => setRescheduleLinkUrl(null)}
+        onDismiss={() => setRescheduleTaskId(null)}
       />
     );
   } else if (recordsMissed) {
@@ -216,30 +216,28 @@ export function OutcomeSection({
         onResolved={onStatusChanged}
       />
     );
-  } else if (isClosedByNoShow(opportunity)) {
+  } else if (detail.canReturnToOpenDeal || isClosedByNoShow(opportunity)) {
     body = (
       <NoShowActionBar
         meeting={meeting}
         opportunity={opportunity}
         lead={lead}
-        onRescheduleLinkCreated={setRescheduleLinkUrl}
-        onScheduleFollowUp={() => openDialog("missed_follow_up")}
+        onRescheduleLinkCreated={setRescheduleTaskId}
+        onScheduleFollowUp={detail.canReturnToOpenDeal ? undefined : () => openDialog("missed_follow_up")}
         actions={
           mode === "admin" ? (
             <>
               <AdminRescheduleButton
                 opportunityId={opportunity._id}
                 meetingId={meeting._id}
-                onRescheduleLinkCreated={setRescheduleLinkUrl}
+                onRescheduleLinkCreated={setRescheduleTaskId}
               />
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => openDialog("missed_follow_up")}
-              >
-                <CalendarPlusIcon data-icon="inline-start" />
-                Schedule follow-up
-              </Button>
+              {!detail.canReturnToOpenDeal ? (
+                <Button variant="outline" size="sm" onClick={() => openDialog("missed_follow_up")}>
+                  <CalendarPlusIcon data-icon="inline-start" />
+                  Schedule follow-up
+                </Button>
+              ) : null}
             </>
           ) : viewerIsCloser ? undefined : (
             <Button asChild variant="outline" size="sm">

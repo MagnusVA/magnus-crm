@@ -235,6 +235,13 @@ export const STAGE_TRANSITION_EXCEPTIONS = {
     to: "follow_up",
     loss: [SYSTEM_LOSS_REASONS.no_show, SYSTEM_LOSS_REASONS.canceled],
   },
+  // Only the original provider can undo its own system cancellation.
+  calvana_restored: { from: "lost", to: "booked", loss: [SYSTEM_LOSS_REASONS.canceled] },
+  // A delayed independent booking was already live when the final miss posted.
+  sibling_already_booked: {
+    from: "lost", to: "booked",
+    loss: [SYSTEM_LOSS_REASONS.canceled, SYSTEM_LOSS_REASONS.no_show],
+  },
   // Calendly withdraws the no-show it reported.
   no_show_withdrawn: { from: "lost", to: "booked", loss: [SYSTEM_LOSS_REASONS.no_show] },
   // The closer or an admin undoes a no-show marked in Magnus: the lead joined

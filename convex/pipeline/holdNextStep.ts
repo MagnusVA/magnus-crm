@@ -20,6 +20,11 @@ export type HoldExplanation = {
 const OPERATOR = "An operator has to place this booking.";
 
 const EXPLANATIONS: Record<string, Omit<HoldExplanation, "needsOperator"> & { needsOperator?: boolean }> = {
+  inactive_booking_provider: {
+    cause: "This Calendly invitation may have been booked while new bookings were paused or switched to Calvana.",
+    nextStep: "Check the invitation and any existing Calvana call. Retry to accept this booking into Magnus.",
+    actions: ["retry"],
+  },
   phone_match_new_email: {
     cause: "Its email is new to the CRM, and its phone belongs to a person who already has a different email.",
     nextStep: "Open the review and say whether this is the same person.",

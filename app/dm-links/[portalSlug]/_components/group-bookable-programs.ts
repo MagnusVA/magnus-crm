@@ -1,26 +1,27 @@
+import type { Id } from "@/convex/_generated/dataModel";
+
 export type BookableProgramEventType = {
-	eventTypeConfigId: string;
+	eventTypeConfigId: Id<"eventTypeConfigs">;
 	eventTypeDisplayName: string;
-	bookingProgramId: string;
+	bookingProgramId: Id<"tenantPrograms">;
 	bookingProgramName: string;
-	bookingBaseUrl: string;
 	isExtended: boolean;
 	// Active teams whose DM closers get this event type. The server applies
 	// the booking coverage rule (or the legacy routing rule) to fill it.
-	teamIds: string[];
+	teamIds: Id<"attributionTeams">[];
 };
 
 export type SchedulingMode = "normal" | "extended";
 
 export type GroupedBookableProgram = {
-	bookingProgramId: string;
+	bookingProgramId: Id<"tenantPrograms">;
 	bookingProgramName: string;
 	eventTypes: BookableProgramEventType[];
 };
 
 export function eventTypesForTeam(
 	eventTypes: BookableProgramEventType[],
-	team: { teamId: string },
+	team: { teamId: Id<"attributionTeams"> },
 ) {
 	return eventTypes.filter((eventType) => eventType.teamIds.includes(team.teamId));
 }

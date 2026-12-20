@@ -93,6 +93,9 @@ async function retryOne(
     processed: false,
     processingReason: undefined,
   });
+  if (row.status === "blocked" && row.reason === "inactive_booking_provider") {
+    await ctx.db.patch("webhookDeliveries", row._id, { providerApprovedAt: Date.now() });
+  }
   await enqueueDelivery(ctx, row._id);
 }
 

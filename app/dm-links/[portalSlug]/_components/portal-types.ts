@@ -1,9 +1,9 @@
 import type { MemberAvatarIdentity } from "@/app/workspace/_components/member-avatar";
+import type { Id } from "@/convex/_generated/dataModel";
 import type {
+	BookingLinkCopyResult,
+	CalvanaFormCopyInput,
 	CloserLinkCopyInput,
-	CloserLinkCopyResult,
-	PortalCopyInput,
-	PortalCopyResult,
 	PortalLeadNoteInput,
 	PortalLeadNoteResult,
 	PortalLeadNotesResult,
@@ -11,38 +11,54 @@ import type {
 	PortalLeadProfileResult,
 	PortalLeadSearchResult,
 	PortalUnlockState,
+	ProgramLinkCopyInput,
 } from "../actions";
 import type { BookableProgramEventType } from "./group-bookable-programs";
 
 /** What `linkPortal.portalQueries.getPortalBootstrap` returns for a live session. */
 export type PortalBootstrap = {
 	tenantName: string;
+	bookingProvider: "calendly" | "calvana";
+	bookingProviderVersion: number;
+	newBookingsPaused: boolean;
 	campaignPresets: Array<{
-		id: string;
+		id: Id<"linkPortalCampaignPresets">;
 		label: string;
 		utmCampaign: string;
 		isDefault: boolean;
 	}>;
 	dmClosers: Array<PortalCloser>;
 	bookablePrograms: Array<BookableProgramEventType>;
+	calvanaForms: Array<PortalCalvanaForm>;
 	/** Closer links: phone closers whose personal link an admin put in the portal. */
 	phoneClosers: Array<PortalPhoneCloser>;
 	/** Closer links: the programs a closer link can be for. */
-	closerLinkPrograms: Array<{ id: string; name: string }>;
+	closerLinkPrograms: Array<PortalProgram>;
 };
 
+export type PortalCalvanaForm = {
+	formId: string;
+	name: string;
+	purpose: "routing" | "program" | "personal" | "return";
+	teamIds: Id<"attributionTeams">[];
+	programName?: string;
+	hostName?: string;
+};
+
+export type PortalProgram = { id: Id<"tenantPrograms">; name: string };
+
 export type PortalPhoneCloser = {
-	id: string;
+	id: Id<"users">;
 	displayName: string;
 	identity: MemberAvatarIdentity;
 };
 
 export type PortalCloser = {
-	id: string;
+	id: Id<"dmClosers">;
 	displayName: string;
 	identity: MemberAvatarIdentity;
 	utmMedium: string;
-	teamId: string;
+	teamId: Id<"attributionTeams">;
 	teamDisplayName: string;
 	teamUtmSource: string;
 };
@@ -67,14 +83,18 @@ export type PortalActions = {
 		formData: FormData,
 	) => Promise<PortalUnlockState>;
 	logoutPortal: (portalSlug: string, formData: FormData) => Promise<void>;
-	recordPortalCopy: (
+	copyProgramLink: (
 		portalSlug: string,
-		input: PortalCopyInput,
-	) => Promise<PortalCopyResult>;
+		input: ProgramLinkCopyInput,
+	) => Promise<BookingLinkCopyResult>;
 	recordCloserLinkCopy: (
 		portalSlug: string,
 		input: CloserLinkCopyInput,
-	) => Promise<CloserLinkCopyResult>;
+	) => Promise<BookingLinkCopyResult>;
+	copyCalvanaForm: (
+		portalSlug: string,
+		input: CalvanaFormCopyInput,
+	) => Promise<BookingLinkCopyResult>;
 	searchPortalLeads: (
 		portalSlug: string,
 		searchTerm: string,

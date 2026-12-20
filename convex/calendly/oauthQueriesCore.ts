@@ -19,7 +19,8 @@ export async function buildCalendlyConnectionStatus(
   const result = {
     tenantId: tenant._id,
     status: tenant.status,
-    needsReconnect: tenant.status === "calendly_disconnected",
+    needsReconnect: tenant.status === "calendly_disconnected" ||
+      (connection?.connectionStatus === "disconnected" && !!connection.organizationUri),
     lastTokenRefresh: connection?.lastRefreshedAt ?? null,
     tokenExpiresAt: connection?.tokenExpiresAt ?? null,
     calendlyWebhookUri: connection?.webhookUri ?? null,

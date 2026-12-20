@@ -30,16 +30,6 @@ function getConvexUrl() {
   return convexUrl;
 }
 
-function getConvexSiteUrl() {
-  const convexSiteUrl =
-    process.env.NEXT_PUBLIC_CONVEX_SITE_URL ??
-    process.env.NEXT_PUBLIC_CONVEX_URL?.replace(".convex.cloud", ".convex.site");
-  if (!convexSiteUrl) {
-    throw new Error("Missing NEXT_PUBLIC_CONVEX_SITE_URL");
-  }
-  return convexSiteUrl;
-}
-
 function normalizeReturnTo(returnTo: string | null | undefined) {
   if (!returnTo || !returnTo.startsWith("/") || returnTo.startsWith("//")) {
     return "/onboarding/connect";
@@ -127,7 +117,6 @@ export async function GET(request: NextRequest) {
     await convex.action(api.calendly.oauth.exchangeCodeAndProvision, {
       tenantId: tenantId as Id<"tenants">,
       code,
-      convexSiteUrl: getConvexSiteUrl(),
     });
 
     return redirectToReturnTarget(request, { calendly: "connected" });

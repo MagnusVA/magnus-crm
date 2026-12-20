@@ -1,3 +1,4 @@
+import { calvanaTables, provider } from "./calvana/schema";
 import { businessDayTables } from "./businessDaySchema";
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
@@ -62,6 +63,7 @@ import { contactAgainValidator } from "./lib/contactAgain";
 
 export default defineSchema({
   ...pipelineTables,
+  ...calvanaTables,
   ...businessDayTables,
   ...meetingProjectionTables,
   ...operationsReportTables,
@@ -74,6 +76,10 @@ export default defineSchema({
   ...endOfDayTables,
   ...leadGenShiftTables,
   tenants: defineTable({
+    // Existing active workspaces use Calendly until an explicit switch.
+    bookingProvider: v.optional(provider),
+    bookingProviderVersion: v.optional(v.number()),
+    newBookingsPaused: v.optional(v.boolean()),
     activityEventCountsVerifiedAt: v.optional(v.number()),
     // Set when the tenant moved to the booking coverage model: explicit Shared
     // cells (sharedProgramEventTypes) and a per-team Shared fallback. Until
@@ -832,6 +838,7 @@ export default defineSchema({
     rawValue: v.string(), // Original value as received from the source
     source: v.union(
       v.literal("calendly_booking"), // Extracted from a Calendly webhook payload
+      v.literal("calvana_booking"),
       v.literal("manual_entry"), // Manually entered by a CRM user (Feature C)
       v.literal("merge"), // Created during a lead merge operation (Feature C)
       v.literal("side_deal"), // Created during manual side-deal opportunity entry
@@ -1085,8 +1092,13 @@ export default defineSchema({
   linkPortalCopyEvents: defineTable({
     tenantId: v.id("tenants"),
     sessionIdHash: v.string(),
-    eventTypeConfigId: v.id("eventTypeConfigs"),
-    bookingProgramId: v.id("tenantPrograms"),
+    eventTypeConfigId: v.optional(v.id("eventTypeConfigs")),
+    bookingProgramId: v.optional(v.id("tenantPrograms")),
+    calvanaFormId: v.optional(v.string()),
+    calvanaFormName: v.optional(v.string()),
+    bookingProviderVersion: v.optional(v.number()),
+    requestId: v.optional(v.string()),
+    urlFingerprint: v.optional(v.string()),
     attributionTeamId: v.id("attributionTeams"),
     dmCloserId: v.id("dmClosers"),
     campaignPresetId: v.id("linkPortalCampaignPresets"),
@@ -1099,6 +1111,7 @@ export default defineSchema({
     // Audit only, never credit (credit is the booking's dealAttributions).
     linkHostUserId: v.optional(v.id("users")),
   })
+    .index("by_tenantId_and_sessionIdHash_and_requestId", ["tenantId", "sessionIdHash", "requestId"])
     .index("by_tenantId_and_copiedAt", ["tenantId", "copiedAt"])
     .index("by_tenantId_and_leadId_and_copiedAt", [
       "tenantId",
@@ -1138,6 +1151,7 @@ export default defineSchema({
     source: v.optional(
       v.union(
         v.literal("calendly"),
+        v.literal("calvana"),
         v.literal("side_deal"),
         v.literal("slack_qualified"),
       ),
@@ -1288,6 +1302,7 @@ export default defineSchema({
     assignedCloserId: v.optional(v.id("users")),
     source: v.union(
       v.literal("calendly"),
+      v.literal("calvana"),
       v.literal("side_deal"),
       v.literal("slack_qualified"),
     ),
@@ -1483,8 +1498,28 @@ export default defineSchema({
     tenantId: v.id("tenants"),
     opportunityId: v.id("opportunities"),
     assignedCloserId: v.id("users"),
-    calendlyEventUri: v.string(),
-    calendlyInviteeUri: v.string(),
+    // Existing rows are Calendly. A Calvana booking keeps its id across moves.
+    calendlyEventUri: v.optional(v.string()),
+    calendlyInviteeUri: v.optional(v.string()),
+    bookingProvider: v.optional(provider),
+    isExtended: v.optional(v.boolean()),
+    calvanaBookingId: v.optional(v.string()),
+    calvanaProspectId: v.optional(v.string()),
+    calvanaSubmissionId: v.optional(v.string()),
+    calvanaCancellationLoss: v.optional(v.boolean()),
+    calvanaHostId: v.optional(v.string()),
+    calvanaCalendarId: v.optional(v.string()),
+    calvanaFormId: v.optional(v.string()),
+    calvanaTimeZone: v.optional(v.string()),
+    calvanaConfirmed: v.optional(v.boolean()),
+    calvanaFree: v.optional(v.boolean()),
+    calvanaEvidence: v.optional(v.object({
+      outcome: v.optional(v.string()),
+      outcomeRecordedAt: v.optional(v.number()),
+      outcomeRecordedBy: v.optional(v.string()),
+      attendance: v.optional(v.string()),
+      updatedAt: v.number(),
+    })),
     zoomJoinUrl: v.optional(v.string()), // Legacy Zoom-only field. Keep during migration window.
     meetingJoinUrl: v.optional(v.string()), // Generic online join URL from Calendly location payloads.
     meetingLocationType: v.optional(v.string()), // Raw/normalized Calendly location.type. String to avoid schema churn for new provider types.
@@ -1550,6 +1585,7 @@ export default defineSchema({
     // === Feature B: No-Show Tracking ===
     // When the no-show was recorded (by closer or webhook handler).
     noShowMarkedAt: v.optional(v.number()),
+    noShowKeptOpen: v.optional(v.boolean()),
     // Structured reason for the no-show.
     noShowReason: v.optional(
       v.union(
@@ -1586,12 +1622,16 @@ export default defineSchema({
     // A replaced meeting's successor: whether a canceled slot was moved.
     .index("by_rescheduledFromMeetingId", ["rescheduledFromMeetingId"])
     .index("by_tenantId_and_calendlyInviteeUri", ["tenantId", "calendlyInviteeUri"])
+    .index("by_tenantId_and_calvanaSubmissionId", ["tenantId", "calvanaSubmissionId"])
+    .index("by_tenantId_and_calvanaBookingId", ["tenantId", "calvanaBookingId"])
+    .index("by_tenantId_and_calvanaProspectId_and_createdAt", ["tenantId", "calvanaProspectId", "createdAt"])
     .index("by_tenantId_and_calendlyEventUri", ["tenantId", "calendlyEventUri"])
     .index("by_tenantId_and_status_and_scheduledAt", [
       "tenantId",
       "status",
       "scheduledAt",
     ])
+    .index("by_opportunityId_and_status_and_bookingProvider", ["opportunityId", "status", "bookingProvider"])
     .index("by_opportunityId_and_status_and_scheduledAt", ["opportunityId", "status", "scheduledAt"])
     .index("by_opportunityId_and_scheduledAt", [
       "opportunityId",
@@ -1959,6 +1999,9 @@ export default defineSchema({
       v.literal("manual_reminder"),
     ),
     schedulingLinkUrl: v.optional(v.string()),
+    bookingProviderVersion: v.optional(v.number()),
+    calvanaFormId: v.optional(v.string()),
+    calvanaBookingId: v.optional(v.string()),
     calendlyEventUri: v.optional(v.string()),
     // The call the follow-up was set from (the meeting's outcome, or the
     // no-show a reschedule link follows). Absent on rows written before
@@ -2155,6 +2198,8 @@ export default defineSchema({
     calendlyRefreshLockUntil: v.optional(v.number()),
     lastTokenRefreshAt: v.optional(v.number()),
     codeVerifier: v.optional(v.string()),
+    oauthInitiator: v.optional(v.id("users")),
+    oauthExpiresAt: v.optional(v.number()),
     calendlyOrganizationUri: v.optional(v.string()),
     calendlyUserUri: v.optional(v.string()),
     calendlyWebhookUri: v.optional(v.string()),
@@ -2167,6 +2212,8 @@ export default defineSchema({
       ),
     ),
     lastHealthCheckAt: v.optional(v.number()),
+    lastWebhookVerifiedAt: v.optional(v.number()),
+    deliveryGapAt: v.optional(v.number()),
     webhookProvisioningStartedAt: v.optional(v.number()),
 
     eventTypeSyncLockUntil: v.optional(v.number()),

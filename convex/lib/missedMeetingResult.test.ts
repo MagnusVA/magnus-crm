@@ -467,3 +467,19 @@ describe("a result on a missed meeting with a confirmed recording", () => {
     expect(after.meeting.callClassification).toBe("new");
   });
 });
+
+it("uses the current Calvana invitation on a Calendly-originated deal when correcting a missed result",async()=>{
+  const h=await missedMeetingHarness();
+  const deal=await magnusNoShow(h,"mixed-provider-miss");
+  await confirmRecording(h,deal.meetingId);
+  const id=await h.t.run(async({db})=>{
+    const call=(await db.get("meetings",deal.meetingId))!;
+    await db.patch("meetings",call._id,{bookingProvider:"calvana",calvanaBookingId:"bkg_return",
+      calendlyEventUri:undefined,calendlyInviteeUri:undefined});
+    return db.insert("calvanaObjects",{tenantId:call.tenantId,subjectId:"bkg_return",workspaceId:"wsp_test",
+      observed:5,applied:5,meetingId:call._id});
+  });
+  expect((await detail(h,deal.meetingId)).missedResult).toEqual({status:"no_show",canRecord:true});
+  await h.t.run(ctx=>ctx.db.patch("calvanaObjects",id,{observed:6}));
+  expect((await detail(h,deal.meetingId)).missedResult?.canRecord).toBe(false);
+});

@@ -1,3 +1,4 @@
+import { returnTarget } from "../../../lib/taskLinks";
 import { v } from "convex/values";
 import type { Id } from "../../../_generated/dataModel";
 import { internalMutation, type MutationCtx, type QueryCtx } from "../../../_generated/server";
@@ -77,9 +78,8 @@ async function check(ctx: QueryCtx | MutationCtx, actor: AdminActor, args: NextS
         const deal = await ctx.db.get("opportunities", args.opportunityId);
         if (!deal || deal.tenantId !== actor.tenantId) throw new Error("Opportunity not found");
         await resolveFollowUpStart(ctx, deal, null, "Cannot create follow-up");
-        const closer = deal.assignedCloserId ? await ctx.db.get("users", deal.assignedCloserId) : null;
         if (!deal.assignedCloserId) throw new Error("No closer assigned to this opportunity");
-        if (!closer?.personalEventTypeUri) throw new Error("Assigned closer has no personal event type URI configured");
+        await returnTarget(ctx, deal, deal.assignedCloserId, true);
         return {};
       });
     case "reschedule_link":

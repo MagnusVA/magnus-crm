@@ -103,6 +103,14 @@ The rebuilt Reports area (plan: `docs/reviews/reports-overhaul.html`, decisions:
 - `clickhouse/admin/unsynced_view_columns.sql` lists the columns the views still fill with NULL that Fivetran has since added. Run it now and then; replace each one it returns in a new migration.
 - There is one ClickHouse service, and it holds production data, so run SQL right after a sync.
 
+### Booking provider columns
+
+Selecting Calvana clears the tenant's `analyticsReports` list. The CRM reads from live Convex until the warehouse and live results match, even if new bookings switch back to Calendly. Calvana's optional workspace analytics panel reads the vendor API directly and never contributes to CRM totals.
+
+1. Before deploying the provider changes, run `pnpm ch:migrate --only 0004_meeting_scheduling_mode_compat`. This keeps the existing view usable while Fivetran lacks the new fields. Leave `CLICKHOUSE_MEETING_FIELDS` unset.
+2. After deployment, verify that Fivetran has populated `convex_app.meetings.bookingprovider` and `convex_app.meetings.isextended`. Exclude private provider tables and command payloads from sync. Apply `pnpm ch:migrate --only 0005_meeting_scheduling_mode_synced` and set `CLICKHOUSE_MEETING_FIELDS=1` in Convex. Run these migrations individually across the two steps.
+3. Run `pnpm analytics:parity calls --tenant <tenantId>` over days with both providers, including a move. Count Calvana in total calls and exclude it from both Calendly mode columns. Check each affected page before enabling it with `analytics/switch:enable` as described below. Keep live reads for any page with missing or mismatched data.
+
 ## Operating on production
 
 The Convex CLI ignores `--prod` while `CONVEX_DEPLOY_KEY` is set, in the shell or in `.env.local`, and runs against the key's deployment. If `.env.local` holds a dev key, export the production deploy key in the shell before these commands. `pnpm analytics:parity` stops when the key is for the wrong deployment.

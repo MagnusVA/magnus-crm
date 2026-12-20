@@ -1,3 +1,4 @@
+import { ownsMeeting } from "../lib/outcomeEligibility";
 import { sliceServed } from "../fathom/slices";
 import type { Doc } from "../_generated/dataModel";
 import type { QueryCtx, MutationCtx } from "../_generated/server";
@@ -45,7 +46,7 @@ export async function canSeeMeeting(
   return (
     !!deal &&
     deal.tenantId === viewer.tenant._id &&
-    (viewer.isAdmin || deal.assignedCloserId === viewer.user._id)
+    (viewer.isAdmin || ownsMeeting(meeting, deal, viewer.user._id))
   );
 }
 
@@ -61,6 +62,7 @@ export async function canReadCall(
   meeting: Doc<"meetings">,
 ): Promise<boolean> {
   if (await canSeeMeeting(ctx, viewer, meeting)) return true;
+  if (meeting.bookingProvider === "calvana") return false;
   if (meeting.tenantId !== viewer.tenant._id) return false;
   const recording = await ctx.db
     .query("callRecordings")

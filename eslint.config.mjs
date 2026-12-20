@@ -14,6 +14,7 @@ const CONVEX_ACCESS_GUARDS = [
   "requireSystemAdminSession",
   "requireBillingPermission",
   "requireAdminContext",
+  "requireBookingAdmin",
   "requireOwnedJob",
   "assertOwnedPendingReminder",
   "requirePendingReminderForPayment",

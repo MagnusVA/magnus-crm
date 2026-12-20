@@ -1,10 +1,12 @@
 import type { Doc, Id } from "../../_generated/dataModel";
 import { buildCallsSummary, type getCallsSummary } from "../../reports/calls";
 import { REPORT_ADMIN_ROLES } from "../../reports/lib/access";
-import type { QueryCtx } from "../../_generated/server";
+import { env, type QueryCtx } from "../../_generated/server";
 import {
+  callSchedulingMode,
   callState,
   type CallEvidence,
+  type CallFact,
   type CallFacts,
 } from "../../reports/lib/callFacts";
 import { getUserDisplayName } from "../../reporting/lib/helpers";
@@ -40,14 +42,26 @@ export const CALL_EVIDENCE_COLUMNS = [
   "report_event_type_config_id", "report_is_extended", "report_lead_name",
 ] as const;
 export const CALL_COLUMNS = [...CALL_MEETING_COLUMNS, ...CALL_EVIDENCE_COLUMNS] as const;
+export const CALLS_SUMMARY_COLUMNS = [...CALL_COLUMNS, "booking_provider", "is_extended"] as const;
 export const CALL_QUERY_NAMES = ["meetings"] as const;
 
 // Pre-filter every input by tenant, then reduce credits and successors to one
 // row per meeting so a reschedule chain never multiplies attendance. Joined
 // columns never share a meeting column's name: ClickHouse would return the
 // meeting's as `m.id`, `m.status`, and the row would lose them.
-export const callFactsSql = `
-SELECT ${CALL_MEETING_COLUMNS.map(column => `m.${column}`).join(", ")},
+function callFactsQuery(includeSchedulingMode: boolean, synced = true) {
+  const meetingColumns = includeSchedulingMode
+    ? [...CALL_MEETING_COLUMNS, ...(synced ? ["booking_provider", "is_extended"] : []), "calendly_event_uri"]
+    : CALL_MEETING_COLUMNS;
+  // Until the provider column syncs, every legacy Calendly slot has its
+  // original event URI. Calvana slots never fill that field.
+  const schedulingColumns = !includeSchedulingMode ? "" : synced ? `
+  ifNull(m.booking_provider, if(isNull(m.calendly_event_uri), 'calvana', 'calendly')) AS booking_provider,
+  m.is_extended AS is_extended,` : `
+  if(isNull(m.calendly_event_uri), 'calvana', 'calendly') AS booking_provider,
+  CAST(NULL AS Nullable(Bool)) AS is_extended,`;
+  return `
+SELECT ${CALL_MEETING_COLUMNS.map(column => `m.${column}`).join(", ")},${schedulingColumns}
   coalesce(nullIf(c.closer_id, ''), m.assigned_closer_id) AS report_closer_id,
   if(m.status = 'canceled' AND s.successor_count > 0, 1, 0) AS report_moved,
   if(p.previous_status = 'no_show', 1, 0) AS report_rebooked,
@@ -56,7 +70,7 @@ SELECT ${CALL_MEETING_COLUMNS.map(column => `m.${column}`).join(", ")},
   ifNull(e.is_extended, 0) AS report_is_extended,
   coalesce(m.lead_name, nullIf(person.full_name, ''), 'Unknown person') AS report_lead_name
 FROM (
-  SELECT ${CALL_MEETING_COLUMNS.join(", ")} FROM analytics.meetings
+  SELECT ${meetingColumns.join(", ")} FROM analytics.meetings
   WHERE tenant_id = {tenant_id:String}
     AND scheduled_at_ms >= {from_ms:Int64} AND scheduled_at_ms < {to_ms:Int64}
 ) AS m
@@ -87,8 +101,13 @@ LEFT ANY JOIN (
   SELECT id AS person_id, full_name FROM analytics.people WHERE tenant_id = {tenant_id:String}
 ) AS person ON person.person_id = d.lead_id
 ORDER BY m.scheduled_at_ms, m.creation_time_ms, m.id`;
+}
 
-// Share the exact evidence joins without changing calls.summary's SQL text.
+export const callFactsSql = callFactsQuery(false);
+export const callsSummarySql = callFactsQuery(true);
+const compatibleSummarySql = callFactsQuery(true, false);
+
+// The People definitions share the joins and only read call and closer evidence.
 export const callEvidenceJoinsSql = callFactsSql.slice(
   callFactsSql.indexOf("\nLEFT ANY JOIN"), callFactsSql.lastIndexOf("\nORDER BY"),
 );
@@ -96,7 +115,7 @@ export const callEvidenceJoinsSql = callFactsSql.slice(
 export type WarehouseCallEvidence = CallEvidence & {
   dealOutcome: "open" | "won" | "lost" | null;
   eventTypeConfigId: Id<"eventTypeConfigs"> | null;
-  standard: boolean;
+  schedulingMode: CallFact["schedulingMode"];
   leadName: string;
 };
 
@@ -120,7 +139,12 @@ export function callEvidenceFromRows(
         eventTypeConfigId: str(
           row.report_event_type_config_id,
         ) as Id<"eventTypeConfigs"> | null,
-        standard: Number(row.report_is_extended) === 1,
+        schedulingMode: callSchedulingMode({
+          bookingProvider: row.booking_provider === "calvana" ? "calvana" : undefined,
+          isExtended: row.is_extended === null || row.is_extended === undefined
+            ? undefined
+            : Number(row.is_extended) === 1,
+        }, Number(row.report_is_extended) === 1),
         leadName:
           str(row.report_lead_name) ?? str(row.lead_name) ?? "Unknown person",
       },
@@ -187,7 +211,10 @@ export const callsReports = [
       callType: optionalEnumFilter(raw.callType, ["new", "follow_up"] as const),
     }),
     sql: (input) => ({
-      meetings: { sql: callFactsSql, params: rangeParams(input.range) },
+      meetings: {
+        sql: env.CLICKHOUSE_MEETING_FIELDS === "1" ? callsSummarySql : compatibleSummarySql,
+        params: rangeParams(input.range),
+      },
     }),
     node: callsNode,
     finalize: nodeFinalize(callsNode),

@@ -1,3 +1,5 @@
+import { calendlyDisconnected } from "../lib/bookingProvider";
+import { calendlyReturnCheck, visibleTaskLink } from "../lib/taskLinks";
 import { v } from "convex/values";
 import { literals } from "convex-helpers/validators";
 import type { Doc, Id } from "../_generated/dataModel";
@@ -101,6 +103,10 @@ async function taskEnricher(
   tenantId: Id<"tenants">,
   tasks: Array<Doc<"followUps">>,
 ) {
+  const tenant = await calendlyDisconnected(ctx, tenantId) ? null : await ctx.db.get("tenants", tenantId);
+  const available = tasks.some((task) => visibleTaskLink(tenant, task))
+    ? await calendlyReturnCheck(ctx, tenantId)
+    : null;
   const leadIds = [...new Set(tasks.map((task) => task.leadId))];
   const opportunityIds = [...new Set(tasks.map((task) => task.opportunityId))];
   const [leads, opportunities] = await Promise.all([
@@ -139,6 +145,7 @@ async function taskEnricher(
   }
 
   return (task: Doc<"followUps">) => {
+    const link = visibleTaskLink(tenant, task);
     const lead = leadById.get(task.leadId);
     const opportunity = opportunityById.get(task.opportunityId);
     const programName =
@@ -154,7 +161,7 @@ async function taskEnricher(
       contactMethod: task.contactMethod ?? null,
       reminderScheduledAt: task.reminderScheduledAt ?? null,
       reminderNote: task.reminderNote ?? null,
-      schedulingLinkUrl: task.schedulingLinkUrl ?? null,
+      schedulingLinkUrl: link && available?.(link) ? link : null,
       createdAt: task.createdAt,
       leadId: task.leadId,
       opportunityId: task.opportunityId,

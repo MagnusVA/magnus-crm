@@ -64,9 +64,11 @@ export async function personEvents(
 export async function bookingTimeZone(
   ctx: QueryCtx, meeting: Doc<"meetings">, state = createLiveReadState(),
 ) {
+  const inviteeUri = meeting.calendlyInviteeUri;
+  if (!inviteeUri) return meeting.calvanaTimeZone ?? null;
   const deliveries = await readPersonRows(ctx.db.query("webhookDeliveries")
     .withIndex("by_tenantId_and_inviteeUri_and_status", (q) => q
-      .eq("tenantId", meeting.tenantId).eq("inviteeUri", meeting.calendlyInviteeUri)
+      .eq("tenantId", meeting.tenantId).eq("inviteeUri", inviteeUri)
       .eq("status", "applied")).order("desc"), 10, state);
   for (const delivery of deliveries.rows) {
     if (delivery.eventType !== "invitee.created" || (delivery.meetingId !== undefined && delivery.meetingId !== meeting._id)) continue;

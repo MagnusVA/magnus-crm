@@ -31,8 +31,8 @@ type FollowUpDialogProps = {
 };
 
 /**
- * The closer's follow-up: a scheduling link from their own Calendly event
- * type (with UTM params), or an in-app reminder to call or text. The link
+ * The closer's follow-up: a scheduling link to their own booking page on the
+ * selected provider (with UTM params), or an in-app reminder to call or text. The link
  * moves the deal to Follow-up as it is created; the reminder when it is set.
  */
 export function FollowUpDialog({
@@ -78,7 +78,7 @@ export function FollowUpDialog({
           ...(fromSuggestion ? { fromSuggestion } : {}),
           ...(expectedStatus ? { expectedStatus } : {}),
         });
-        return result.schedulingLinkUrl;
+        return result.followUpId;
       }}
       onLinkCreated={() => {
         // The deal moved with the link. A failing refresh isn't a failed link.
@@ -91,9 +91,7 @@ export function FollowUpDialog({
           ...(linkFromCall.current ? { from_suggestion: true } : {}),
         });
       }}
-      copyLink={async (url) => {
-        await navigator.clipboard.writeText(url);
-        toast.success("Scheduling link copied to clipboard");
+      onLinkCopied={() => {
         posthog.capture("follow_up_link_copied", {
           opportunity_id: opportunityId,
         });

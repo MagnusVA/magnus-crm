@@ -14,6 +14,7 @@ import {
   loadCallFacts,
   readRangeMeetings,
   type CallFacts,
+  type CallSchedulingMode,
   type CallType,
 } from "./lib/callFacts";
 
@@ -45,7 +46,8 @@ export type CallsSummary = {
   leadTime: Array<Attendance & { bucket: (typeof leadTimeBuckets)[number] }>;
   noShowMarkers: Record<"closer" | "admin" | "calendly" | "unknown", number>;
   noShowReasons: Array<{ reason: string; count: number }>;
-  mode: Record<"priority" | "standard", Attendance>;
+  mode: Record<CallSchedulingMode, Attendance>;
+  calvana?: { slots: number; due: number };
   recordMinutes: number[];
   byDay: Array<
     Attendance & { dayKey: string; canceled: number; moved: number }
@@ -116,6 +118,10 @@ export function buildCallsSummary(
       (filters.callType && fact.callType !== filters.callType)
     )
       continue;
+    const calvana = fact.schedulingMode === null
+      ? (answer.calvana ??= { slots: 0, due: 0 })
+      : null;
+    if (calvana) calvana.slots++;
     const dayKey = businessDateForInstant(m.scheduledAt, setting);
     const day = days.get(dayKey) ?? {
       dayKey,
@@ -145,6 +151,7 @@ export function buildCallsSummary(
     if (fact.due) {
       answer.counts.due++;
       answer.byType[fact.callType].due++;
+      if (calvana) calvana.due++;
     }
     if (fact.status === "upcoming") {
       answer.counts.upcoming++;
@@ -159,7 +166,8 @@ export function buildCallsSummary(
     answer.counts[key]++;
     answer.byType[fact.callType][key]++;
     day[key]++;
-    answer.mode[fact.standard ? "standard" : "priority"][key]++;
+    if (fact.schedulingMode !== null)
+      answer.mode[fact.schedulingMode][key]++;
     if (fact.callType === "new") {
       const daysAhead = Math.max(
         0,
@@ -253,6 +261,7 @@ export const callsSummaryValidator = v.object({
     priority: v.object(attendanceFields),
     standard: v.object(attendanceFields),
   }),
+  calvana: v.optional(v.object({ slots: v.number(), due: v.number() })),
   recordMinutes: v.array(v.number()),
   byDay: v.array(
     v.object({

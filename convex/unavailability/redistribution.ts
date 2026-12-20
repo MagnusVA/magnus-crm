@@ -1,5 +1,6 @@
 import { patchMeetingLifecycle } from "../lib/meetingLifecycle";
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
+import { hasCalvanaInvitation, hasOtherScheduledCall, hasPayment, hasPendingWork } from "../lib/bookingSlots";
 import type { Doc, Id } from "../_generated/dataModel";
 import { mutation } from "../_generated/server";
 import { recordCloserReassignment } from "../lib/attribution/dealAttributions";
@@ -26,6 +27,7 @@ import {
 } from "./shared";
 
 const BUFFER_MINUTES = 15;
+const CALVANA_HANDOFF = "Manage this invitation through Calvana so both hosts receive the change.";
 const BUFFER_MS = BUFFER_MINUTES * 60 * 1000;
 
 function isSlotFree(
@@ -164,6 +166,11 @@ export const autoDistributeMeetings = mutation({
           meetingId,
           reason: "Opportunity not found",
         });
+        continue;
+      }
+
+      if (meeting.bookingProvider === "calvana" || await hasCalvanaInvitation(ctx, opportunity._id)) {
+        unassigned.push({ meetingId, reason: CALVANA_HANDOFF });
         continue;
       }
 
@@ -355,7 +362,12 @@ export const manuallyResolveMeeting = mutation({
     const now = Date.now();
     const reasonLabel = getReasonLabel(unavailability.reason);
 
+    if (meeting.bookingProvider === "calvana") throw new ConvexError(CALVANA_HANDOFF);
+
     if (args.action === "assign") {
+      if (await hasCalvanaInvitation(ctx, opportunity._id)) {
+        throw new ConvexError("Resolve this deal's other Calvana invitations before moving the deal.");
+      }
       if (meeting.status !== "scheduled") {
         throw new Error(
           `Only scheduled meetings can be reassigned (current: ${meeting.status})`,
@@ -481,7 +493,9 @@ export const manuallyResolveMeeting = mutation({
 
     // The deal closes only from Booked or Call held; any other deal, one a
     // cancellation already closed among them, stays where it is.
-    const cancelsDeal = canCancelForUnavailability(opportunity);
+    const cancelsDeal = canCancelForUnavailability(opportunity) &&
+      !await hasOtherScheduledCall(ctx, meeting) &&
+      !await hasPayment(ctx, opportunity._id) && !await hasPendingWork(ctx, opportunity._id);
     const cancellationReason = `Canceled due to closer unavailability (${reasonLabel})`;
     const cancellationFields = {
       cancellationReason,

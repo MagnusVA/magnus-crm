@@ -3,8 +3,12 @@ import { getConvexSize } from "convex/values";
 import { api } from "../_generated/api";
 import { readCloserCalendarMeetings } from "./calendar";
 import { closerBoundedReadFixture } from "../../tests/closerBoundedReadFixtures";
+import { insertCloserPayment, insertProgram } from "../../tests/closerPipelineDeskFixtures";
 import {
   DAY,
+  HOUR,
+  insertCloserDeal,
+  insertCloserMeeting,
   MEETING_RANGE,
   seededCloserPipeline,
   T0,
@@ -137,6 +141,107 @@ describe("getMeetingsForRange", () => {
     // Open and lost deals carry no amount.
     expect(byId.get(seed.meetings.booked)).not.toHaveProperty("wonAmount");
     expect(byId.get(seed.meetings.lostByCloser)).not.toHaveProperty("wonAmount");
+  });
+
+  it("shows a Calvana host the slot while protecting the other closer's deal details", async () => {
+    const { harness, seed } = await closerBoundedReadFixture();
+    const { tenantId, closerId, otherCloserId } = harness;
+    const scheduledAt = T0 + DAY;
+    const meetingId = await harness.t.run(async (ctx) => {
+      const opportunityId = await insertCloserDeal(ctx, {
+        tenantId,
+        closerId: otherCloserId,
+        status: "payment_received",
+        createdAt: T0,
+        fields: {
+          eventTypeConfigId: seed.eventTypeConfigId,
+          firstBookingProgramName: "Private program",
+        },
+      });
+      const programId = await insertProgram(ctx, tenantId, otherCloserId, "Private program");
+      await insertCloserPayment(ctx, {
+        tenantId, closerId: otherCloserId, opportunityId, programId, amountMinor: 250_000,
+      });
+      return await ctx.db.insert("meetings", {
+        tenantId,
+        opportunityId,
+        assignedCloserId: closerId,
+        bookingProvider: "calvana",
+        calvanaBookingId: "bkg_hosted",
+        calvanaHostId: "mem_closer",
+        scheduledAt,
+        durationMinutes: 30,
+        status: "scheduled",
+        createdAt: T0,
+        leadName: "Hosted Person",
+        meetingJoinUrl: "https://meet.example.com/private",
+        zoomJoinUrl: "https://zoom.example.com/private",
+        meetingLocationType: "zoom",
+      });
+    });
+
+    const { meetings } = await harness.closer.query(api.closer.calendar.getMeetingsForRange, MEETING_RANGE);
+    const entry = meetings.find(({ meeting }) => meeting._id === meetingId)!;
+
+    expect(entry).toMatchObject({
+      meeting: { _id: meetingId, scheduledAt, durationMinutes: 30, status: "scheduled", hostOnly: true },
+      leadName: "Hosted Person",
+      eventTypeName: null,
+      dealStage: null,
+      dealOutcome: null,
+      dealPosition: null,
+      dealSystemLoss: null,
+    });
+    expect(entry).not.toHaveProperty("wonAmount");
+    expect(entry.meeting).not.toHaveProperty("meetingJoinUrl");
+    expect(entry.meeting).not.toHaveProperty("zoomJoinUrl");
+    expect(entry.meeting).not.toHaveProperty("meetingLocationType");
+    expect(entry.meeting).not.toHaveProperty("bookingProgramName");
+  });
+
+  it("marks a freed Calvana meeting and flags both calls if their live slots overlap", async () => {
+    const { harness, seed } = await seededCloserPipeline();
+    const { tenantId, closerId } = harness;
+    const calvanaStart = T0 + DAY + HOUR;
+    const adjacentStart = calvanaStart + HOUR / 2;
+    const { overlapping, adjacent } = await harness.t.run(async (ctx) => {
+      await ctx.db.patch("meetings", seed.meetings.booked, {
+        calendlyEventUri: undefined,
+        calendlyInviteeUri: undefined,
+        bookingProvider: "calvana",
+        calvanaBookingId: "bkg_free",
+        calvanaHostId: "mem_closer",
+        calvanaConfirmed: true,
+        calvanaFree: true,
+      });
+      const overlapping = await insertCloserMeeting(ctx, {
+        tenantId, closerId, opportunityId: seed.deals.sideDeal,
+        scheduledAt: calvanaStart - HOUR / 4, status: "scheduled",
+      });
+      const adjacent = await insertCloserMeeting(ctx, {
+        tenantId, closerId, opportunityId: seed.deals.linkSent,
+        scheduledAt: adjacentStart, status: "scheduled",
+      });
+      await ctx.db.patch("meetings", seed.meetings.canceled, {
+        calendlyEventUri: undefined,
+        calendlyInviteeUri: undefined,
+        bookingProvider: "calvana",
+        calvanaBookingId: "bkg_canceled",
+        calvanaHostId: "mem_closer",
+        scheduledAt: adjacentStart + HOUR / 4,
+      });
+      return { overlapping, adjacent };
+    });
+
+    const { meetings } = await harness.closer.query(api.closer.calendar.getMeetingsForRange, MEETING_RANGE);
+    const byId = new Map(meetings.map(({ meeting }) => [meeting._id, meeting]));
+
+    expect(byId.get(seed.meetings.booked)).toMatchObject({ calvanaFree: true, overlap: true });
+    expect(byId.get(overlapping)).toMatchObject({ overlap: true });
+    expect(byId.get(adjacent)).toMatchObject({ status: "scheduled" });
+    expect(byId.get(adjacent)).not.toHaveProperty("overlap", true);
+    expect(byId.get(seed.meetings.canceled)).toMatchObject({ status: "canceled" });
+    expect(byId.get(seed.meetings.canceled)).not.toHaveProperty("overlap", true);
   });
 
   it("refuses a range that ends before it starts", async () => {

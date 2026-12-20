@@ -30,6 +30,7 @@ const app = defineApp({
     FATHOM_CLIENT_ID: v.optional(v.string()),
     FATHOM_CLIENT_SECRET: v.optional(v.string()),
     FATHOM_TOKEN_KEY: v.optional(v.string()),
+    CALVANA_TOKEN_KEY: v.optional(v.string()),
     // The app's webhook secret from Fathom's app page (whsec_…). Fathom's API
     // docs only describe a secret per webhook; this one is used when a new
     // webhook comes back without its own, and to verify deliveries it signs.
@@ -66,6 +67,8 @@ const app = defineApp({
     CLICKHOUSE_URL: v.optional(v.string()),
     CLICKHOUSE_USER: v.optional(v.string()),
     CLICKHOUSE_PASSWORD: v.optional(v.string()),
+    // Set to 1 once the meetings view includes the two synced booking fields.
+    CLICKHOUSE_MEETING_FIELDS: v.optional(v.string()),
     // Signs Fivetran's `sync_end` webhook to `/analytics/fivetran`.
     FIVETRAN_WEBHOOK_SECRET: v.optional(v.string()),
     // Runs a tenant's pages and API callers may start in 24 hours, a whole

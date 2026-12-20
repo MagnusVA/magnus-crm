@@ -80,6 +80,9 @@ export async function loadCurrentTenant(ctx: QueryCtx, identity: UserIdentity) {
     workosOrgId: tenant.workosOrgId,
     status: tenant.status,
     calendlyWebhookUri: connection?.webhookUri,
+    bookingProvider: tenant.bookingProvider ?? (tenant.status === "active" ? "calendly" : undefined),
+    bookingProviderVersion: tenant.bookingProviderVersion ?? 0,
+    newBookingsPaused: tenant.newBookingsPaused ?? false,
     onboardingCompletedAt: tenant.onboardingCompletedAt,
     billingOpsEnabled: tenant.billingOpsEnabled === true,
     // Report pages that read ClickHouse (docs/plans/clickhouse-reporting.md §12.1).

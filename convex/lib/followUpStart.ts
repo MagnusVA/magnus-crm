@@ -1,3 +1,4 @@
+import { hasOtherScheduledCall } from "./bookingSlots";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import {
@@ -23,7 +24,12 @@ export async function resolveFollowUpStart(
   meeting: Doc<"meetings"> | null,
   refusal: string,
 ): Promise<FollowUpStart> {
-  if (canStartFollowUp(opportunity)) return "move";
+  if (canStartFollowUp(opportunity)) {
+    // This outcome finishes the current call. Keep its sibling eligible for
+    // a result and keep the callback attached to its own source meeting.
+    if (meeting && meeting.status === "scheduled" && await hasOtherScheduledCall(ctx,meeting)) return "stay";
+    return "move";
+  }
   // A call's outcome only moves a deal waiting for it, never one at Follow-up.
   if (!meeting && canRestartFollowUp(opportunity, await loadDealOpenTasks(ctx, opportunity._id))) {
     return "stay";

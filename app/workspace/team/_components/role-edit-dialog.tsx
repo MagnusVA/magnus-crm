@@ -25,6 +25,7 @@ import {
 } from "@/app/workspace/_components/action-dialog";
 import { firstName } from "./team-ui";
 import { CRM_ROLES, RoleChoices, roleLabel, type CrmRole } from "./team-dialog-parts";
+import { useCalvanaTeam, type CalvanaTeam } from "./calvana-team";
 
 const roleEditSchema = z.object({
   role: z.enum(["closer", "tenant_admin", "lead_generator"]),
@@ -43,14 +44,37 @@ interface RoleEditDialogProps {
   onSuccess?: () => void;
 }
 
-/** What the chosen role changes beyond access (convex/workos/userMutations.ts `updateRole`). */
-function roleChangeNote(first: string, currentRole: string, nextRole: string) {
+/**
+ * What the chosen role changes beyond access (convex/workos/userMutations.ts
+ * `updateRole`). With Calvana selected, hosts are assigned in Booking; a role
+ * change never edits that mapping.
+ */
+function roleChangeNote(
+  first: string,
+  currentRole: string,
+  nextRole: string,
+  calvana: CalvanaTeam,
+  userId: Id<"users">,
+) {
   if (nextRole === currentRole) return undefined;
+  if (!calvana.selected) {
+    if (currentRole === "closer") {
+      return `Moving ${first} off Closer unlinks the Calendly member and clears the personal event type.`;
+    }
+    if (nextRole === "closer") {
+      return `Closers need a linked Calendly member. Link one for ${first} after this.`;
+    }
+    return undefined;
+  }
   if (currentRole === "closer") {
-    return `Moving ${first} off Closer unlinks the Calendly member and clears the personal event type.`;
+    const calendly = calvana.calendlyConnected
+      ? `Moving ${first} off Closer unlinks any Calendly member and clears the personal event type.`
+      : "";
+    if (calvana.host(userId).state === "none") return calendly || undefined;
+    return `${first} hosts in Calvana. Give that host to another closer in Booking → Forms and hosts, or Calvana setup reports a problem. ${calendly}`.trim();
   }
   if (nextRole === "closer") {
-    return `Closers need a linked Calendly member. Link one for ${first} after this.`;
+    return `New bookings use Calvana. Assign ${first} a Calvana host in Booking → Forms and hosts after this.`;
   }
   return undefined;
 }
@@ -69,6 +93,7 @@ export function RoleEditDialog({
   const updateRole = useAction(api.workos.userManagement.updateUserRole);
   const linkCalendly = useMutation(api.users.linkCalendlyMember.linkCloserToCalendlyMember);
   const assignEventType = useMutation(api.users.assignPersonalEventType.assignPersonalEventType);
+  const calvana = useCalvanaTeam();
 
   const form = useForm({
     resolver: standardSchemaResolver(roleEditSchema),
@@ -135,6 +160,7 @@ export function RoleEditDialog({
   };
 
   const first = firstName(userName);
+  const note = (nextRole: string) => roleChangeNote(first, currentRole, nextRole, calvana, userId);
 
   return (
     <Dialog
@@ -161,9 +187,7 @@ export function RoleEditDialog({
                   invalid={fieldState.invalid}
                   error={fieldState.error}
                   description={
-                    roleChangeNote(first, currentRole, field.value) ? (
-                      <span className="text-foreground">{roleChangeNote(first, currentRole, field.value)}</span>
-                    ) : undefined
+                    note(field.value) ? <span className="text-foreground">{note(field.value)}</span> : undefined
                   }
                 >
                   <RoleChoices
@@ -181,7 +205,7 @@ export function RoleEditDialog({
 
           <ActionDialogFooter>
             <CancelButton onClick={() => onOpenChange(false)} disabled={isSaving} />
-            <SubmitButton pending={isSaving} pendingLabel="Saving…" disabled={watchedRole === currentRole}>
+            <SubmitButton pending={isSaving} pendingLabel="Saving…" disabled={watchedRole === currentRole || calvana.loading}>
               {watchedRole === currentRole ? "Change role" : `Change to ${roleLabel(watchedRole)}`}
             </SubmitButton>
           </ActionDialogFooter>

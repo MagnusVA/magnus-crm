@@ -325,7 +325,7 @@ function RecentCopies({
       ) : (
         <ul>
           {shown.map((copy) => {
-            const eventType = board.eventTypesById.get(copy.eventTypeConfigId);
+            const eventType = copy.eventTypeConfigId && board.eventTypesById.get(copy.eventTypeConfigId);
             return (
               <li key={copy.id} className="flex items-start gap-3 border-t border-border px-4 py-[9px] first:border-t-0">
                 <span className="mt-0.5">

@@ -9,6 +9,7 @@ export const MISSED_MEETINGS_EXPORT_CAP = 2000;
 
 export const DEAL_SOURCE_LABELS: Record<MissedMeetingRow["source"], string> = {
   calendly: "Calendly",
+  calvana: "Calvana",
   slack_qualified: "Slack",
   side_deal: "Side deal",
 };

@@ -28,9 +28,17 @@ const SYNC_RESULT: Record<NonNullable<CalendlyStatus["lastEventTypeSyncStatus"]>
 /**
  * The Calendly connection: one status word in the title row, the token,
  * webhook and event type sync as dense facts, and the card's actions in the
- * footer. Lime only on Reconnect while Calendly isn't connected.
+ * footer. Lime only on Reconnect while Calendly isn't connected and takes
+ * new bookings; `optional` while Calvana does, since Calendly then only keeps
+ * its earlier invitations in sync and stays ready to switch back.
  */
-export function CalendlyConnection({ connectionStatus }: { connectionStatus: CalendlyStatus | null }) {
+export function CalendlyConnection({
+  connectionStatus,
+  optional = false,
+}: {
+  connectionStatus: CalendlyStatus | null;
+  optional?: boolean;
+}) {
   const refreshToken = useAction(api.calendly.tokens.refreshMyTenantToken);
   const syncMembers = useAction(api.calendly.orgMembers.syncMyTenantMembers);
   const syncEventTypes = useAction(api.calendly.eventTypes.syncMyTenantEventTypes);
@@ -132,15 +140,19 @@ export function CalendlyConnection({ connectionStatus }: { connectionStatus: Cal
   return (
     <section aria-label="Calendly" className={CARD}>
       <CardHead title="Calendly">
-        <StatusWord tone={state.tone}>{state.word}</StatusWord>
+        <StatusWord tone={optional && !isConnected ? "muted" : state.tone}>{state.word}</StatusWord>
       </CardHead>
 
       {!isConnected ? (
         <div className="px-4 py-3">
           <NoteLine>
             {connectionStatus.needsReconnect
-              ? "Magnus lost access to your Calendly account. Reconnect it to keep receiving bookings, members and event types."
-              : "Bookings, members and event types come from Calendly. Connect it to start receiving meetings."}
+              ? optional
+                ? "Magnus lost access to your Calendly account. Reconnect it to keep earlier Calendly invitations in sync or to switch back."
+                : "Magnus lost access to your Calendly account. Reconnect it to keep receiving bookings, members and event types."
+              : optional
+                ? "Calvana takes new bookings. Connect Calendly to keep earlier Calendly invitations in sync or to switch back later."
+                : "Bookings, members and event types come from Calendly. Connect it to start receiving meetings."}
           </NoteLine>
         </div>
       ) : (
@@ -247,7 +259,12 @@ export function CalendlyConnection({ connectionStatus }: { connectionStatus: Cal
             </Button>
           </>
         ) : (
-          <Button size="sm" className="font-semibold" onClick={handleReconnect}>
+          <Button
+            size="sm"
+            variant={optional ? "outline" : "default"}
+            className={optional ? undefined : "font-semibold"}
+            onClick={handleReconnect}
+          >
             {connectionStatus.needsReconnect ? "Reconnect Calendly" : "Connect Calendly"}
           </Button>
         )}

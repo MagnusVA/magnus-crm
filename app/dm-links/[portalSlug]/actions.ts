@@ -6,7 +6,7 @@ import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
-import { getErrorCode } from "@/lib/errors";
+import { getErrorCode, getErrorMessage } from "@/lib/errors";
 import { reportServerError } from "@/lib/observability/report-server-error";
 import {
 	normalizePortalSlugParam,
@@ -24,38 +24,38 @@ export type PortalUnlockState =
 	| { status: "idle"; message?: undefined }
 	| { status: "error"; message: string };
 
-export type PortalCopyInput = {
-	eventTypeConfigId: string;
-	dmCloserId: string;
-	campaignPresetId: string;
+export type BookingCopySelection = {
+	dmCloserId: Id<"dmClosers">;
+	campaignPresetId: Id<"linkPortalCampaignPresets">;
+	expectedVersion: number;
 };
 
-export type PortalCopyResult =
-	| { recorded: true }
-	| { recorded: false; reason: "logged_out" | "rate_limited" | "failed" };
-
-export type CloserLinkCopyInput = {
-	phoneCloserUserId: string;
-	programId: string;
-	dmCloserId: string;
-	campaignPresetId: string;
+export type ProgramLinkCopyInput = BookingCopySelection & {
+	eventTypeConfigId: Id<"eventTypeConfigs">;
 };
 
-/**
- * A closer link is built on the server, so the portal copies only a link the
- * server just checked and logged. Anything but `ok` copies nothing.
- */
-export type CloserLinkCopyResult =
+export type CloserLinkCopyInput = BookingCopySelection & {
+	phoneCloserUserId: Id<"users">;
+	programId: Id<"tenantPrograms">;
+};
+
+export type CalvanaFormCopyInput = BookingCopySelection & {
+	formId: string;
+	requestId: string;
+	leadId?: Id<"leads">;
+};
+
+export type BookingLinkCopyResult =
 	| { status: "ok"; url: string }
 	| { status: "logged_out" | "rate_limited" | "failed" }
-	| { status: "unavailable"; message: string };
+	| { status: "booking_changed" | "unavailable"; message: string };
 
 // === NIM-17 Phase 5: portal lead surface ===
 
 export type PortalLeadInitialSource = "cta" | "inbound" | "wechat";
 
 export type PortalLeadRow = {
-	leadId: string;
+	leadId: Id<"leads">;
 	displayName: string;
 	socialHandles: Array<{ type: string; handle: string }>;
 	status: "active" | "converted";
@@ -138,6 +138,7 @@ type PortalAction =
 	| "unlock"
 	| "record_copy"
 	| "record_closer_link_copy"
+	| "copy_calvana_form"
 	| "search_leads"
 	| "update_lead_profile"
 	| "add_lead_note"
@@ -219,76 +220,71 @@ export async function logoutPortal(rawPortalSlug: string, _formData: FormData) {
 	redirect(portalSessionCookiePath(portalSlug));
 }
 
-export async function recordPortalCopy(
-	rawPortalSlug: string,
-	input: PortalCopyInput,
-): Promise<PortalCopyResult> {
-	const session = await readPortalSession(rawPortalSlug);
-	if (!session) {
-		return { recorded: false, reason: "logged_out" };
-	}
-
-	try {
-		await fetchAction(api.linkPortal.copyActions.recordCopyEvent, {
-			portalSlug: session.portalSlug,
-			sessionToken: session.sessionToken,
-			eventTypeConfigId: input.eventTypeConfigId as Id<"eventTypeConfigs">,
-			dmCloserId: input.dmCloserId as Id<"dmClosers">,
-			campaignPresetId:
-				input.campaignPresetId as Id<"linkPortalCampaignPresets">,
-		});
-		return { recorded: true };
-	} catch (error) {
-		if (getErrorCode(error) === "link_portal.copy_rate_limited") {
-			return { recorded: false, reason: "rate_limited" };
-		}
-		console.warn("[LinkPortal] copy audit failed", error);
-		await reportPortalError(error, "record_copy");
-		return { recorded: false, reason: "failed" };
-	}
+export async function copyProgramLink(
+	portalSlug: string,
+	input: ProgramLinkCopyInput,
+): Promise<BookingLinkCopyResult> {
+	return copyBookingLink(portalSlug, "record_copy", (session) =>
+		fetchAction(api.linkPortal.copyActions.copyProgramLink, { ...input, ...session }),
+	);
 }
 
-const CLOSER_LINK_UNAVAILABLE_CODES = new Set([
+export async function recordCloserLinkCopy(
+	portalSlug: string,
+	input: CloserLinkCopyInput,
+): Promise<BookingLinkCopyResult> {
+	return copyBookingLink(portalSlug, "record_closer_link_copy", (session) =>
+		fetchAction(api.linkPortal.copyActions.recordCloserLinkCopy, { ...input, ...session }),
+	);
+}
+
+export async function copyCalvanaForm(
+	portalSlug: string,
+	input: CalvanaFormCopyInput,
+): Promise<BookingLinkCopyResult> {
+	return copyBookingLink(portalSlug, "copy_calvana_form", (session) =>
+		fetchAction(api.linkPortal.copyActions.copyCalvanaForm, { ...input, ...session }),
+	);
+}
+
+const LINK_UNAVAILABLE_CODES = new Set([
 	"link_portal.closer_unavailable",
 	"link_portal.program_unavailable",
+	"link_portal.form_unavailable",
 ]);
 
-export async function recordCloserLinkCopy(
+async function copyBookingLink(
 	rawPortalSlug: string,
-	input: CloserLinkCopyInput,
-): Promise<CloserLinkCopyResult> {
+	action: "record_copy" | "record_closer_link_copy" | "copy_calvana_form",
+	request: (session: { portalSlug: string; sessionToken: string }) => Promise<{ url: string }>,
+): Promise<BookingLinkCopyResult> {
 	const session = await readPortalSession(rawPortalSlug);
 	if (!session) {
 		return { status: "logged_out" };
 	}
 
 	try {
-		const { url } = await fetchAction(api.linkPortal.copyActions.recordCloserLinkCopy, {
-			portalSlug: session.portalSlug,
-			sessionToken: session.sessionToken,
-			phoneCloserUserId: input.phoneCloserUserId as Id<"users">,
-			programId: input.programId as Id<"tenantPrograms">,
-			dmCloserId: input.dmCloserId as Id<"dmClosers">,
-			campaignPresetId:
-				input.campaignPresetId as Id<"linkPortalCampaignPresets">,
-		});
+		const { url } = await request(session);
 		return { status: "ok", url };
 	} catch (error) {
 		const code = getErrorCode(error);
 		if (code === "link_portal.copy_rate_limited") {
 			return { status: "rate_limited" };
 		}
-		if (code && CLOSER_LINK_UNAVAILABLE_CODES.has(code)) {
+		if (code === "link_portal.booking_changed") {
 			return {
-				status: "unavailable",
-				message:
-					code === "link_portal.program_unavailable"
-						? "This program is no longer available."
-						: "This closer is no longer available.",
+				status: "booking_changed",
+				message: getErrorMessage(error, "Booking settings changed. Refresh the links and try again."),
 			};
 		}
-		console.warn("[LinkPortal] closer link copy failed", error);
-		await reportPortalError(error, "record_closer_link_copy");
+		if (code && LINK_UNAVAILABLE_CODES.has(code)) {
+			return {
+				status: "unavailable",
+				message: getErrorMessage(error, "This link is no longer available."),
+			};
+		}
+		console.warn("[LinkPortal] booking link copy failed", error);
+		await reportPortalError(error, action);
 		return { status: "failed" };
 	}
 }

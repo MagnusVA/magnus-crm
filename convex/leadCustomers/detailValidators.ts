@@ -140,7 +140,7 @@ const compactMeeting = v.object({
     "soldProgramName",
   ]),
   ...meetingDealLabelFields,
-  opportunitySource: literals("calendly", "slack_qualified", "side_deal"),
+  opportunitySource: literals("calendly", "calvana", "slack_qualified", "side_deal"),
   permissions,
 });
 const compactPayment = v.object({

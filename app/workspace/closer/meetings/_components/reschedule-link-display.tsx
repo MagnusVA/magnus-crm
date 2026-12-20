@@ -1,41 +1,28 @@
 "use client";
 
-import { useState } from "react";
+import type { Id } from "@/convex/_generated/dataModel";
 import { Button } from "@/components/ui/button";
-import {
-  InputGroup,
-  InputGroupAddon,
-  InputGroupInput,
-} from "@/components/ui/input-group";
-import { CheckIcon, CopyIcon, SendIcon, XIcon } from "lucide-react";
-import { toast } from "sonner";
+import { SendIcon, XIcon } from "lucide-react";
+import { TaskLinkField } from "@/app/workspace/_components/task-link";
 
 type RescheduleLinkDisplayProps = {
-  url: string;
+  /** The pending reschedule task; its link is read live, never kept here. */
+  followUpId: Id<"followUps">;
   /** The person's first name, for "Send it to Ana". */
   leadName?: string | null;
   onDismiss: () => void;
 };
 
 /**
- * The reschedule link just generated after a no-show. It lives in page state
- * only, so it shows until dismissed or the page reloads; after that the
+ * The reschedule link just generated after a no-show. The task lives in page
+ * state only, so it shows until dismissed or the page reloads; after that the
  * outcome summary says the link is waiting.
  */
 export function RescheduleLinkDisplay({
-  url,
+  followUpId,
   leadName,
   onDismiss,
 }: RescheduleLinkDisplayProps) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = async () => {
-    await navigator.clipboard.writeText(url);
-    setCopied(true);
-    toast.success("Link copied to clipboard");
-    setTimeout(() => setCopied(false), 2000);
-  };
-
   return (
     <section
       aria-labelledby="reschedule-link-heading"
@@ -69,29 +56,11 @@ export function RescheduleLinkDisplay({
           <XIcon className="size-4" />
         </Button>
       </div>
-      <InputGroup className="sm:ml-11 sm:w-auto">
-        <InputGroupInput
-          value={url}
-          readOnly
-          className="font-mono text-xs"
-          aria-label="Reschedule link URL"
-        />
-        <InputGroupAddon align="inline-end">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={handleCopy}
-            aria-label={copied ? "Link copied" : "Copy reschedule link"}
-          >
-            {copied ? (
-              <CheckIcon data-icon="inline-start" className="text-primary-ink" />
-            ) : (
-              <CopyIcon data-icon="inline-start" />
-            )}
-            {copied ? "Copied" : "Copy"}
-          </Button>
-        </InputGroupAddon>
-      </InputGroup>
+      <TaskLinkField
+        followUpId={followUpId}
+        label="Reschedule link"
+        className="sm:ml-11 sm:w-auto"
+      />
     </section>
   );
 }
