@@ -1111,6 +1111,326 @@ it("keeps ordinary event ID deduplication for a live booking", async () => {
   expect(await h.state()).toEqual(before);
 });
 
+const instagramAnswer = {
+  question_id: "qst_instagram", question_text: "Instagram", type: "text",
+  text: booking.prospect.email, value: booking.prospect.email, truncated: false,
+};
+const untrackedContactBooking = {
+  ...booking,
+  prospect: { ...booking.prospect, phone: "+17789559253" },
+  channel: null, setter: null, booked_by: null, url_params: {},
+  answers: [instagramAnswer],
+};
+
+async function contactAnswerHarness() {
+  const h = await harness();
+  await h.t.run(async ({ db }) => {
+    const conn = (await db.get("calvanaConnections", h.connectionId))!;
+    await db.patch("calvanaConnections", h.connectionId, {
+      catalog: {
+        ...conn.catalog, forms: [{ ...conn.catalog.forms[0], questions: [{
+          id: instagramAnswer.question_id, text: instagramAnswer.question_text, type: "text",
+          contact: "none", required: false, options: [],
+        }] }],
+      },
+      mappings: {
+        ...conn.mappings!, forms: [{ ...conn.mappings!.forms[0], handleQuestion: instagramAnswer.question_id }],
+      },
+    });
+  });
+  const importBooking = async (input: object = untrackedContactBooking) => {
+    const row = (await h.receive(delivery("booking.created", 1, input), { signed: true }))!;
+    await h.t.action(internal.calvana.inbox.process, { id: row._id });
+    return h.state();
+  };
+  return { ...h, importBooking };
+}
+
+it("keeps an ordinary Calvana email-shaped Instagram answer as a form response only", async () => {
+  const h = await contactAnswerHarness();
+  const { prospect } = untrackedContactBooking;
+  const { leads, meetings, deals, credits, receipts } = await h.importBooking();
+  const [lead] = leads;
+  const [meeting] = meetings;
+  expect(leads).toMatchObject([{ email: prospect.email, phone: prospect.phone }]);
+  expect(deals).toMatchObject([{ leadId: lead._id, stage: "booked" }]);
+  expect(meetings).toMatchObject([{
+    opportunityId: deals[0]._id, calvanaBookingId: booking.id,
+    assignedCloserId: h.firstId, status: "scheduled", scheduledAt: Date.parse(booking.start_at),
+  }]);
+  expect(receipts).toMatchObject([{ state: "applied", meetingId: meeting._id }]);
+  expect(credits.filter((credit) => credit.meetingId === meeting._id)).toMatchObject([{
+    role: "closer", source: { kind: "booking_closer", userId: h.firstId },
+  }]);
+  const { responses, identifiers } = await h.t.run(async ({ db }) => ({
+    responses: await db.query("meetingFormResponses")
+      .withIndex("by_meetingId", (q) => q.eq("meetingId", meeting._id)).take(10),
+    identifiers: await db.query("leadIdentifiers").take(10),
+  }));
+  expect(responses).toMatchObject([{
+    questionLabelSnapshot: instagramAnswer.question_text, answerText: prospect.email,
+  }]);
+  for (const type of ["email", "phone"] as const) {
+    expect(identifiers).toContainEqual(expect.objectContaining({
+      leadId: lead._id, type, value: prospect[type], source: "calvana_booking",
+      sourceMeetingId: meeting._id, confidence: "verified",
+    }));
+  }
+  expect({ identifiers: identifiers.map(({ type }) => type).sort(), handles: lead.socialHandles }).toEqual({
+    identifiers: ["email", "phone"], handles: undefined,
+  });
+});
+
+it("preserves original letter case on an ordinary Calvana response without using it as Instagram", async () => {
+  const h = await contactAnswerHarness();
+  const email = "Jane@Example.com";
+  const { leads, receipts } = await h.importBooking({
+    ...untrackedContactBooking,
+    prospect: { ...untrackedContactBooking.prospect, email },
+    answers: [{ ...instagramAnswer, text: email, value: email }],
+  });
+  expect(receipts).toMatchObject([{ state: "applied" }]);
+  expect(leads).toMatchObject([{ email: email.toLowerCase() }]);
+  expect(leads[0].socialHandles).toBeUndefined();
+  expect(await h.t.run(({ db }) => db.query("meetingFormResponses").take(2)))
+    .toMatchObject([{ answerText: email }]);
+});
+
+it("keeps an existing ordinary Calvana person and their real Instagram when the form repeats their email", async () => {
+  const h = await contactAnswerHarness();
+  const { prospect } = untrackedContactBooking;
+  const prior = await h.t.run(async ({ db }) => {
+    const at = now - 10_000;
+    const leadId = await db.insert("leads", {
+      tenantId: h.tenantId, email: prospect.email, phone: prospect.phone, status: "active",
+      socialHandles: [{ type: "instagram", handle: "existing.profile" }],
+      firstSeenAt: at, updatedAt: at, lifecycleStage: "booked",
+      lifecycleStageEnteredAt: { booked: at }, disposition: "open",
+    });
+    for (const type of ["email", "phone"] as const) {
+      await db.insert("leadIdentifiers", {
+        tenantId: h.tenantId, leadId, type, value: prospect[type], rawValue: prospect[type],
+        source: "manual_entry", confidence: "verified", createdAt: at,
+      });
+    }
+    return leadId;
+  });
+  const { leads, deals, receipts } = await h.importBooking();
+  expect(receipts).toMatchObject([{ state: "applied" }]);
+  expect(deals).toMatchObject([{ leadId: prior }]);
+  expect(leads).toMatchObject([{ _id: prior, socialHandles: [{ type: "instagram", handle: "existing.profile" }] }]);
+  const identifiers = await h.t.run(({ db }) => db.query("leadIdentifiers").take(10));
+  expect(identifiers.map((r) => r.type).sort()).toEqual(["email", "phone"]);
+});
+
+it.each([
+  { scenario: "genuine Instagram", answer: { text: "@Jane.Social", value: "@Jane.Social" }, handle: "jane.social" },
+  { scenario: "raw case mismatch", answer: { text: booking.prospect.email.toUpperCase() } },
+  { scenario: "raw padding mismatch", answer: { value: ` ${booking.prospect.email} ` } },
+  { scenario: "tracked link", tracking: { url_params: booking.url_params }, dmCredit: true },
+  { scenario: "channel-only tracked link", tracking: { channel: "partner" } },
+  { scenario: "setter", tracking: { setter: { id: "mem_setter" } } },
+  { scenario: "staff booking", tracking: { booked_by: { id: "mem_staff" } } },
+  { scenario: "unrecognized tracking parameter", tracking: { url_params: { via: "partner" } } },
+])("keeps ordinary Calvana Instagram handling for $scenario", async ({ answer, handle, tracking, dmCredit }) => {
+  const h = await contactAnswerHarness();
+  const expectedHandle = handle ?? booking.prospect.email;
+  const { leads, credits, receipts } = await h.importBooking({
+    ...untrackedContactBooking, ...tracking, answers: [{ ...instagramAnswer, ...answer }],
+  });
+  expect(receipts).toMatchObject([{ state: "applied" }]);
+  expect(leads).toMatchObject([{ socialHandles: [{ type: "instagram", handle: expectedHandle }] }]);
+  expect(await h.t.run(({ db }) => db.query("leadIdentifiers").take(10))).toContainEqual(expect.objectContaining({
+    leadId: leads[0]._id, type: "instagram", value: expectedHandle, source: "calvana_booking",
+  }));
+  if (dmCredit) {
+    expect(credits.filter((credit) => credit.source.kind === "booking_utm").map((credit) => credit.role).sort())
+      .toEqual(["dm_closer", "dm_team"]);
+  }
+});
+
+it.each([false, true])("keeps ordinary Calvana Instagram handling for independent Slack qualification (enriched: %s)", async (enriched) => {
+  const h = await contactAnswerHarness();
+  const { prospect } = untrackedContactBooking;
+  const submittedAt = now - 60_000;
+  const installationId = await h.t.run(({ db }) => db.insert("slackInstallations", {
+    tenantId: h.tenantId, teamId: "T1", teamName: "Test", isEnterpriseInstall: false, appId: "A1",
+    botUserId: "B1", botAccessToken: "fixture", scopes: [], installedByWorkosUserId: "user_admin",
+    installedAt: submittedAt - 1000, tokenExpiresAt: 0, refreshToken: "fixture", status: "active",
+  }));
+  const receivedAt = Date.now();
+  vi.setSystemTime(submittedAt);
+  const qualified = await h.t.mutation(internal.slack.createQualifiedLead.create, {
+    tenantId: h.tenantId, installationId, fullName: "Jane", handle: "@jane.social",
+    country: "Honduras", leadType: "pt", qualifiedBy: { slackUserId: "U1", slackTeamId: "T1", submittedAt },
+  });
+  vi.setSystemTime(receivedAt);
+  if (qualified.kind !== "created") throw new Error("Expected a new qualified deal");
+  const { opportunityId, leadId } = qualified;
+  await h.t.run(async ({ db }) => {
+    await db.patch("leads", leadId, { email: prospect.email, phone: prospect.phone });
+    for (const type of ["email", "phone"] as const) {
+      await db.insert("leadIdentifiers", {
+        tenantId: h.tenantId, leadId, type, value: prospect[type], rawValue: prospect[type],
+        source: "manual_entry", confidence: "verified", createdAt: submittedAt,
+      });
+    }
+  });
+  const result = enriched ? await changedContactAnswer(h, now) : await h.importBooking();
+  const { leads, deals, meetings, credits, receipts } = result;
+  expect(receipts).toMatchObject([{ state: "applied" }]);
+  expect(deals).toMatchObject([{ _id: opportunityId, leadId, stage: "booked", source: "slack_qualified" }]);
+  expect(meetings).toMatchObject([{ opportunityId, calvanaBookingId: booking.id }]);
+  expect(credits.map(({ role }) => role).sort()).toEqual(["closer", "setter"]);
+  expect(leads).toMatchObject([{ socialHandles: [
+    { type: "instagram", handle: "jane.social" }, { type: "instagram", handle: prospect.email },
+  ] }]);
+  expect(await h.t.run(({ db }) => db.query("leadIdentifiers").take(10))).toContainEqual(expect.objectContaining({
+    leadId, type: "instagram", value: prospect.email, source: "calvana_booking",
+  }));
+});
+
+it.each([false, true])("holds an ordinary Calvana email-shaped Instagram identity match (known contacts: %s)", async (knownContacts) => {
+  const h = await contactAnswerHarness();
+  const { prospect } = untrackedContactBooking;
+  await h.t.run(async ({ db }) => {
+    const at = now - 10_000;
+    const base = {
+      tenantId: h.tenantId, status: "active" as const, firstSeenAt: at, updatedAt: at,
+      lifecycleStage: "qualified" as const, lifecycleStageEnteredAt: { qualified: at }, disposition: "open" as const,
+    };
+    const otherLead = await db.insert("leads", { ...base, email: "other@example.org", fullName: "Other Person" });
+    await db.insert("leadIdentifiers", {
+      tenantId: h.tenantId, leadId: otherLead, type: "instagram", value: prospect.email, rawValue: prospect.email,
+      source: "manual_entry", confidence: "verified", createdAt: at,
+    });
+    if (knownContacts) {
+      const leadId = await db.insert("leads", { ...base, email: prospect.email, phone: prospect.phone });
+      for (const type of ["email", "phone"] as const) {
+        await db.insert("leadIdentifiers", {
+          tenantId: h.tenantId, leadId, type, value: prospect[type], rawValue: prospect[type],
+          source: "manual_entry", confidence: "verified", createdAt: at,
+        });
+      }
+    }
+  });
+  const related = () => h.t.run(async ({ db }) => ({
+    identifiers: await db.query("leadIdentifiers").take(10),
+    responses: await db.query("meetingFormResponses").take(10),
+    events: await db.query("domainEvents").take(10),
+  }));
+  const { receipts: _, ...before } = await h.state();
+  const initialRelated = await related();
+  const { receipts, ...after } = await h.importBooking();
+  expect(receipts).toMatchObject([{ state: "held" }]);
+  expect(receipts[0].meetingId).toBeUndefined();
+  expect(after).toEqual(before);
+  expect(await related()).toEqual(initialRelated);
+});
+
+async function changedContactAnswer(h: Awaited<ReturnType<typeof contactAnswerHarness>>, bookedAt: number) {
+  const key = await seal({ tenantId: h.tenantId, workspaceId }, "key", "fixture_calvana_booking_key");
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { key }));
+  const other = { question_id: "qst_goal", type: "long_text", question_text: "Goal" };
+  vi.stubGlobal("fetch", vi.fn<typeof globalThis.fetch>().mockImplementation(async () => Response.json({
+    object: "submission", id: booking.submission_id, booking_id: booking.id, form: booking.form, prospect: untrackedContactBooking.prospect,
+    answers: [{ ...instagramAnswer, value: "another.value" }, { ...other, text: "Full", value: "Full", truncated: false }],
+  })));
+  return h.importBooking({
+    ...untrackedContactBooking, booked_at: iso(bookedAt),
+    answers: [instagramAnswer, { ...other, text: "Part", value: "Part", truncated: true }],
+  });
+}
+
+it("keeps an earlier ordinary Calvana creation with an Instagram discrepancy in historical review", async () => {
+  const h = await contactAnswerHarness();
+  const later = { ...untrackedContactBooking, id: "bkg_later", submission_id: "sub_later",
+    booked_at: iso(now + 10_000), updated_at: iso(now + 10_000), ...slot(48) };
+  const raw = delivery("booking.created", 11, later);
+  const applied = await h.apply(raw);
+  expect(applied?.state).toBe("applied");
+  const before = await h.state();
+  const after = await changedContactAnswer(h, now);
+  const earlier = after.receipts.find((row) => row.subjectId === booking.id);
+  expect(earlier).toMatchObject({
+    state: "held", reason: expect.stringContaining("A later booking has already been recorded"),
+    proposal: { requiresOwner: false, after: Date.parse(booking.start_at) },
+  });
+  expect(earlier?.identityKey).toBeUndefined();
+  expect(after.leads).toEqual(before.leads);
+  expect(after.deals).toEqual(before.deals);
+  expect(after.meetings).toEqual(before.meetings);
+  expect(after.credits).toEqual(before.credits);
+});
+
+it("routes a pre-activation Calvana Instagram discrepancy to historical review before checking the answer", async () => {
+  const h = await contactAnswerHarness();
+  const { receipts, leads, meetings } = await changedContactAnswer(h, now - 5_000);
+  expect(receipts).toMatchObject([{
+    state: "held", reason: expect.stringContaining("outside the active booking window"),
+    proposal: { requiresOwner: false, after: Date.parse(booking.start_at) },
+  }]);
+  expect(receipts[0].identityKey).toBeUndefined();
+  expect([leads, meetings]).toEqual([[], []]);
+});
+
+it.each([
+  { scenario: "same answer", retained: instagramAnswer, completed: instagramAnswer, state: "applied" },
+  { scenario: "removed", retained: instagramAnswer, completed: undefined, state: "held" },
+  { scenario: "added", retained: undefined, completed: instagramAnswer, state: "held" },
+  {
+    scenario: "changed full value", retained: instagramAnswer,
+    completed: { ...instagramAnswer, value: "jane.social" }, state: "held",
+  },
+  {
+    scenario: "changed retained text", retained: { ...instagramAnswer, text: "jane.social" },
+    completed: instagramAnswer, state: "held",
+  },
+])("compares the ordinary Calvana Instagram answer after completing another question ($scenario)", async ({ retained, completed, state }) => {
+  const h = await contactAnswerHarness();
+  const key = await seal({ tenantId: h.tenantId, workspaceId }, "key", "fixture_calvana_booking_key");
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { key }));
+  const goal = { question_id: "qst_goal", question_text: "Goal", type: "long_text" };
+  const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async () => Response.json({
+    object: "submission", id: booking.submission_id, booking_id: booking.id,
+    form: booking.form, prospect: untrackedContactBooking.prospect,
+    answers: [...(completed ? [completed] : []), { ...goal, text: "Full answer", value: "Full answer", truncated: false }],
+  }));
+  vi.stubGlobal("fetch", fetch);
+  const { leads, deals, meetings, credits, receipts } = await h.importBooking({
+    ...untrackedContactBooking,
+    answers: [...(retained ? [retained] : []), { ...goal, text: "Partial", value: "Partial", truncated: true }],
+  });
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(
+    `https://api.calvana.com/v1/submissions/${booking.submission_id}`,
+    expect.objectContaining({ method: "GET" }),
+  );
+  expect(receipts).toMatchObject([{ state }]);
+  const identifiers = await h.t.run(({ db }) => db.query("leadIdentifiers").take(10));
+  const responses = await h.t.run(({ db }) => db.query("meetingFormResponses").take(10));
+  if (state === "held") {
+    expect({ leads, deals, meetings, credits, responses, identifiers }).toEqual({
+      leads: [], deals: [], meetings: [], credits: [], responses: [], identifiers: [],
+    });
+    const id = receipts[0]._id;
+    expect(receipts[0].proposal).toBeUndefined();
+    await h.admin.mutation(api.calvana.inbox.review, { id, decision: "retry" });
+    await h.t.action(internal.calvana.inbox.process, { id });
+    const again = await h.state();
+    expect(again.receipts).toMatchObject([{
+      _id: id, state: "held", body: receipts[0].body, reason: receipts[0].reason, reviewedBy: expect.any(String),
+    }]);
+    expect([again.leads, again.meetings, again.credits, again.deals]).toEqual([[], [], [], []]);
+  } else {
+    expect(leads[0].socialHandles).toBeUndefined();
+    expect(identifiers.map(({ type }) => type).sort()).toEqual(["email", "phone"]);
+    expect(responses).toMatchObject([
+      { questionLabelSnapshot: instagramAnswer.question_text, answerText: booking.prospect.email },
+      { questionLabelSnapshot: goal.question_text, answerText: "Full answer" },
+    ]);
+  }
+});
+
 it("protects an existing person when the booking is stamped exactly at the first switch", async () => {
   const h = await preActivationOriginal(true);
   expect(h.original.occurredAt).toBe(h.startedAt);

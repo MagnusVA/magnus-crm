@@ -19,12 +19,11 @@ import { compareHistory, historyIssue, historyLog, readHistory, retention, sameI
 import { bookingFields, canonical, checkChange, matchesCancellation, predatesImport } from "./cancellation";
 import { sha256Hex } from "../lib/secretBox";
 import { CalvanaError, CalvanaResponseTooLarge } from "./client";
-import { CALVANA_EVENT_TYPES, parseCalvanaBooking, type CalvanaBooking } from "./events";
+import { CALVANA_EVENT_TYPES, parseCalvanaBooking, repeatedContactEmail, type CalvanaBooking } from "./events";
 import { objectState, recordApplied, resumeQueue } from "./inbox";
 import { originalImport, reviewPerson } from "./inboxQueue";
 import { legacyProof, type LegacyProof } from "./legacyCancellation";
 import { checkLegacyRoute } from "./legacyRoute";
-import { repeatedContactEmail } from "./linkedContact";
 import { compareLinkedHistory, linkedLog, linkedState } from "./linkedHistory";
 import { expiredReview, readLinkedReview, siblingProof, siblingSource } from "./linkedSibling";
 import { applyLinked, changedReview, expiredContactReview, linkedPlan, linkedReadback, type LinkedPlan } from "./linkedReview";

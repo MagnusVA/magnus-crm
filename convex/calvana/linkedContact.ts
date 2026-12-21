@@ -1,14 +1,13 @@
-import { normalizeInstagramHandle } from "../../lib/lead-gen/instagram-handle";
 import type { Doc } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
 import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
-import { isPlaceholderEmail, normalizeEmail, normalizePhone, normalizeSocialHandle } from "../lib/normalization";
+import { normalizeEmail, normalizePhone, normalizeSocialHandle } from "../lib/normalization";
 import { isRecord } from "../lib/payloadExtraction";
 import { sha256Hex } from "../lib/secretBox";
 import { bookingFieldIssue } from "./bookingHistory";
 import { canonical } from "./cancellation";
 import { createLock } from "./commands";
-import type { CalvanaBooking } from "./events";
+import { repeatedContactEmail, type CalvanaBooking } from "./events";
 import { objectState, retainedCreation } from "./inbox";
 import type { LinkedState } from "./linkedHistory";
 import { setupAt } from "./routeHistory";
@@ -19,20 +18,6 @@ const checkForm = "Check the original form, its question types and its approved 
 const checkAnswers = "Check the submitted answers, their display text and the prospect’s contact details.";
 const checkIdentity = "Verify the email, phone and saved Instagram contact on the original person.";
 const checkWork = "Resolve any competing bookings and outstanding requests for this person first.";
-
-// Compare the provider's three unmodified strings, before the display
-// parser trims text or falls back to a submitted value.
-export function repeatedContactEmail(raw: unknown, question?: string) {
-  if (!question || !isRecord(raw) || !isRecord(raw.prospect) || !Array.isArray(raw.answers)) return false;
-  const email = raw.prospect.email;
-  // A valid profile link may contain an email in its query string.
-  if (typeof email !== "string" || email !== email.trim() || normalizeInstagramHandle(email)) return false;
-  const normalized = normalizeEmail(email);
-  const matches = raw.answers.filter((a) => isRecord(a) && a.question_id === question);
-  const [a] = matches;
-  return !!normalized && !isPlaceholderEmail(normalized) && matches.length === 1 &&
-    a.type === "text" && a.truncated === false && a.value === email && a.text === email;
-}
 
 function displayMatches(type: string, value: unknown, text: unknown) {
   if (type === "checkbox") return typeof value === "boolean" && text === (value ? "Yes" : "No");

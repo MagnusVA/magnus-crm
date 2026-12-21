@@ -2,7 +2,7 @@ import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { preserveQualificationAuditMatchForScheduledMeeting } from "../leadGen/auditMatching";
-import { resolveLeadIdentity } from "../leads/identityResolution";
+import { inspectBookingIdentity, resolveLeadIdentity } from "../leads/identityResolution";
 import { normalizeEmail, normalizePhone, isPlaceholderEmail } from "../lib/normalization";
 import { newDealStageFields } from "../opportunities/dealState";
 import { systemLossReasonOf } from "../opportunities/stages";
@@ -314,6 +314,28 @@ export async function bookingInputs(
   };
 }
 
+export type ContactAnswer = { question: string; consistent: boolean };
+
+// A copied email is one contact. Dropping it as an Instagram handle must
+// never resolve a conflict, change the person, or open a new booking path.
+async function contactOnlyIdentity(
+  ctx: QueryCtx, identity: Awaited<ReturnType<typeof bookingInputs>>["identity"], consistent: boolean,
+) {
+  const submitted = await inspectBookingIdentity(ctx, identity);
+  const contacts = await inspectBookingIdentity(ctx, { ...identity, socialHandle: undefined });
+  const person = contacts.match?.lead;
+  if (submitted.match?.lead._id !== person?._id || submitted.match?.via !== contacts.match?.via ||
+      [submitted, contacts].some((r) => r.conflicts?.length || r.withholdPhone || r.potentialDuplicateLeadId))
+    hold("Check the independent email and phone match before using this form answer.");
+  // Preserve the normal qualified booking and setter credit path.
+  if (person && await findOpenSlackQualifiedOpportunity(ctx, {
+    tenantId: identity.tenantId, leadId: person._id, referenceTime: identity.createdAt,
+  })) return;
+  if (!consistent || !identity.socialHandle || identity.socialHandle.rawValue.toLowerCase() !== identity.email)
+    hold("Verify the Instagram answer against the original Calvana booking.");
+  identity.socialHandle = undefined;
+}
+
 // Only a single, reviewed invitation can carry this server-selected target.
 // An absent deal ID commits the reviewer to a new deal on that same person.
 export type OriginalTarget = { original: true; leadId: Id<"leads">; dealId: Id<"opportunities"> };
@@ -334,6 +356,7 @@ export async function book(
   staffCreate?: Doc<"bookingCommands">,
   importUpcoming = false,
   review?: ReviewedTarget | ReviewedMove,
+  contactAnswer?: ContactAnswer,
 ) {
   const stored = review && "storedAnswers" in review ? review.storedAnswers : undefined;
   const target = review && "leadId" in review ? review : undefined;
@@ -401,11 +424,24 @@ export async function book(
   const meetingBookingProgram = await bookedProgram(ctx, conn, cal, move);
   const programId = meetingBookingProgram.bookingProgramId;
   const { submission, answers, leadIdentifiers, identity } = await bookingInputs(ctx, conn, b, route, !!move);
+  const prior = !move && await ctx.db
+    .query("meetings")
+    .withIndex("by_tenantId_and_calvanaProspectId_and_createdAt", (q) =>
+      q.eq("tenantId", tenantId).eq("calvanaProspectId", prospect.id),
+    )
+    .first();
+  // Leave late arrivals on the normal historical proposal path below.
+  const historical = !!prior && prior.createdAt > now;
+  if (contactAnswer && !historical && !(submission && submission.deleted)) {
+    if (move || staffCreate || importUpcoming || review || receipt.baseline || receipt.proposal || tags ||
+        receipt.type !== "booking.created" || route?.handleQuestion !== contactAnswer.question)
+      hold("Check the source and mapped question for this Calvana booking.");
+    await contactOnlyIdentity(ctx, identity, contactAnswer.consistent);
+  }
   const { fullName: name, socialHandle } = identity;
   let lead: Doc<"leads">;
   let deal: Doc<"opportunities"> | undefined;
   let previous = move;
-  let historical = false;
   let createdOpportunityId: Id<"opportunities"> | undefined;
   let slackJoinEventOpportunityId: Id<"opportunities"> | undefined;
   if (move) {
@@ -441,15 +477,8 @@ export async function book(
     }
     if (resolution.withheld?.includes("phone")) leadIdentifiers.phone = undefined;
     lead = resolution.lead;
-    const prior = await ctx.db
-      .query("meetings")
-      .withIndex("by_tenantId_and_calvanaProspectId_and_createdAt", (q) =>
-        q.eq("tenantId", tenantId).eq("calvanaProspectId", prospect.id),
-      )
-      .first();
     if (prior) {
       if (target) hold("Review the prior booking for this person.");
-      historical = prior.createdAt > now;
       if (historical && !(receipt.reviewedBy && receipt.proposal)) {
         hold(LATE_BOOKING);
       }

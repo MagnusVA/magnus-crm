@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { normalizeInstagramHandle } from "../../lib/lead-gen/instagram-handle";
+import { isPlaceholderEmail, normalizeEmail } from "../lib/normalization";
 import { isRecord } from "../lib/payloadExtraction";
 
 const bookingEventTypes = [
@@ -312,6 +314,20 @@ function fallbackAnswerText(value: unknown, type: (typeof answerTypes)[number]):
     options.push(option);
   }
   return options.join(", ").trim();
+}
+
+// Compare the provider's three unmodified strings, before the display
+// parser trims text or falls back to a submitted value.
+export function repeatedContactEmail(raw: unknown, question?: string) {
+  if (!question || !isRecord(raw) || !isRecord(raw.prospect) || !Array.isArray(raw.answers)) return false;
+  const email = raw.prospect.email;
+  // A valid profile link may contain an email in its query string.
+  if (typeof email !== "string" || email !== email.trim() || normalizeInstagramHandle(email)) return false;
+  const normalized = normalizeEmail(email);
+  const matches = raw.answers.filter((a) => isRecord(a) && a.question_id === question);
+  const [a] = matches;
+  return !!normalized && !isPlaceholderEmail(normalized) && matches.length === 1 &&
+    a.type === "text" && a.truncated === false && a.value === email && a.text === email;
 }
 
 function parseAnswers(value: unknown): Pick<CalvanaBooking, "answers" | "truncated"> {

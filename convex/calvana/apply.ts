@@ -10,18 +10,19 @@ import { missedMeetingLoss, transitionOpportunity } from "../lib/opportunityActi
 import { systemLossReasonOf } from "../opportunities/stages";
 import { requestMeetingProjection } from "../operations/meetingStats";
 import { positionOf } from "../pipeline/bookingTargets";
-import { book, evidence, hold, mappedHost, safeTags, type OriginalTarget, type ReviewedMove } from "./bookings";
+import { book, evidence, hold, mappedHost, safeTags, type ContactAnswer, type OriginalTarget, type ReviewedMove } from "./bookings";
 import { carriedReview } from "./trackedCredit";
-import { contact, parseCalvanaEvent, type CalvanaEvent } from "./events";
+import { contact, parseCalvanaEvent, repeatedContactEmail, type CalvanaEvent } from "./events";
 import { resolveExistingLeadIdentity } from "../leads/identityResolution";
 import { assertContactMatches } from "./contacts";
-import { objectState } from "./inbox";
-import { predatesImport } from "./cancellation";
+import { objectState, retainedCreation } from "./inbox";
+import { canonical, predatesImport } from "./cancellation";
+import { isRecord } from "../lib/payloadExtraction";
 
 type BookingEvent = Pick<
   Extract<CalvanaEvent, { kind: "booking" }>,
   "type" | "booking" | "timestamp" | "previous" | "exactCampaign"
->;
+> & { contactAnswer?: ContactAnswer };
 type ObjectState = Doc<"calvanaObjects">;
 type Applied = { meetingId?: Id<"meetings">; leadId?: Id<"leads">; ignored?: boolean; deleted?: boolean };
 
@@ -112,7 +113,7 @@ export async function applySlot(
     const carried = event.exactCampaign && !target && !staffCreate && !row.baseline
       ? await carriedReview(ctx, conn, b, safeTags(b)) : undefined;
     const created = await book(ctx, conn, row, carried ? { ...b, urlParams: undefined } : b,
-      undefined, staffCreate, importUpcoming, target);
+      undefined, staffCreate, importUpcoming, target, event.contactAnswer);
     await ctx.db.patch("calvanaObjects", object._id, { prospectId: b.prospect?.id, formId: b.form?.id, ...carried });
     return created;
   }
@@ -437,6 +438,32 @@ async function applyActivity(
   return { leadId };
 }
 
+// Completing an unrelated truncated answer replaces the whole answer list.
+// Authenticate the selected answer against the original delivery before using
+// either projection. The marker stays inside this mutation.
+async function creationContactAnswer(
+  conn: Doc<"calvanaConnections">, row: Doc<"calvanaReceipts">, event: BookingEvent, fields: unknown,
+) {
+  if (event.type !== "booking.created" || row.baseline || row.proposal ||
+      !isRecord(fields) || fields.channel !== null || fields.setter !== null || fields.booked_by !== null ||
+      !isRecord(fields.url_params) || Object.keys(fields.url_params).length) return;
+  const route = conn.mappings?.forms.find((f) => f.formId === event.booking.form?.id);
+  const question = route?.handleQuestion;
+  if (!question || route?.purpose === "return") return;
+  const source = await retainedCreation(conn, row);
+  // Defer any hold until book() has checked the booking window, routing and
+  // any independently qualified deal. A simple Retry carries no proposal.
+  if (!source) return { question, consistent: false };
+  const original = JSON.parse(source.raw).data.object;
+  const repeated = repeatedContactEmail(original, question);
+  if (repeated !== repeatedContactEmail(fields, question)) return { question, consistent: false };
+  if (!repeated) return;
+  const selected = (raw: Record<string, unknown>) => ({
+    ...raw, answers: Array.isArray(raw.answers) ? raw.answers.filter((a) => a?.question_id === question) : [],
+  });
+  return { question, consistent: canonical(selected(original)) === canonical(selected(fields)) };
+}
+
 export const event = internalMutation({
   args: {
     id: v.id("calvanaReceipts"),
@@ -491,6 +518,8 @@ export const event = internalMutation({
       command.operation === "create" &&
       command.eventId === e.id &&
       command.providerBookingId === e.booking.id ? command : undefined;
-    return applySlot(ctx, conn, object, row, e, staffCreate, importUpcoming);
+    const contactAnswer = !object.meetingId && !staffCreate && !importUpcoming
+      ? await creationContactAnswer(conn, row, e, payload.data.object) : undefined;
+    return applySlot(ctx, conn, object, row, { ...e, contactAnswer }, staffCreate, importUpcoming);
   },
 });
