@@ -18,7 +18,9 @@ export type EventCheck = { verified: boolean; message: string; changes: string[]
 
 const limit = 5;
 export const retention = 30 * 86_400_000;
-export const historyLog = v.union(v.array(v.string()), v.literal("busy"), v.literal("unavailable"), v.literal("large"), v.literal("changed"));
+export const historyLog = v.union(
+  v.array(v.string()), v.literal("busy"), v.literal("denied"), v.literal("unavailable"), v.literal("large"), v.literal("changed"),
+);
 type Log = Infer<typeof historyLog>;
 
 // Compare the original JSON, including the full answers, guest addresses and
@@ -47,6 +49,8 @@ async function fingerprint(raw: unknown) {
 }
 
 function validCursor(cursor: string | null | undefined): cursor is string {
+  // Calvana's EventList always provides a continuation, even on the last
+  // page. Without it we can't check for activity during the invitation read.
   return !!cursor?.trim() && cursor.length <= 20_000;
 }
 
@@ -57,6 +61,7 @@ export async function readHistory(ctx: ActionCtx, conn: Connection, id: string, 
   const hashes: string[] = [];
   const seen = new Set<string>();
   const read = async (cursor?: string) => page.parse(await request(ctx, conn, "/events", {
+    history: true,
     query: { object_id: id, limit: limit + 1, cursor },
   }));
   let cursor: string | undefined;
@@ -86,7 +91,11 @@ export async function readHistory(ctx: ActionCtx, conn: Connection, id: string, 
     return { log: "unavailable" };
   } catch (error) {
     if (error instanceof ConvexError) throw error;
-    return { log: error instanceof CalvanaError && error.status === 429 ? "busy" : "unavailable", raw };
+    if (error instanceof CalvanaError) {
+      if (error.status === 429) return { log: "busy", raw };
+      if (error.status === 401 || error.status === 403) return { log: "denied", raw };
+    }
+    return { log: "unavailable", raw };
   }
 }
 
@@ -95,7 +104,28 @@ const confirmation = z.discriminatedUnion("confirmed", [
   z.strictObject({ confirmed: z.literal(true), confirmed_at: z.iso.datetime({ offset: true }), source: z.string().min(1) }),
 ]);
 const meeting = z.strictObject({ provider: z.enum(["zoom", "google_meet"]), status: z.enum(["pending", "ready"]) });
-const metadata = z.object({ confirmation, conferencing: meeting.nullable(), guest_emails: z.array(z.string()) });
+const member = z.object({ id: z.string().regex(/^mem_[A-Za-z0-9_-]{1,128}$/), name: z.string(), email: z.string() });
+// The normal worker can use partial summaries. A history match requires the
+// actual fields, even when every copy would otherwise omit the same value.
+const metadata = z.object({
+  confirmation,
+  conferencing: meeting.nullable(),
+  guest_emails: z.array(z.string()),
+  host: member,
+  calendar: z.object({ name: z.string(), duration_minutes: z.int().positive() }),
+  prospect: z.object({ first_name: z.string(), last_name: z.string(), email: z.string(), phone: z.string() }),
+  form: z.object({ id: z.string().regex(/^frm_[A-Za-z0-9_-]{1,128}$/), name: z.string() }).nullable(),
+  submission_id: z.string().regex(/^sub_[A-Za-z0-9_-]{1,128}$/).nullable(),
+  reschedule_count: z.int().nonnegative(),
+  timezone: z.string().trim().min(1),
+  created_at: z.iso.datetime({ offset: true }),
+}).refine((b) => (b.form === null) === (b.submission_id === null));
+const source = z.object({
+  setter: member.nullable(),
+  booked_by: member.nullable(),
+  channel: z.string().trim().min(1).nullable(),
+  url_params: z.record(z.string().trim().min(1), z.string().trim().min(1)),
+});
 const answers = z.array(z.object({
   question_id: z.string().regex(/^qst_[A-Za-z0-9_-]{1,128}$/),
   question_text: z.string().max(maxAnswerLabelLength).trim().min(1),
@@ -159,6 +189,7 @@ export async function compareHistory(
   const copies = rows.filter((r) => r.baseline);
   if (log === "changed") return hold("Another event arrived during this check. Check the booking again.");
   if (log === "busy") return hold("Calvana is busy. Check the booking again in a few minutes.");
+  if (log === "denied") return hold("Calvana denied access to booking history. Check the Calvana connection in Booking.");
   if (log === "unavailable") return hold("Calvana’s event history is unavailable. Check the booking again.");
   if (log === "large" || real.length > limit || copies.length > 16)
     return hold("This history is too large to verify here. Review the changes in Calvana.");
@@ -186,6 +217,8 @@ export async function compareHistory(
       if (event.timestamp < Date.now() - retention)
         return hold("The delivery is outside Calvana’s 30-day event history.");
       const b = event.booking;
+      if (!source.safeParse(fields).success)
+        return hold("Magnus couldn’t verify the booking source or credit details. Check the original booking.");
       if (!completeAnswers(fields.answers, b))
         return hold("Magnus couldn’t read every original form answer. Compare the submission in Calvana.");
       if (!b.bookedAt || !b.startAt || !b.endAt || !b.updatedAt || b.endAt <= b.startAt ||

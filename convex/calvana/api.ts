@@ -49,7 +49,7 @@ function limits(forRequest: Bucket): [string, number, number][] {
 
 const budgetArgs = { tenantId: v.id("tenants"), generation: v.number(), bucket };
 export const reserve = internalMutation({
-  args: budgetArgs,
+  args: { ...budgetArgs, history: v.optional(v.boolean()) },
   handler: async (ctx, args) => {
     const tenant = await ctx.db.get("tenants", args.tenantId);
     const conn = await getCalvana(ctx, args.tenantId);
@@ -68,7 +68,9 @@ export const reserve = internalMutation({
           row,
           name,
           count: (current?.count ?? 0) + 1,
-          max,
+          // Optional booking comparisons share these exact counters with sync
+          // and scheduling. Leave the last 10% of both read windows for live work.
+          max: args.history && args.bucket === "read" ? Math.floor(max * 0.9) : max,
           resetAt: current?.resetAt ?? now + window,
         };
       }),
@@ -103,7 +105,7 @@ export async function request(
   ctx: ActionCtx,
   conn: Doc<"calvanaConnections">,
   path: string,
-  options: Parameters<typeof calvanaRequest>[2] = {},
+  { history, ...options }: NonNullable<Parameters<typeof calvanaRequest>[2]> & { history?: boolean } = {},
 ): Promise<unknown> {
   const bucket: Bucket =
     path.endsWith("/availability") || path.endsWith("/route")
@@ -116,7 +118,7 @@ export async function request(
             ? "book"
             : "write";
   const args = { tenantId: conn.tenantId, generation: conn.generation, bucket };
-  const delay = await ctx.runMutation(internal.calvana.api.reserve, args);
+  const delay = await ctx.runMutation(internal.calvana.api.reserve, { ...args, history });
   if (delay) throw new CalvanaError(429, "rate_limited", delay);
   const block = (delayMs: number) =>
     ctx.runMutation(internal.calvana.api.waitUntilReset, { ...args, delayMs });

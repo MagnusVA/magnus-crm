@@ -441,7 +441,8 @@ export const lookup = action({
     const id = idText.trim();
     if (!/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id)) throw new ConvexError("Enter a Calvana booking ID.");
     const { conn, actor, version } = await ctx.runQuery(internal.calvana.upcoming.source, {});
-    const currentBooking = () => request(ctx, conn, "/bookings/" + encodeURIComponent(id)).catch(async (error: unknown) => {
+    const path = "/bookings/" + encodeURIComponent(id);
+    const currentBooking = (refresh = false) => request(ctx, conn, path, { history: true }).catch(async (error: unknown) => {
       // Even a missing-booking diagnostic belongs only to the same active admin.
       const current = await ctx.runQuery(internal.calvana.upcoming.source, {});
       if (current.actor.tenantId !== actor.tenantId || current.actor.userId !== actor.userId ||
@@ -449,13 +450,14 @@ export const lookup = action({
           current.version !== version || current.conn.approvedAt !== conn.approvedAt) throw changed();
       if (error instanceof CalvanaError && error.status === 404)
         throw new ConvexError("Calvana could not find that booking in this workspace.");
+      if (refresh && error instanceof CalvanaError && [401, 403, 429].includes(error.status)) throw error;
       throw providerError(error);
     });
     const item = await currentBooking();
     const input = { ...actor, id, version, approvedAt: conn.approvedAt, raw: JSON.stringify(item) };
     const { details, forms, needsLog } = await ctx.runQuery(internal.calvana.bookingCheck.verify, input);
     if (needsLog) {
-      const { log, raw = input.raw } = await readHistory(ctx, conn, id, currentBooking);
+      const { log, raw = input.raw } = await readHistory(ctx, conn, id, () => currentBooking(true));
       const current = await ctx.runQuery(internal.calvana.bookingCheck.verify, { ...input, raw, log });
       if (current.details.recovery || current.needsLog) throw changed();
       return current.details;

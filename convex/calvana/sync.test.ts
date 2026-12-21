@@ -2561,7 +2561,7 @@ function bookingHistoryEvent(
 
 async function heldBookingHistory({
   fromLog = false, copy = false, confirm = false, guests = [] as string[], bookedAt = Date.parse(booking.booked_at),
-  variant = "standard",
+  variant = "standard", fields = {} as Record<string, unknown>,
 } = {}) {
   vi.setSystemTime(bookedAt - 3 * hour);
   const h = await fixture(true);
@@ -2593,6 +2593,7 @@ async function heldBookingHistory({
         type: variant === "unsupported blank" ? "new_type" : "text",
         value: null, text: "", truncated: variant === "shortened blank" }]),
     ],
+    ...fields,
   };
   const ready = !original.conferencing ? original : {
     ...original, updated_at: iso(bookedAt + 60_000), conferencing: { ...original.conferencing, status: "ready" },
@@ -2626,6 +2627,12 @@ async function heldBookingHistory({
   return { h, original, ready, terminal, created, later, qualified };
 }
 
+function stubHistoryCheck(terminal: object, created: object, later: object[]) {
+  return stubCalvana((url) => url.pathname === "/v1/events"
+    ? page(url.searchParams.has("cursor") ? [] : [created, ...later], "history-end")
+    : Response.json(terminal));
+}
+
 function reversedObjectKeys(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(reversedObjectKeys);
   if (value === null || typeof value !== "object") return value;
@@ -2640,12 +2647,85 @@ it.each([
   const { h, original, terminal, created, later } = await heldBookingHistory({
     variant, confirm: variant === "no video" || variant === "missing conferencing",
   });
-  stubCalvana((url) => url.pathname === "/v1/events"
-    ? page(url.searchParams.has("cursor") ? [] : [created, ...later], "history-end")
-    : Response.json(terminal));
+  stubHistoryCheck(terminal, created, later);
   const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id });
   expect(result.history.eventCheck?.verified).toBe(verified);
   expect(result.recovery).toBeUndefined();
+});
+
+it.each([
+  ["missing URL parameters", { url_params: undefined }],
+  ["null URL parameters", { url_params: null }],
+  ["non-text parameter", { url_params: { campaign: 123 } }],
+  ["blank parameter", { url_params: { campaign: " " } }],
+  ["missing setter", { setter: undefined }],
+  ["missing booking member", { booked_by: undefined }],
+  ["incomplete setter", { setter: { id: "mem_setter" } }],
+  ["missing channel", { channel: undefined }],
+  ["blank channel", { channel: " " }],
+] as const)("holds matching copies with %s in the original source details", async (_, fields) => {
+  const { h, original, terminal, created, later } = await heldBookingHistory({ fields });
+  stubHistoryCheck(terminal, created, later);
+  const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id });
+  expect(result.history.eventCheck).toMatchObject({ verified: false, message: expect.stringMatching(/source|credit/i) });
+  expect(result.recovery).toBeUndefined();
+});
+
+it("verifies complete booking sources without displaying private attribution data", async () => {
+  const member = { id: "mem_setter", name: "Setter", email: "setter@example.org" };
+  const fields = { setter: member, booked_by: member, channel: "referral", url_params: { utm_source: "paid", visitorID: "private-value" } };
+  const { h, original, terminal, created, later } = await heldBookingHistory({ fields });
+  stubHistoryCheck(terminal, created, later);
+  const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id });
+  expect(result.history.eventCheck?.verified).toBe(true);
+  expect(JSON.stringify(result.history)).not.toMatch(/setter@example\.org|private-value/);
+});
+
+it.each([
+  ["missing form", { form: undefined }, false],
+  ["missing timezone", { timezone: undefined }, false],
+  ["missing submission", { submission_id: null }, false],
+  ["incomplete contact", { prospect: booking.prospect }, false],
+  ["blank contact fields", { prospect: { ...booking.prospect, first_name: "", last_name: "", phone: "" } }, true],
+  ["no form", { form: null, submission_id: null, answers: [] }, true],
+] as const)("checks required raw invitation fields for %s", async (_, fields, verified) => {
+  const { h, original, terminal, created, later } = await heldBookingHistory({ fields });
+  stubHistoryCheck(terminal, created, later);
+  const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id });
+  expect(result.history.eventCheck?.verified).toBe(verified);
+});
+
+it("leaves the last shared read for live work even on a new comparison", async () => {
+  const { h, original } = await heldBookingHistory();
+  const tenantId = h.tenantId;
+  await h.t.run(({ db }) => db.insert("calvanaBudgets", { tenantId, name: "read", count: 299, resetAt: now + 60_000 }));
+  const fetch = stubCalvana(() => Response.json(original));
+  await expect(h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id })).rejects.toThrow(/busy/i);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await h.t.mutation(internal.calvana.api.reserve, { tenantId, generation: 1, bucket: "availability" })).toBe(0);
+});
+
+it.each([
+  ["read", 270, 1], ["read", 270, 2], ["read", 270, 3], ["read/hour", 27000, 1],
+] as const)("reserves live capacity at %s limit %i after %i booking comparison reads", async (name, limit, reads) => {
+  const { h, original, terminal, created, later } = await heldBookingHistory();
+  const tenantId = h.tenantId;
+  await h.t.run(({ db }) => db.insert("calvanaBudgets", { tenantId, name, count: limit - reads, resetAt: now + hour }));
+  const before = await recoveryState(h);
+  const fetch = stubHistoryCheck(terminal, created, later);
+  const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id });
+  expect(result.history.eventCheck).toMatchObject({ verified: false, message: expect.stringMatching(/busy/i) });
+  expect(result.recovery).toBeUndefined();
+  expect(fetch).toHaveBeenCalledTimes(reads);
+  expect(await recoveryState(h)).toEqual(before);
+  const counters = await h.t.run(({ db }) => db.query("calvanaBudgets").take(3));
+  expect(Object.fromEntries(counters.map((r) => [r.name, r.count]))).toEqual({
+    read: name === "read" ? limit : reads,
+    "read/hour": name === "read/hour" ? limit : reads,
+  });
+  for (const bucket of ["availability", "read"] as const) {
+    expect(await h.t.mutation(internal.calvana.api.reserve, { tenantId, generation: 1, bucket })).toBe(0);
+  }
 });
 
 it.each([
@@ -2705,8 +2785,8 @@ it.each([
   "missing event", "extra event", "replaced event ID", "different raw email", "different raw answer",
   "changed live slot", "contact changed during log read", "missing next cursor", "repeated cursor", "unrecognized confirmation change",
   "cancellation", "added guest", "join during final booking read", "missing tail cursor", "blank tail cursor",
-  "whitespace tail cursor", "whitespace next cursor",
-  "replaced guest at the same count", 404, 429,
+  "whitespace tail cursor", "whitespace next cursor", "missing terminal cursor",
+  "replaced guest at the same count", 401, 403, 404, 429,
 ] as const)("keeps preactivation booking history read-only after %s", async (scenario) => {
   const { h, original, ready, terminal, created, later } = await heldBookingHistory({
     confirm: scenario === "changed live slot",
@@ -2716,7 +2796,8 @@ it.each([
   const unexpected = "unmatched-intake-answer";
   let log = [created, ...later];
   let live = terminal;
-  const tail = scenario === "missing next cursor" ? null : scenario === "whitespace next cursor" ? " " : "history-tail";
+  const tail = scenario === "missing next cursor" || scenario === "missing terminal cursor" ? null :
+    scenario === "whitespace next cursor" ? " " : "history-tail";
   const more = scenario === "missing next cursor" || scenario === "repeated cursor";
 
   switch (scenario) {
@@ -2774,6 +2855,17 @@ it.each([
   if (typeof scenario === "number" || scenario === "repeated cursor" || scenario === "missing next cursor")
     expect(reads.length).toBeGreaterThan(0);
   if (scenario === "repeated cursor") expect(reads.map((url) => url.searchParams.get("cursor"))).toEqual([null, tail]);
+  if (scenario === "missing terminal cursor") {
+    expect(reads).toHaveLength(1);
+    expect(bookingReads).toBe(1);
+  }
+  if (scenario === 401 || scenario === 403) expect(result.history.eventCheck?.message).toMatch(/connection/i);
+  if (scenario === 429) {
+    expect(result.history.eventCheck?.message).toMatch(/busy/i);
+    expect(await h.t.mutation(internal.calvana.api.reserve, {
+      tenantId: h.tenantId, generation: 1, bucket: "availability",
+    })).toBeGreaterThan(0);
+  }
   if (scenario === "contact changed during log read") {
     expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
       `/v1/bookings/${original.id}`, "/v1/events", `/v1/bookings/${original.id}`, "/v1/events",
