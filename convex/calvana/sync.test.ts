@@ -2935,18 +2935,42 @@ it.each([
   stubHistoryCheck(terminal, created, later);
   const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id });
   expect(result.history.eventCheck).toMatchObject({ verified: false, message: expect.stringMatching(/source|credit/i) });
+  expect(result.history.eventCheck?.message).not.toContain("Calvana recorded");
   expect(result.recovery).toBeUndefined();
 });
 
 it("verifies complete booking sources without displaying private attribution data", async () => {
   const member = { id: "mem_setter", name: "Setter", email: "setter@example.org" };
-  const fields = { setter: member, booked_by: member, channel: "referral", url_params: { utm_source: "paid", visitorID: "private-value" } };
+  const parameters = {
+    private_campaign_ref: "private-extra", " UTM_CUSTOM ": "private-custom", gclid: "private-click",
+    visitor_id: "private-visitor", utm_term: "private-term", utm_content: "private-content",
+    utm_campaign: "private-campaign", utm_medium: "medium@example.org",
+    " UTM_SOURCE ": "private-source-variant", utm_source: "private-source",
+  };
+  const fields = { setter: member, booked_by: member, channel: "private-channel", url_params: parameters };
   const { h, original, terminal, created, later } = await heldBookingHistory({ fields });
-  stubHistoryCheck(terminal, created, later);
+  const fetch = stubHistoryCheck(terminal, created, later);
+  const before = await recoveryState(h);
   const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id });
   expect(result.history.eventCheck?.verified).toBe(true);
+  const message = result.history.eventCheck!.message;
+  expect(message).toMatch(/^The saved events match Calvana’s event log and the current invitation\. Calvana recorded/);
+  const labels = ["setter", "staff booker", "channel", "UTM source (some filtered out)", "UTM medium (filtered out)",
+    "UTM campaign", "UTM content", "UTM term", "other UTM", "visitor ID", "ad click ID", "other URL parameters"];
+  const positions = labels.map((label) => message.indexOf(label));
+  expect(positions.every((position, index) => position > (positions[index - 1] ?? -1))).toBe(true);
+  expect(message.match(/UTM source/g)).toHaveLength(1);
+  expect(message).toContain("Calvana can carry URL parameters over from an earlier booking.");
+  expect(message).toContain("These fields alone don’t establish team credit.");
+  expect(message).not.toContain("internal source marker");
   expect(result.recovery).toBeUndefined();
-  expect(JSON.stringify(result.history)).not.toMatch(/setter@example\.org|private-value/);
+  const output = JSON.stringify(result);
+  for (const value of [member.id, member.name, member.email, fields.channel, ...Object.keys(parameters), ...Object.values(parameters)])
+    expect(output).not.toContain(value);
+  expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+    `/v1/bookings/${original.id}`, "/v1/events", `/v1/bookings/${original.id}`, "/v1/events",
+  ]);
+  expect(await recoveryState(h)).toEqual(before);
 });
 
 it.each([
@@ -3023,7 +3047,7 @@ it.each([
     person: { id: qualified.leadId },
     history: {
       held: copy ? 2 : 1, pending: later.length, applied: 0, observedRevision: confirm ? 9 : 7, appliedRevision: -1,
-      eventCheck: { verified: true, message: expect.any(String), changes: expect.any(Array) },
+      eventCheck: { verified: true, message: "The saved events match Calvana’s event log and the current invitation.", changes: expect.any(Array) },
       receipts: expect.arrayContaining([{ type: "booking.created", revision: 4, state: "held", delivery,
         id: before.receipts.find((row) => row.eventId === created.id)!._id }]),
     },
@@ -3401,17 +3425,26 @@ function audienceChangeSetup({ direct = false, missingCloser = false, legacy = f
 }
 
 it.each([
-  { description: "a campaign parameter", fields: { url_params: { utm_source: "team-a" } } },
-  { description: "a parameter ignored by the booking parser", fields: { url_params: { campaign_ref: "private-code" } } },
+  { description: "a campaign parameter", fields: { url_params: { utm_source: "team-a" } },
+    labels: ["UTM source (passes Magnus filters)"] },
+  { description: "parameters ignored by the booking parser", fields: { url_params: { campaign_ref: "private-code", visitorID: "private-variant" } },
+    labels: ["other URL parameters"] },
+  { description: "a custom key starting with utmost", fields: { url_params: { utmost_ref: "private-code" } },
+    labels: ["other URL parameters"] },
+  { description: "a noncanonical UTM source and canonical medium", fields: {
+    url_params: { " UTM_SourCe ": "private-source", utm_medium: "private-medium" },
+  }, labels: ["UTM source (filtered out)", "UTM medium (passes Magnus filters)"] },
+  { description: "the internal source marker", fields: { url_params: { utm_source: "PtDoM" } },
+    labels: ["UTM source (passes Magnus filters)", "internal source marker"], issue: /original follow-up link/i },
   { description: "an explicit setter", fields: {
     setter: { id: "mem_private_setter", name: "Private Setter", email: "private-setter@example.com" },
-  } },
-  { description: "an explicit channel", fields: { channel: "private-channel" } },
+  }, labels: ["setter"] },
+  { description: "an explicit channel", fields: { channel: "private-channel" }, labels: ["channel"] },
   { description: "a creation observed only in the log", fromLog: true },
   { description: "an API booking with no booking member", variant: "api booking" },
   { description: "missing saved route edges", legacy: true },
   { description: "a different form purpose", mixed: true },
-])("holds an audience change with $description", async ({ fields, fromLog, legacy, mixed, variant }) => {
+])("holds an audience change with $description", async ({ fields, fromLog, issue, labels, legacy, mixed, variant }) => {
   const { h, original, terminal, created, later } = await heldBookingHistory({
     fields, fromLog, variant, history: audienceChangeSetup({ legacy, mixed }),
   });
@@ -3419,12 +3452,22 @@ it.each([
   const before = await recoveryState(h);
   const checked = await lookupOriginalRoute(h, original.id);
   expect(checked.history.eventCheck?.verified).toBe(true);
+  const message = checked.history.eventCheck!.message;
+  if (labels) {
+    expect(message).toContain("Calvana recorded");
+    for (const label of labels) expect(message).toContain(label);
+    expect(message).not.toContain("visitor ID");
+  } else {
+    expect(message).not.toContain("Calvana recorded");
+  }
   expect(checked.recovery).toBeUndefined();
-  expect(checked.recoveryIssue).toMatch(variant ? /who placed/i : mixed ? /purpose/i :
-    legacy ? /record|route|calendar/i : /tracking|source|signed|sharing|team/i);
+  expect(checked.recoveryIssue).toMatch(issue ?? (variant ? /who placed/i : mixed ? /purpose/i :
+    legacy ? /record|route|calendar/i : /tracking|source|signed|sharing|team/i));
   if (mixed) expect(checked.recoveryIssue).toMatch(/sharing.*team/i);
-  expect(JSON.stringify(checked)).not.toMatch(/private-(code|channel)|mem_private_setter|private-setter@example\.com/i);
-  expect(fetch.mock.calls.some(([url]) => new URL(url).pathname === "/v1/bookings")).toBe(false);
+  expect(JSON.stringify(checked)).not.toMatch(/campaign_ref|utmost_ref|visitorID|private-(code|variant|source|medium|channel)|mem_private_setter|private-setter@example\.com|PtDoM/);
+  expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+    `/v1/bookings/${original.id}`, "/v1/events", `/v1/bookings/${original.id}`, "/v1/events",
+  ]);
   expect(await recoveryState(h)).toEqual(before);
 });
 
@@ -3729,7 +3772,7 @@ it("requires the matching Instagram answer even when the original email identifi
 
 it.each([
   "missing event", "extra event", "replaced event ID", "different raw email", "different raw answer",
-  "changed live slot", "contact changed during log read", "missing next cursor", "repeated cursor", "unrecognized confirmation change",
+  "changed live slot", "changed live URL parameters", "contact changed during log read", "missing next cursor", "repeated cursor", "unrecognized confirmation change",
   "cancellation", "added guest", "join during final booking read", "missing tail cursor", "blank tail cursor",
   "whitespace tail cursor", "whitespace next cursor", "missing terminal cursor",
   "replaced guest at the same count", 401, 403, 404, 429,
@@ -3737,6 +3780,7 @@ it.each([
   const { h, original, ready, terminal, created, later } = await heldBookingHistory({
     confirmationChanges: Number(scenario === "changed live slot"),
     guests: scenario === "replaced guest at the same count" ? ["original-guest-history@example.org"] : [],
+    fields: scenario === "changed live URL parameters" ? { url_params: { utm_source: "private-original-source" } } : undefined,
   });
   const guest = "guest-history@example.org";
   const unexpected = "unmatched-intake-answer";
@@ -3755,6 +3799,7 @@ it.each([
     case "different raw answer": log[0] = { ...created, data: { ...created.data,
       object: { ...original, answers: [{ ...original.answers[0], value: unexpected }] } } }; break;
     case "changed live slot": live = { ...terminal, start_at: movedBooking.start_at, end_at: movedBooking.end_at }; break;
+    case "changed live URL parameters": live = { ...terminal, url_params: { utm_source: "private-changed-source" } }; break;
     case "unrecognized confirmation change": {
       const confirmedAt = iso(Date.parse(ready.updated_at) + 60_000);
       const confirmation = { confirmed: true, confirmed_at: confirmedAt, source: "link", reassigned: true };
@@ -3796,6 +3841,12 @@ it.each([
   });
   const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id });
   expect(result.history.eventCheck).toMatchObject({ verified: false, message: expect.any(String) });
+  expect(result.history.eventCheck?.message).not.toContain("These fields alone don’t establish team credit.");
+  if (scenario === "changed live URL parameters") {
+    expect(result.history.eventCheck?.message).toMatch(/source or credit details differ/);
+    expect(result.history.eventCheck?.message).not.toContain("UTM source");
+    expect(JSON.stringify(result)).not.toMatch(/private-(original|changed)-source/);
+  }
   expect(result.recovery).toBeUndefined();
   const reads = fetch.mock.calls.map(([url]) => new URL(url)).filter((url) => url.pathname === "/v1/events");
   if (typeof scenario === "number" || scenario === "repeated cursor" || scenario === "missing next cursor")
