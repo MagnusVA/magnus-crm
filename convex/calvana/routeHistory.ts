@@ -231,7 +231,10 @@ async function legacyAssignment(
   }
   const digest = await expectedRouteDigest(conn, b);
   if (!digest) return "Refresh Calvana and check the approved form, host list and calendar health.";
-  return { digest, evidence: [prefix.rows, latest] };
+  return {
+    route: { digest, evidence: [prefix.rows, latest] },
+    approvals: { bookingSetupId: prior._id, reviewSetupId: latest._id, receiptId: creation.row._id, routeDigest: digest },
+  };
 }
 
 // Only a verified original, with one person and one invitation, may fill an
@@ -257,7 +260,7 @@ export async function reviewedOriginalRoute(
   if (typeof history === "string") return history;
   const { prior, possible, notes, rows } = history;
   let exclusion: Exclude<Awaited<ReturnType<typeof reviewTrackedCredit>>, string> | undefined;
-  let legacy: Exclude<Awaited<ReturnType<typeof legacyAssignment>>, string> | undefined;
+  let legacy: Exclude<Awaited<ReturnType<typeof legacyAssignment>>, string>["route"] | undefined;
   for (const row of rows) {
     const atBooking = row._id === prior?._id;
     if (!atBooking && !possible.includes(row)) continue;
@@ -311,8 +314,8 @@ export async function reviewedOriginalRoute(
       }
       if (issues.length) return [...issues, ...audience].join(" ");
       if (audience.length) {
-        // A change in team settings requires signed evidence, a proven
-        // destination and, for a campaign, exclusion under both audiences.
+        // Only the signed legacy review can establish a booking-time
+        // exclusion when the current audience now includes the team.
         const change = audience.join(" ");
         if (receipt.fromLog !== false) return change + " Check the original signed booking before importing.";
         if (source.hasTracking && !source.campaign)
@@ -328,14 +331,17 @@ export async function reviewedOriginalRoute(
             return change + " The original setup doesn’t confirm this host on the booked calendar.";
           const earlier = edges ? undefined :
             await legacyAssignment(ctx, conn, history, bookedAt, form, calendarId, hostId, source.events?.[0]);
-          const result = await reviewTrackedCredit(ctx, conn, bookedAt, source.campaign, old, form, calendarId, closer.userId);
+          const result = await reviewTrackedCredit(ctx, conn, bookedAt, source.campaign, old, form, calendarId, closer.userId,
+            typeof earlier === "object" ? earlier.approvals : undefined);
           if (typeof earlier === "string")
             return [change, earlier, typeof result === "string" ? result : undefined].filter(Boolean).join(" ");
           if (typeof result === "string") return change + " " + result;
-          legacy = earlier;
+          legacy = earlier?.route;
           exclusion = result;
-          notes.push(change + " Neither the original nor the current form settings include the team matched to this campaign. " +
-            "This import adds no DM credit and leaves access to the form unchanged.");
+          const access = result.campaignReview
+            ? "The earlier setup was approved while Calendly was selected. It excluded the campaign team when this call was booked. The team has access to the form now."
+            : "Neither the original nor the current form settings include the team matched to this campaign.";
+          notes.push(change + " " + access + " This import adds no DM credit and leaves access to the form unchanged.");
         } else {
           notes.push(change + " The invitation has no recorded tracking. Importing it leaves access to the form unchanged.");
         }

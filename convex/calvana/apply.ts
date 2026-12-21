@@ -11,7 +11,7 @@ import { systemLossReasonOf } from "../opportunities/stages";
 import { requestMeetingProjection } from "../operations/meetingStats";
 import { positionOf } from "../pipeline/bookingTargets";
 import { book, evidence, hold, mappedHost, safeTags, type OriginalTarget } from "./bookings";
-import { carriedReviewDigest } from "./trackedCredit";
+import { carriedReview } from "./trackedCredit";
 import { contact, parseCalvanaEvent, type CalvanaEvent } from "./events";
 import { resolveExistingLeadIdentity } from "../leads/identityResolution";
 import { assertContactMatches } from "./contacts";
@@ -96,11 +96,10 @@ export async function applySlot(
   if (!object.meetingId) {
     if (type !== "booking.created") hold("The original booking is missing. Sync its history first.");
     const carried = event.exactCampaign && !target && !staffCreate && !row.baseline
-      ? await carriedReviewDigest(ctx, conn, b, safeTags(b)) : undefined;
+      ? await carriedReview(ctx, conn, b, safeTags(b)) : undefined;
     const created = await book(ctx, conn, row, carried ? { ...b, urlParams: undefined } : b,
       undefined, staffCreate, importUpcoming, target);
-    await ctx.db.patch("calvanaObjects", object._id, { prospectId: b.prospect?.id, formId: b.form?.id,
-      ...(carried ? { reviewedSourceDigest: carried } : {}) });
+    await ctx.db.patch("calvanaObjects", object._id, { prospectId: b.prospect?.id, formId: b.form?.id, ...carried });
     return created;
   }
   if (type === "booking.created") return { meetingId: object.meetingId, ignored: true };

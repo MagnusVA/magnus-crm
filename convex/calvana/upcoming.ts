@@ -20,6 +20,7 @@ import { parseCalvanaBooking, type CalvanaBooking } from "./events";
 import { objectState, retainedCreation } from "./inbox";
 import { optionalImport, outstandingCreate } from "./inboxQueue";
 import { firstCalvanaActivation, reviewedOriginalRoute, routeStillMatches, setupAt } from "./routeHistory";
+import type { BookingTimeExclusion } from "./trackedCredit";
 import { adoptSnapshot, page } from "./sync";
 
 type Row = {
@@ -39,7 +40,7 @@ type Receipt = Doc<"calvanaReceipts">;
 type Candidate = {
   row: Row; copies: Receipt[]; signed?: { receipt: Receipt; raw: string };
   hasPriorSetup?: boolean; assignmentNotes?: string[];
-  exclusion?: { closerMemberId: Id<"teamMembers">; sourceDigest: string };
+  exclusion?: { closerMemberId: Id<"teamMembers">; sourceDigest: string; campaignReview?: BookingTimeExclusion };
   routeDigest?: string;
 };
 

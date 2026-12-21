@@ -272,7 +272,7 @@ export async function compareHistory(
   if (!tracking || tracking.workspaceId !== conn.workspaceId || tracking.tenantId !== conn.tenantId ||
       tracking.applied !== -1 || tracking.meetingId || tracking.leadId || tracking.deleted || tracking.lastType ||
       tracking.baselineAt !== undefined || tracking.reviewedThrough !== undefined || tracking.driftReceiptId ||
-      tracking.reviewedSourceDigest !== undefined ||
+      tracking.reviewedSourceDigest !== undefined || tracking.campaignReview !== undefined ||
       tracking.cancellationReviewId || tracking.observed !== real.at(-1)?.revision) return hold(incomplete);
   const snapshots = new Set<string>();
   const events: OriginalProof["events"] = [];

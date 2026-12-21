@@ -21,6 +21,7 @@ import { legacyProof, type LegacyProof } from "./legacyCancellation";
 import { checkLegacyRoute } from "./legacyRoute";
 import { noInstagramQuestion } from "./routeHistory";
 import { sameSlot } from "./sync";
+import type { BookingTimeExclusion } from "./trackedCredit";
 import { checkSchedule, otherAppointments, reviewBooking, verifiedCredit, type ScheduleCheck } from "./reviewed";
 import { activeSetup, commitCandidate, connection, rejectedBooking, scope, workerIssue } from "./upcoming";
 
@@ -206,8 +207,7 @@ async function callEvidence(ctx: QueryCtx, meeting: Doc<"meetings">, warnings: S
     id: meeting._id, at: meeting.scheduledAt, status: meeting.status,
     closer: await closerName(ctx, tenantId, meeting.assignedCloserId),
     program: meeting.bookingProgramMappingStatus === "direct" ? direct : meeting.bookingProgramName,
-    acquisition: !complete ? "Credit could not be verified" :
-      hasDM ? "DM credit recorded on this call" : "No DM credit on this call",
+    acquisition: !complete ? "Credit could not be verified" : hasDM ? "DM credit recorded on this call" : undefined,
   };
 }
 
@@ -228,8 +228,8 @@ async function verifiedLink(ctx: QueryCtx, s: Scope, b: CalvanaBooking, warnings
     warnings.add("The booking link and CRM records do not agree. Check the meeting and deal before importing.");
     return;
   }
-  if (local.rows.some((m) => m._id !== meeting._id && m.status === "scheduled"))
-    warnings.add("Another scheduled meeting uses this booking ID.");
+  const duplicate = local.rows.some((m) => m._id !== meeting._id && m.status === "scheduled");
+  if (duplicate) warnings.add("Another scheduled meeting uses this booking ID.");
   const matches = sameSlot(meeting, b);
   if (!matches || obj?.driftReceiptId) warnings.add("Check the slot, host and status against the current invitation.");
   let original;
@@ -238,11 +238,25 @@ async function verifiedLink(ctx: QueryCtx, s: Scope, b: CalvanaBooking, warnings
     if (first?.opportunityId === deal._id) original = await callEvidence(ctx, first, warnings);
     else warnings.add(incomplete);
   }
+  const current = await callEvidence(ctx, meeting, warnings);
+  // Only a complete credit read on a verified appointment can show a
+  // pending referral. An unrelated queued update doesn't decide credit.
+  let uncredited = "No DM credit on this call";
+  if (obj?.campaignReview?.kind === "possibleCarryover") {
+    if (!obj.reviewedSourceDigest || obj.meetingId !== meeting._id || !originalId ||
+        !matches || obj.driftReceiptId || duplicate || warnings.has(incomplete)) {
+      uncredited = "Credit could not be verified";
+    } else if (!current.acquisition && !original?.acquisition) {
+      uncredited = "DM credit pending review";
+      warnings.add("When this call was booked, its campaign matched an earlier reviewed booking. Calvana can reuse tracking, so check DM credit for this call.");
+    }
+  }
   return {
     lead,
     linked: {
-      ...await callEvidence(ctx, meeting, warnings), sameSlot: matches,
-      stage: deal.stage, outcome: deal.outcome, original,
+      ...current, acquisition: current.acquisition ?? uncredited, sameSlot: matches,
+      stage: deal.stage, outcome: deal.outcome,
+      original: original && { ...original, acquisition: original.acquisition ?? uncredited },
     },
   };
 }
@@ -593,6 +607,13 @@ async function commitOriginal(
   return meetingId;
 }
 
+function sameCampaignReview(actual: Doc<"calvanaObjects">["campaignReview"], expected?: BookingTimeExclusion) {
+  if (!expected) return actual === undefined;
+  return actual?.kind === "excludedAtBooking" && actual.receiptId === expected.receiptId &&
+    actual.bookingSetupId === expected.bookingSetupId && actual.reviewSetupId === expected.reviewSetupId &&
+    actual.evidence === expected.evidence;
+}
+
 export const commitReviewed = internalMutation({
   args: { ...comparison, others: schedule, key: v.string(), log: v.optional(v.array(v.string())),
     legacy: v.optional(legacyProof) },
@@ -608,9 +629,14 @@ export const commitReviewed = internalMutation({
       : await commitCandidate(ctx, s, args.raw, approval.candidate, target);
     const exclusion = approval.candidate.exclusion;
     if (exclusion) {
-      if (!approval.proof || approval.proof.tracking.reviewedSourceDigest || !recovery.original?.tracked)
+      const { campaignReview } = exclusion;
+      if (!approval.proof || approval.proof.tracking.reviewedSourceDigest || approval.proof.tracking.campaignReview ||
+          !recovery.original?.tracked || (campaignReview && (!recovery.original.legacyRoute ||
+            campaignReview.receiptId !== approval.proof.events[0].row._id)))
         throw changed();
-      await ctx.db.patch("calvanaObjects", approval.proof.tracking._id, { reviewedSourceDigest: exclusion.sourceDigest });
+      await ctx.db.patch("calvanaObjects", approval.proof.tracking._id, {
+        reviewedSourceDigest: exclusion.sourceDigest, ...(campaignReview ? { campaignReview } : {}),
+      });
     }
     // An unexpected result must roll back even the receipt and its siblings.
     const call = await meetingFor(ctx, args.tenantId, b.id, meetingId);
@@ -630,7 +656,8 @@ export const commitReviewed = internalMutation({
         (recovery.reopens && (lead.dispositionSetAt !== b.bookedAt || lead.dispositionSource !== "system")) ||
         !await verifiedCredit(ctx, call, approval.credit) ||
         obj?.meetingId !== meetingId || obj.leadId !== person.id || obj.workspaceId !== args.workspaceId ||
-        (exclusion && (obj.reviewedSourceDigest !== exclusion.sourceDigest || deal.utmParams)) ||
+        (exclusion && (obj.reviewedSourceDigest !== exclusion.sourceDigest || deal.utmParams ||
+          !sameCampaignReview(obj.campaignReview, exclusion.campaignReview))) ||
         (approval.proof && (obj.applied !== obj.observed || obj.observed !== approval.proof.tracking.observed)))
       throw new ConvexError({ kind: "reviewed_changed" });
     return { imported: true, meetingId };
