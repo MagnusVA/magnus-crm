@@ -14,8 +14,9 @@ import { bookingInputs, evidence } from "./bookings";
 import { bookingFields, canonical, deliveryDigest, predatesImport } from "./cancellation";
 import { parseCalvanaEvent, type CalvanaBooking, type CalvanaEvent } from "./events";
 import { recordApplied } from "./inbox";
-import { savedSlot, transitionIssue, type LinkedLog, type LinkedState } from "./linkedHistory";
-import { keptSibling, verifiedSibling, type SiblingProof } from "./linkedSibling";
+import { contactEvidence, contactFormDigest, contactFormIssue, contactIdentifiers } from "./linkedContact";
+import { contactHistory, contactTransitionIssue, savedSlot, transitionIssue, type LinkedLog, type LinkedState } from "./linkedHistory";
+import { keptSibling, meetingCredit, verifiedSibling, type SiblingProof } from "./linkedSibling";
 import { reviewedMoves, verifyReplacement, sameMovedDeal, type Replacement } from "./linkedMoves";
 import { retireMatchingCopy, sameSlot, snapshotHash } from "./sync";
 import type { scope } from "./upcoming";
@@ -31,6 +32,7 @@ export type LinkedPlan = {
   moves?: { from: number; to: number; hostChanged: boolean }[];
 };
 export const changedReview = "The call, booking history or setup changed. Check the booking again.";
+export const expiredContactReview = "The cancellation check expired. Check this booking again.";
 const checkCopy = "Verify the original import, its approved schedule copy and the held changes.";
 const checkChain = "The retained receipts and Calvana history do not establish one complete sequence.";
 const checkDeal = "Check the meeting, open deal, closer, payments and pending work before applying changes.";
@@ -90,7 +92,7 @@ type Step = { row: Receipt; event: RealEvent; delivery: string };
 const realEvent = (r: Receipt) => !r.baseline && r.protectedDelivery?.kind !== "alias";
 type Chain = {
   copy: Receipt; retired?: Receipt; steps: Step[]; anchor: number; through: number;
-  effect: Effect; terminal: string; decisions: string[]; at: number;
+  effect: Effect; terminal: string; decisions: string[]; at: number; contact: boolean;
 };
 
 async function reviewedChain(s: Scope, state: LinkedState, b: CalvanaBooking, raw: unknown, log: LinkedLog, keepOther: boolean)
@@ -138,8 +140,13 @@ async function reviewedChain(s: Scope, state: LinkedState, b: CalvanaBooking, ra
   if (match.length !== 1 || match[0].slot !== await savedSlot(m) || match[0].at > copy.receivedAt)
     return checkCopy;
   const anchor = match[0].revision;
+  const contact = log.contactForm !== undefined;
+  if (contact && (keepOther || copies.length !== 1 || events.length !== contactHistory.length ||
+      events.some((e, i) => e.type !== contactHistory[i]) || events[3].revision !== anchor ||
+      log.contactForm !== await contactFormDigest(s.conn, b))) return changedReview;
   const steps: Step[] = [];
   const decisions = ["Revision " + obj.applied + " · Keep the original call. Only the creation details remain in Magnus."];
+  if (contact) decisions.push("The form repeats the contact email. No Instagram match was used. Contact details will stay the same.");
   let prior: Parameters<typeof transitionIssue>[4];
   for (const [i, row] of real.entries()) {
     const f = events[i];
@@ -171,19 +178,23 @@ async function reviewedChain(s: Scope, state: LinkedState, b: CalvanaBooking, ra
       const question = s.setup.forms.find((form) => form.formId === event.booking.form?.id)?.handleQuestion;
       // The first transition was verified against the provider creation in
       // the action. Here its exact second envelope must match our own seal.
-      if (bookingFieldIssue(fields, event.booking, question) ||
+      if ((contact ? contactTransitionIssue(s.conn, i, event, item.actor, fields, prior) :
+          bookingFieldIssue(fields, event.booking, question)) ||
           (prior && transitionIssue(event, item.actor, fields, previous, prior))) return checkChain;
       prior = { fields, event, complete: true };
       steps.push({ row, event, delivery: f.review.delivery });
       const label = processingFailed ? "Earlier processing failed" : row.state === "pending" ? "Waiting" : "Held";
-      decisions.push("Revision " + row.revision + " · " + label + " · " + disposition(event.type, keepOther));
+      const action = contact && event.type === "booking.rescheduled"
+        ? "Move already in the approved copy. Keep the existing call time." : disposition(event.type, keepOther);
+      decisions.push("Revision " + row.revision + " · " + label + " · " + action);
     } catch {
       return checkChain;
     }
   }
   const prefix = steps.filter((step) => step.row.revision <= anchor);
   const original = prefix.at(-1)?.event.booking;
-  if (!original || prefix.length > 2 || (prefix.length === 2 && prefix[1].row.type !== "booking.confirmed") ||
+  if (!original || (contact ? prefix.length !== 3 :
+      prefix.length > 2 || (prefix.length === 2 && prefix[1].row.type !== "booking.confirmed")) ||
       !matchesProposal(s, copy, original) || !sameSlot(m, original) || original.timezone !== m.calvanaTimeZone ||
       m.calvanaConfirmed !== original.confirmation?.confirmed || m.calvanaFree !== original.free ||
       m.calvanaEvidence?.attendance !== original.attendance || m.calvanaEvidence?.outcome ||
@@ -195,6 +206,13 @@ async function reviewedChain(s: Scope, state: LinkedState, b: CalvanaBooking, ra
       sequence === "booking.rescheduled,booking.host_joined,booking.rescheduled" ? "move" :
     sequence === "booking.host_joined,booking.prospect_joined,booking.outcome_recorded" ? "attendance" : undefined;
   if (!effect || !prior || canonical(prior.fields) !== canonical(bookingFields(raw))) return checkChain;
+  if (contact) {
+    const recorded = b.outcome?.recordedAt;
+    if (effect !== "cancel" || !recorded || recorded <= baselineAt || !b.updatedAt ||
+        recorded > b.updatedAt || b.updatedAt > prior.event.timestamp || prior.event.timestamp >= m.scheduledAt)
+      return "Verify that Calvana recorded the cancellation after import and before the scheduled start.";
+    if (contactFormIssue(s.conn, prior.fields, b)) return checkRecords;
+  }
   const extra = copies.filter((r) => r.state === "held");
   const retired = extra[0];
   if (extra.length > 1 || retired?._id !== obj.driftReceiptId) return checkCopy;
@@ -220,7 +238,7 @@ async function reviewedChain(s: Scope, state: LinkedState, b: CalvanaBooking, ra
   }
   const at = effect === "attendance" ? b.outcome?.recordedAt : prior.event.timestamp;
   if (!at) return checkChain;
-  return { copy, retired, steps, anchor, through: obj.observed, effect, terminal, decisions, at };
+  return { copy, retired, steps, anchor, through: obj.observed, effect, terminal, decisions, at, contact };
 }
 
 async function records(
@@ -340,10 +358,13 @@ async function verifyLocal(
   const prospect = b.prospect && await ctx.db.query("calvanaObjects")
     .withIndex("by_tenantId_and_subjectId", (q) => q.eq("tenantId", tenantId).eq("subjectId", b.prospect!.id)).unique();
   if (prospect && (prospect.workspaceId !== workspaceId || prospect.deleted || prospect.spam ||
-      (other && prospect.observed !== prospect.applied) ||
+      ((other || chain.contact) && prospect.observed !== prospect.applied) ||
       (prospect.leadId && prospect.leadId !== lead._id))) return checkRecords;
   const saved = await records(ctx, state, [], other);
   if (!saved) return checkRecords;
+  const contact = chain.contact ? await contactEvidence(ctx, s.conn, state, b) : undefined;
+  if (typeof contact === "string") return contact;
+  if (contact && (saved.credit.length !== 1 || !await meetingCredit(ctx, m, saved.credit))) return checkRecords;
   const sibling = other && proof ? await verifiedSibling(ctx, s, state, other, proof, saved.credit) : undefined;
   if (typeof sibling === "string") return sibling;
   const otherMapping = sibling && await verifiedMapping(ctx, s, sibling.meeting);
@@ -355,7 +376,8 @@ async function verifyLocal(
     const { identity, answers, submission } = await bookingInputs(ctx, s.conn, b, route);
     if (submission && (submission.workspaceId !== workspaceId ||
         (submission.leadId && submission.leadId !== lead._id) ||
-        ((effect === "move" || other) && submission.observed !== submission.applied))) return checkRecords;
+        ((effect === "move" || other || contact) && submission.observed !== submission.applied) ||
+        (contact && (submission.spam || submission.recoveryAt !== undefined)))) return checkRecords;
     // A completed deletion deliberately clears the contact and booking
     // references. Bind via the original meeting's submission ID and its
     // applied deletion. Never restore answers from an older event.
@@ -363,13 +385,14 @@ async function verifyLocal(
         submission.subjectId !== m.calvanaSubmissionId || submission.lastType !== "submission.deleted" ||
         submission.applied < 0 || submission.leadId || submission.bookingId || submission.formId ||
         submission.prospectId || submission.routedCalendarId)) return checkRecords;
+    if (contact) identity.socialHandle = undefined;
     const { match, conflicts, potentialDuplicateLeadId, withholdPhone } = await inspectBookingIdentity(ctx, identity);
     if (match?.lead._id !== lead._id || conflicts?.length || potentialDuplicateLeadId || withholdPhone) return checkRecords;
     const stored = saved.answers.map((a) => canonical([a.questionLabelSnapshot, a.answerText])).sort();
     const expected = answers.map((a) => canonical([a.label.trim(), a.value.trim()])).sort();
     if (canonical(stored) !== canonical(expected)) return checkRecords;
-    return { saved, moves, sibling, stamp: await digest([lead, submission, prospect, commands, saved, host, calendar, program,
-      closer._id, closer.role, route, identity, match.via, ...(sibling ? [sibling.consent, otherMapping] : [])]) };
+    return { saved, moves, sibling, contact, stamp: await digest([lead, submission, prospect, commands, saved, host, calendar, program,
+      closer._id, closer.role, route, identity, match.via, ...(contact ? [contact] : []), ...(sibling ? [sibling.consent, otherMapping] : [])]) };
   } catch (error) {
     if (error instanceof ConvexError) return checkRecords;
     throw error;
@@ -378,7 +401,7 @@ async function verifyLocal(
 
 export async function linkedPlan(
   ctx: QueryCtx, s: Scope, state: LinkedState | undefined, raw: unknown, b: CalvanaBooking, log: LinkedLog,
-  sibling?: SiblingProof,
+  sibling?: SiblingProof, contactExpiresAt?: number,
 ) {
   if (!state) return changedReview;
   const chain = await reviewedChain(s, state, b, raw, log, !!sibling);
@@ -390,13 +413,15 @@ export async function linkedPlan(
   if (!reviewer || !await hasRoom(ctx)) return checkLimit;
   const { anchor, through, at, decisions } = chain;
   const effect = local.sibling ? "cancelOnly" : chain.effect;
-  const key = await digest([effect === "move" ? ["linked-moves-v1", local.moves] : "linked-events-v1",
+  if (chain.contact && (!contactExpiresAt || Date.now() >= contactExpiresAt)) return expiredContactReview;
+  const key = await digest([chain.contact ? "linked-contact-answer-v1" :
+    effect === "move" ? ["linked-moves-v1", local.moves] : "linked-events-v1",
     s.actor, reviewer.role, s.version, s.cutover,
     log, local.stamp, anchor, through, effect, at, decisions, Date.now() < state.meeting.scheduledAt]);
   const plan: LinkedPlan = { key, anchor, through, effect, at, decisions };
   if (effect === "move") plan.moves = local.moves.map(({ from, to, hostChanged }) => ({ from, to, hostChanged }));
   if (local.sibling) plan.siblingAt = local.sibling.meeting.scheduledAt;
-  return { plan, chain, state, saved: local.saved, moves: local.moves, sibling: local.sibling };
+  return { plan, chain, state, saved: local.saved, moves: local.moves, sibling: local.sibling, contact: local.contact };
 }
 
 function abort(): never {
@@ -475,6 +500,12 @@ export async function applyLinked(
       canonical(profile(person)) !== canonical(profile(lead)) ||
       canonical(saved) !== canonical(await records(ctx, state, replacements, approved.sibling?.meeting)))
     abort();
+  if (approved.contact) {
+    const { identifiers, email, phone } = approved.contact;
+    if (canonical(person.socialHandles) !== canonical(lead.socialHandles) ||
+        canonical(await contactIdentifiers(ctx, state, email, phone)) !== canonical(identifiers) ||
+        !await meetingCredit(ctx, m, saved.credit)) abort();
+  }
   const expected = evidence(b, chain.steps.at(-1)!.row.receivedAt);
   if (m.calvanaFree !== expected.calvanaFree || m.calvanaConfirmed !== expected.calvanaConfirmed ||
       canonical(m.calvanaEvidence) !== canonical(expected.calvanaEvidence)) abort();

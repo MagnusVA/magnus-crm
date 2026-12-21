@@ -165,6 +165,7 @@ import type * as calvana_inboxQueue from "../calvana/inboxQueue.js";
 import type * as calvana_legacyCalendly from "../calvana/legacyCalendly.js";
 import type * as calvana_legacyCancellation from "../calvana/legacyCancellation.js";
 import type * as calvana_legacyRoute from "../calvana/legacyRoute.js";
+import type * as calvana_linkedContact from "../calvana/linkedContact.js";
 import type * as calvana_linkedHistory from "../calvana/linkedHistory.js";
 import type * as calvana_linkedMoves from "../calvana/linkedMoves.js";
 import type * as calvana_linkedReview from "../calvana/linkedReview.js";
@@ -910,6 +911,7 @@ declare const fullApi: ApiFromModules<{
   "calvana/legacyCalendly": typeof calvana_legacyCalendly;
   "calvana/legacyCancellation": typeof calvana_legacyCancellation;
   "calvana/legacyRoute": typeof calvana_legacyRoute;
+  "calvana/linkedContact": typeof calvana_linkedContact;
   "calvana/linkedHistory": typeof calvana_linkedHistory;
   "calvana/linkedMoves": typeof calvana_linkedMoves;
   "calvana/linkedReview": typeof calvana_linkedReview;

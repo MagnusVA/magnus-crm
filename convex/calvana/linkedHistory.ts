@@ -13,6 +13,7 @@ import { bookingFields, canonical, deliveryDigest } from "./cancellation";
 import { CalvanaError, CalvanaResponseTooLarge } from "./client";
 import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking, type CalvanaEvent } from "./events";
 import { objectState } from "./inbox";
+import { contactFormDigest, contactFormIssue, repeatedContactEmail } from "./linkedContact";
 import { page, snapshotHash } from "./sync";
 
 type Connection = Doc<"calvanaConnections">;
@@ -79,6 +80,7 @@ const fact = v.object({
 type Fact = Infer<typeof fact>;
 export const linkedLog = v.object({
   stamp: v.string(), events: v.optional(v.array(fact)), endpoint: v.string(), terminal: v.optional(v.string()),
+  contactForm: v.optional(v.string()),
 });
 export type LinkedLog = Infer<typeof linkedLog>;
 
@@ -241,6 +243,31 @@ export function transitionIssue(
     return "Review the move and host history before changing the CRM slot.";
   return "Check the event type and who made this change in Calvana.";
 }
+
+export const contactHistory = [
+  "booking.created", "booking.updated", "booking.rescheduled", "booking.confirmed", "booking.cancelled",
+];
+
+// Apply the ordinary transition checks as well. These restrictions only
+// narrow the single pre-import move and subsequent cancellation.
+export function contactTransitionIssue(
+  conn: Connection, index: number, event: BookingEvent, actor: unknown, fields: Fields, prior?: Entry,
+) {
+  const issue = contactFormIssue(conn, fields, event.booking);
+  if (issue) return issue;
+  const who = actorName(actor, event.booking);
+  if (event.type !== contactHistory[index] ||
+      who !== ["prospect", "video service", "prospect", "prospect", "other member"][index])
+    return "Check who booked, moved, confirmed and canceled this invitation.";
+  if (event.type === "booking.rescheduled" && (!prior ||
+      canonical(prior.fields.host) !== canonical(fields.host) ||
+      canonical(prior.fields.confirmation) !== canonical(fields.confirmation)))
+    return "The original move must keep the same host and confirmation.";
+  if (event.type === "booking.cancelled" &&
+      !conn.catalog.members.some((m) => m.id === event.actor?.memberId && m.active))
+    return "Verify the member who canceled this call in the connected workspace.";
+}
+
 function describeChange({ event, fields, complete }: Entry, actor: unknown, previous: unknown, prior?: Entry) {
   const who = actorName(actor, event.booking);
   const labels = [eventNames[event.type], who];
@@ -287,13 +314,17 @@ export function linkedReadIssue(error: unknown) {
 // allowlisted descriptions travel back to the authorized comparison query.
 export async function readLinkedHistory(
   ctx: ActionCtx, conn: Connection, id: string, stamp: string, currentBooking: () => Promise<unknown>,
-  review = false, deadline?: number,
+  review = false, deadline?: number, reviewContactAnswers = false,
 ): Promise<{ log: LinkedLog; raw?: string; cursor?: string }> {
   const events: Fact[] = [];
+  const contact: { issue?: string; description: string }[] = [];
   const fail = (message: string) => ({ log: { stamp, endpoint: message } });
   const large = () => fail(historyIssue("large"));
   const incomplete = () => fail(historyIssue("unavailable"));
-  const expired = () => deadline !== undefined && Date.now() >= deadline;
+  // Paired invitations share a deadline from the first read. A single
+  // booking only uses it once the creation shows the repeated email.
+  const expired = () => deadline !== undefined && (!reviewContactAnswers || contact.length > 0) &&
+    Date.now() >= deadline;
   let cursor: string | undefined;
   const seen = new Set<string>();
   let prior: Entry | undefined;
@@ -317,6 +348,16 @@ export async function readLinkedHistory(
         const missingMember = memberId && !conn.catalog.members.some((m) => m.id === memberId);
         const entry = { event, fields, complete: !issue };
         const description = describeChange(entry, item.actor, previous, prior);
+        // Keep the ordinary diagnosis until the entire event sequence is
+        // known. No other history gets the contact-answer interpretation.
+        if (review && reviewContactAnswers && events.length < contactHistory.length &&
+            event.type === contactHistory[events.length] && contact.length === events.length &&
+            (contact.length || repeatedContactEmail(fields, question))) {
+          const problem = contactTransitionIssue(conn, events.length, event, item.actor, fields, prior) ??
+            transitionIssue(event, item.actor, fields, previous, prior);
+          contact.push({ issue: problem, description: describeChange({ ...entry, complete: !problem },
+            item.actor, previous, prior && { ...prior, complete: !contact.at(-1)?.issue }) });
+        }
         events.push({
           id: event.id, type: event.type, revision: event.revision, hash, at: event.timestamp,
           occurredAt: event.type === "booking.created" ? b.bookedAt ?? event.timestamp : event.timestamp,
@@ -349,7 +390,17 @@ export async function readLinkedHistory(
       const endpoint = !delta ? "Calvana returned no events for this booking." : delta.length
         ? "The current invitation differs from the last event in " + groups(delta) + "."
         : "The current invitation matches the last event.";
+      const checkContact = contact.length === contactHistory.length && contact.length === events.length &&
+        delta?.length === 0;
+      if (checkContact) {
+        for (const [index, event] of events.entries()) {
+          const { issue, description } = contact[index];
+          event.review!.issue = issue;
+          event.description = issue ? description + " · " + issue : description;
+        }
+      }
       const log = { stamp, events, endpoint,
+        ...(checkContact ? { contactForm: await contactFormDigest(conn, b) } : {}),
         ...(review && delta?.length === 0 ? { terminal: await digest(prior!.fields) } : {}) };
       if (bytes(JSON.stringify(log)) > 64 * 1024) return large();
       // Only the action needs the cursor to recheck overlapping reads.
