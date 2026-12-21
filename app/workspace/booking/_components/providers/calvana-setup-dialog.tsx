@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type ReactNode, type RefObject } from "react";
+import { useCallback, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { useMutation } from "convex/react";
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, SearchIcon } from "lucide-react";
 import { toast } from "sonner";
@@ -35,6 +35,10 @@ type Calvana = NonNullable<ProviderStatus["calvana"]>;
 type People = ProviderStatus["people"];
 type Route = Mappings["forms"][number];
 type Purpose = Route["purpose"];
+type ApprovalReview = NonNullable<Calvana["approvalReview"]>;
+type Compared = Extract<ApprovalReview, { state: "compared" }>;
+/** 1-based positions in the current status catalog arrays that have a visible Review row. */
+type Shown = { forms: ReadonlySet<number>; calendars: ReadonlySet<number>; hosts: ReadonlySet<number> };
 
 const STEPS = ["Forms", "Calendars", "Hosts", "Review"] as const;
 const INSTRUCTIONS = [
@@ -60,6 +64,28 @@ const EMPTY: Mappings = { hosts: [], calendars: [], forms: [], analytics: false 
 
 function normalizedEmail(email: string) {
   return email.trim().toLowerCase();
+}
+
+// Read the clock when Review opens too. A tab can outlive the catalog it displays.
+function useApprovalReview(conn: Calvana, enabled: boolean): ApprovalReview | null {
+  const review = enabled ? conn.approvalReview : undefined;
+  const expiry = review?.state === "compared" ? review.expiresAt : undefined;
+  const subscribe = useCallback((check: () => void) => {
+    if (!expiry) return () => {};
+    const timer = setTimeout(check, Math.max(0, expiry - Date.now()) + 1);
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [expiry]);
+  const expired = useSyncExternalStore(subscribe, () => !!expiry && Date.now() >= expiry, () => true);
+  if (!review || conn.approvedAt !== undefined) return null;
+  if (review.state === "compared" && (expired || conn.needsRefresh || review.checkedAt !== conn.checkedAt))
+    return { state: "stale" };
+  return review;
 }
 
 export default function CalvanaSetupDialog({
@@ -197,6 +223,42 @@ export default function CalvanaSetupDialog({
     }
   }
   const changed = changes.length > 0;
+  const review = useApprovalReview(conn, reviewing && !stale);
+  const positions = (rows: { id: string }[]) => {
+    const byId = new Map<string, number | undefined>();
+    if (review?.state === "compared") {
+      rows.forEach(({ id }, i) => byId.set(id, !id || byId.has(id) ? undefined : i + 1));
+    }
+    return byId;
+  };
+  const position = {
+    forms: positions(catalog.forms), calendars: positions(catalog.calendars), hosts: positions(catalog.members),
+  };
+  const shownForms = new Set<number>();
+  const shownCalendars = new Set<number>();
+  const shownHosts = new Set<number>();
+  if (review?.state === "compared") {
+    // Only entries the Review rows below render from the current catalog get a number.
+    const add = (set: Set<number>, n: number | undefined) => n !== undefined && set.add(n);
+    for (const route of routes) {
+      if (!changed || route.change) add(shownForms, position.forms.get(route.formId));
+    }
+    // During a refresh the "Now" column covers only the rows that changed.
+    const visible = changed ? changes.flatMap(c => c.after ?? []) :
+      [...routes.flatMap(r => r.after ?? []), ...extraCalendars];
+    for (const id of visible) {
+      const number = position.calendars.get(id);
+      if (!number) continue;
+      const calendar = catalog.calendars[number - 1];
+      shownCalendars.add(number);
+      for (const memberId of calendar.hosts) add(shownHosts, position.hosts.get(memberId));
+    }
+  }
+  const shown: Shown = { forms: shownForms, calendars: shownCalendars, hosts: shownHosts };
+  const ref = (kind: keyof Shown, id: string) => {
+    const n = review?.state === "compared" ? position[kind].get(id) : undefined;
+    return n && shown[kind].has(n) ? <span className="font-normal text-muted-foreground tabular-nums">#{n} </span> : null;
+  };
   const destinations = (source: Catalog, ids?: string[]) => {
     if (!ids) return <NoteLine tone="warning">Form unavailable</NoteLine>;
     if (!ids.length) return <NoteLine tone="warning">No calendars</NoteLine>;
@@ -206,24 +268,32 @@ export default function CalvanaSetupDialog({
           const calendar = source.calendars.find((c) => c.id === id);
           const programId = programOf(id);
           const program = people.programs.find((p) => p.id === programId);
-          const hosts = calendar?.hosts.map((memberId) => {
+          const current = source === catalog;
+          const hosts = calendar?.hosts.map((memberId, index) => {
             const member = source.members.find((m) => m.id === memberId);
             const host = member
               ? setupLabel(member, reviewedCatalog.members, catalog.members)
               : "Unavailable host";
             const closer = people.closers.find((c) => c.id === hostOf(memberId))?.name;
-            return closer && closer === member?.name ? host : `${host} → ${closer ?? "Unassigned"}`;
+            return (
+              <span key={index}>
+                {index > 0 && ", "}
+                {current && member && ref("hosts", memberId)}
+                {closer && closer === member?.name ? host : `${host} → ${closer ?? "Unassigned"}`}
+              </span>
+            );
           });
           return (
             <li key={id}>
               <span className="font-medium">
+                {current && calendar && ref("calendars", id)}
                 {calendar ? calendarLabel(calendar) : "Unavailable calendar · " + id}
                 {calendar && !calendar.active && " · Disabled"}
               </span>
               <NoteLine>
                 {programId === null ? DIRECT_LABEL : program ? `Program · ${program.name}` : "Needs setup"}
               </NoteLine>
-              <NoteLine>Hosts · {hosts?.join(", ") || "None"}</NoteLine>
+              <NoteLine>Hosts · {hosts?.length ? hosts : "None"}</NoteLine>
             </li>
           );
         })}
@@ -556,34 +626,33 @@ export default function CalvanaSetupDialog({
             />
           )}
           {reviewing && changed && (
-            <div
-              key={conn.checkedAt}
-              className="min-h-0 flex-1 divide-y overflow-y-auto border-t"
-              role="alert"
-            >
-              {changes.map(({ key, name, issue, change, before, after }) => (
-                <section key={key} className="px-5 py-4">
-                  <div className="flex flex-wrap items-center justify-between gap-1">
-                    <h4 className="font-semibold wrap-anywhere">{name}</h4>
-                    <StatusWord tone="warning">{change}</StatusWord>
-                  </div>
-                  <dl className="mt-2 grid gap-3 @xl:grid-cols-2">
-                    <div>
-                      <dt className={LABEL}>Before</dt>
-                      <dd className="mt-1">{destinations(reviewedCatalog, before)}</dd>
+            <div key={conn.checkedAt} className="min-h-0 flex-1 overflow-y-auto border-t">
+              {review && <ApprovalEvidence review={review} shown={shown} timezone={conn.timezone} />}
+              <div role="alert" className="divide-y">
+                {changes.map(({ key, name, issue, change, before, after }) => (
+                  <section key={key} className="px-5 py-4">
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <h4 className="font-semibold wrap-anywhere">{ref("forms", key)}{name}</h4>
+                      <StatusWord tone="warning">{change}</StatusWord>
                     </div>
-                    <div>
-                      <dt className={cn(LABEL, "text-primary-ink")}>Now</dt>
-                      <dd className="mt-1">{destinations(catalog, after)}</dd>
-                    </div>
-                  </dl>
-                  {issue && (
-                    <NoteLine tone="warning" className="mt-2">
-                      {issue}
-                    </NoteLine>
-                  )}
-                </section>
-              ))}
+                    <dl className="mt-2 grid gap-3 @xl:grid-cols-2">
+                      <div>
+                        <dt className={LABEL}>Before</dt>
+                        <dd className="mt-1">{destinations(reviewedCatalog, before)}</dd>
+                      </div>
+                      <div>
+                        <dt className={cn(LABEL, "text-primary-ink")}>Now</dt>
+                        <dd className="mt-1">{destinations(catalog, after)}</dd>
+                      </div>
+                    </dl>
+                    {issue && (
+                      <NoteLine tone="warning" className="mt-2">
+                        {issue}
+                      </NoteLine>
+                    )}
+                  </section>
+                ))}
+              </div>
             </div>
           )}
           {reviewing && !changed && (
@@ -605,10 +674,14 @@ export default function CalvanaSetupDialog({
                   Select at least one form for new bookings. Return links only rebook existing calls.
                 </NoteLine>
               )}
+              {review && <ApprovalEvidence review={review} shown={shown} timezone={conn.timezone} />}
               {routes.map((route) => (
                 <div className="flex items-start justify-between gap-3 border-b px-5 py-3" key={route.formId}>
                   <div className="grid gap-1">
-                    <h4 className="font-medium wrap-anywhere">{route.name}</h4>
+                    <h4 className="font-medium wrap-anywhere">
+                      {catalog.forms.some((f) => f.id === route.formId) && ref("forms", route.formId)}
+                      {route.name}
+                    </h4>
                     <NoteLine>{formMix(route.formId)}</NoteLine>
                     <NoteLine>
                       {PURPOSES[route.purpose].label}
@@ -982,5 +1055,142 @@ function FormRoute({
         </div>
       ) : null}
     </>
+  );
+}
+
+const ROUTES_COPY: Record<Compared["routes"], string> = {
+  same: "The recorded forms, calendars and hosts match.",
+  changed: "Some routes changed.",
+  partial: "Some routes changed. Parts of the comparison are unavailable.",
+  unknown: "Some routes couldn’t be compared.",
+};
+const MAPPINGS_COPY: Record<Compared["mappings"], string> = {
+  same: "Saved assignments and the Reports setting match the last approval.",
+  changed: "Some saved settings have changed since approval.",
+  unknown: "Magnus couldn’t compare all saved settings.",
+};
+const ISSUE_COPY = {
+  missing: "Missing from the latest catalog",
+  unrecorded: "Not recorded at approval",
+  ambiguous: "Couldn’t be compared",
+} as const;
+
+/** Read-only. Shows positions and counts only, never provider text or IDs. */
+function ApprovalEvidence({ review, shown, timezone }: { review: ApprovalReview; shown: Shown; timezone: string }) {
+  if (review.state !== "compared") {
+    return (
+      <section aria-label="Since the last approval" className="border-b px-5 py-3">
+        <h4 className="font-medium">Since the last approval</h4>
+        <NoteLine className="mt-1">
+          {review.state === "stale"
+            ? "Refresh the catalog to compare it with the last approval."
+            : "Magnus couldn’t compare this setup with the last approval."}
+        </NoteLine>
+      </section>
+    );
+  }
+  const time = (at: number) => {
+    try {
+      return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short", timeZone: timezone }).format(at);
+    } catch {
+      return new Date(at).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+    }
+  };
+  // Only reference numbers that also appear on the current Review rows.
+  const refs = (kind: keyof Shown, positions: (number | null)[]) => {
+    const visible = positions.flatMap((p) => (p !== null && shown[kind].has(p + 1) ? [p + 1] : []));
+    const hidden = positions.length - visible.length;
+    return [
+      ...visible.map((n) => `#${n}`),
+      hidden ? `${hidden} without a visible row` : null,
+    ]
+      .filter(Boolean)
+      .join(", ");
+  };
+  const name = (kind: "form" | "calendar", index: number | null) => {
+    const n = index === null ? null : index + 1;
+    const list = kind === "form" ? shown.forms : shown.calendars;
+    return n !== null && list.has(n) ? `${kind === "form" ? "Form" : "Calendar"} #${n}` : `A ${kind} without a visible row`;
+  };
+  return (
+    <section aria-label="Since the last approval" className="grid gap-2 border-b bg-muted/25 px-5 py-3 text-[13px]">
+      <h4 className="text-sm font-medium">Since the last approval</h4>
+      <NoteLine>
+        This compares the saved settings and latest catalog with the last approval. Unsaved edits are excluded.
+        Find numbered calendars and hosts in the current assignments below.
+      </NoteLine>
+      <dl className="grid gap-x-4 gap-y-1 tabular-nums @xl:grid-cols-3">
+        {(
+          [
+            ["Approved", review.approvedAt],
+            ["Prior catalog check", review.cutoff],
+            ["Latest check started", review.checkedAt],
+          ] as const
+        ).map(([label, at]) => (
+          <div key={label}>
+            <dt className={LABEL}>{label}</dt>
+            <dd>{time(at)}</dd>
+          </div>
+        ))}
+      </dl>
+      <NoteLine>The prior check can predate approval. It does not tell us when approval was cleared.</NoteLine>
+      <NoteLine tone={review.mappings === "same" ? "muted" : "warning"}>{MAPPINGS_COPY[review.mappings]}</NoteLine>
+      <NoteLine tone={review.routes === "same" ? "muted" : "warning"}>
+        {ROUTES_COPY[review.routes]} {plural(review.forms, "form")} and {plural(review.calendars, "calendar")} checked.
+      </NoteLine>
+      {review.groups.length > 0 && (
+        <ul className="grid gap-1.5">
+          {review.groups.map((group, i) => {
+            const child = group.kind === "form" ? "calendar" : "host";
+            const kind = group.kind === "form" ? "calendars" : "hosts";
+            return (
+              <li key={i} className="grid gap-0.5">
+                <span className="font-medium">
+                  {name(group.kind, group.index)}
+                  {group.issue && ` · ${ISSUE_COPY[group.issue]}`}
+                  {group.disabled && " · Disabled"}
+                  {group.unpublished && " · Not published now"}
+                </span>
+                {group.added.length > 0 && (
+                  <NoteLine>
+                    {plural(group.added.length, child)} added · {refs(kind, group.added)}
+                  </NoteLine>
+                )}
+                {group.removed.length > 0 && (
+                  <NoteLine>
+                    {plural(group.removed.length, child)} removed · {refs(kind, group.removed)}
+                  </NoteLine>
+                )}
+                {!!group.unresolved && (
+                  <NoteLine>{plural(group.unresolved, child)} without current details</NoteLine>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {review.edits.length > 0 && (
+        <div className="grid gap-0.5">
+          <span className="font-medium">Form edit times</span>
+          <ul className="grid gap-0.5 tabular-nums">
+            {review.edits.map((edit, i) => (
+              <li key={i}>
+                {name("form", edit.index)} · {edit.at === null ? "Edit time unknown" : time(edit.at)}
+              </li>
+            ))}
+          </ul>
+          <NoteLine>Dates shown are later than the prior check. An edit alone doesn’t establish why approval was cleared.</NoteLine>
+        </div>
+      )}
+      {(review.omittedGroups > 0 || review.omittedEdges > 0 || review.omittedEdits > 0) && (
+        <NoteLine tone="warning">
+          Additional details omitted · {plural(review.omittedGroups, "group")}, {plural(review.omittedEdges, "route")} and {plural(review.omittedEdits, "form edit time")}.
+        </NoteLine>
+      )}
+      <NoteLine>
+        The approval history lacks earlier links, publication settings, calendar status and edit times.
+        Changes made and reversed between checks may be missing.
+      </NoteLine>
+    </section>
   );
 }

@@ -26,6 +26,7 @@ import { sha256Hex } from "../lib/secretBox";
 import { calendlyFallbackCheck, calendlyReturnCheck, pendingLinkDeal } from "../lib/taskLinks";
 import { invitationCurrent } from "../lib/bookingSlots";
 import { approvedRoutes } from "./routeHistory";
+import { approvalReview } from "./approvalReview";
 
 function checkVersion(tenant: Doc<"tenants">, version: number) {
   if (version !== (tenant.bookingProviderVersion ?? 0)) {
@@ -141,6 +142,7 @@ export const status = query({
     const sample = upcoming.slice(0, 500);
     const calvanaCount = sample.filter((m) => m.bookingProvider === "calvana").length;
     const issue = readiness(conn, people);
+    const review = await approvalReview(ctx, tenant, conn);
     return {
       selected: tenant.status === "active" ? selectedProvider(tenant) : null,
       paused: !!tenant.newBookingsPaused,
@@ -162,6 +164,7 @@ export const status = query({
             issue,
             checkedAt: conn.checkedAt,
             approvedAt: conn.approvedAt,
+            ...(review && { approvalReview: review }),
             lastScanAt: conn.lastScanAt,
             scanning: conn.scanFrom !== undefined,
             lastSyncAt: conn.lastSyncAt,
