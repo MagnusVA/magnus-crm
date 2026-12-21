@@ -14,6 +14,7 @@ import { CHANGED_ROUTE, OUTSIDE_BOOKING_WINDOW, targetDeal } from "./bookings";
 import { CalvanaError } from "./client";
 import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking } from "./events";
 import { completeAnswers, objectState, retainedCreation } from "./inbox";
+import { legacyIssue, verifyLegacyLoss, type LegacyInvitation, type LegacyProof } from "./legacyCancellation";
 import { page } from "./sync";
 import { assess, queued, rejectedBooking, type scope } from "./upcoming";
 
@@ -24,14 +25,14 @@ type Candidate = NonNullable<Awaited<ReturnType<typeof assess>>>;
 type LeadGen = Extract<DealAttributionSource, { kind: "capture" | "respark" }>;
 type Consent = {
   key: string; target: "new" | "qualified"; dealId?: Id<"opportunities">;
-  prior?: { dealId: Id<"opportunities">; lostAt: number; canceledAt?: number };
+  prior?: { dealId: Id<"opportunities">; lostAt: number; canceledAt?: number; providerCanceledAt?: number };
   original?: { revisions: number[]; copies: number; currentAssignment: boolean; assignmentNotes?: string[] };
   reopens: boolean; leadGen: LeadGen["kind"][];
 };
 type CreditPlan = { retained: Doc<"dealAttributions">[]; leadGen: LeadGen[] };
 type FormCheck = { version: string; eventId: string; body: string; question: string; required: boolean };
 export type ScheduleCheck = { contacts: string[]; checked: string[] };
-type Decision = { issue: string } | {
+type Decision = { issue: string; invitation?: LegacyInvitation; forms?: FormCheck[] } | {
   consent: Consent; candidate: Candidate; credit: CreditPlan; forms: FormCheck[]; proof?: OriginalProof;
 };
 
@@ -217,7 +218,7 @@ async function qualification(ctx: QueryCtx, deal: Deal, handle: string, before: 
 // An old loss may corroborate a person's identity, never serve as the
 // destination. Both the loss and any canceled invitation must predate the
 // current attempt. Reject a later decision even if its date was backfilled.
-async function priorLoss(ctx: QueryCtx, deal: Deal, handle: string, before: number) {
+async function priorLoss(ctx: QueryCtx, deal: Deal, handle: string, before: number, checkLegacy: boolean) {
   const { lostAt } = deal;
   if (deal.stage !== "closed" || deal.outcome !== "lost" || !lostAt || !Number.isFinite(before) || lostAt < deal.createdAt ||
       lostAt >= before || deal.updatedAt >= before)
@@ -240,9 +241,9 @@ async function priorLoss(ctx: QueryCtx, deal: Deal, handle: string, before: numb
     .withIndex("by_tenantId_and_eventUri_and_inviteeUri", (q) => q.eq("tenantId", deal.tenantId)
       .eq("eventUri", call.calendlyEventUri!).eq("inviteeUri", call.calendlyInviteeUri!)).take(2);
   const fact = facts?.[0];
-  if (call && (facts.length !== 1 || !fact))
+  if (call && (facts.length > 1 || (!fact && !checkLegacy)))
     return "Magnus couldn’t find a unique Calendly booking record for the canceled call.";
-  if (call && fact?.canceledAt !== call.canceledAt)
+  if (call && fact && fact.canceledAt !== call.canceledAt)
     return "The Calendly cancellation time differs from the CRM record. Check the original invitation.";
   if (call && (fact?.rescheduled || await ctx.db.query("meetings").withIndex("by_rescheduledFromMeetingId",
     (q) => q.eq("rescheduledFromMeetingId", call._id)).first()))
@@ -349,6 +350,7 @@ function originalTerms(proof: OriginalProof, { row: assignment, copies, hasPrior
 export async function reviewBooking(
   ctx: QueryCtx, s: Scope, b: CalvanaBooking, lead: Lead, handle: string,
   capture: Doc<"leadGenSubmissions"> | undefined, others?: ScheduleCheck | null, proof?: OriginalProof,
+  legacy?: "inspect" | LegacyProof,
 ): Promise<Decision> {
   const { tenantId } = s.conn;
   const leadId = lead._id;
@@ -390,7 +392,7 @@ export async function reviewBooking(
   if (proof && (!deal || older)) return { issue: checkSlack };
   if (!deal && deals.length > 1) return { issue: checkHistory };
   const attemptAt = Math.min(bookedAt, deal?.createdAt ?? bookedAt, deal?.qualifiedBy?.submittedAt ?? bookedAt);
-  const prior = older && await priorLoss(ctx, older, handle, attemptAt);
+  const prior = older && await priorLoss(ctx, older, handle, attemptAt, !!legacy && !deal && !proof);
   if (typeof prior === "string") return { issue: prior };
   const reopens = !!prior && !deal && lead.disposition === "unresponsive" && lead.dispositionSource === "system" &&
     lead.dispositionSetAt !== undefined && lead.dispositionSetAt < bookedAt;
@@ -437,16 +439,30 @@ export async function reviewBooking(
   if (others?.contacts.some((key) => keys.has(key)))
     return { issue: "Another Calvana booking shares this person’s contact details. Compare both calls." };
 
+  // A missing fact never authorizes a join. Only a verified cancellation
+  // on the sole earlier loss can support opening a separate new deal.
+  let confirmed: LegacyProof | undefined;
+  if (prior?.call && !prior.fact) {
+    const result = await verifyLegacyLoss(ctx, s.actor.userId, b, lead, prior.deal, prior.call,
+      legacy === "inspect" ? undefined : legacy);
+    if (typeof result === "string") return { issue: result };
+    if ("invitation" in result) return { issue: legacyIssue, invitation: result.invitation, forms };
+    confirmed = result.evidence;
+  } else if (legacy && legacy !== "inspect") {
+    return { issue: legacyIssue };
+  }
   // Bind the complete approved identity and exact qualification, not just
   // the booking ID. The shared candidate key includes setup, actor and copies.
   const leadGen = deal ? [] : await newDealCredit(ctx, lead, bookedAt);
   const key = await sha256Hex(JSON.stringify([
-    proof ? ["reviewed-original-v2", proof.digest, original] : "reviewed-copy",
+    proof ? ["reviewed-original-v2", proof.digest, original] :
+      confirmed ? ["legacy-cancellation", confirmed] : "reviewed-copy",
     candidate.row.key, lead, aliases.rows, handle, capture, deal, slack, prospect, submission, prior, leadGen,
   ]));
   return {
     candidate, forms, proof, credit: { retained: slack?.credit ?? [], leadGen },
-    consent: { key, target: deal ? "qualified" : "new", dealId: deal?._id, prior: prior?.summary,
+    consent: { key, target: deal ? "qualified" : "new", dealId: deal?._id,
+      prior: confirmed ? { ...prior!.summary, providerCanceledAt: confirmed.providerCanceledAt } : prior?.summary,
       reopens, leadGen: leadGen.map((r) => r.kind), original },
   };
 }

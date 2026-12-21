@@ -2,7 +2,7 @@ import { ConvexError, v } from "convex/values";
 import { normalizeInstagramHandle } from "../../lib/lead-gen/instagram-handle";
 import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
-import { action, internalMutation, internalQuery, query, type MutationCtx, type QueryCtx } from "../_generated/server";
+import { action, internalMutation, internalQuery, query, type ActionCtx, type MutationCtx, type QueryCtx } from "../_generated/server";
 import { inspectBookingIdentity, isPlaceholderPollutedLead } from "../leads/identityResolution";
 import { issuedWhileSelected, requireBookingAdmin } from "../lib/bookingProvider";
 import { readLiveQueryRows } from "../lib/liveQueryBounds";
@@ -12,11 +12,12 @@ import { requireIdentity } from "../requireIdentity";
 import { providerError, request } from "./api";
 import { applySlot } from "./apply";
 import { bookingInputs, CHANGED_ROUTE, LATE_BOOKING, OUTSIDE_BOOKING_WINDOW } from "./bookings";
-import { compareHistory, historyIssue, historyLog, readHistory, retention, type EventCheck, type OriginalProof } from "./bookingHistory";
+import { compareHistory, historyIssue, historyLog, readHistory, retention, sameInvitation, type EventCheck, type OriginalProof } from "./bookingHistory";
 import { CalvanaError } from "./client";
 import { CALVANA_EVENT_TYPES, parseCalvanaBooking, type CalvanaBooking } from "./events";
 import { objectState, recordApplied, resumeQueue } from "./inbox";
 import { originalImport, reviewPerson } from "./inboxQueue";
+import { legacyProof, type LegacyProof } from "./legacyCancellation";
 import { noInstagramQuestion } from "./routeHistory";
 import { sameSlot } from "./sync";
 import { checkSchedule, otherAppointments, reviewBooking, verifiedCredit, type ScheduleCheck } from "./reviewed";
@@ -302,6 +303,7 @@ function heldReason(row: Doc<"calvanaReceipts">) {
 async function compare(
   ctx: QueryCtx, s: Scope, b: CalvanaBooking, data: unknown,
   others?: ScheduleCheck | null, log?: typeof historyLog.type,
+  legacy?: "inspect" | LegacyProof,
 ) {
   const { tenantId, workspaceId, catalog } = s.conn;
   const warnings = new Set<string>();
@@ -394,7 +396,7 @@ async function compare(
     warnings.add("This closer has a scheduled CRM meeting at the same time. Check both invitations.");
   const decision = !link && !warnings.size && lead && instagram && (original || history.origin === "Schedule copy") &&
     b.status === "scheduled" && b.startAt && b.startAt > Date.now() && b.bookedAt && b.bookedAt < s.cutover
-    ? await reviewBooking(ctx, s, b, lead, instagram, proof?.priorCapture, others, original) : undefined;
+    ? await reviewBooking(ctx, s, b, lead, instagram, proof?.priorCapture, others, original, legacy) : undefined;
   const recovery = decision && "consent" in decision ? decision.consent : undefined;
   // A cleared selection can prevent identification altogether. Explain it
   // without running the approval path on a person we couldn't identify.
@@ -406,6 +408,8 @@ async function compare(
       recovery, recoveryIssue: decision && "issue" in decision ? decision.issue : missingQuestion ? noInstagramQuestion : undefined,
     },
     approval: decision && "candidate" in decision ? decision : undefined,
+    forms: decision?.forms ?? [],
+    invitation: decision && "issue" in decision ? decision.invitation : undefined,
     needsLog: historical && !eventCheck,
   };
 }
@@ -418,32 +422,55 @@ const schedule = v.union(v.object({
 }), v.null());
 type Comparison = Awaited<ReturnType<typeof compare>>["details"];
 
-async function readCase(ctx: QueryCtx, args: {
+type ComparisonInput = {
   tenantId: Id<"tenants">; userId: Id<"users">; workspaceId: string; generation: number;
-  version: number; approvedAt?: number; id: string; raw: string; others?: ScheduleCheck | null; log?: typeof historyLog.type;
+  version: number; approvedAt?: number; id: string; raw: string;
+};
+
+async function readCase(ctx: QueryCtx, args: ComparisonInput & {
+  others?: ScheduleCheck | null; log?: typeof historyLog.type; legacy?: "inspect" | LegacyProof;
 }) {
   const s = await scope(ctx, args);
   if (s.version !== args.version || s.conn.approvedAt !== args.approvedAt) throw changed();
   const data = JSON.parse(args.raw);
   const b = parseCalvanaBooking(data);
   if (b.id !== args.id || (data.workspace_id !== undefined && data.workspace_id !== args.workspaceId)) throw changed();
-  return { s, b, ...await compare(ctx, s, b, data, args.others, args.log) };
+  return { s, b, ...await compare(ctx, s, b, data, args.others, args.log, args.legacy) };
 }
 
 export const verify = internalQuery({
-  args: { ...comparison, others: v.optional(schedule), log: v.optional(historyLog) },
+  args: { ...comparison, others: v.optional(schedule), log: v.optional(historyLog),
+    legacy: v.optional(v.union(v.literal("inspect"), legacyProof)) },
   handler: async (ctx, args) => {
-    const { details, approval, needsLog } = await readCase(ctx, args);
+    const { details, forms, needsLog, invitation } = await readCase(ctx, args);
     // Only the first internal check needs sealed copies for enrichment.
-    return { details, needsLog, forms: args.others === undefined ? approval?.forms ?? [] : [] };
+    return { details, needsLog, invitation, forms: args.others === undefined ? forms : [] };
   },
 });
+
+// A schedule copy with one missing legacy fact needs independent evidence.
+// Keep the invitation and proof inside the actions. Even an unsuccessful
+// provider check must refresh the caller's permissions and local history.
+async function firstCheck(ctx: ActionCtx, input: ComparisonInput, inspect: boolean) {
+  const verify = internal.calvana.bookingCheck.verify;
+  const initial = await ctx.runQuery(verify, { ...input, legacy: inspect ? "inspect" : undefined });
+  if (!initial.invitation) return { checked: initial, legacy: undefined };
+  const result = await ctx.runAction(internal.calvana.legacyCalendly.readCancellation,
+    { invitation: initial.invitation });
+  const legacy = "proof" in result ? result.proof : undefined;
+  const checked = await ctx.runQuery(verify, { ...input, legacy: legacy ?? "inspect" });
+  if (checked.needsLog || (checked.details.recovery && !checked.details.recovery.prior?.providerCanceledAt))
+    throw changed();
+  if ("issue" in result && checked.invitation) checked.details.recoveryIssue = result.issue;
+  return { checked, legacy };
+}
 
 // Details are requested for one appointment at a time, never in the batch
 // preview. Recheck the active admin and workspace after the provider read.
 export const lookup = action({
-  args: { id: v.string(), reviewOriginals: v.optional(v.boolean()), reviewRouteGaps: v.optional(v.boolean()) },
-  handler: async (ctx, { id: idText, reviewOriginals, reviewRouteGaps }): Promise<Comparison> => {
+  args: { id: v.string(), reviewOriginals: v.optional(v.boolean()), reviewRouteGaps: v.optional(v.boolean()),
+    reviewLegacyCancellation: v.optional(v.boolean()) },
+  handler: async (ctx, { id: idText, reviewOriginals, reviewRouteGaps, reviewLegacyCancellation }): Promise<Comparison> => {
     await requireIdentity(ctx);
     const id = idText.trim();
     if (!/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id)) throw new ConvexError("Enter a Calvana booking ID.");
@@ -463,7 +490,8 @@ export const lookup = action({
     const item = await currentBooking();
     const input = { ...actor, id, version, approvedAt: conn.approvedAt, raw: JSON.stringify(item) };
     let log: typeof historyLog.type | undefined;
-    let checked = await ctx.runQuery(internal.calvana.bookingCheck.verify, input);
+    const initial = await firstCheck(ctx, input, !!reviewLegacyCancellation);
+    let checked = initial.checked;
     if (checked.needsLog) {
       const history = await readHistory(ctx, conn, id, () => currentBooking(true));
       log = history.log;
@@ -493,7 +521,7 @@ export const lookup = action({
       if (error instanceof CalvanaError || error instanceof ConvexError) throw providerError(error);
       return null;
     });
-    const final = await ctx.runQuery(internal.calvana.bookingCheck.verify, { ...input, others, log });
+    const final = await ctx.runQuery(internal.calvana.bookingCheck.verify, { ...input, others, log, legacy: initial.legacy });
     if (!canShow(final.details) || (final.details.recovery && final.details.recovery.key !== details.recovery.key))
       throw changed();
     if (scheduleIssue && final.details.recoveryIssue === checkSchedule) return { ...final.details, recoveryIssue: scheduleIssue };
@@ -543,7 +571,8 @@ async function commitOriginal(
 }
 
 export const commitReviewed = internalMutation({
-  args: { ...comparison, others: schedule, key: v.string(), log: v.optional(v.array(v.string())) },
+  args: { ...comparison, others: schedule, key: v.string(), log: v.optional(v.array(v.string())),
+    legacy: v.optional(legacyProof) },
   handler: async (ctx, args): Promise<ReviewedResult> => {
     const { s, b, details, approval } = await readCase(ctx, args);
     const { recovery, person } = details;
@@ -588,6 +617,7 @@ export const applyReviewed = action({
     let item: unknown;
     let others: ScheduleCheck | null = null;
     let log: string[] | undefined;
+    let legacy: LegacyProof | undefined;
     let raw: string;
     try {
       const path = "/bookings/" + encodeURIComponent(id);
@@ -597,7 +627,8 @@ export const applyReviewed = action({
         return { imported: false, issue: stale };
       raw = JSON.stringify(item);
       const input = { ...actor, version, approvedAt: conn.approvedAt, id, raw };
-      const { details, forms, needsLog } = await ctx.runQuery(internal.calvana.bookingCheck.verify, input);
+      const { details, forms, needsLog, invitation } = await ctx.runQuery(internal.calvana.bookingCheck.verify,
+        { ...input, legacy: "inspect" });
       if (needsLog) {
         // Verify the approved evidence before scanning the schedule. Finish
         // with a fresh invitation and a check for events during that scan.
@@ -613,6 +644,17 @@ export const applyReviewed = action({
         if (!fresh.raw) return { imported: false, issue: stale };
         raw = fresh.raw;
         log = fresh.log;
+      } else if (invitation) {
+        // The schedule may span several pages. Refresh both invitations
+        // afterwards and bind them to the original key in the transaction.
+        others = await otherAppointments(ctx, conn, b, forms);
+        if (!others) return { imported: false, issue: checkSchedule };
+        const result = await ctx.runAction(internal.calvana.legacyCalendly.readCancellation, { invitation });
+        if ("issue" in result) return { imported: false, issue: result.issue };
+        legacy = result.proof;
+        const current = await request(ctx, conn, path, { history: true });
+        if (!sameInvitation(item, current)) return { imported: false, issue: stale };
+        raw = JSON.stringify(current);
       } else {
         if (details.recovery?.key !== key) return { imported: false, issue: details.recoveryIssue ?? stale };
         others = await otherAppointments(ctx, conn, b, forms);
@@ -625,7 +667,7 @@ export const applyReviewed = action({
     }
     try {
       return await ctx.runMutation(internal.calvana.bookingCheck.commitReviewed, {
-        ...actor, version, approvedAt: conn.approvedAt, id, key, others, raw, log,
+        ...actor, version, approvedAt: conn.approvedAt, id, key, others, raw, log, legacy,
       });
     } catch (error) {
       if (rejectedBooking(error) || (error instanceof ConvexError &&
