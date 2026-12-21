@@ -368,8 +368,8 @@ export function CalvanaConnection({ status }: { status: ProviderStatus }) {
       ) : null}
       {conn && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-3 text-sm">
-          <span>{status.held.length || status.cancellations.length
-            ? plural(status.held.length + status.cancellations.length, "item") + " for review"
+          <span>{status.attentionCount || status.moreAttention
+            ? (status.moreAttention ? (status.attentionCount ? status.attentionCount + "+ items" : "Check Inbox") : plural(status.attentionCount, "item")) + " for review"
             : "Booking history and recovery"}</span>
           <Button asChild variant="outline" size="sm">
             <Link href="/workspace/booking/inbox?setup=calvana">Open inbox</Link>

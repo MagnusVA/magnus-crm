@@ -251,7 +251,7 @@ async function fixture(status: Doc<"tenants">["status"] = "active") {
     analytics: false,
   };
   async function save(next = mappings) {
-    const { calvana, version } = await admin.query(settings.status);
+    const { calvana, version } = await admin.query(settings.status, {});
     if (!calvana) throw new Error("Calvana fixture is unverified");
     return admin.mutation(settings.saveMappings, {
       checkedAt: calvana.checkedAt,
@@ -270,7 +270,7 @@ async function fixture(status: Doc<"tenants">["status"] = "active") {
     other: as("user_other_admin", "org_other"),
     wrongOrg: as("user_admin", "org_other"),
     otherMaster: as("user_other_master"),
-    status: () => admin.query(settings.status),
+    status: () => admin.query(settings.status, {}),
     connect: (apiKey = KEY) => admin.action(connections.connect, { apiKey }),
     connection: () => t.query(internal.calvana.connections.current, { tenantId: ids.tenantId }),
     activateCloser: () =>
@@ -488,8 +488,8 @@ it.each([
 it("onboards the owner only after the signed workspace test and stores a live receipt once", async () => {
   const f = await fixture("pending_calendly");
   const remote = fakeCalvana();
-  await expect(f.t.query(settings.status)).rejects.toThrow("Not authenticated");
-  await expect(f.wrongOrg.query(settings.status)).rejects.toThrow("Organization mismatch");
+  await expect(f.t.query(settings.status, {})).rejects.toThrow("Not authenticated");
+  await expect(f.wrongOrg.query(settings.status, {})).rejects.toThrow("Organization mismatch");
   await expect(f.closer.action(connections.connect, { apiKey: KEY })).rejects.toThrow(
     "Insufficient permissions",
   );
@@ -501,7 +501,7 @@ it("onboards the owner only after the signed workspace test and stores a live re
 
   await f.owner.action(connections.connect, { apiKey: ` ${KEY} ` });
   const [endpoint] = remote.endpoints;
-  const status = () => f.owner.query(settings.status);
+  const status = () => f.owner.query(settings.status, {});
   expect(await status()).toMatchObject({ selected: null, pending: true, version: 0, calvana: null });
   expect(await deliver(f.t, endpoint, delivery(), { tamper: true })).toBe(401);
   expect(await deliver(f.t, endpoint, delivery(), { headerId: "evt_mismatch" })).toBe(403);
@@ -601,7 +601,7 @@ it("isolates pending and verified workspace claims and retains the live key unti
   await expect(f.other.action(connections.connect, { apiKey: KEY })).rejects.toThrow(
     "cannot be connected here",
   );
-  expect(await f.other.query(settings.status)).toMatchObject({
+  expect(await f.other.query(settings.status, {})).toMatchObject({
     selected: "calendly",
     calvana: null,
     pending: false,
@@ -655,7 +655,7 @@ it("replays webhook creation after its response is lost and still requires the s
   expect(creates()).toHaveLength(1);
   const [endpoint] = remote.endpoints;
   expect(remote.fetch.mock.calls.some(([url]) => url.endsWith("/test"))).toBe(false);
-  expect(await f.owner.query(settings.status)).toMatchObject({
+  expect(await f.owner.query(settings.status, {})).toMatchObject({
     selected: null,
     pending: false,
     calvana: null,
@@ -673,7 +673,7 @@ it("replays webhook creation after its response is lost and still requires the s
   expect(
     remote.fetch.mock.calls.filter(([url]) => url.endsWith(`/webhook_endpoints/${endpoint.id}/test`)),
   ).toHaveLength(1);
-  expect(await f.owner.query(settings.status)).toMatchObject({
+  expect(await f.owner.query(settings.status, {})).toMatchObject({
     selected: null,
     pending: true,
     calvana: null,

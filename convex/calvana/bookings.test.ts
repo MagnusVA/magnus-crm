@@ -1372,6 +1372,16 @@ it("lets an admin reconcile an uncertain create with one signed booking receipt"
   expect((await h.state()).meetings).toEqual([]);
 
   const uncertain = (await readCommand())!;
+  const candidates = await h.admin.query(api.calvana.inboxQueue.matches, {
+    id, paginationOpts: { cursor: null, numItems: 10 },
+  });
+  expect(candidates.page).toMatchObject([
+    { id: alternative._id, waitingFor: id }, { id: receipt._id, waitingFor: id },
+  ]);
+  expect(JSON.stringify(candidates.page)).not.toContain(booking.prospect.email);
+  await expect(h.admin.action(api.calvana.appointmentReview.details, { id: receipt._id }))
+    .resolves.toMatchObject({ email: booking.prospect.email });
+  expect(await readCommand()).toEqual(uncertain);
   const resolution = { id, updatedAt: uncertain.updatedAt, receiptId: receipt._id };
   await expect(h.closer.mutation(api.calvana.scheduling.resolve, resolution)).rejects.toThrow(
     "Insufficient permissions",

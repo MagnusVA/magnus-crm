@@ -2,7 +2,7 @@ import { ConvexError, v } from "convex/values";
 import { env, internalQuery, mutation, query, type QueryCtx } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import { requireTenantUser } from "../requireTenantUser";
-import { WAITING_FOR_EARLIER_BOOKING } from "../pipeline/holdOrder";
+import { inboxSummary } from "./inboxQueue";
 import { PERMISSIONS } from "../lib/permissions";
 import {
   calendlyConnected,
@@ -111,12 +111,13 @@ export const navigation = query({
 });
 
 export const status = query({
-  args: {},
+  // Booking screens refresh age-based queues even in a quiet workspace.
+  args: { minute: v.optional(v.number()) },
   handler: async (ctx) => {
     const { tenant, userId } = await requireBookingAdmin(ctx);
     const owner = (await ctx.db.get("users", userId))?.role === "tenant_master";
     const tenantId = tenant._id;
-    const [conn, pending, calendly, people, upcoming, held, last, uncertain, sending] = await Promise.all([
+    const [conn, pending, calendly, people, upcoming, inbox, last] = await Promise.all([
       getCalvana(ctx, tenantId),
       ctx.db
         .query("calvanaSetups")
@@ -130,34 +131,13 @@ export const status = query({
           q.eq("tenantId", tenantId).eq("status", "scheduled").gte("scheduledAt", Date.now()),
         )
         .take(501),
-      ctx.db
-        .query("calvanaReceipts")
-        .withIndex("by_tenantId_and_state_and_receivedAt", (q) =>
-          q.eq("tenantId", tenantId).eq("state", "held"),
-        )
-        .take(51),
+      inboxSummary(ctx, tenantId, owner),
       ctx.db
         .query("bookingProviderChanges")
         .withIndex("by_tenantId_and_changedAt", (q) => q.eq("tenantId", tenantId))
         .order("desc")
         .first(),
-      ctx.db
-        .query("bookingCommands")
-        .withIndex("by_tenantId_and_state", (q) => q.eq("tenantId", tenantId).eq("state", "uncertain"))
-        .take(40),
-      ctx.db
-        .query("bookingCommands")
-        .withIndex("by_tenantId_and_state", (q) => q.eq("tenantId", tenantId).eq("state", "sending"))
-        .take(40),
     ]);
-    const decisions = conn
-      ? await ctx.db
-          .query("calvanaObjects")
-          .withIndex("by_tenantId_and_cancellationReviewId", (q) =>
-            q.eq("tenantId", tenantId).gt("cancellationReviewId", undefined),
-          )
-          .take(25)
-      : [];
     const sample = upcoming.slice(0, 500);
     const calvanaCount = sample.filter((m) => m.bookingProvider === "calvana").length;
     const issue = readiness(conn, people);
@@ -197,36 +177,7 @@ export const status = query({
         calvana: calvanaCount,
         more: upcoming.length > 500,
       },
-      requests: [...uncertain, ...sending]
-        .filter((r) => r.provider === "calvana")
-        .map((r) => ({
-          id: r._id,
-          at: r.createdAt,
-          updatedAt: r.updatedAt,
-          operation: r.operation,
-          state: r.state,
-          start: r.start,
-          bookingId: r.providerBookingId,
-        })),
-      held: held.slice(0, 50).map((r) => ({
-        waitingFor: r.waitingFor,
-        proposal: r.proposal,
-        mayReview: !r.proposal?.requiresOwner || owner,
-        id: r._id,
-        type: r.type,
-        subjectId: r.subjectId,
-        reason:
-          r.reason === WAITING_FOR_EARLIER_BOOKING
-            ? "Waiting for an earlier booking for the same person. This will retry automatically."
-            : r.reason,
-        receivedAt: r.receivedAt,
-      })),
-      cancellations: decisions.flatMap((row) =>
-        row.meetingId && row.cancellationReviewId
-          ? [{ id: row.cancellationReviewId, meetingId: row.meetingId, at: row.lastEventAt }]
-          : [],
-      ),
-      hasMoreHeld: held.length > 50,
+      ...inbox,
       people,
       changedAt: last?.changedAt,
     };

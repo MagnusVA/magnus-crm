@@ -54,6 +54,7 @@ const submission = {
   updated_at: answeredAt,
 };
 const recovery = api.calvana.recovery;
+const firstPage = { paginationOpts: { cursor: null, numItems: 50 } };
 const fetchStub = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
 
 function delivery(type: CalvanaEventType, revision: number, object: object = submission) {
@@ -227,6 +228,7 @@ it("lists one approved abandonment after retries and releases private details on
   );
   const items = await admin.query(recovery.list, {});
   expect(items).toMatchObject([{ id, form: submission.form.name, at: abandonedAt }]);
+  expect((await admin.query(recovery.page, firstPage)).page).toEqual(items);
   expect(fetchStub).not.toHaveBeenCalled();
 
   providerReads();
@@ -260,6 +262,37 @@ it("lists one approved abandonment after retries and releases private details on
   }
 });
 
+it("paginates past more than 50 newer ineligible attempts", async () => {
+  const { t, tenantId, admin, abandon } = await fixture();
+  const id = await abandon();
+  await t.run(async ({ db }) => {
+    for (let i = 1; i <= 55; i++) {
+      await db.insert("calvanaObjects", {
+        tenantId,
+        workspaceId,
+        subjectId: `sub_unapproved_${i}`,
+        prospectId: prospect.id,
+        formId: "frm_unapproved",
+        progress: "partial",
+        observed: 1,
+        applied: 1,
+        recoveryAt: abandonedAt + i,
+      });
+    }
+  });
+
+  const first = await admin.query(recovery.page, { paginationOpts: { cursor: null, numItems: 500 } });
+  expect(first).toMatchObject({ page: [], isDone: false });
+  const second = await admin.query(recovery.page, {
+    paginationOpts: { cursor: first.continueCursor, numItems: 50 },
+  });
+  expect(second).toMatchObject({
+    page: [{ id, form: submission.form.name, at: abandonedAt, calendar: null }],
+    isDone: true,
+  });
+  expect(fetchStub).not.toHaveBeenCalled();
+});
+
 it.each([
   ["submission.booked", { ...submission, status: "booked", booking_id: "bkg_recovery", resume_url: null }],
   ["submission.blocked", { ...submission, status: "blocked", resume_url: null }],
@@ -270,6 +303,7 @@ it.each([
   await apply(delivery(type, 4, payload));
   await apply(delivery("submission.abandoned", 3));
   expect(await admin.query(recovery.list, {})).toEqual([]);
+  expect((await admin.query(recovery.page, firstPage)).page).toEqual([]);
   expect(fetchStub).not.toHaveBeenCalled();
 });
 
@@ -305,9 +339,11 @@ it("limits listing, review and dismissal to settings admins in the candidate's t
   await connect(t, { tenantId: otherTenant, workspaceId: "wsp_other" });
   const other = t.withIdentity({ subject: "user_other", org_id: "org_other" });
   await expect(closer.query(recovery.list, {})).rejects.toThrow();
+  await expect(closer.query(recovery.page, firstPage)).rejects.toThrow();
   await expect(closer.action(recovery.review, { id })).rejects.toThrow();
   await expect(closer.mutation(recovery.dismiss, { id })).rejects.toThrow();
   expect(await other.query(recovery.list, {})).toEqual([]);
+  expect(await other.query(recovery.page, firstPage)).toMatchObject({ page: [], isDone: true });
   await expect(other.action(recovery.review, { id })).rejects.toThrow(
     "This unfinished form is no longer available",
   );
@@ -318,6 +354,7 @@ it("limits listing, review and dismissal to settings admins in the candidate's t
   expect(await admin.query(recovery.list, {})).toMatchObject([{ id }]);
   await admin.mutation(recovery.dismiss, { id });
   expect(await admin.query(recovery.list, {})).toEqual([]);
+  expect((await admin.query(recovery.page, firstPage)).page).toEqual([]);
 });
 
 it("withholds private details when approval is withdrawn during review", async () => {
@@ -332,6 +369,7 @@ it("withholds private details when approval is withdrawn during review", async (
   );
   expect(fetchStub).toHaveBeenCalledTimes(3);
   expect(await admin.query(recovery.list, {})).toEqual([]);
+  expect(await admin.query(recovery.page, firstPage)).toMatchObject({ page: [], isDone: true });
 });
 
 it("closes a candidate after a live read finds a resumed submission", async () => {

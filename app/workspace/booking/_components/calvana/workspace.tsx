@@ -40,8 +40,6 @@ export default function CalvanaWorkspace({ section, status }: Props) {
   };
   const title = sectionLabel(section, "calvana");
   usePageTitle(title + " · Calvana · Booking");
-  const reviews = status.held.length + status.cancellations.length +
-    status.requests.filter((request) => request.state === "uncertain").length;
   const editable = section !== "inbox" && section !== "portal";
   const stepForSection = section === "closer-links" ? 2 : section === "event-types" || conn?.ready ? 0 : model?.nextStep ?? 0;
   const showReview = editable && !!conn && !!model && !conn.ready;
@@ -66,7 +64,7 @@ export default function CalvanaWorkspace({ section, status }: Props) {
             </div>
           )}
         </div>
-        <BookingSections section={section} inbox={reviews} problems={model?.selected.filter((f) => f.issue).length}>
+        <BookingSections section={section} inbox={status.attentionCount} moreInbox={status.moreAttention} problems={model?.selected.filter((f) => f.issue).length}>
           {conn && <span className="ml-auto hidden max-w-60 truncate text-xs text-board-muted @5xl:block">{conn.name}</span>}
         </BookingSections>
       </header>

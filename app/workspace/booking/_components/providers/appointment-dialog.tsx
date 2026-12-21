@@ -1,0 +1,157 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import Link from "next/link";
+import { useAction, useMutation, type PaginatedQueryItem } from "convex/react";
+import type { FunctionReturnType } from "convex/server";
+import { toast } from "sonner";
+import { api } from "@/convex/_generated/api";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Spinner } from "@/components/ui/spinner";
+import { TranslatableText } from "@/components/translatable-text";
+import { LABEL } from "@/app/workspace/team/_components/team-ui";
+import { getErrorMessage } from "@/lib/errors";
+
+export type InboxRow = PaginatedQueryItem<typeof api.calvana.inboxQueue.list>;
+type Details = FunctionReturnType<typeof api.calvana.appointmentReview.details>;
+
+function appointmentTime(at: number | undefined, zone: string) {
+  return at ? new Intl.DateTimeFormat("en-US", {
+    timeZone: zone, dateStyle: "medium", timeStyle: "short",
+  }).format(at) : "Time unavailable";
+}
+
+function Evidence({ info, zone }: { info: Details; zone: string }) {
+  const duplicate = info.matches.some((person) => person.calls.some((call) => call.sameTime && !call.linked));
+  return (
+    <>
+      <section className="grid gap-1">
+        <h3 className={LABEL}>Prospect</h3>
+        <p className="font-semibold">{info.name || "Name unavailable"}</p>
+        <p className="text-muted-foreground">{[info.email, info.phone].filter(Boolean).join(" · ") || "No contact details on this booking"}</p>
+      </section>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 border-y py-3 [&>dt]:text-muted-foreground">
+        <dt>Call time</dt><dd>{appointmentTime(info.start, zone)} · {info.status ?? "Status unavailable"}</dd>
+        <dt>Form</dt><dd>{info.form || "No form recorded"}</dd>
+        <dt>Calendar</dt><dd>{info.calendar || "Unavailable"}</dd>
+        <dt>Calvana host</dt><dd>{info.host || "Unavailable"}</dd>
+        <dt>Magnus closer</dt><dd>{info.closer || "No closer mapped"}</dd>
+        <dt>Program</dt><dd>{info.program || "No program mapped"}</dd>
+        <dt>Attendance</dt><dd>{info.attendance?.replaceAll("_", " ") || "No evidence reported"}</dd>
+        {info.outcome && <><dt>Calvana result</dt><dd>{info.outcome.replaceAll("_", " ")}</dd></>}
+        {info.bookedAt && <><dt>Booked on</dt><dd>{appointmentTime(info.bookedAt, zone)}</dd></>}
+      </dl>
+      <section className="grid gap-1.5">
+        <h3 className={LABEL}>Possible matches in Magnus</h3>
+        {info.meetingId && <Link className="font-medium underline" href={`/workspace/pipeline/meetings/${info.meetingId}`}>Open the linked call</Link>}
+        {duplicate && <p className="font-medium text-warning-ink">Another call starts at this time. Check it first. Importing the same call twice can double-count it.</p>}
+        {!info.matches.length && !info.meetingId && <p>No match found by contact details or Calvana prospect. Check the pipeline before importing.</p>}
+        {info.matches.map((person, i) => (
+          <div key={i}>
+            <p className="font-medium">{person.name}</p>
+            {!person.calls.length && <span className="text-muted-foreground">No calls found on recent deals</span>}
+            {person.calls.map((call) => (
+              <Link key={call.id} className="block underline underline-offset-2" target="_blank" rel="noopener noreferrer"
+                href={`/workspace/pipeline/meetings/${call.id}`}>
+                {call.provider === "calvana" ? "Calvana" : "Calendly"} · {appointmentTime(call.at, zone)} · {call.status}
+                {call.linked ? " · Linked" : call.sameTime ? " · Same time" : ""}
+              </Link>
+            ))}
+          </div>
+        ))}
+        {(info.partial || info.matches.length > 0) && <p className="text-xs text-muted-foreground">
+          {info.partial ? "Some records are omitted. " : ""}Check recent deals for the same call. These suggestions don’t link records.
+        </p>}
+      </section>
+    </>
+  );
+}
+
+// The dialog is mounted for one review. Contact data and any outstanding
+// response belong only to that instance and are discarded when it closes.
+export default function AppointmentDialog({ row, zone, version, close, match }: {
+  row: InboxRow | PaginatedQueryItem<typeof api.calvana.inboxQueue.matches>;
+  zone: string; version: number; close: () => void;
+  match?: { confirm: () => void; busy: boolean };
+}) {
+  const details = useAction(api.calvana.appointmentReview.details);
+  const decide = useMutation(api.calvana.inbox.review);
+  const [applying, setBusy] = useState(false);
+  const busy = applying || !!match?.busy;
+  const [info, setInfo] = useState<Details>();
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const p = row.proposal;
+  const outdated = !row.snapshot && !!p?.program && p.setupVersion !== version;
+  const repair = row.snapshot && !!(info ? info.meetingId : p?.fromId);
+  const label = outdated ? "Refresh details" : repair ? "Verify and repair" : p ? "Verify and import" : "Retry update";
+
+  const apply = async () => {
+    setBusy(true);
+    try {
+      await decide({ id: row.id, decision: "retry", setupVersion: p?.setupVersion });
+      toast.success(outdated ? "Refreshing the proposal. Review it again before importing." : "Sent for verification. Check the Inbox for any remaining issues.");
+      close();
+    } catch (e) {
+      toast.error(getErrorMessage(e, "Couldn’t verify the appointment."));
+      setBusy(false);
+    }
+  };
+  useEffect(() => {
+    let active = true;
+    void Promise.resolve().then(() => active ? details({ id: row.id }) : undefined).then((value) => {
+      if (active) setInfo(value);
+    }, (e) => {
+      if (active) setError(getErrorMessage(e, "Couldn’t load this booking. Check the Calvana connection."));
+    });
+    return () => { active = false; };
+  }, [attempt, details, row.id]);
+
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open && !busy) close(); }}>
+      <DialogContent showCloseButton={!busy} className="ph-no-capture max-h-[90dvh] grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-xl">
+        <DialogHeader className="pr-5">
+          <DialogTitle>{match ? "Match this invitation?" : repair ? "Review a change to an existing call" : p ? "Review before importing" : "Review a booking update"}</DialogTitle>
+          <DialogDescription>{row.snapshot ? "Current booking in Calvana" : "Original Calvana update"} · Times in {zone}</DialogDescription>
+        </DialogHeader>
+        <div className="grid gap-4 overflow-y-auto pr-1 wrap-anywhere">
+          {row.proposal?.requiresOwner && !row.mayReview && <p className="text-warning-ink">Only the workspace owner can approve this change.</p>}
+          {p?.before && <p>Previously in Magnus · {appointmentTime(p.before, zone)} · {p.beforeHost}</p>}
+          {info ? <Evidence info={row.snapshot || !p?.program ? info : { ...info, closer: p.afterCloser, program: p.program }} zone={zone} /> : error ? (
+            <div role="alert" className="grid justify-items-start gap-2">
+              <p>{error}</p>
+              <Button variant="outline" size="sm" onClick={() => { setError(""); setAttempt((n) => n + 1); }}>Try again</Button>
+            </div>
+          ) : <p role="status" className="flex items-center gap-2"><Spinner /> Checking appointment and CRM matches…</p>}
+          {match ? (
+            <p>Confirm that the person, time, calendar and host match the request. Magnus will process this invitation once. No new invitation will be sent.</p>
+          ) : outdated ? (
+            <p className="text-warning-ink">Booking setup changed. Refresh the proposal, then open it again to confirm the closer and program. Refreshing won’t import anything.</p>
+          ) : info?.stale ? (
+            <p className="text-warning-ink">{info.stale} Resolve any pending updates, then use Check booking history for a range that includes this call. Review the latest entry.</p>
+          ) : (
+            <div className="rounded-lg bg-muted/60 p-3">
+              <h3 className="font-semibold">What changes in Magnus</h3>
+              <p className="mt-1 text-[13px] leading-5">
+                {repair ? "Magnus rechecks the invitation and updates the existing call. Earlier changes may be missing."
+                  : row.snapshot ? "Importing can add a scheduled call, a person and a deal on their original dates. This can change past CRM totals. Calvana attendance is evidence only. The import adds no DM or campaign credit."
+                  : p ? "Magnus processes the original booking and later updates. This may create a person, deal and call, and can affect booking credit and reports."
+                  : "Retrying processes this update again after you fix the cause."} No invitation will be sent.
+              </p>
+            </div>
+          )}
+          <details className="text-xs text-muted-foreground"><summary className="cursor-pointer">Booking reference</summary>{row.subjectId}</details>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" disabled={busy} onClick={close}>Close</Button>
+          {match ? <Button onClick={match.confirm} disabled={busy || !info}>
+            {busy && <Spinner />}<TranslatableText>Confirm match</TranslatableText>
+          </Button> : row.mayReview && !row.waitingFor && <Button onClick={apply} disabled={busy || (!outdated && (!info || !!info.stale))}>
+            {busy && <Spinner />}<TranslatableText>{label}</TranslatableText>
+          </Button>}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

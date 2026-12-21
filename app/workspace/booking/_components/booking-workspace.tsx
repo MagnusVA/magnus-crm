@@ -3,19 +3,17 @@
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
-import { useQuery } from "convex/react";
 import { ArrowRightIcon, PauseCircleIcon } from "lucide-react";
-import { api } from "@/convex/_generated/api";
 import { useBreadcrumbTrail } from "@/hooks/use-breadcrumbs";
 import { PROVIDER_NAME, bookingView, sectionFromPath, sectionHref, sectionLabel } from "@/lib/booking-setup/navigation";
 import { BookingBand } from "./booking-band";
-import { BookingSections, BookingViewContext } from "./booking-sections";
+import { BookingSections, BookingViewContext, useBookingStatus } from "./booking-sections";
 import { BookingPageSkeleton } from "./booking-page-skeleton";
 
 const CalvanaWorkspace = dynamic(() => import("./calvana/workspace"), { loading: BookingPageSkeleton });
 
 export function BookingWorkspace({ children }: { children: React.ReactNode }) {
-  const status = useQuery(api.calvana.settings.status, {});
+  const status = useBookingStatus();
   const pathname = usePathname();
   const search = useSearchParams();
   const section = sectionFromPath(pathname);
@@ -31,7 +29,7 @@ export function BookingWorkspace({ children }: { children: React.ReactNode }) {
   if (!status) return <BookingPageSkeleton />;
 
   const needsAttention = !!(status.paused || status.calendly.deliveryGapAt || status.calvana?.syncError ||
-    status.held.length || status.cancellations.length || !status[selected]?.ready);
+    status.attentionCount || status.moreAttention || !status[selected]?.ready);
   // Readiness covers the whole setup for a switch. An active provider can
   // keep using each approved form while another still needs attention.
   const canIssue = !preview && !status.paused &&
@@ -45,7 +43,7 @@ export function BookingWorkspace({ children }: { children: React.ReactNode }) {
             <p className="pt-1 pb-4 text-[13px] leading-5 text-board-muted">
               Connect a scheduler and choose where new bookings go. Existing invitations stay with their original provider.
             </p>
-            <BookingSections section={section} />
+            <BookingSections section={section} inbox={provider === "calvana" ? status.attentionCount : 0} moreInbox={status.moreAttention} />
           </header>
           {children}
         </>

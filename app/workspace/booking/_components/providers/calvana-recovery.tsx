@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { useAction, useMutation, useQuery } from "convex/react";
+import { useAction, useMutation, usePaginatedQuery, type PaginatedQueryItem } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
 import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
@@ -26,22 +26,27 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
-import { LABEL } from "@/app/workspace/team/_components/team-ui";
 import { formatCalendlyLastRefresh } from "@/lib/calendly-connection-status";
 import { getErrorMessage } from "@/lib/errors";
 import { NoteLine } from "@/app/workspace/settings/_components/settings-ui";
 
-type Item = FunctionReturnType<typeof api.calvana.recovery.list>[number];
+type Item = PaginatedQueryItem<typeof api.calvana.recovery.page>;
 type Details = NonNullable<FunctionReturnType<typeof api.calvana.recovery.review>>;
 // undefined while loading, null when the attempt no longer needs follow-up.
 type Review = { item: Item; details: Details | null | undefined };
+
+const PAGE_SIZE = 20;
 
 /**
  * Calvana forms a prospect started and didn't finish. Contact details stay in
  * the review dialog's memory only: nothing is cached, logged or sent.
  */
 export function UnfinishedForms({ now }: { now: number }) {
-  const items = useQuery(api.calvana.recovery.list, {});
+  const { results: items, status, loadMore } = usePaginatedQuery(
+    api.calvana.recovery.page,
+    {},
+    { initialNumItems: PAGE_SIZE },
+  );
   const fetchReview = useAction(api.calvana.recovery.review);
   const dismiss = useMutation(api.calvana.recovery.dismiss);
   const [review, setReview] = useState<Review | null>(null);
@@ -49,8 +54,6 @@ export function UnfinishedForms({ now }: { now: number }) {
   const [busy, setBusy] = useState(false);
   // Each open gets a ticket; a result for an older ticket is thrown away.
   const ticket = useRef(0);
-
-  if (!items || items.length === 0) return null;
 
   const close = () => {
     ticket.current += 1;
@@ -98,16 +101,26 @@ export function UnfinishedForms({ now }: { now: number }) {
   const details = active?.details;
   const resumeUrl = details?.resumeUrl ?? null;
 
+  const canLoadMore = status === "CanLoadMore";
+  const loadingMore = status === "LoadingMore";
+
   return (
-    <section aria-labelledby="calvana-unfinished" className="border-b border-border py-2">
-      <div className="px-4 pb-1">
-        <h3 id="calvana-unfinished" className={LABEL}>
-          Unfinished forms
-        </h3>
-      </div>
+    <section aria-label="Unfinished forms" className="py-2">
       <NoteLine className="px-4 pb-1.5">
-        Prospects who started a Calvana form and didn’t book. Magnus never contacts them for you.
+        Prospects who started a Calvana form and didn’t book. They aren’t bookings, so they don’t count in
+        reports. Review rechecks Calvana without saving anything, and Magnus never contacts them for you.
       </NoteLine>
+      {status === "LoadingFirstPage" ? (
+        <NoteLine role="status" className="flex items-center gap-2 px-4 py-2">
+          <Spinner /> Loading unfinished forms…
+        </NoteLine>
+      ) : items.length === 0 ? (
+        <NoteLine role="status" className="px-4 py-2">
+          {canLoadMore || loadingMore
+            ? "Nothing to follow up among the latest attempts. Older ones may still need a look."
+            : "No unfinished forms. Prospects who start a form and don’t book show up here."}
+        </NoteLine>
+      ) : null}
       <ul>
         {items.map((item) => (
           <li key={item.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2">
@@ -127,9 +140,17 @@ export function UnfinishedForms({ now }: { now: number }) {
           </li>
         ))}
       </ul>
+      {canLoadMore || loadingMore ? (
+        <div className="px-4 pt-1">
+          <Button variant="ghost" size="sm" disabled={loadingMore} onClick={() => loadMore(PAGE_SIZE)}>
+            {loadingMore ? <Spinner /> : null}
+            {loadingMore ? "Loading…" : "Load older attempts"}
+          </Button>
+        </div>
+      ) : null}
 
       <Dialog open={active !== null} onOpenChange={(next) => (next ? null : close())}>
-        <DialogContent>
+        <DialogContent className="ph-no-capture">
           <DialogHeader>
             <DialogTitle>{active?.item.form ?? "Unfinished form"}</DialogTitle>
             <DialogDescription>

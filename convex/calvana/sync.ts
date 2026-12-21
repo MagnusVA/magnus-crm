@@ -7,7 +7,7 @@ import {
   internalMutation,
   mutation,
   type ActionCtx,
-  type MutationCtx,
+  type QueryCtx,
 } from "../_generated/server";
 import { sha256Hex } from "../lib/secretBox";
 import { getCalvana, requireBookingAdmin } from "../lib/bookingProvider";
@@ -17,6 +17,7 @@ import { applySlot } from "./apply";
 import { CalvanaError } from "./client";
 import { discardSetup } from "./connections";
 import { parseCalvanaBooking, type CalvanaBooking } from "./events";
+import { originalImport } from "./inboxQueue";
 import { ingest, objectState } from "./inbox";
 
 const minute = 60_000;
@@ -158,7 +159,7 @@ export function sameSlot(m: Doc<"meetings">, b: CalvanaBooking) {
   );
 }
 
-function snapshotHash(b: CalvanaBooking) {
+export function snapshotHash(b: CalvanaBooking) {
   return sha256Hex(
     JSON.stringify([
       b.id,
@@ -180,10 +181,10 @@ function snapshotHash(b: CalvanaBooking) {
 
 /** Local evidence the operator reviewed. A new event, work item, change of
  * owner or invitation must invalidate the preview before it can be applied. */
-async function repairContext(
-  ctx: MutationCtx,
+export async function repairContext(
+  ctx: QueryCtx,
   conn: Connection,
-  booking: CalvanaBooking,
+  booking: Pick<CalvanaBooking, "id">,
   obj: Doc<"calvanaObjects"> | null,
 ) {
   const meeting = obj?.meetingId ? await ctx.db.get("meetings", obj.meetingId) : null;
@@ -341,11 +342,14 @@ export const observe = internalMutation({
         beforeHost: hostName(m?.calvanaHostId),
         after: b.startAt,
         afterHost: hostName(b.host?.id),
+        calendar: conn.catalog.calendars.find((c) => c.id === b.calendar?.id)?.name,
+        form: conn.catalog.forms.find((f) => f.id === b.form?.id)?.name,
+        attendance: b.attendance,
         status: b.status,
       },
       reason: m
         ? "Calendar details differ. Replay events before accepting a correction."
-        : "Untracked call. Retry to verify and import the current booking without sending invitations.",
+        : originalImport,
     });
     if (obj) await ctx.db.patch("calvanaObjects", obj._id, { driftReceiptId: id, checkedAt: args.at });
   },
