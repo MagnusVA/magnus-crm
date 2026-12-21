@@ -1933,7 +1933,38 @@ it.each(["adjacent", "long overlap"] as const)("rechecks the closer's %s call du
   }
 });
 
-it("blocks confirmation on a competing historical create whose queue key was cleared", async () => {
+it.each([
+  { scenario: "matching Instagram", instagram: "matching", truncatedIntake: false, issue: /shares this person/i },
+  { scenario: "matching Instagram and truncated intake", instagram: "matching", truncatedIntake: true,
+    issue: /shares this person/i },
+  { scenario: "different contacts and truncated intake", instagram: "different", truncatedIntake: true },
+  { scenario: "an intact handle without a submission reference", instagram: "noref", truncatedIntake: true },
+  { scenario: "an unrelated unmapped form", instagram: "unmapped", truncatedIntake: true },
+  { scenario: "a match only in the completed submission", instagram: "completed", truncatedIntake: true,
+    issue: /shares this person/i },
+  { scenario: "an omitted answer without a truncation marker", instagram: "omitted", truncatedIntake: false,
+    issue: /shares this person/i },
+  { scenario: "a genuinely unanswered optional question", instagram: "optional", truncatedIntake: false },
+  { scenario: "an unanswered optional handle and truncated intake", instagram: "optional", truncatedIntake: true },
+  { scenario: "an optional handle absent from 51 full answers", instagram: "optional", truncatedIntake: true,
+    long: true },
+  { scenario: "a matching handle beyond the 50-answer limit", instagram: "omitted", truncatedIntake: true,
+    long: true, issue: /schedule.*form details/i },
+  { scenario: "an omitted matching handle and truncated intake", instagram: "omitted", truncatedIntake: true,
+    issue: /shares this person/i },
+  { scenario: "a changed submission after review", instagram: "changed", truncatedIntake: true },
+  { scenario: "an unavailable submission", instagram: "removed", truncatedIntake: true,
+    issue: /schedule.*form details/i },
+  { scenario: "truncated Instagram verified as unrelated", instagram: "truncated", truncatedIntake: false },
+  { scenario: "truncated Instagram verified as the same person", instagram: "truncatedMatch", truncatedIntake: false,
+    issue: /shares this person/i },
+  { scenario: "truncated Instagram still missing from the full answers", instagram: "truncatedMissing", truncatedIntake: false,
+    issue: /schedule.*form details/i },
+  { scenario: "no answers array on the event", instagram: "noAnswers", truncatedIntake: false,
+    issue: /shares this person/i },
+])("rechecks a historical create with $scenario after its queue key is cleared", async ({
+  instagram, truncatedIntake, issue, long,
+}) => {
   const h = await recoveryFixture();
   const remote = await reviewedBooking(h);
   await captureBeforeBooking(h, remote);
@@ -1943,24 +1974,131 @@ it("blocks confirmation on a competing historical create whose queue key was cle
   expect(checked.recovery?.target).toBe("new");
 
   const createdAt = iso(Date.parse(remote.booked_at) - hour);
+  const instagramAnswer = {
+    ...remote.answers[0],
+    value: instagram === "matching" ? remote.answers[0].value : "@Another_Profile",
+    truncated: instagram.startsWith("truncated"),
+  };
+  const intakeAnswer = {
+    question_id: "qst_goals", question_text: "Goals", type: "long_text", value: "A partial answer", truncated: true,
+  };
   const competing = {
     ...remote, id: "bkg_older_hold", booked_at: createdAt, updated_at: createdAt,
-    start_at: iso(now - day), end_at: iso(now - day + hour),
+    form: instagram === "unmapped" ? { id: "frm_other" } : remote.form,
+    ...(instagram !== "noref" && { submission_id: "sub_older" }),
+    start_at: iso(now - day), end_at: iso(now - day + hour), attendance: "conducted",
     prospect: { id: "pro_older_hold", email: "another@example.com", phone: "+12025551001" },
+    answers: instagram === "noAnswers" ? undefined : [
+      ...(["omitted", "optional"].includes(instagram) ? [] : [instagramAnswer]),
+      ...(truncatedIntake ? [intakeAnswer] : []),
+    ],
   };
+  let fullHandle = ["completed", "omitted", "noAnswers", "truncatedMatch"].includes(instagram)
+    ? remote.answers[0].value : instagramAnswer.value;
+  let removed = false;
+  const reads = stubCalvana((url) => {
+    if (removed && url.pathname === "/v1/submissions/sub_older")
+      return Response.json({ error: { code: "not_found" } }, { status: 404 });
+    if (url.pathname === "/v1/submissions/sub_older") return Response.json({
+      object: "submission", id: competing.submission_id, booking_id: competing.id,
+      form: competing.form, prospect: competing.prospect,
+      answers: [
+        ...Array.from({ length: long ? 51 : 1 }, (_, i) => ({
+          ...intakeAnswer, question_id: "qst_goals_" + i, value: "Complete answer", truncated: false,
+        })),
+        ...(["optional", "truncatedMissing"].includes(instagram) ? [] :
+          [{ ...instagramAnswer, value: fullHandle, truncated: false }]),
+      ],
+    });
+    if (url.pathname === "/v1/bookings/" + remote.id) return Response.json(remote);
+    expect(url.pathname).toBe("/v1/bookings");
+    return page([remote]);
+  });
   await h.receive({ ...event(4, "booking.created", competing), timestamp: createdAt });
   const original = (await h.state()).receipts.find(({ subjectId }) => subjectId === competing.id)!;
   expect(original.identityKey).toEqual(expect.any(String));
   await h.process(original._id);
+  removed = instagram === "removed";
   const before = await recoveryState(h);
   const held = before.receipts.find(({ _id }) => _id === original._id)!;
+  const heldObject = before.objects.find(({ subjectId }) => subjectId === competing.id);
   expect(held).toMatchObject({ state: "held", type: "booking.created", body: expect.any(String) });
   expect(held.identityKey).toBeUndefined();
+  expect(heldObject).toMatchObject({ observed: original.revision, applied: -1 });
   const fresh = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
-  expect(fresh.recovery).toBeUndefined();
-  expect(fresh.recoveryIssue).toEqual(expect.any(String));
-  await expect(h.admin.action(api.calvana.bookingCheck.applyReviewed, { id: remote.id, key: checked.recovery!.key }))
-    .resolves.toMatchObject({ imported: false, issue: expect.any(String) });
+  expect(await recoveryState(h)).toEqual(before);
+  for (const privateValue of [held.body!, "sub_older", competing.prospect.email, "@Another_Profile"])
+    expect(JSON.stringify(fresh)).not.toContain(privateValue);
+  const approval = { id: remote.id, key: checked.recovery!.key };
+  if (instagram === "changed") {
+    expect(fresh.recovery?.key).toBe(approval.key);
+    fullHandle = remote.answers[0].value;
+    await expect(h.admin.action(api.calvana.bookingCheck.applyReviewed, approval))
+      .resolves.toMatchObject({ imported: false, issue: expect.stringMatching(/shares this person/i) });
+    expect(await recoveryState(h)).toEqual(before);
+  } else if (issue) {
+    expect(fresh.recovery).toBeUndefined();
+    expect(fresh.recoveryIssue).toMatch(issue);
+    await expect(h.admin.action(api.calvana.bookingCheck.applyReviewed, approval))
+      .resolves.toMatchObject({ imported: false, issue: expect.stringMatching(issue) });
+    expect(await recoveryState(h)).toEqual(before);
+  } else {
+    expect(fresh.recovery, fresh.recoveryIssue).toMatchObject({ target: "new", key: approval.key });
+    await expect(h.admin.action(api.calvana.bookingCheck.applyReviewed, approval))
+      .resolves.toMatchObject({ imported: true });
+    const after = await recoveryState(h);
+    expect(after.meetings).toMatchObject([{ calvanaBookingId: remote.id }]);
+    expect(after.receipts.find(({ _id }) => _id === held._id)).toEqual(held);
+    expect(after.objects.find(({ subjectId }) => subjectId === competing.id)).toEqual(heldObject);
+  }
+  if (instagram === "different" || instagram === "changed")
+    expect(reads.mock.calls.filter(([url]) => url.endsWith("/submissions/sub_older"))).toHaveLength(3);
+  if (instagram === "optional" || instagram === "omitted")
+    expect(reads.mock.calls.filter(([url]) => url.endsWith("/submissions/sub_older"))).toHaveLength(truncatedIntake ? 3 : 2);
+});
+
+it.each(["new", "changed"])("refuses a %s form receipt during the schedule read", async (kind) => {
+  const h = await recoveryFixture();
+  const remote = await reviewedBooking(h);
+  await captureBeforeBooking(h, remote);
+  await observeBooking(h, remote);
+  stubReviewedBooking(() => remote);
+  const checked = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+  const started = deferred<void>();
+  const listing = deferred<Response>();
+  const competing = {
+    ...remote, id: "bkg_pending_form", submission_id: "sub_pending_form",
+    prospect: { id: "pro_pending", email: "another@example.com", phone: "+12025551001" },
+    answers: [{ ...remote.answers[0], value: "@Another_Profile" },
+      { ...remote.answers[0], question_id: "qst_goals", truncated: true }],
+  };
+  const receive = () => h.receive(event(4, "booking.created", competing));
+  if (kind === "changed") await receive();
+  stubCalvana((url) => {
+    if (url.pathname === "/v1/bookings/" + remote.id) return Response.json(remote);
+    if (url.pathname === "/v1/submissions/sub_pending_form") return Response.json({
+      object: "submission", id: competing.submission_id, booking_id: competing.id,
+      form: competing.form, prospect: competing.prospect, answers: [competing.answers[0]],
+    });
+    expect(url.pathname).toBe("/v1/bookings");
+    started.resolve();
+    return listing.promise;
+  });
+  const applying = h.admin.action(api.calvana.bookingCheck.applyReviewed, { id: remote.id, key: checked.recovery!.key });
+  let before: Awaited<ReturnType<typeof recoveryState>>;
+  try {
+    expect(await Promise.race([started.promise, applying])).toBeUndefined();
+    if (kind === "new") await receive();
+    else {
+      const pending = (await h.state()).receipts.find((row) => row.subjectId === competing.id)!;
+      await h.process(pending._id);
+      expect((await h.state()).receipts.find((row) => row._id === pending._id)?.state).toBe("held");
+    }
+    before = await recoveryState(h);
+  } finally {
+    listing.resolve(page([remote]));
+  }
+  await expect(applying).resolves.toMatchObject({ imported: false, issue: expect.stringMatching(/waiting Calvana/i) });
   expect(await recoveryState(h)).toEqual(before);
 });
 
@@ -2164,6 +2302,30 @@ it("invalidates reviewed consent when a second outstanding deal appears during c
   expect(rechecked.recoveryIssue).toEqual(expect.any(String));
   expect(await recoveryState(h)).toEqual(before);
 });
+
+it.each(["matching", "unrelated", "missing"] as const)(
+  "checks a later schedule page with a %s handle when the answer limit is reached", async (kind) => {
+    const h = await recoveryFixture();
+    const remote = await reviewedBooking(h);
+    await captureBeforeBooking(h, remote);
+    await observeBooking(h, remote);
+    const intake = { ...remote.answers[0], question_id: "qst_goals", question_text: "Goals", value: "Goals" };
+    const other = {
+      ...remote, id: "bkg_other_page", start_at: movedBooking.start_at, end_at: movedBooking.end_at,
+      prospect: { ...remote.prospect, id: "pro_other", email: "another@example.com", phone: "+12025551001" },
+      answers: Array.from({ length: 51 }, (_, i) => i === (kind === "missing" ? 50 : 0)
+        ? { ...remote.answers[0], value: kind === "unrelated" ? "@different_person" : remote.answers[0].value }
+        : { ...intake, question_id: "qst_goal_" + i }),
+    };
+    stubReviewedBooking(() => remote, other);
+    const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+    if (kind === "unrelated") expect(result.recovery?.target).toBe("new");
+    else {
+      expect(result.recovery).toBeUndefined();
+      expect(result.recoveryIssue).toMatch(kind === "matching" ? /shares this person/i : /full Calvana schedule/i);
+    }
+  },
+);
 
 it("detects a competing booking with the same handle and a different prospect on a later page", async () => {
   const h = await recoveryFixture();

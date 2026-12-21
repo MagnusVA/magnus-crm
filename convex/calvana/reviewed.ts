@@ -7,10 +7,11 @@ import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
 import { isPlaceholderEmail, normalizeEmail, normalizePhone } from "../lib/normalization";
 import { sha256Hex } from "../lib/secretBox";
 import { computePersonTouches } from "../lib/touches";
-import { request } from "./api";
+import { open, request } from "./api";
 import { targetDeal } from "./bookings";
-import { parseCalvanaBooking, type CalvanaBooking } from "./events";
-import { objectState, retainedCreation } from "./inbox";
+import { CalvanaError } from "./client";
+import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking } from "./events";
+import { completeAnswers, objectState, retainedCreation } from "./inbox";
 import { page } from "./sync";
 import { assess, queued, rejectedBooking, type scope } from "./upcoming";
 
@@ -25,35 +26,53 @@ type Consent = {
   reopens: boolean; leadGen: LeadGen["kind"][];
 };
 type CreditPlan = { retained: Doc<"dealAttributions">[]; leadGen: LeadGen[] };
-type Decision = { issue: string } | { consent: Consent; candidate: Candidate; credit: CreditPlan };
+type FormCheck = { version: string; eventId: string; body: string; question: string; required: boolean };
+export type ScheduleCheck = { contacts: string[]; checked: string[] };
+type Decision = { issue: string } | { consent: Consent; candidate: Candidate; credit: CreditPlan; forms: FormCheck[] };
 
 const checkHistory = "Check the person’s deals, tasks and previous calls before importing.";
 const checkIdentity = "Magnus couldn’t verify a unique Instagram match from before this booking.";
 const checkSlack = "Verify the original Slack qualification and its setter before linking this deal.";
-const checkSchedule = "Magnus couldn’t verify the full Calvana schedule. Check the booking again.";
+export const checkSchedule = "Magnus couldn’t verify the full Calvana schedule and form details. Check the booking again.";
 const checkReceipts = "Magnus couldn’t verify all waiting Calvana bookings. Check the Inbox before importing.";
 const checkPrior = "Verify the older loss, its setter and any canceled Calendly call before importing.";
 
-function contactKeys(conn: Scope["conn"], b: CalvanaBooking, keys: Set<string>) {
-  if (!b.prospect || b.truncated) return false;
+function contactKeys(
+  conn: Scope["conn"], b: CalvanaBooking, keys: Set<string>,
+  source: "booking" | "retained" | "required" | "verified-absent" = "booking",
+) {
+  if (!b.prospect) return false;
   keys.add("prospect:" + b.prospect.id);
   const email = b.prospect.email && normalizeEmail(b.prospect.email);
   const phone = b.prospect.phone && normalizePhone(b.prospect.phone);
   if (email && !isPlaceholderEmail(email)) keys.add("email:" + email);
   if (phone) keys.add("phone:" + phone);
-  const question = conn.mappings?.forms.find((f) => f.formId === b.form?.id)?.handleQuestion;
+  // Calvana can shorten an unrelated long answer. The parser omits cut
+  // answers, so require the configured identity answer to survive intact.
+  const form = conn.mappings?.forms.find((f) => f.formId === b.form?.id);
+  if (b.truncated && b.submissionId && !b.form) return false;
+  const question = form?.handleQuestion;
+  let foundHandle = false;
   for (const answer of b.answers ?? []) {
     if (!question || answer.id !== question) continue;
     if (answer.type !== "text" || answer.value.length > 256) return false;
     const handle = normalizeInstagramHandle(answer.value);
-    if (handle) keys.add("instagram:" + handle);
+    if (handle) {
+      foundHandle = true;
+      keys.add("instagram:" + handle);
+    }
   }
-  return true;
+  // A retained event with a submission can defer this check until the
+  // action fetches the full answers. Schedule reads cannot defer it.
+  if (source === "verified-absent" || (source === "retained" && b.submissionId)) return true;
+  return (!b.truncated && source !== "required") || !question || foundHandle;
 }
 
 // Historical creates release their identity key to keep live calls moving.
 // They can still be the same person, even after their start time has passed.
-async function competingCreate(ctx: QueryCtx, conn: Scope["conn"], id: string, keys: Set<string>) {
+async function competingCreate(
+  ctx: QueryCtx, conn: Scope["conn"], id: string, keys: Set<string>, forms: FormCheck[],
+) {
   const budget = createLiveReadState();
   for (const state of ["held", "pending"] as const) {
     const { rows, capped } = await readLiveQueryRows(ctx.db.query("calvanaReceipts")
@@ -64,9 +83,20 @@ async function competingCreate(ctx: QueryCtx, conn: Scope["conn"], id: string, k
       if (row.workspaceId !== conn.workspaceId || row.subjectId === id) continue;
       const other = await retainedCreation(conn, row);
       const contacts = new Set<string>();
-      if (!other || !contactKeys(conn, other.booking, contacts)) return checkReceipts;
+      if (!other || !contactKeys(conn, other.booking, contacts, "retained")) return checkReceipts;
       if ([...contacts].some((key) => keys.has(key)))
         return "Another waiting Calvana booking shares this person’s contact details. Compare both calls.";
+      // Events may omit trailing answers without a truncation marker. The
+      // retry worker can also replace a handle when filling a shortened answer.
+      const b = other.booking;
+      const question = conn.mappings?.forms.find((f) => f.formId === b.form?.id)?.handleQuestion;
+      if (question && ((b.truncated && b.submissionId) || !b.answers?.some((a) => a.id === question))) {
+        if (!b.submissionId || !row.body || forms.length >= 8) return checkReceipts;
+        const field = conn.catalog.forms.find((f) => f.id === b.form?.id)?.questions.find((q) => q.id === question);
+        // A retry can change the hold without changing the receipt ID.
+        forms.push({ version: await sha256Hex(JSON.stringify(row)), eventId: row.eventId,
+          body: row.body, question, required: field?.required !== false });
+      }
     }
   }
 }
@@ -74,10 +104,28 @@ async function competingCreate(ctx: QueryCtx, conn: Scope["conn"], id: string, k
 // A different Calvana prospect can still have the same Instagram, phone or
 // email. Read a bounded schedule, keeping only comparison keys inside Convex.
 export async function otherAppointments(
-  ctx: ActionCtx, conn: Scope["conn"], booking: CalvanaBooking,
-): Promise<string[] | null> {
-  const after = new Date().toISOString();
+  ctx: ActionCtx, conn: Scope["conn"], booking: CalvanaBooking, forms: FormCheck[],
+): Promise<ScheduleCheck | null> {
   const contacts = new Set<string>();
+  for (const form of forms) {
+    const raw = await open(conn, "event:" + form.eventId, form.body);
+    const full = await completeAnswers(ctx, conn, raw, true).catch((error: unknown) => {
+      // A removed submission belongs to a different booking. Still show
+      // this appointment's comparison, without offering an import.
+      if (error instanceof CalvanaError && error.status === 404) return null;
+      throw error;
+    });
+    if (!full) return null;
+    const envelope = JSON.parse(full);
+    const completed = parseCalvanaEvent(envelope);
+    // A cut answer is absent from the parsed list. Only accept an unanswered
+    // optional question if neither the retained nor full answers include it.
+    const required = form.required || [JSON.parse(raw), envelope].some((event) =>
+      event.data.object.answers?.some((a: { question_id: string }) => a.question_id === form.question));
+    if (completed.kind !== "booking" ||
+        !contactKeys(conn, completed.booking, contacts, required ? "required" : "verified-absent")) return null;
+  }
+  const after = new Date().toISOString();
   let found = false;
   let cursor: string | undefined;
   for (let i = 0; i < 4; i++) {
@@ -97,7 +145,7 @@ export async function otherAppointments(
       }
       if (!contactKeys(conn, b, contacts)) return null;
     }
-    if (!result.has_more) return found ? [...contacts] : null;
+    if (!result.has_more) return found ? { contacts: [...contacts], checked: forms.map((f) => f.version) } : null;
     if (!result.next_cursor || cursor === result.next_cursor) return null;
     cursor = result.next_cursor;
   }
@@ -244,7 +292,7 @@ export async function verifiedCredit(ctx: QueryCtx, call: Doc<"meetings">, plan:
 // no conflicting evidence. Run again with fresh provider data in the write.
 export async function reviewCopy(
   ctx: QueryCtx, s: Scope, b: CalvanaBooking, lead: Lead, handle: string,
-  capture: Doc<"leadGenSubmissions"> | undefined, others?: string[] | null,
+  capture: Doc<"leadGenSubmissions"> | undefined, others?: ScheduleCheck | null,
 ): Promise<Decision> {
   const { tenantId } = s.conn;
   const leadId = lead._id;
@@ -319,11 +367,13 @@ export async function reviewCopy(
         key.startsWith("phone:") && await queued(ctx, tenantId, undefined, key.slice(6)))
       return { issue: "Resolve the pending booking for this person first." };
   }
-  const waiting = await competingCreate(ctx, s.conn, b.id, keys);
+  const forms: FormCheck[] = [];
+  const waiting = await competingCreate(ctx, s.conn, b.id, keys, forms);
   if (waiting) return { issue: waiting };
   if (others === null) return { issue: checkSchedule };
-  if (others?.some((key) => keys.has(key)))
-    return { issue: "Another upcoming Calvana booking shares this person’s contact details. Compare both calls." };
+  if (others && forms.some((f) => !others.checked.includes(f.version))) return { issue: checkReceipts };
+  if (others?.contacts.some((key) => keys.has(key)))
+    return { issue: "Another Calvana booking shares this person’s contact details. Compare both calls." };
 
   // Bind the complete approved identity and exact qualification, not just
   // the booking ID. The shared candidate key includes setup, actor and copies.
@@ -332,7 +382,7 @@ export async function reviewCopy(
     "reviewed-copy", candidate.row.key, lead, aliases.rows, handle, capture, deal, slack, prospect, submission, prior, leadGen,
   ]));
   return {
-    candidate, credit: { retained: slack?.credit ?? [], leadGen },
+    candidate, forms, credit: { retained: slack?.credit ?? [], leadGen },
     consent: { key, target: deal ? "qualified" : "new", dealId: deal?._id, prior: prior?.summary,
       reopens, leadGen: leadGen.map((r) => r.kind) },
   };

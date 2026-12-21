@@ -16,7 +16,7 @@ import { CALVANA_EVENT_TYPES, parseCalvanaBooking, type CalvanaBooking } from ".
 import { objectState } from "./inbox";
 import { originalImport, reviewPerson } from "./inboxQueue";
 import { sameSlot } from "./sync";
-import { otherAppointments, reviewCopy, verifiedCredit } from "./reviewed";
+import { checkSchedule, otherAppointments, reviewCopy, verifiedCredit, type ScheduleCheck } from "./reviewed";
 import { activeSetup, commitCandidate, connection, rejectedBooking, scope, workerIssue } from "./upcoming";
 
 type Scope = Awaited<ReturnType<typeof scope>>;
@@ -296,7 +296,7 @@ function heldReason(row: Doc<"calvanaReceipts">) {
   }
 }
 
-async function compare(ctx: QueryCtx, s: Scope, b: CalvanaBooking, others?: string[] | null) {
+async function compare(ctx: QueryCtx, s: Scope, b: CalvanaBooking, others?: ScheduleCheck | null) {
   const { tenantId, workspaceId, catalog } = s.conn;
   const warnings = new Set<string>();
   const { rows, capped } = await readLiveQueryRows(ctx.db.query("calvanaReceipts")
@@ -385,12 +385,14 @@ async function compare(ctx: QueryCtx, s: Scope, b: CalvanaBooking, others?: stri
 const comparison = {
   ...connection, version: v.number(), approvedAt: v.optional(v.number()), id: v.string(), raw: v.string(),
 };
-const schedule = v.union(v.array(v.string()), v.null());
+const schedule = v.union(v.object({
+  contacts: v.array(v.string()), checked: v.array(v.string()),
+}), v.null());
 type Comparison = Awaited<ReturnType<typeof compare>>["details"];
 
 async function readCase(ctx: QueryCtx, args: {
   tenantId: Id<"tenants">; userId: Id<"users">; workspaceId: string; generation: number;
-  version: number; approvedAt?: number; id: string; raw: string; others?: string[] | null;
+  version: number; approvedAt?: number; id: string; raw: string; others?: ScheduleCheck | null;
 }) {
   const s = await scope(ctx, args);
   if (s.version !== args.version || s.conn.approvedAt !== args.approvedAt) throw changed();
@@ -402,7 +404,11 @@ async function readCase(ctx: QueryCtx, args: {
 
 export const verify = internalQuery({
   args: { ...comparison, others: v.optional(schedule) },
-  handler: async (ctx, args): Promise<Comparison> => (await readCase(ctx, args)).details,
+  handler: async (ctx, args) => {
+    const { details, approval } = await readCase(ctx, args);
+    // Only the first internal check needs sealed copies for enrichment.
+    return { details, forms: args.others === undefined ? approval?.forms ?? [] : [] };
+  },
 });
 
 // Details are requested for one appointment at a time, never in the batch
@@ -425,15 +431,15 @@ export const lookup = action({
       throw providerError(error);
     });
     const input = { ...actor, id, version, approvedAt: conn.approvedAt, raw: JSON.stringify(item) };
-    const result = await ctx.runQuery(internal.calvana.bookingCheck.verify, input);
-    if (!result.recovery) return result;
+    const { details, forms } = await ctx.runQuery(internal.calvana.bookingCheck.verify, input);
+    if (!details.recovery) return details;
     // Only read the schedule for a locally eligible match. A partial response
     // still permits comparison, but can never produce consent.
-    const others = await otherAppointments(ctx, conn, parseCalvanaBooking(item)).catch((error: unknown) => {
+    const others = await otherAppointments(ctx, conn, parseCalvanaBooking(item), forms).catch((error: unknown) => {
       if (error instanceof CalvanaError || error instanceof ConvexError) throw providerError(error);
       return null;
     });
-    return ctx.runQuery(internal.calvana.bookingCheck.verify, { ...input, others });
+    return (await ctx.runQuery(internal.calvana.bookingCheck.verify, { ...input, others })).details;
   },
 });
 
@@ -480,14 +486,18 @@ export const applyReviewed = action({
       throw new ConvexError("Check this booking before importing.");
     const { conn, actor, version } = await ctx.runQuery(internal.calvana.upcoming.source, {});
     let item: unknown;
-    let others: string[] | null;
+    let others: ScheduleCheck | null;
     try {
       item = await request(ctx, conn, "/bookings/" + encodeURIComponent(id));
       const b = parseCalvanaBooking(item);
       if (b.id !== id || b.status !== "scheduled" || !b.startAt || b.startAt <= Date.now())
         return { imported: false, issue: stale };
-      others = await otherAppointments(ctx, conn, b);
-      if (!others) return { imported: false, issue: "Calvana’s schedule could not be confirmed. Check again." };
+      const { details, forms } = await ctx.runQuery(internal.calvana.bookingCheck.verify, {
+        ...actor, version, approvedAt: conn.approvedAt, id, raw: JSON.stringify(item),
+      });
+      if (details.recovery?.key !== key) return { imported: false, issue: details.recoveryIssue ?? stale };
+      others = await otherAppointments(ctx, conn, b, forms);
+      if (!others) return { imported: false, issue: checkSchedule };
     } catch (error) {
       if (item === undefined && error instanceof CalvanaError && error.status === 404)
         return { imported: false, issue: "Calvana could not find this booking. Check the original invitation." };

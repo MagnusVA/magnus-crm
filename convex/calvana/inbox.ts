@@ -330,10 +330,12 @@ const fullAnswers = z.object({
   form: z.object({ id: z.string() }),
   answers: z.array(answerLabel),
 });
-async function completeAnswers(ctx: ActionCtx, conn: Doc<"calvanaConnections">, raw: string) {
+export async function completeAnswers(
+  ctx: ActionCtx, conn: Doc<"calvanaConnections">, raw: string, checkOmitted = false,
+) {
   const envelope = JSON.parse(raw);
   const event = parseCalvanaEvent(envelope);
-  if (event.kind !== "booking" || !event.booking.truncated || !event.booking.submissionId) return raw;
+  if (event.kind !== "booking" || !event.booking.submissionId || (!event.booking.truncated && !checkOmitted)) return raw;
   const b = event.booking;
   const sub = fullAnswers.parse(await request(ctx, conn, "/submissions/" + b.submissionId));
   if (
@@ -343,7 +345,8 @@ async function completeAnswers(ctx: ActionCtx, conn: Doc<"calvanaConnections">, 
     sub.form.id !== b.form?.id
   )
     throw new Error("Mismatched submission");
-  const captured = z.array(answerLabel).parse(envelope.data.object.answers);
+  const answers = envelope.data.object.answers;
+  const captured = z.array(answerLabel).parse(checkOmitted && answers === undefined ? [] : answers);
   const labels = new Map(captured.map((a) => [a.question_id, a.question_text]));
   envelope.data.object.answers = sub.answers.map((answer) => ({
     ...answer,
