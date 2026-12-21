@@ -25,6 +25,7 @@ const TENANT_INDEX_BY_TABLE = {
   calvanaSetups: "by_tenantId",
   calvanaObjects: "by_tenantId_and_subjectId",
   calvanaReceipts: "by_tenantId_and_eventId",
+  calvanaReceiptSweeps: "by_tenantId",
   bookingCommands: "by_tenantId_and_requestId",
   bookingProviderChanges: "by_tenantId_and_changedAt",
   calvanaBudgets: "by_tenantId_and_name",

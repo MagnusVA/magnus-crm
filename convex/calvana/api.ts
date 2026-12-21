@@ -117,6 +117,21 @@ export const waitUntilReset = internalMutation({
   },
 });
 
+// An exhausted Convex write conflict rolled back the reservation. Retry
+// just that transaction, before spending any capacity or dispatching a GET.
+async function reserveRead(take: () => Promise<number>, onRetry?: () => void) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await take();
+    } catch (error) {
+      if (attempt >= 2 || error instanceof ConvexError || !(error instanceof Error) ||
+          !error.message.includes("changed while this mutation was being run")) throw error;
+      onRetry?.();
+      await new Promise((resolve) => setTimeout(resolve, (attempt + 1) * 50 + Math.random() * 50));
+    }
+  }
+}
+
 // Each inspection owns one queue. Only the budget mutations share a turn;
 // the provider reads can run together, including later pages of a catalog.
 export class CatalogReservations {
@@ -133,22 +148,15 @@ export class CatalogReservations {
 
   take(reserve: () => Promise<number>) {
     const result = this.tail.then(async () => {
-      for (let attempt = 0; ; attempt++) {
-        if (this.stopped || Date.now() >= this.deadline) throw new ReservationError();
-        try {
-          const delay = await reserve();
-          if (delay) this.stop();
-          return delay;
-        } catch (error) {
-          // Convex exposes exhausted write conflicts as plain errors. An
-          // unrecognized failure waits for the next refresh. No GET has run.
-          if (attempt >= 2 || error instanceof ConvexError || !(error instanceof Error) ||
-              !error.message.includes("changed while this mutation was being run")) {
-            throw new ReservationError(error);
-          }
-          this.retries++;
-          await new Promise((resolve) => setTimeout(resolve, (attempt + 1) * 50 + Math.random() * 50));
-        }
+      try {
+        const delay = await reserveRead(() => {
+          if (this.stopped || Date.now() >= this.deadline) throw new ReservationError();
+          return reserve();
+        }, () => this.retries++);
+        if (delay) this.stop();
+        return delay;
+      } catch (error) {
+        throw error instanceof ReservationError ? error : new ReservationError(error);
       }
     });
     this.tail = result.then(() => undefined, () => this.stop());
@@ -171,19 +179,21 @@ export async function request(
     catalog?: CatalogReservations;
   } = {},
 ): Promise<unknown> {
+  const get = !options.method || options.method === "GET";
   const bucket: Bucket =
     path.endsWith("/availability") || path.endsWith("/route")
       ? "availability"
       : path.startsWith("/analytics/")
         ? "analytics"
-        : !options.method || options.method === "GET"
+        : get
           ? "read"
           : path === "/bookings"
             ? "book"
             : "write";
   const args = { tenantId: conn.tenantId, generation: conn.generation, bucket };
   const take = () => ctx.runMutation(internal.calvana.api.reserve, { ...args, history });
-  const delay = catalog && bucket === "read" ? await catalog.take(take) : await take();
+  const delay = catalog && bucket === "read" ? await catalog.take(take)
+    : get ? await reserveRead(take) : await take();
   if (delay) throw new CalvanaError(429, "rate_limited", delay);
   let cooldown = 0;
   try {

@@ -52,18 +52,9 @@ export const tick = internalMutation({
         // chooses the current connection and rechecks freshness when it runs.
         await ctx.scheduler.runAfter(20_000, internal.calvana.connections.refreshScheduled, { tenantId });
       }
-      const stale = await ctx.db
-        .query("calvanaReceipts")
-        .withIndex("by_tenantId_and_state_and_receivedAt", (q) =>
-          q
-            .eq("tenantId", tenantId)
-            .eq("state", "pending")
-            .lt("receivedAt", now - 5 * minute),
-        )
-        .take(30);
-      for (const row of stale) {
-        await ctx.scheduler.runAfter(0, internal.calvana.inbox.process, { id: row._id });
-      }
+      await ctx.scheduler.runAfter(3_000, internal.calvana.sync.sweepStale, {
+        tenantId, connectionId: c._id, generation: c.generation,
+      });
     }
     if (!batch.isDone)
       await ctx.scheduler.runAfter(0, internal.calvana.sync.tick, { cursor: batch.continueCursor });
@@ -73,6 +64,38 @@ export const tick = internalMutation({
       .take(25);
     for (const row of expired) {
       if ((await ctx.db.get("tenants", row.tenantId))?.status !== "suspended") await discardSetup(ctx, row);
+    }
+  },
+});
+
+// Give each tenant one bounded page per tick. An older held event can
+// keep its successors pending indefinitely, so continue past them even
+// when they fill a page and have identical receipt times.
+export const sweepStale = internalMutation({
+  args: { ...worker, connectionId: v.id("calvanaConnections") },
+  handler: async (ctx, args) => {
+    const { tenantId, connectionId, generation } = args;
+    const c = await getCalvana(ctx, tenantId);
+    if (!c || c._id !== connectionId || c.generation !== generation ||
+        (await ctx.db.get("tenants", tenantId))?.status !== "active") return;
+    const saved = await ctx.db.query("calvanaReceiptSweeps")
+      .withIndex("by_tenantId", (q) => q.eq("tenantId", tenantId)).unique();
+    const progress = saved?.connectionId === connectionId && saved.generation === generation ? saved : null;
+    const cutoff = progress?.cutoff ?? Date.now() - 5 * minute;
+    const stale = await ctx.db.query("calvanaReceipts")
+      .withIndex("by_tenantId_and_state_and_receivedAt", (q) =>
+        q.eq("tenantId", tenantId).eq("state", "pending").lt("receivedAt", cutoff))
+      .paginate({ cursor: progress?.cursor ?? null, numItems: 30, maximumBytesRead: 2 * 1024 * 1024 });
+    // Spread retries between the immediate event pull and the catalog refresh.
+    for (const [index, row] of stale.page.entries()) {
+      await ctx.scheduler.runAfter((index + 1) * 500, internal.calvana.inbox.process, { id: row._id });
+    }
+    if (stale.isDone) {
+      if (saved) await ctx.db.delete("calvanaReceiptSweeps", saved._id);
+    } else {
+      const next = { ...args, cutoff, cursor: stale.continueCursor };
+      if (saved) await ctx.db.patch("calvanaReceiptSweeps", saved._id, next);
+      else await ctx.db.insert("calvanaReceiptSweeps", next);
     }
   },
 });
@@ -523,7 +546,7 @@ export async function adoptSnapshot(ctx: MutationCtx, args: ObjectType<typeof ad
   await ctx.db.patch("calvanaReceipts", row._id, { state: "applied", meetingId: result.meetingId });
 }
 
-async function pullPage(ctx: ActionCtx, c: Connection, which: "events" | "snapshot" | "scan") {
+export async function pullPage(ctx: ActionCtx, c: Connection, which: "events" | "snapshot" | "scan") {
   const at = Date.now();
   const events = which === "events";
   const scan = which === "scan";

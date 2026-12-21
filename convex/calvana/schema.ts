@@ -335,6 +335,16 @@ export const calvanaTables = {
     .index("by_tenantId_and_provider_and_state_and_updatedAt", ["tenantId", "provider", "state", "updatedAt"])
     .index("by_tenantId_and_state", ["tenantId", "state"]),
 
+  // Only tenants with an incomplete page need a checkpoint. Keep these
+  // writes off the connection that every provider request reads.
+  calvanaReceiptSweeps: defineTable({
+    tenantId: v.id("tenants"),
+    connectionId: v.id("calvanaConnections"),
+    generation: v.number(),
+    cutoff: v.number(),
+    cursor: v.string(),
+  }).index("by_tenantId", ["tenantId"]),
+
   calvanaBudgets: defineTable({
     tenantId: v.id("tenants"),
     name: v.string(),

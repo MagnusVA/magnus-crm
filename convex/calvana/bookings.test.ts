@@ -1678,6 +1678,140 @@ it("orders a bring-forward before confirmation even if the confirmation worker r
   expect(result.credits.filter((c) => c.role === "dm_closer")).toHaveLength(1);
 });
 
+async function baselineUpdateHarness() {
+  const h = await harness();
+  expect(await h.apply(delivery("booking.created", 1))).toMatchObject({ state: "applied" });
+  const key = await seal({ tenantId: h.tenantId, workspaceId }, "key", "fixture_calvana_key");
+  const objectId = await h.t.run(async (ctx) => {
+    await ctx.db.patch("calvanaConnections", h.connectionId, { key, syncSince: now + 8_000 });
+    const object = (await objectState(ctx, h.tenantId, booking.id))!;
+    await ctx.db.patch("calvanaObjects", object._id, { baselineAt: now + 1_500 });
+    return object._id;
+  });
+  const current = { ...booking, confirmation: { confirmed: true } };
+  const fetch = vi.fn<typeof globalThis.fetch>(async (input) => {
+    expect(new URL(String(input)).pathname).toBe("/v1/bookings/" + booking.id);
+    return Response.json(current);
+  });
+  vi.stubGlobal("fetch", fetch);
+  const processReceipt = (receipt: Doc<"calvanaReceipts">) =>
+    h.t.action(internal.calvana.inbox.process, { id: receipt._id });
+  const readReceipt = (receipt: Doc<"calvanaReceipts">) =>
+    h.t.run(({ db }) => db.get("calvanaReceipts", receipt._id));
+  const debits = () => h.t.run(async ({ db }) =>
+    Object.fromEntries((await db.query("calvanaBudgets").take(10)).map(({ name, count }) => [name, count])));
+  const confirmation = delivery("booking.confirmed", 9, current, { confirmation: booking.confirmation });
+  return { ...h, objectId, fetch, processReceipt, readReceipt, debits, confirmation };
+}
+
+it.each(["pending", "held"] as const)(
+  "defers a baseline-linked log update behind an earlier %s change without checking the booking",
+  async (blocker) => {
+    const h = await baselineUpdateHarness();
+    const later = (await h.receive(h.confirmation))!;
+    const earlier = (await h.receive(delivery("booking.updated", 4,
+      blocker === "held" ? { ...booking, ...slot(25) } : booking)))!;
+    if (blocker === "held") {
+      await h.processReceipt(earlier);
+      expect(await h.readReceipt(earlier)).toMatchObject({ state: "held", reason: expect.stringContaining("differs") });
+    }
+    const calls = h.fetch.mock.calls.length;
+    const debits = await h.debits();
+    await h.processReceipt(later);
+    await h.processReceipt(later);
+    expect(h.fetch).toHaveBeenCalledTimes(calls);
+    expect(await h.debits()).toEqual(debits);
+    expect(await h.readReceipt(later)).toEqual(later);
+
+    // Remove the original dispatch so only the release can wake the later update.
+    await h.t.run(async (ctx) => {
+      const jobs = await ctx.db.system.query("_scheduled_functions").take(50);
+      const original = jobs.find((job) => job.name === "calvana/inbox:process" && job.args[0]?.id === later._id);
+      await ctx.scheduler.cancel(original!._id);
+    });
+    if (blocker === "held") {
+      await h.admin.mutation(api.calvana.inbox.review, { id: earlier._id, decision: "dismiss" });
+    } else {
+      await h.processReceipt(earlier);
+      expect(await h.readReceipt(earlier)).toMatchObject({ state: "applied" });
+    }
+    await h.t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await h.readReceipt(later)).toMatchObject({ state: "applied" });
+    expect((await h.state()).meetings).toMatchObject([{ calvanaConfirmed: true }]);
+    expect(h.fetch).toHaveBeenCalledTimes(2);
+    expect((await h.debits())["read/hour"]).toBe(2);
+  },
+);
+
+it("finds a signed update's missing predecessor before deferring its baseline check", async () => {
+  const h = await baselineUpdateHarness();
+  const earlier = (await h.receive(delivery("booking.updated", 4, { ...booking, ...slot(25) })))!;
+  await h.processReceipt(earlier);
+  const later = (await h.receive(h.confirmation, { signed: true }))!;
+  h.fetch.mockImplementationOnce(async (input) => {
+    const url = new URL(String(input));
+    expect(url.pathname).toBe("/v1/events");
+    expect(url.searchParams.get("object_id")).toBe(booking.id);
+    return Response.json({
+      data: [JSON.parse(delivery("booking.updated", 2)), JSON.parse(h.confirmation)],
+      has_more: false,
+    });
+  });
+  await h.processReceipt(later);
+  expect((await h.state()).receipts).toEqual(expect.arrayContaining([
+    expect.objectContaining({ revision: 2, state: "pending", fromLog: true }),
+    expect.objectContaining({ _id: earlier._id, state: "held" }),
+  ]));
+  expect(await h.readReceipt(later)).toEqual(later);
+  expect(h.fetch).toHaveBeenCalledTimes(2);
+  expect(await h.debits()).toEqual({ read: 2, "read/hour": 2 });
+});
+
+it("cleans up an obsolete baseline-linked receipt behind an earlier held change", async () => {
+  const h = await baselineUpdateHarness();
+  const earlier = (await h.receive(delivery("booking.updated", 4, { ...booking, ...slot(25) })))!;
+  await h.processReceipt(earlier);
+  const obsolete = (await h.receive(h.confirmation))!;
+  await h.t.run(({ db }) => db.patch("calvanaObjects", h.objectId, { applied: obsolete.revision }));
+
+  await h.processReceipt(obsolete);
+  expect(await h.readReceipt(earlier)).toMatchObject({ state: "held" });
+  const receipt = await h.readReceipt(obsolete);
+  expect(receipt?.state).toBe("ignored");
+  expect(receipt?.body).toBeUndefined();
+});
+
+it.each(["generation", "generation with an earlier event", "baseline"] as const)(
+  "rechecks the %s after discovering predecessors for a signed update",
+  async (change) => {
+    const h = await baselineUpdateHarness();
+    const later = (await h.receive(h.confirmation, { signed: true }))!;
+    const connectionChanged = change !== "baseline";
+    h.fetch.mockImplementationOnce(async () => {
+      await h.t.run(({ db }) => connectionChanged
+        ? db.patch("calvanaConnections", h.connectionId, { generation: 2 })
+        : db.patch("calvanaObjects", h.objectId, { baselineAt: now + 10_000 }));
+      return Response.json({
+        data: change === "generation with an earlier event" ? [JSON.parse(delivery("booking.updated", 2))] : [],
+        has_more: false,
+      });
+    });
+    await h.processReceipt(later);
+
+    expect(h.fetch).toHaveBeenCalledTimes(1);
+    expect(await h.debits()).toEqual({ read: 1, "read/hour": 1 });
+    if (connectionChanged) {
+      expect(await h.readReceipt(later)).toEqual(later);
+      expect((await h.state()).receipts.map(({ revision }) => revision)).toEqual([1, 9]);
+    } else {
+      expect(await h.readReceipt(later)).toMatchObject({
+        state: "held", reason: expect.stringContaining("predates a reviewed import"),
+      });
+      expect((await h.state()).meetings).toMatchObject([{ calvanaConfirmed: false }]);
+    }
+  },
+);
+
 it("a sibling survives cancellation and an inherited rebook never steals first touch", async () => {
   const h = await harness();
   await h.apply(delivery("booking.created", 1));
