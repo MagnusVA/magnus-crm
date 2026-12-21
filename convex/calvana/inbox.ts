@@ -34,6 +34,7 @@ import {
 
 type Scope = Pick<Doc<"calvanaConnections">, "tenantId" | "workspaceId" | "generation">;
 const receiptArg = { id: v.id("calvanaReceipts") };
+const workerConnection = v.object({ connectionId: v.id("calvanaConnections"), generation: v.number() });
 type Receipt = Doc<"calvanaReceipts">;
 type Connection = Doc<"calvanaConnections">;
 const maxSize = 320 * 1024;
@@ -244,19 +245,29 @@ export const receive = internalMutation({
 });
 
 export const pending = internalQuery({
-  args: receiptArg,
-  handler: async (ctx, { id }) => {
+  args: {
+    ...receiptArg,
+    afterDiscovery: v.optional(workerConnection),
+  },
+  handler: async (ctx, { id, afterDiscovery }) => {
     const row = await ctx.db.get("calvanaReceipts", id);
     if (!row || row.protectedDelivery || (!row.body && !row.baseline) || row.state !== "pending") return null;
     const tenant = await ctx.db.get("tenants", row.tenantId);
     const conn = await getCalvana(ctx, row.tenantId);
-    const baselineAt =
-      row.type.startsWith("booking.") && !row.baseline
-        ? (await objectState(ctx, row.tenantId, row.subjectId))?.baselineAt
-        : undefined;
-    return tenant?.status === "active" && conn?.workspaceId === row.workspaceId
-      ? { row, conn, baselineAt }
-      : null;
+    if (tenant?.status !== "active" || !conn || conn.workspaceId !== row.workspaceId) return null;
+    if (afterDiscovery && (conn._id !== afterDiscovery.connectionId ||
+        conn.generation !== afterDiscovery.generation)) return null;
+    const object = row.type.startsWith("booking.") && !row.baseline
+      ? await objectState(ctx, row.tenantId, row.subjectId) : null;
+    const baselineAt = object?.baselineAt;
+    // A signed change can reveal previously missing revisions. Do that
+    // discovery first, then avoid rereading the invitation while commit
+    // would wait behind an earlier event. Commit still checks the order.
+    if (object && baselineAt !== undefined && row.occurredAt > baselineAt &&
+        (row.fromLog || afterDiscovery) && row.type !== "booking.created" &&
+        !row.reviewedBy && !object.canceledBeforeImport && row.revision > object.applied &&
+        ((await first(ctx, row, "pending"))?._id !== id || await earlierHold(ctx, row))) return null;
+    return { row, conn, baselineAt };
   },
 });
 
@@ -374,6 +385,7 @@ export const process = internalAction({
     const work = await ctx.runQuery(internal.calvana.inbox.pending, { id });
     if (!work) return;
     const { row, conn } = work;
+    const connection = { connectionId: conn._id, generation: conn.generation };
     try {
       if (row.baseline) {
         if (row.proposal?.requiresOwner) {
@@ -391,13 +403,19 @@ export const process = internalAction({
       let raw = await open(conn, "event:" + row.eventId, work.row.body!);
       if (row.type === "booking.created") raw = await completeAnswers(ctx, conn, raw);
       if (row.type === "submission.booked") await findBooking(ctx, conn, row, raw);
+      let baselineAt = work.baselineAt;
       if (!row.fromLog && row.type.startsWith("booking.") && row.type !== "booking.created") {
         await predecessors(ctx, conn, row);
+        if (baselineAt !== undefined && row.occurredAt > baselineAt) {
+          const current = await ctx.runQuery(internal.calvana.inbox.pending, { id, afterDiscovery: connection });
+          if (!current) return;
+          baselineAt = current.baselineAt;
+        }
       }
       // An accepted snapshot has no event revision. Publication time alone
       // cannot establish which side of the repair a delayed event belongs to.
       let verifiedBaselineAt;
-      if (work.baselineAt !== undefined && row.occurredAt > work.baselineAt) {
+      if (baselineAt !== undefined && row.occurredAt > baselineAt) {
         const event = parseCalvanaEvent(JSON.parse(raw));
         if (event.kind === "booking") {
           const latest = parseCalvanaBooking(await request(ctx, conn, "/bookings/" + row.subjectId));
@@ -412,7 +430,7 @@ export const process = internalAction({
             latest.calendar?.id === b.calendar?.id &&
             latest.prospect?.id === b.prospect?.id
           ) {
-            verifiedBaselineAt = work.baselineAt;
+            verifiedBaselineAt = baselineAt;
           }
         }
       }
@@ -425,16 +443,22 @@ export const process = internalAction({
     } catch {
       // Failed actions are not retried by the scheduler. Keep encrypted evidence
       // and turn repeated failures into an operator-visible inbox entry.
-      await ctx.runMutation(internal.calvana.inbox.failed, { id });
+      await ctx.runMutation(internal.calvana.inbox.failed, { id, connection });
     }
   },
 });
 
 export const failed = internalMutation({
-  args: receiptArg,
-  handler: async (ctx, { id }) => {
+  args: { ...receiptArg, connection: v.optional(workerConnection) },
+  handler: async (ctx, { id, connection }) => {
     const row = await ctx.db.get("calvanaReceipts", id);
     if (row?.state !== "pending") return;
+    // A reconnect can invalidate a predecessor read mid-page. A stale
+    // worker must not spend the replacement connection's retry allowance.
+    if (connection) {
+      const conn = await getCalvana(ctx, row.tenantId);
+      if (conn?._id !== connection.connectionId || conn.generation !== connection.generation) return;
+    }
     const attempts = (row.attempts ?? 0) + 1;
     const held = attempts >= 4;
     await ctx.db.patch("calvanaReceipts", id, {
@@ -457,6 +481,11 @@ async function first(ctx: QueryCtx, row: Receipt, state: "held" | "pending") {
       q.eq("tenantId", row.tenantId).eq("subjectId", row.subjectId).eq("state", state).gte("revision", 0),
     )
     .first();
+}
+
+async function earlierHold(ctx: QueryCtx, row: Receipt) {
+  const held = await first(ctx, row, "held");
+  return !!held && held.revision < row.revision;
 }
 
 // A caller must first apply this exact event. Only then advance its revision
@@ -521,8 +550,7 @@ export const commit = internalMutation({
     if (row.revision <= object.applied) {
       await ctx.db.patch("calvanaReceipts", id, { state: "ignored", body: undefined });
     } else {
-      const earlier = await first(ctx, row, "held");
-      if (earlier && earlier.revision < row.revision) return;
+      if (await earlierHold(ctx, row)) return;
       const event = parseCalvanaEvent(JSON.parse(raw));
       if (
         event.id !== row.eventId ||

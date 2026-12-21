@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { getFunctionName } from "convex/server";
 import { ConvexError } from "convex/values";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { businessDateForInstant, businessDayRange } from "../../lib/businessDay";
@@ -21,6 +22,7 @@ import { CatalogReservations, request, seal } from "./api";
 import type { CalvanaEventType } from "./events";
 import { reviewPerson } from "./inboxQueue";
 import type { Mappings } from "./schema";
+import { pullPage } from "./sync";
 
 const day = 86_400_000;
 const hour = 3_600_000;
@@ -227,6 +229,67 @@ it("starts sync immediately and staggers a due catalog refresh for the same conn
   expect(refresh?.args).toEqual([{ tenantId: h.tenantId }]);
 });
 
+it.each(["row limit", "byte limit", "reconnected"] as const)(
+  "paces stale receipts and continues past a blocked page (%s)", async (scenario) => {
+    const h = await fixture();
+    const args = { tenantId: h.tenantId, connectionId: h.connectionId, generation: 1 };
+    const large = scenario === "byte limit";
+    const items = await h.t.run(async ({ db }) => {
+      const ids = [];
+      for (let i = 0; i < (large ? 10 : 31); i++) {
+        ids.push(await db.insert("calvanaReceipts", {
+          tenantId: h.tenantId, workspaceId, type: "booking.updated", subjectId: "bkg_stale_" + i,
+          eventId: "evt_stale_" + i, revision: 2, occurredAt: now - hour,
+          receivedAt: now - hour, state: "pending", body: large ? "x".repeat(300_000) : "x",
+        }));
+      }
+      return ids;
+    });
+    const jobs = () => h.t.run(async ({ db }) => (await db.system.query("_scheduled_functions").take(100))
+      .filter((job) => job.name === "calvana/inbox:process"));
+    const progress = () => h.t.run(({ db }) => db.query("calvanaReceiptSweeps").unique());
+    const before = await h.connection();
+    await h.t.mutation(internal.calvana.sync.tick, {});
+    expect(await jobs()).toHaveLength(0);
+    const sweep = await h.t.run(async ({ db }) => (await db.system.query("_scheduled_functions").take(5))
+      .find((job) => job.name === "calvana/sync:sweepStale"));
+    expect(sweep?.args).toEqual([args]);
+    expect(sweep?.scheduledTime).toBeGreaterThan(now);
+    await h.t.mutation(internal.calvana.sync.sweepStale, args);
+    const first = await jobs();
+    if (large) {
+      expect(first.length).toBeGreaterThan(0);
+      expect(first.length).toBeLessThan(items.length);
+    } else expect(first).toHaveLength(30);
+    expect(new Set(first.map((job) => job.scheduledTime)).size).toBe(first.length);
+    expect(first.every((job) => job.scheduledTime > now)).toBe(true);
+    const saved = await progress();
+    expect(saved).toMatchObject({ ...args, cutoff: now - 300_000, cursor: expect.any(String) });
+    expect(await h.connection()).toEqual(before);
+    const firstIds = first.map((job) => job.args[0].id as Id<"calvanaReceipts">);
+    vi.setSystemTime(now + 120_000);
+    if (scenario === "reconnected") {
+      await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { generation: 2 }));
+      await h.t.mutation(internal.calvana.sync.sweepStale, args);
+      expect(await jobs()).toHaveLength(first.length);
+      expect(await progress()).toEqual(saved);
+      await h.t.mutation(internal.calvana.sync.sweepStale, { ...args, generation: 2 });
+      expect(await progress()).toMatchObject({ generation: 2, cutoff: now - 180_000 });
+      expect((await jobs()).slice(first.length).map((job) => job.args[0].id)).toEqual(firstIds);
+      return;
+    }
+    // The last item in the first page can finish before the next tick.
+    await h.t.run(({ db }) => db.patch("calvanaReceipts", firstIds.at(-1)!, { state: "applied" }));
+    await h.t.mutation(internal.calvana.sync.sweepStale, args);
+    const all = await jobs();
+    expect(all).toHaveLength(items.length);
+    expect(new Set(all.map((job) => job.args[0].id))).toEqual(new Set(items));
+    expect(await progress()).toBeNull();
+    await h.t.mutation(internal.calvana.sync.sweepStale, args);
+    expect((await jobs())[items.length].args[0].id).toBe(firstIds[0]);
+  },
+);
+
 it.each(["already checked", "reconnected"])("skips a delayed refresh when %s", async (scenario) => {
   const h = await fixture();
   if (scenario === "reconnected")
@@ -333,6 +396,77 @@ it.each(["calvanaConnections", "calvanaBudgets"])("retries a conflicting %s rese
   const counts = await h.t.run(({ db }) => db.query("calvanaBudgets").take(4));
   expect(counts.map((row) => row.count)).toEqual([1, 1]);
 });
+
+it.each([1, 3])("preserves the sync cursor through %i reservation conflicts", async (conflicts) => {
+  const h = await fixture();
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { syncCursor: "saved" }));
+  const conn = (await h.connection())!;
+  const fetch = stubCalvana((url) => {
+    expect(url.searchParams.get("cursor")).toBe("saved");
+    return page([event(4, "booking.created")], "advanced", true);
+  });
+  let attempts = 0;
+  const sync = h.t.action((ctx) => pullPage({
+    ...ctx,
+    runMutation: (ref, ...args) => {
+      if (getFunctionName(ref) === "calvana/api:reserve" && ++attempts <= conflicts)
+        throw new Error("Documents changed while this mutation was being run");
+      return ctx.runMutation(ref, ...args);
+    },
+  }, conn, "events"));
+  await vi.waitFor(() => expect(attempts).toBe(1), { interval: 5 });
+  expect(fetch).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(500);
+  await sync;
+  if (conflicts === 3) {
+    expect(attempts).toBe(3);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await h.connection()).toMatchObject({ syncCursor: "saved", syncError: "sync_failed" });
+    expect((await h.state()).receipts).toHaveLength(0);
+    await h.pull();
+  } else expect(attempts).toBe(2);
+  expect(await h.connection()).toMatchObject({ syncCursor: "advanced" });
+  expect((await h.connection())?.syncError).toBeUndefined();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect((await h.state()).receipts).toHaveLength(1);
+  const budgets = await h.t.run(({ db }) => db.query("calvanaBudgets").take(4));
+  expect(budgets.map((r) => r.count)).toEqual([1, 1]);
+});
+
+it.each(["generation", "unknown", "post", "route", "availability"] as const)(
+  "reserves an ordinary request before HTTP under contention (%s)", async (scenario) => {
+    const h = await fixture();
+    const conn = (await h.connection())!;
+    const fetch = stubCalvana(() => page());
+    const path = scenario === "route" ? "/forms/frm_sync/route" :
+      scenario === "availability" ? "/calendars/cal_sync/availability" : "/events";
+    const write = scenario === "post" || scenario === "route";
+    const conflict = "Documents changed while this mutation was being run";
+    let attempts = 0;
+    const response = h.t.action((ctx) => request({
+      ...ctx,
+      runMutation: (ref, ...args) => {
+        attempts++;
+        if (scenario === "generation") throw new ConvexError(conflict);
+        if (scenario === "unknown") throw new Error("Unexpected failure");
+        if (attempts === 1) throw new Error(conflict);
+        return ctx.runMutation(ref, ...args);
+      },
+    }, conn, scenario === "post" ? "/bookings" : path,
+    write ? { method: "POST", body: {} } : scenario === "availability" ? { method: "GET" } : {}));
+    const done = Promise.allSettled([response]);
+    await vi.waitFor(() => expect(attempts).toBe(1), { interval: 5 });
+    expect(fetch).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(500);
+    const [result] = await done;
+    const recovered = scenario === "availability";
+    expect(result.status).toBe(recovered ? "fulfilled" : "rejected");
+    expect(attempts).toBe(recovered ? 2 : 1);
+    expect(fetch).toHaveBeenCalledTimes(recovered ? 1 : 0);
+    const counters = await h.t.run(({ db }) => db.query("calvanaBudgets").take(4));
+    expect(counters.map((r) => r.count)).toEqual(recovered ? [1, 1, 1] : []);
+  },
+);
 
 it.each(["conflict", "unknown", "changed connection", "deadline"])(
   "stops further catalog reservations after a %s", async (kind) => {
