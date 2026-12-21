@@ -1,6 +1,7 @@
 import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { issuedWhileSelected } from "../lib/bookingProvider";
+import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
 import type { Mappings } from "./schema";
 
 type Connection = Doc<"calvanaConnections">;
@@ -77,6 +78,157 @@ export function setupAt(ctx: Reader, conn: Connection, at: number, version?: num
 
 function sameIds(a: string[], b: string[]) {
   return a.length === b.length && a.every((id) => b.includes(id));
+}
+
+const historyRows = 24;
+const historyBytes = 768 * 1024;
+const incomplete = "The saved Calvana setup history is incomplete. Check the original assignment in the Inbox.";
+const conflict = "The saved Calvana setup has an ambiguous assignment. Check the closer and program.";
+
+async function changeAtVersion(ctx: Reader, conn: Connection, version: number) {
+  const reasons = ["setup", "pause", "connection", "switch"] as const;
+  const matches = (await Promise.all(reasons.map((reason) => ctx.db.query("bookingProviderChanges")
+    .withIndex("by_tenantId_and_reason_and_version", (q) =>
+      q.eq("tenantId", conn.tenantId).eq("reason", reason).eq("version", version)).take(2)))).flat();
+  return matches.length === 1 ? matches[0] : null;
+}
+
+// A proposal records the tenant's change counter when the worker processed
+// the receipt. That can be much later than the actual booking. A missing
+// version leaves every setup since receipt insertion as a possible source.
+async function assignmentHistory(
+  ctx: Reader, conn: Connection, bookedAt: number,
+  { receivedAt, proposal }: Pick<Doc<"calvanaReceipts">, "receivedAt" | "proposal">, version: number,
+) {
+  const at = proposal?.setupVersion;
+  const { tenantId } = conn;
+  const now = Date.now();
+  if (receivedAt < bookedAt || receivedAt > now ||
+      (at !== undefined && (!Number.isSafeInteger(at) || at < 0 || at > version))) return incomplete;
+  const [prior, next, inserted, proposalChange, first, cutoff] = await Promise.all([
+    setupAt(ctx, conn, bookedAt),
+    ctx.db.query("bookingProviderChanges").withIndex("by_tenantId_and_changedAt", (q) =>
+      q.eq("tenantId", tenantId).gt("changedAt", bookedAt)).first(),
+    ctx.db.query("bookingProviderChanges").withIndex("by_tenantId_and_changedAt", (q) =>
+      q.eq("tenantId", tenantId).lt("changedAt", receivedAt)).order("desc").first(),
+    at ? changeAtVersion(ctx, conn, at) : null,
+    at ? setupAt(ctx, conn, bookedAt, at) : ctx.db.query("bookingProviderChanges")
+      .withIndex("by_tenantId_and_reason_and_changedAt", (q) =>
+        q.eq("tenantId", tenantId).eq("reason", "setup").lt("changedAt", receivedAt)).order("desc").first(),
+    ctx.db.query("bookingProviderChanges").withIndex("by_tenantId_and_invalidatedAt", (q) =>
+      q.eq("tenantId", tenantId).gt("invalidatedAt", undefined).lte("invalidatedAt", bookedAt)).order("desc").first(),
+  ]);
+  if (at !== undefined && (at < (inserted?.version ?? 0) || (at > 0 && !proposalChange)))
+    return "The saved proposal refers to an inconsistent Calvana setup version.";
+  if (cutoff && cutoff.version >= (prior?.version ?? 0))
+    return "The Calvana setup may already have changed when this call was booked.";
+
+  // A host unlink can increment the version without a setup record. Never
+  // infer continuity across a hole at booking or processing. A fresh setup
+  // between those intervals establishes its own assignment.
+  const bookingEnd = next?.changedAt ?? now;
+  const reviewStart = first?.changedAt ?? proposalChange?.changedAt ?? receivedAt;
+  const reviewEnd = proposalChange?.changedAt ?? now;
+  const bookingStart = prior?.changedAt ?? Math.min(bookedAt, inserted?.changedAt ?? bookedAt);
+  if (reviewStart > reviewEnd) return incomplete;
+  const state = createLiveReadState();
+  const range = (from: number, to: number, available: number) => readLiveQueryRows(ctx.db.query("bookingProviderChanges")
+    .withIndex("by_tenantId_and_changedAt", (q) => q.eq("tenantId", tenantId).gte("changedAt", from).lte("changedAt", to)),
+    available, state, historyBytes);
+  // Only a saved setup can anchor a separate interval. A pause or a
+  // reconnect alone must retain all the intervening changes.
+  const separate = !!first && reviewStart > bookingEnd;
+  const { rows } = await range(bookingStart, separate ? bookingEnd : Math.max(bookingEnd, reviewEnd), historyRows);
+  if (separate && !state.capped) rows.push(...(await range(reviewStart, reviewEnd, historyRows - rows.length)).rows);
+  if (state.capped || ((!at || !next) && (rows.at(-1)?.version ?? 0) !== version)) return incomplete;
+  for (const [i, row] of rows.entries()) {
+    if (!Number.isSafeInteger(row.version) || row.version <= 0 || row.version > version ||
+        row.changedAt === bookedAt || row.changedAt > now) return incomplete;
+    const prev = rows[i - 1];
+    if (!prev) continue;
+    if (row.changedAt <= prev.changedAt || row.version <= prev.version) return incomplete;
+    if (row.version !== prev.version + 1 && !(separate && row._id === first?._id)) return incomplete;
+  }
+  const setups = rows.filter((row) => row.reason === "setup");
+  if (setups.some((row) => !row.mappings)) return incomplete;
+  const possible = setups.filter((row) => row._id === first?._id || (!at && row.changedAt >= receivedAt));
+  const notes: string[] = [];
+  if (!at && possible.length) notes.push("Magnus didn’t save which setup version was used to review this booking.");
+  if (possible.some((row) => row.invalidatedAt !== undefined))
+    notes.push("Magnus couldn’t confirm that the saved setup was still approved when the booking was reviewed.");
+  if (!prior && notes.length) notes.unshift("There was no saved Calvana setup when this call was booked.");
+  return { prior, possible, notes, rows };
+}
+
+// Only a verified original, with one person and one invitation, may fill an
+// unrecorded destination by explicit consent. Saved IDs always take priority
+// over the labels in an old Inbox proposal.
+export async function reviewedOriginalRoute(
+  ctx: Reader, conn: Connection, { hostId, calendarId, formId }: Route, bookedAt: number,
+  receipt: Pick<Doc<"calvanaReceipts">, "receivedAt" | "proposal">, version: number,
+) {
+  const current = conn.mappings;
+  const closer = current?.hosts.find((h) => h.memberId === hostId);
+  const calendar = current?.calendars.find((c) => c.calendarId === calendarId);
+  const live = conn.catalog.calendars.find((c) => c.id === calendarId);
+  const form = current?.forms.find((f) => f.formId === formId);
+  if (!current || !conn.approvedAt || !hostId || !closer || !calendar || !live?.hosts.includes(hostId) ||
+      current.hosts.filter((h) => h.memberId === hostId || h.userId === closer.userId).length !== 1 ||
+      current.calendars.filter((c) => c.calendarId === calendarId).length !== 1 ||
+      (calendar.programId === null && live.hosts.length !== 1) ||
+      (formId && (!form || current.forms.filter((f) => f.formId === formId).length !== 1))) return conflict;
+
+  const history = await assignmentHistory(ctx, conn, bookedAt, receipt, version);
+  if (typeof history === "string") return history;
+  const { prior, possible, notes, rows } = history;
+  for (const row of rows) {
+    const atBooking = row._id === prior?._id;
+    if (!atBooking && !possible.includes(row)) continue;
+    const saved = row.mappings!;
+    const edges = row.routes;
+    if (edges && edges.workspaceId !== conn.workspaceId)
+      return "The original setup belongs to a different Calvana workspace.";
+    const hosts = saved.hosts.filter((h) => h.memberId === hostId || h.userId === closer.userId);
+    const calendars = saved.calendars.filter((c) => c.calendarId === calendarId);
+    if (hosts.length > 1 || calendars.length > 1) return conflict;
+    if (hosts.some((h) => h.memberId !== hostId || h.userId !== closer.userId))
+      return "A saved Calvana setup assigns this host or closer differently. Check the original assignment.";
+    if (calendars.some((c) => c.programId !== calendar.programId))
+      return "A saved Calvana setup assigns this calendar to a different program or Direct.";
+    if (!atBooking) {
+      const missing = "A setup during the original review didn’t record the full closer and program assignment.";
+      if ((!hosts.length || !calendars.length) && !notes.includes(missing)) notes.push(missing);
+      continue;
+    }
+    if (!hosts.length) notes.push("The original setup didn’t record a closer for this host.");
+    if (!calendars.length) notes.push("The original setup didn’t record a program or Direct assignment for this calendar.");
+    if (form) {
+      const forms = saved.forms.filter((f) => f.formId === formId);
+      const [old] = forms;
+      if (forms.length !== 1 || old.purpose !== form.purpose || old.handleQuestion !== form.handleQuestion ||
+          old.shared !== form.shared || new Set(old.teamIds).size !== old.teamIds.length || !sameIds(old.teamIds, form.teamIds))
+        return "The original form, Instagram question or team assignment differs from the current setup.";
+    }
+    if (!edges) {
+      notes.push("The earlier setup didn’t record which hosts and forms used this calendar.");
+      continue;
+    }
+    const pools = edges.calendars.filter((c) => c.id === calendarId);
+    if (pools.length !== calendars.length) return incomplete;
+    if (pools.length) {
+      const pool = pools[0].hosts;
+      if (new Set(pool).size !== pool.length || (calendar.programId === null && pool.length !== 1)) return conflict;
+      if (!pool.includes(hostId)) return "The booked host wasn’t on the calendar in the original setup.";
+      if (!sameIds(pool, live.hosts)) notes.push("The calendar’s host list changed. The booked host is on both lists.");
+    }
+    if (form) {
+      const routes = edges.forms.filter((f) => f.id === formId);
+      if (routes.length !== 1 || !routes[0].calendars.includes(calendarId))
+        return "The original setup doesn’t show this form leading to the booked calendar.";
+    }
+  }
+  // Only the server-side consent digest consumes the bounded change history.
+  return { hasPriorSetup: !!prior, assignmentNotes: notes, evidence: rows };
 }
 
 export async function routeStillMatches(

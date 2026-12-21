@@ -19,7 +19,7 @@ import { CalvanaError } from "./client";
 import { parseCalvanaBooking, type CalvanaBooking } from "./events";
 import { objectState, retainedCreation } from "./inbox";
 import { optionalImport, outstandingCreate } from "./inboxQueue";
-import { firstCalvanaActivation, routeStillMatches, setupAt } from "./routeHistory";
+import { firstCalvanaActivation, reviewedOriginalRoute, routeStillMatches, setupAt } from "./routeHistory";
 import { adoptSnapshot, page } from "./sync";
 
 type Row = {
@@ -36,7 +36,10 @@ type Row = {
 type Preview = { after: number; cutover: number; cursor: string | null; rows: Row[] };
 type Result = { imported: boolean; issue?: string };
 type Receipt = Doc<"calvanaReceipts">;
-type Candidate = { row: Row; copies: Receipt[]; signed?: { receipt: Receipt; raw: string }; hasPriorSetup?: boolean };
+type Candidate = {
+  row: Row; copies: Receipt[]; signed?: { receipt: Receipt; raw: string };
+  hasPriorSetup?: boolean; assignmentNotes?: string[];
+};
 
 export const connection = {
   tenantId: v.id("tenants"), userId: v.id("users"), generation: v.number(), workspaceId: v.string(),
@@ -224,10 +227,14 @@ export async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking,
   if (issue) return review(issue);
   // Calls predating the first setup use the displayed mapping. A known,
   // conflicting earlier assignment cannot be overwritten by a batch.
-  const hasPriorSetup = !!await setupAt(ctx, conn, bookedAt);
-  if (hasPriorSetup && !await routeStillMatches(ctx, conn, {
-    calendarId: calendar.id, hostId: member.id, formId: b.form?.id,
-  }, bookedAt)) return review("The original host or program assignment may have changed.");
+  const destination = { calendarId: calendar.id, hostId: member.id, formId: b.form?.id };
+  const assignment = proof && reviewedLead
+    ? await reviewedOriginalRoute(ctx, conn, destination, bookedAt, proof.events[0].row, version)
+    : undefined;
+  if (typeof assignment === "string") return review(assignment);
+  const hasPriorSetup = assignment?.hasPriorSetup ?? !!await setupAt(ctx, conn, bookedAt);
+  if (!assignment && hasPriorSetup && !await routeStillMatches(ctx, conn, destination, bookedAt))
+    return review("The original host or program assignment may have changed.");
   // Older times can already have passed after a move. Eligibility depends
   // on the live slot. Only untouched copies may be covered by its import.
   if (capped || receipts.some((r) => r.workspaceId !== conn.workspaceId) ||
@@ -259,8 +266,9 @@ export async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking,
   row.key = await sha256Hex(JSON.stringify([
     actor.tenantId, actor.userId, actor.workspaceId, actor.generation, cutover, version, conn.approvedAt,
     b, row, closer.id, programId, receipts.map((r) => [r._id, r.eventId, r.snapshotHash, r.bindingHash]),
+    ...(assignment ? [assignment, route, calendar.hosts] : []),
   ]));
-  return { row, copies, signed, hasPriorSetup };
+  return { row, copies, signed, hasPriorSetup, assignmentNotes: assignment?.assignmentNotes };
 }
 
 const read = { ...connection, raw: v.string() };

@@ -437,8 +437,8 @@ export const verify = internalQuery({
 // Details are requested for one appointment at a time, never in the batch
 // preview. Recheck the active admin and workspace after the provider read.
 export const lookup = action({
-  args: { id: v.string(), reviewOriginals: v.optional(v.boolean()) },
-  handler: async (ctx, { id: idText, reviewOriginals }): Promise<Comparison> => {
+  args: { id: v.string(), reviewOriginals: v.optional(v.boolean()), reviewRouteGaps: v.optional(v.boolean()) },
+  handler: async (ctx, { id: idText, reviewOriginals, reviewRouteGaps }): Promise<Comparison> => {
     await requireIdentity(ctx);
     const id = idText.trim();
     if (!/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id)) throw new ConvexError("Enter a Calvana booking ID.");
@@ -470,7 +470,9 @@ export const lookup = action({
     if (!details.recovery) return details;
     // Older tabs describe a schedule copy and cannot show the revision
     // chain, so they must never receive an approval key for an original.
-    if (details.recovery.original && !reviewOriginals) {
+    const canShow = (result: Comparison) => !result.recovery?.original ||
+      (reviewOriginals && (!result.recovery.original.assignmentNotes?.length || reviewRouteGaps));
+    if (!canShow(details)) {
       return { ...details, recovery: undefined, recoveryIssue: "Reload Magnus to review the original booking and its updates." };
     }
     // Only read the schedule for a locally eligible match. A partial response
@@ -487,7 +489,8 @@ export const lookup = action({
       return null;
     });
     const final = await ctx.runQuery(internal.calvana.bookingCheck.verify, { ...input, others, log });
-    if (final.details.recovery && final.details.recovery.key !== details.recovery.key) throw changed();
+    if (!canShow(final.details) || (final.details.recovery && final.details.recovery.key !== details.recovery.key))
+      throw changed();
     if (scheduleIssue && final.details.recoveryIssue === checkSchedule) return { ...final.details, recoveryIssue: scheduleIssue };
     return final.details;
   },
