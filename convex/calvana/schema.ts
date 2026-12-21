@@ -217,6 +217,7 @@ export const calvanaTables = {
     .index("by_tenantId_and_eventId", ["tenantId", "eventId"])
     .index("by_tenantId_and_subjectId_and_revision", ["tenantId", "subjectId", "revision"])
     .index("by_tenantId_and_state_and_receivedAt", ["tenantId", "state", "receivedAt"])
+    .index("by_tenantId_and_state_and_type_and_receivedAt", ["tenantId", "state", "type", "receivedAt"])
     .index("by_tenantId_and_identityKey_and_state", ["tenantId", "identityKey", "state", "occurredAt"])
     .index("by_tenantId_and_subjectId_and_state_and_revision", [
       "tenantId",

@@ -257,6 +257,16 @@ async function bookedProgram(
   return { bookingProgramId: program._id, bookingProgramName: program.name, bookingProgramMappingStatus: "mapped" };
 }
 
+export function submissionMismatch(
+  submission: Doc<"calvanaObjects">,
+  booking: { bookingId: string; formId?: string; calendarId?: string; prospectId?: string },
+) {
+  return !!((submission.bookingId && submission.bookingId !== booking.bookingId) ||
+    (submission.formId && submission.formId !== booking.formId) ||
+    (submission.routedCalendarId && submission.routedCalendarId !== booking.calendarId) ||
+    (submission.prospectId && submission.prospectId !== booking.prospectId));
+}
+
 /** Use the same contact normalization and submission checks for preview and ingestion. */
 export async function bookingInputs(
   ctx: QueryCtx,
@@ -284,10 +294,7 @@ export async function bookingInputs(
   if (
     submission &&
     !submission.deleted &&
-    ((submission.bookingId && submission.bookingId !== b.id) ||
-      (submission.formId && submission.formId !== b.form?.id) ||
-      (submission.routedCalendarId && submission.routedCalendarId !== calendar.id) ||
-      (submission.prospectId && submission.prospectId !== prospect.id))
+    submissionMismatch(submission, { bookingId: b.id, formId: b.form?.id, calendarId: calendar.id, prospectId: prospect.id })
   )
     hold("Submission and call do not match.");
   const answers = submission && submission.deleted ? [] : (b.answers ?? []);

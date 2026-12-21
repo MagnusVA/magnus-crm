@@ -29,7 +29,7 @@ function Evidence({ info, zone }: { info: Details; zone: string }) {
       <section className="grid gap-1">
         <h3 className={LABEL}>Prospect</h3>
         <p className="font-semibold">{info.name || "Name unavailable"}</p>
-        <p className="text-muted-foreground">{[info.email, info.phone].filter(Boolean).join(" · ") || "No contact details on this booking"}</p>
+        <p className="text-muted-foreground">{[info.email, info.phone, info.instagram && `Instagram @${info.instagram}`].filter(Boolean).join(" · ") || "No contact details on this booking"}</p>
       </section>
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 border-y py-3 [&>dt]:text-muted-foreground">
         <dt>Call time</dt><dd>{appointmentTime(info.start, zone)} · {info.status ?? "Status unavailable"}</dd>

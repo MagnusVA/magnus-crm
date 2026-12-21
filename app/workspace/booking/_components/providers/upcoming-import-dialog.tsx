@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import { useAction } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
 import { api } from "@/convex/_generated/api";
@@ -18,6 +19,8 @@ type Scan =
   | { state: "ready"; cutover: number; rows: Row[] };
 type Outcome = { imported: boolean; issue?: string };
 type Group = "ready" | "imported" | "unconfirmed" | "review";
+
+const BookingCheckDialog = dynamic(() => import("./booking-check-dialog"));
 
 // About 1,000 calls at 20 per page. A longer list stops rather than showing part of it.
 const MAX_PAGES = 50;
@@ -46,6 +49,9 @@ export default function UpcomingImportDialog({ zone, close, trigger }: {
   const [unconfirmed, setUnconfirmed] = useState("");
   // Each scan or run gets a ticket; work from an older ticket is dropped.
   const ticket = useRef(0);
+  // The booking being compared opens on top; this dialog and its progress stay mounted.
+  const [comparing, setComparing] = useState("");
+  const compareTrigger = useRef<HTMLElement | null>(null);
 
   const check = useCallback(async () => {
     const mine = ++ticket.current;
@@ -230,9 +236,20 @@ export default function UpcomingImportDialog({ zone, close, trigger }: {
                           <span className="text-muted-foreground"> · {row.calendar} · {row.program ?? "Program unavailable"}</span>
                         </p>
                         {issue ? <p className="text-[13px] text-warning-ink">{issue}</p> : null}
-                        <p className="text-xs text-muted-foreground">
-                          {row.source === "event" ? "Original booking" : "Current copy"} · <span className="font-mono">{row.id}</span>
-                        </p>
+                        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                          <p className="text-xs text-muted-foreground">
+                            {row.source === "event" ? "Original booking" : "Current copy"} · <span className="font-mono">{row.id}</span>
+                          </p>
+                          {group !== "ready" && (
+                            <Button size="sm" variant="outline" disabled={running} aria-label={`Compare booking ${row.id}`}
+                              onClick={(event) => {
+                                compareTrigger.current = event.currentTarget;
+                                setComparing(row.id);
+                              }}>
+                              Compare
+                            </Button>
+                          )}
+                        </div>
                       </li>
                     );
                   })}
@@ -275,6 +292,8 @@ export default function UpcomingImportDialog({ zone, close, trigger }: {
           )}
         </DialogFooter>
       </DialogContent>
+      {comparing && <BookingCheckDialog key={comparing} id={comparing} zone={zone} trigger={compareTrigger}
+        close={() => setComparing("")} />}
     </Dialog>
   );
 }
