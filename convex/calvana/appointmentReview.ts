@@ -4,13 +4,15 @@ import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import { action, internalQuery, type QueryCtx } from "../_generated/server";
 import { followMergeChain } from "../leads/identityResolution";
-import { getCalvana, requireBookingAdmin } from "../lib/bookingProvider";
+import { getCalvana, requireBookingAdmin, selectedProvider } from "../lib/bookingProvider";
 import { isPlaceholderEmail, normalizeEmail, normalizePhone } from "../lib/normalization";
 import { requireIdentity } from "../requireIdentity";
 import { open, providerError, request } from "./api";
 import { submissionMismatch } from "./bookings";
 import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking } from "./events";
 import { objectState } from "./inbox";
+import { reviewPerson as personReviewReason } from "./inboxQueue";
+import { firstCalvanaActivation } from "./routeHistory";
 import { repairContext, snapshotHash } from "./sync";
 
 const item = { id: v.id("calvanaReceipts") };
@@ -23,7 +25,7 @@ async function current(ctx: QueryCtx, id: Id<"calvanaReceipts">) {
   if (tenant.status !== "active" || !conn || !row || row.state !== "held" ||
       tenant._id !== row.tenantId || row.workspaceId !== conn.workspaceId ||
       !row.type.startsWith("booking.") || !row.subjectId.startsWith("bkg_")) throw changed();
-  return { row, conn, userId, version: tenant.bookingProviderVersion ?? 0 };
+  return { row, conn, userId, version: tenant.bookingProviderVersion ?? 0, active: selectedProvider(tenant) === "calvana" };
 }
 
 export const source = internalQuery({
@@ -108,7 +110,7 @@ const check = {
 };
 
 async function context(ctx: QueryCtx, args: ObjectType<typeof check>) {
-  const { row, conn, userId, version } = await current(ctx, args.id);
+  const { row, conn, userId, version, active } = await current(ctx, args.id);
   if (userId !== args.userId || conn.tenantId !== args.tenantId || conn.generation !== args.generation ||
       version !== args.version || conn.workspaceId !== args.workspaceId || row.eventId !== args.eventId ||
       row.subjectId !== args.bookingId || row.reviewedAt !== args.reviewedAt ||
@@ -139,8 +141,13 @@ async function context(ctx: QueryCtx, args: ObjectType<typeof check>) {
   if (submission && submission.workspaceId !== conn.workspaceId) throw changed();
   const instagram = submission && (submission.deleted || submissionMismatch(submission, args))
     ? undefined : args.instagram;
+  const people = await crmMatches(ctx, conn.tenantId, { ...args, instagram, id: args.bookingId });
+  const needsPerson = !!(row.baseline && !obj && (row.reason === personReviewReason ||
+    (args.start && args.start > Date.now() && people.matches.length &&
+      row.occurredAt < await firstCalvanaActivation(ctx, conn))));
+  if (needsPerson && !active) stale = "This person needs individual review while Calvana is active.";
   return {
-    ...await crmMatches(ctx, conn.tenantId, { ...args, instagram, id: args.bookingId }),
+    ...people, reviewPerson: active && needsPerson,
     instagram,
     stale, meetingId: existing?._id,
     closer: closer?.tenantId === conn.tenantId ? closer.fullName || closer.email : undefined,

@@ -316,6 +316,10 @@ export async function bookingInputs(
   };
 }
 
+// Only a single, reviewed invitation can carry this server-selected target.
+// An absent deal ID commits the reviewer to a new deal on that same person.
+export type ReviewedTarget = { leadId: Id<"leads">; dealId?: Id<"opportunities"> };
+
 export async function book(
   ctx: MutationCtx,
   conn: Connection,
@@ -324,6 +328,7 @@ export async function book(
   move?: Meeting,
   staffCreate?: Doc<"bookingCommands">,
   importUpcoming = false,
+  target?: ReviewedTarget,
 ) {
   const { tenantId } = conn;
   const { calendar, host, prospect, startAt, endAt } = b;
@@ -339,6 +344,10 @@ export async function book(
   )
     hold("The booking has incomplete or unsupported slot details.");
   const now = move ? receipt.occurredAt : b.bookedAt;
+  if (target && (move || staffCreate || importUpcoming || !receipt.baseline || !receipt.reviewedBy ||
+      receipt.proposal?.requiresOwner !== false || receipt.proposal.fromId)) {
+    hold("Review the original booking again.");
+  }
   const tenant = await ctx.db.get("tenants", tenantId);
   if (!tenant || tenant.status !== "active") hold("Workspace unavailable.");
   const tags = move?.utmParams ?? (staffCreate || receipt.baseline ? undefined : safeTags(b));
@@ -405,6 +414,7 @@ export async function book(
   } else {
     const resolution = await resolveLeadIdentity(ctx, {
       ...identity,
+      createIfMissing: !target,
       createIdentifiers: false,
       initialLifecycle: { stage: "booked", at: now },
     });
@@ -415,6 +425,10 @@ export async function book(
       if (!resolution.isNewLead) hold("This person already exists in Magnus.");
     }
     if (resolution.conflicts?.length) hold("The submitted identifiers match different people.");
+    if (target && (resolution.isNewLead || resolution.leadId !== target.leadId ||
+        resolution.withheld?.length || resolution.potentialDuplicateLeadId)) {
+      hold("The reviewed person changed.");
+    }
     if (resolution.withheld?.includes("phone")) leadIdentifiers.phone = undefined;
     lead = resolution.lead;
     const prior = await ctx.db
@@ -424,6 +438,7 @@ export async function book(
       )
       .first();
     if (prior) {
+      if (target) hold("Review the prior booking for this person.");
       historical = prior.createdAt > now;
       if (historical && !(receipt.reviewedBy && receipt.proposal)) {
         hold(LATE_BOOKING);
@@ -443,7 +458,7 @@ export async function book(
         toStatus: "active",
         occurredAt: now,
       });
-    } else {
+    } else if (!target) {
       lead = await syncLeadFromBooking(ctx, lead, {
         inviteeEmail: leadIdentifiers.email,
         inviteePhone: leadIdentifiers.phone,
@@ -469,7 +484,13 @@ export async function book(
       hold("The link and the booked program do not agree.");
     }
     deal = linked?.deal ?? (await targetDeal(ctx, tenantId, lead._id, programId, now));
-    if (receipt.baseline && deal) hold("Review the existing deal before importing another appointment.");
+    if (target) {
+      if (linked || deal?._id !== target.dealId || (deal && (deal.source !== "slack_qualified" ||
+          deal.stage !== "qualified" || deal.outcome !== "open" ||
+          (deal.assignedCloserId && deal.assignedCloserId !== closer._id)))) {
+        hold("The reviewed deal changed.");
+      }
+    } else if (receipt.baseline && deal) hold("Review the existing deal before importing another appointment.");
     previous = linked?.from ?? undefined;
     if (linked) {
       await ctx.db.patch("followUps", linked.task._id, {
@@ -600,8 +621,8 @@ export async function book(
     utmParams: tags,
     resolvedAttribution: attribution,
     lead,
-    leadIdentifiers: move ? {} : leadIdentifiers,
-    socialHandle: move ? undefined : socialHandle,
+    leadIdentifiers: move || target ? {} : leadIdentifiers,
+    socialHandle: move || target ? undefined : socialHandle,
     bookingQuestionsAndAnswers: answers.map((q) => ({ question: q.label, answer: q.value })),
     createdOpportunityId,
     slackJoinEventOpportunityId,

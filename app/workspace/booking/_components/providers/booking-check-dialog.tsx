@@ -1,23 +1,34 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useAction, useQuery } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
+import { ConvexError } from "convex/values";
 import { Controller, useForm } from "react-hook-form";
 import { standardSchemaResolver } from "@hookform/resolvers/standard-schema";
 import { z } from "zod";
 import { api } from "@/convex/_generated/api";
+import type { Id } from "@/convex/_generated/dataModel";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Field, FieldError, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
+import { TranslatableText } from "@/components/translatable-text";
 import { LABEL } from "@/app/workspace/team/_components/team-ui";
 import { getErrorMessage } from "@/lib/errors";
 
 type Check = FunctionReturnType<typeof api.calvana.bookingCheck.lookup>;
 type Target = { id: string; run: number };
+type Plan = NonNullable<Check["recovery"]>;
+type Person = NonNullable<Check["person"]>;
+// What one confirmed import attempt returned. Once set, the comparison it was
+// based on is no longer shown; only a fresh check can offer another import.
+type Outcome =
+  | { kind: "imported"; meetingId?: Id<"meetings"> }
+  | { kind: "declined"; issue: string }
+  | { kind: "unconfirmed"; detail: string };
 
 const schema = z.object({
   id: z.string().trim()
@@ -43,11 +54,20 @@ export default function BookingCheckDialog({ zone, close, id, trigger }: {
   trigger: React.RefObject<HTMLElement | null>;
 }) {
   const [target, setTarget] = useState<Target | null>(id ? { id, run: 0 } : null);
-  const check = (next: string) => setTarget((prev) => ({ id: next, run: (prev?.run ?? 0) + 1 }));
+  // True while an import is being written. The dialog can't close and no new
+  // check can start until Magnus answers.
+  const [busy, setBusy] = useState(false);
+  const check = (next: string) => {
+    if (!busy) setTarget((prev) => ({ id: next, run: (prev?.run ?? 0) + 1 }));
+  };
+  const hold = (event: Event) => { if (busy) event.preventDefault(); };
 
   return (
-    <Dialog open onOpenChange={(open) => { if (!open) close(); }}>
+    <Dialog open onOpenChange={(open) => { if (!open && !busy) close(); }}>
       <DialogContent
+        showCloseButton={!busy}
+        onEscapeKeyDown={hold}
+        onInteractOutside={hold}
         onCloseAutoFocus={(event) => {
           event.preventDefault();
           trigger.current?.focus();
@@ -57,29 +77,31 @@ export default function BookingCheckDialog({ zone, close, id, trigger }: {
         <DialogHeader className="pr-5">
           <DialogTitle>{id ? "Compare with Calvana" : "Check a Calvana booking"}</DialogTitle>
           <DialogDescription>
-            Compare the invitation with the CRM. This check saves nothing and contacts no one. Times in {zone}.
+            Compare the invitation with Magnus. Nothing changes until you confirm an import. Times in {zone}.
           </DialogDescription>
         </DialogHeader>
 
         <div className="grid min-h-0 content-start gap-4 overflow-y-auto pr-1 text-sm wrap-anywhere">
           {id ? (
             <p className="text-[13px] text-muted-foreground">Booking ID · <span className="font-mono text-foreground">{id}</span></p>
-          ) : <IdForm check={check} clear={() => setTarget(null)} zone={zone} />}
+          ) : <IdForm check={check} clear={() => { if (!busy) setTarget(null); }} zone={zone} busy={busy} />}
           {target && (
             <Result key={`${target.id}:${target.run}`} id={target.id} zone={zone}
-              retry={() => check(target.id)} />
+              retry={() => check(target.id)} busy={busy} lock={setBusy} />
           )}
         </div>
 
         <DialogFooter>
-          <Button variant="outline" onClick={close}>Close</Button>
+          <Button variant="outline" onClick={close} disabled={busy}>Close</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
   );
 }
 
-function IdForm({ check, clear, zone }: { check: (id: string) => void; clear: () => void; zone: string }) {
+function IdForm({ check, clear, zone, busy }: {
+  check: (id: string) => void; clear: () => void; zone: string; busy: boolean;
+}) {
   const latest = useQuery(api.calvana.bookingCheck.latest, {});
   const form = useForm({ resolver: standardSchemaResolver(schema), defaultValues: { id: "" } });
   return (
@@ -90,11 +112,11 @@ function IdForm({ check, clear, zone }: { check: (id: string) => void; clear: ()
           <Field data-invalid={fieldState.invalid} className="min-w-0 flex-1 basis-56">
             <FieldLabel htmlFor="booking-check-id" className="sr-only">Booking ID</FieldLabel>
             <Input {...field} id="booking-check-id" placeholder="bkg_…" aria-invalid={fieldState.invalid}
-              autoComplete="off" spellCheck={false} autoCapitalize="none" className="font-mono" />
+              autoComplete="off" spellCheck={false} autoCapitalize="none" className="font-mono" disabled={busy} />
             {fieldState.error && <FieldError errors={[fieldState.error]} />}
           </Field>
         )} />
-        <Button type="submit" variant="outline">Check</Button>
+        <Button type="submit" variant="outline" disabled={busy}>Check</Button>
       </form>
       {latest?.incomplete ? (
         <p role="status" className="text-[13px] text-muted-foreground">
@@ -102,7 +124,7 @@ function IdForm({ check, clear, zone }: { check: (id: string) => void; clear: ()
         </p>
       ) : latest && (
         <div className="flex flex-wrap items-center gap-x-2 text-[13px] text-muted-foreground">
-          <Button type="button" variant="link" size="sm" className="h-auto px-0"
+          <Button type="button" variant="link" size="sm" className="h-auto px-0" disabled={busy}
             onClick={() => {
               form.setValue("id", latest.id, { shouldValidate: false });
               form.clearErrors();
@@ -117,7 +139,9 @@ function IdForm({ check, clear, zone }: { check: (id: string) => void; clear: ()
   );
 }
 
-function Result({ id, zone, retry }: { id: string; zone: string; retry: () => void }) {
+function Result({ id, zone, retry, busy, lock }: {
+  id: string; zone: string; retry: () => void; busy: boolean; lock: (busy: boolean) => void;
+}) {
   const lookup = useAction(api.calvana.bookingCheck.lookup);
   const [info, setInfo] = useState<Check>();
   const [error, setError] = useState("");
@@ -138,11 +162,36 @@ function Result({ id, zone, retry }: { id: string; zone: string; retry: () => vo
     </div>
   );
   if (!info) return <p role="status" className="flex items-center gap-2"><Spinner /> Checking Calvana and Magnus…</p>;
-  return <Evidence info={info} zone={zone} retry={retry} />;
+  return <Evidence info={info} zone={zone} retry={retry} busy={busy} lock={lock} />;
 }
 
-function Evidence({ info, zone, retry }: { info: Check; zone: string; retry: () => void }) {
-  const { current: now, history, person, linked } = info;
+function Evidence({ info, zone, retry, busy, lock }: {
+  info: Check; zone: string; retry: () => void; busy: boolean; lock: (busy: boolean) => void;
+}) {
+  const { current: now, history, person, linked, recovery } = info;
+  const apply = useAction(api.calvana.bookingCheck.applyReviewed);
+  const [outcome, setOutcome] = useState<Outcome>();
+  // One attempt per comparison. A second import needs a fresh check and key.
+  const sent = useRef(false);
+
+  const run = async (key: string) => {
+    if (sent.current) return;
+    sent.current = true;
+    lock(true);
+    try {
+      const result = await apply({ id: info.id, key });
+      setOutcome(result.imported
+        ? { kind: "imported", meetingId: result.meetingId }
+        : { kind: "declined", issue: result.issue || "Magnus didn’t import this booking." });
+    } catch (error) {
+      setOutcome({ kind: "unconfirmed", detail: error instanceof ConvexError ? getErrorMessage(error, "") : "" });
+    } finally {
+      lock(false);
+    }
+  };
+
+  if (outcome) return <Attempt outcome={outcome} id={info.id} name={person?.name} retry={retry} />;
+
   return (
     <>
       {info.warnings.length > 0 && (
@@ -231,11 +280,11 @@ function Evidence({ info, zone, retry }: { info: Check; zone: string; retry: () 
         )}
       </section>
 
-      <section className="grid gap-1.5 border-t pt-3" aria-labelledby="booking-check-person">
+      <section className="grid gap-1.5 border-t pt-3" inert={busy} aria-labelledby="booking-check-person">
         <h3 id="booking-check-person" className={LABEL}>Person in Magnus</h3>
         {person ? (
           <>
-            <p className="font-medium">{person.name || "Name unavailable"}</p>
+            <p className="font-medium">{person.name || (recovery && now.instagram ? "@" + now.instagram : "Name unavailable")}</p>
             {(person.email || person.phone) && <p className="text-muted-foreground">{[person.email, person.phone].filter(Boolean).join(" · ")}</p>}
             <p className="text-[13px]">Matched by {person.via}</p>
             {person.evidence.length > 0 && (
@@ -270,10 +319,132 @@ function Evidence({ info, zone, retry }: { info: Check; zone: string; retry: () 
         )}
       </section>
 
+      {recovery && person ? (
+        <ImportPlan info={info} plan={recovery} person={person} zone={zone} busy={busy} run={run} />
+      ) : info.recoveryIssue ? (
+        <section className="grid gap-1.5 border-t pt-3" aria-labelledby="booking-check-import">
+          <h3 id="booking-check-import" className={LABEL}>Import</h3>
+          <p className="text-muted-foreground">{info.recoveryIssue}</p>
+        </section>
+      ) : null}
+
       <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-xs text-muted-foreground">
         <span>Checked {when(info.checkedAt, zone)} · <span className="font-mono">{info.id}</span></span>
-        <Button variant="outline" size="sm" onClick={retry}>Check again</Button>
+        <Button variant="outline" size="sm" onClick={retry} disabled={busy}>Check again</Button>
       </div>
     </>
+  );
+}
+
+// What a confirmed import will do, then a second step to confirm it.
+function ImportPlan({ info, plan, person, zone, busy, run }: {
+  info: Check; plan: Plan; person: Person; zone: string; busy: boolean; run: (key: string) => void;
+}) {
+  const [review, setReview] = useState(false);
+  const reviewButton = useRef<HTMLButtonElement>(null);
+  const prompt = useRef<HTMLDivElement>(null);
+  const displayName = person.name || (info.current.instagram ? "@" + info.current.instagram : "this person");
+  const deal = plan.dealId ? person.deals.find((d) => d.id === plan.dealId) : undefined;
+  const dealHref = plan.dealId && `/workspace/leads-customers/${person.id}?opportunityId=${plan.dealId}`;
+
+  useEffect(() => {
+    if (review) prompt.current?.focus();
+  }, [review]);
+
+  return (
+    <section className="grid gap-2 border-t pt-3" aria-labelledby="booking-check-import">
+      <h3 id="booking-check-import" className={LABEL}>Import this call</h3>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 [&>dt]:text-muted-foreground">
+        <dt>Person</dt>
+        <dd>
+          {busy ? displayName : <Link className="font-semibold underline underline-offset-2" href={`/workspace/leads-customers/${person.id}`}>{displayName}</Link>}
+        </dd>
+        <dt>Deal</dt>
+        <dd>
+          {plan.target === "new" ? "Create a new deal in Booked" : (
+            <>
+              Move{" "}
+              {dealHref && !busy ? (
+                <Link className="underline underline-offset-2" href={dealHref}>the deal qualified in Slack</Link>
+              ) : "the deal qualified in Slack"}
+              {" "}to Booked
+              {deal && (
+                <span className="block text-[13px] text-muted-foreground">
+                  Now {[deal.stage, deal.outcome].map(words).filter(Boolean).join(" · ")} · Created {when(deal.createdAt, zone)}
+                </span>
+              )}
+            </>
+          )}
+        </dd>
+        <dt>Call time</dt><dd>{when(info.current.at, zone)}</dd>
+        <dt>Closer</dt><dd>{info.current.closer || <span className="text-warning-ink">No closer mapped</span>}</dd>
+        <dt>Program</dt><dd>{info.current.program || "No program mapped"}</dd>
+      </dl>
+      <p className="text-[13px] text-muted-foreground">
+        {plan.target === "qualified" && "The deal keeps its setter credit. "}
+        Magnus keeps the person’s contact details unchanged. Importing this copy sends no invitation and adds no DM credit.
+      </p>
+      {review ? (
+        <div ref={prompt} tabIndex={-1} role="group" aria-labelledby="booking-check-confirm"
+          className="grid gap-2 rounded-lg border p-3 outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          <p id="booking-check-confirm" className="font-medium">
+            Import booking <span className="font-mono">{info.id}</span> for {displayName}?
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" disabled={busy} onClick={() => run(plan.key)}>
+              {busy && <Spinner />}
+              <TranslatableText>{busy ? "Importing…" : "Confirm import"}</TranslatableText>
+            </Button>
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => {
+              setReview(false);
+              requestAnimationFrame(() => reviewButton.current?.focus());
+            }}>
+              Back
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <Button ref={reviewButton} size="sm" variant="outline" className="justify-self-start"
+          onClick={() => setReview(true)}>
+          Review import
+        </Button>
+      )}
+    </section>
+  );
+}
+
+// Replaces the comparison after an import attempt, because the comparison
+// describes Magnus before the write.
+function Attempt({ outcome, id, name, retry }: {
+  outcome: Outcome; id: string; name?: string; retry: () => void;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => { box.current?.focus(); }, []);
+  return (
+    <div ref={box} tabIndex={-1} role={outcome.kind === "imported" ? "status" : "alert"}
+      className="grid justify-items-start gap-2 outline-none">
+      {outcome.kind === "imported" ? (
+        <>
+          <p className="font-medium">Imported booking <span className="font-mono">{id}</span>{name ? ` for ${name}` : ""}.</p>
+          {outcome.meetingId ? (
+            <Link className="underline underline-offset-2" href={`/workspace/pipeline/meetings/${outcome.meetingId}`}>
+              Open the call
+            </Link>
+          ) : <p className="text-muted-foreground">Magnus didn’t return a link to the call.</p>}
+        </>
+      ) : outcome.kind === "declined" ? (
+        <>
+          <p className="font-medium">Magnus didn’t import this booking.</p>
+          <p>{outcome.issue}</p>
+        </>
+      ) : (
+        <>
+          <p className="font-medium">Magnus couldn’t confirm whether the import finished.</p>
+          <p>Check the booking again before you try another import.</p>
+          {outcome.detail && <p className="text-muted-foreground">{outcome.detail}</p>}
+        </>
+      )}
+      <Button variant="outline" size="sm" onClick={retry}>Check again</Button>
+    </div>
   );
 }

@@ -19,7 +19,7 @@ import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaEvent } from "./eve
 import { verifyCalvanaSignature } from "./signature";
 import { z } from "zod";
 import { normalizeEmail, normalizePhone, isPlaceholderEmail } from "../lib/normalization";
-import { hasRelatedWork, historyAge, optionalImport, outstandingCreate } from "./inboxQueue";
+import { hasRelatedWork, historyAge, optionalImport, outstandingCreate, reviewPerson } from "./inboxQueue";
 import { correlate } from "./commands";
 import { blockedReason } from "../pipeline/blocked";
 import { CHANGED_ROUTE, LATE_BOOKING, OUTSIDE_BOOKING_WINDOW } from "./bookings";
@@ -547,6 +547,7 @@ export const review = mutation({
     }
     if (row.waitingFor) throw new ConvexError("Resolve the pending request first.");
     const retry = decision === "retry";
+    if (retry && row.baseline && row.reason === reviewPerson) throw new ConvexError(reviewPerson);
     if (retry && row.proposal?.setupVersion !== setupVersion) {
       throw new ConvexError("The booking details changed. Open the appointment again before approving it.");
     }
