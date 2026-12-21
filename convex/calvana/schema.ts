@@ -256,6 +256,18 @@ export const calvanaTables = {
     reviewedThrough: v.optional(v.number()),
     // Compare a later rebooking without copying the reviewed URL into CRM records.
     reviewedSourceDigest: v.optional(v.string()),
+    // The original receipt keeps the approving user and time. An exact
+    // repeat can identify the earlier review without proving a new referral.
+    campaignReview: v.optional(v.union(
+      v.object({
+        kind: v.literal("excludedAtBooking"),
+        receiptId: v.id("calvanaReceipts"),
+        bookingSetupId: v.id("bookingProviderChanges"),
+        reviewSetupId: v.id("bookingProviderChanges"),
+        evidence: v.string(),
+      }),
+      v.object({ kind: v.literal("possibleCarryover"), receiptId: v.id("calvanaReceipts") }),
+    )),
   })
     .index("by_tenantId_and_subjectId", ["tenantId", "subjectId"])
     .index("by_tenantId_and_cancellationReviewId", ["tenantId", "cancellationReviewId"])

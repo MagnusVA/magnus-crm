@@ -1478,6 +1478,7 @@ it("a sibling survives cancellation and an inherited rebook never steals first t
 it.each([
   { scenario: "identical parameters in a different order", inherited: true },
   { scenario: "a moved original", inherited: true, move: true },
+  { scenario: "a moved and restored booking-time review", inherited: true, move: true, reviewedAtBooking: true },
   { scenario: "61 intervening meetings on other calendars", inherited: true, otherCalendars: 61 },
   { scenario: "a later same-calendar original", inherited: false, newerOriginal: true },
   { scenario: "a later same-calendar original beyond the recent window", inherited: false, newerOriginal: true, otherCalendars: 61 },
@@ -1485,9 +1486,11 @@ it.each([
   { scenario: "a cursor from another workspace", inherited: false, otherWorkspace: true },
   { scenario: "a new prospect on the same calendar", inherited: false, otherProspect: true },
   { scenario: "a changed campaign", inherited: false, extraParams: { utm_campaign: "new-campaign" } },
+  { scenario: "a changed campaign after a booking-time review", inherited: false, reviewedAtBooking: true,
+    extraParams: { utm_campaign: "new-campaign" } },
   { scenario: "an extra raw parameter", inherited: false, extraParams: { campaign_id: "new-campaign" } },
 ])("checks reviewed tracking before awarding DM credit with $scenario", async ({
-  inherited, move, otherCalendars, newerOriginal, omitMarker, otherWorkspace, otherProspect, extraParams,
+  inherited, move, reviewedAtBooking, otherCalendars, newerOriginal, omitMarker, otherWorkspace, otherProspect, extraParams,
 }) => {
   const h = await harness();
   const submit = async (revision: number, object: object) => {
@@ -1502,20 +1505,42 @@ it.each([
   expect(credits.filter((credit) => credit.source.kind === "booking_utm")).toEqual([]);
 
   // The reviewed writer clears the public tracking and retains comparison evidence on the cursor.
-  const reviewedSourceDigest = await sha256Hex(JSON.stringify([
-    "reviewed-source-v1", h.tenantId, workspaceId, booking.id, booking.prospect.id, booking.calendar.id,
+  const digest = (bookingId: string) => sha256Hex(JSON.stringify([
+    "reviewed-source-v1", h.tenantId, workspaceId, bookingId, booking.prospect.id, booking.calendar.id,
     Object.entries(booking.url_params).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
   ]));
-  await h.t.run(async ({ db }) => {
+  const reviewedSourceDigest = await digest(booking.id);
+  const campaignReview = await h.t.run(async ({ db }) => {
+    let review: Doc<"calvanaObjects">["campaignReview"];
+    if (reviewedAtBooking) {
+      const conn = (await db.get("calvanaConnections", h.connectionId))!;
+      const mappings = conn.mappings!;
+      const setup: Change = {
+        tenantId: h.tenantId, userId: h.adminId, version: 1, previous: "calendly", selected: "calendly",
+        paused: false, reason: "setup", changedAt: now - 8_000,
+        mappings: { ...mappings, forms: mappings.forms.map((form) => ({ ...form, shared: false })) },
+      };
+      const bookingSetupId = await db.insert("bookingProviderChanges", setup);
+      const reviewSetupId = await db.insert("bookingProviderChanges", {
+        ...setup, version: 2, changedAt: now + 1_500, previous: "calvana", selected: "calvana",
+        mappings, routes: approvedRoutes(conn, mappings),
+      });
+      review = { kind: "excludedAtBooking", receiptId: originalReceipt._id, bookingSetupId, reviewSetupId, evidence: "digest" };
+    }
     const cursor = (await objectState({ db }, h.tenantId, booking.id))!;
     await db.patch("calvanaObjects", cursor._id, {
       ...(!omitMarker && { reviewedSourceDigest }),
+      campaignReview: review,
       workspaceId: otherWorkspace ? "wsp_previous" : workspaceId,
     });
-    await db.patch("calvanaReceipts", originalReceipt._id, { reviewedBy: h.adminId, reviewedAt: Date.now() });
+    await db.patch("calvanaReceipts", originalReceipt._id, {
+      reviewedBy: h.adminId, reviewedAt: reviewedAtBooking ? now + 1_800 : Date.now(),
+    });
     await db.patch("meetings", original._id, { utmParams: undefined, attributionResolution: "none" });
     await db.patch("opportunities", deal._id, { utmParams: undefined });
+    return review ?? null;
   });
+  const cursor = (id: string) => h.t.run((ctx) => objectState(ctx, h.tenantId, id));
 
   if (move) {
     expect(await h.apply(delivery("booking.rescheduled", 2, { ...booking, ...slot(8) }, slot(24))))
@@ -1524,10 +1549,22 @@ it.each([
     expect(replacement).toMatchObject({ rescheduledFromMeetingId: original._id });
     expect(replacement.utmParams).toBeUndefined();
     expect(replacement.attributionResolution).toBe("none");
-    expect(await h.t.run((ctx) => objectState(ctx, h.tenantId, booking.id))).toMatchObject({
-      meetingId: replacement._id,
-      reviewedSourceDigest,
-    });
+    const movedCursor = await cursor(booking.id);
+    expect(movedCursor).toMatchObject({ meetingId: replacement._id, reviewedSourceDigest });
+    expect(movedCursor?.campaignReview).toEqual(campaignReview ?? undefined);
+    if (campaignReview) {
+      const moved = { ...booking, ...slot(8) };
+      expect(await h.apply(delivery("booking.cancelled", 3, { ...moved, status: "cancelled" }, { status: "scheduled" })))
+        .toMatchObject({ state: "applied" });
+      const restored = await h.apply(delivery("booking.restored", 4, { ...booking, ...slot(18) }, {
+        ...slot(8), status: "cancelled",
+      }));
+      expect(restored).toMatchObject({ state: "applied", meetingId: expect.any(String) });
+      expect(await cursor(booking.id)).toMatchObject({ meetingId: restored!.meetingId, reviewedSourceDigest, campaignReview });
+      const restoredSlot = (await h.state()).meetings.find((m) => m._id === restored!.meetingId)!;
+      expect(restoredSlot.utmParams).toBeUndefined();
+      expect(restoredSlot.attributionResolution).toBe("none");
+    }
   }
   if (newerOriginal) {
     expect(await submit(3, {
@@ -1571,27 +1608,42 @@ it.each([
   };
   const receipt = await submit(6, rebook);
   expect(receipt).toMatchObject({ state: "applied", meetingId: expect.any(String) });
+  expect(receipt?.reviewedAt).toBeUndefined();
   const earnedCredits = (await h.state()).credits.filter((credit) => credit.source.kind === "booking_utm");
   expect(earnedCredits.map((credit) => credit.role).sort()).toEqual(inherited ? [] : ["dm_closer", "dm_team"]);
   expect(earnedCredits.every((credit) => credit.meetingId === receipt?.meetingId)).toBe(true);
+  const carryover = campaignReview ? { kind: "possibleCarryover", receiptId: originalReceipt._id } : undefined;
+  const rebookCursor = await cursor(rebook.id);
+  expect(rebookCursor?.campaignReview).toEqual(inherited ? carryover : undefined);
+  expect(rebookCursor?.reviewedSourceDigest).toBe(inherited ? await digest(rebook.id) : undefined);
   if (!inherited) return;
   const repeat = (await h.state()).meetings.find((m) => m._id === receipt!.meetingId)!;
   expect(repeat.utmParams).toBeUndefined();
   expect(repeat.attributionResolution).toBe("none");
   await expect(h.admin.query(api.operations.unmappedUtms.listRecentUnmappedUtms, {})).resolves.toEqual([]);
-  if (move || otherCalendars) return;
+  if ((move && !reviewedAtBooking) || otherCalendars) return;
 
   // Every exact repeat remains private. A new acquisition can differ by
   // a key outside the normal display parser, even after several repeats.
   const third = { ...rebook, id: "bkg_third", submission_id: "sub_third", ...slot(90),
     booked_at: iso(now + 6000), updated_at: iso(now + 6000) };
-  expect(await submit(7, third)).toMatchObject({ state: "applied" });
-  expect((await h.state()).credits.some((c) => c.source.kind === "booking_utm")).toBe(false);
+  const thirdReceipt = await submit(7, third);
+  expect(thirdReceipt).toMatchObject({ state: "applied" });
+  expect(thirdReceipt?.reviewedAt).toBeUndefined();
+  const thirdCursor = await cursor(third.id);
+  expect(thirdCursor?.campaignReview).toEqual(carryover);
+  expect(thirdCursor?.reviewedSourceDigest).toBe(await digest(third.id));
+  const afterThird = await h.state();
+  const thirdSlot = afterThird.meetings.find((m) => m._id === thirdReceipt!.meetingId)!;
+  expect(thirdSlot.utmParams).toBeUndefined();
+  expect(thirdSlot.attributionResolution).toBe("none");
+  expect(afterThird.credits.some((c) => c.source.kind === "booking_utm")).toBe(false);
   const distinct = { ...third, id: "bkg_distinct", submission_id: "sub_distinct", ...slot(110),
     booked_at: iso(now + 7000), updated_at: iso(now + 7000),
     url_params: { ...third.url_params, campaign_id: "different" } };
   const fresh = await submit(8, distinct);
   expect(fresh).toMatchObject({ state: "applied" });
+  expect((await cursor(distinct.id))?.campaignReview).toBeUndefined();
   expect((await h.state()).credits.filter((c) => c.source.kind === "booking_utm")
     .map((c) => c.meetingId)).toEqual([fresh!.meetingId, fresh!.meetingId]);
 });

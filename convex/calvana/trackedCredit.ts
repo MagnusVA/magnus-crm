@@ -12,6 +12,7 @@ import type { Mappings } from "./schema";
 type Connection = Doc<"calvanaConnections">;
 type Form = Mappings["forms"][number];
 type Campaign = NonNullable<OriginalProof["campaign"]>;
+export type BookingTimeExclusion = Extract<Doc<"calvanaObjects">["campaignReview"], { kind: "excludedAtBooking" }>;
 
 // Call only after checking that the complete raw parameter set survived
 // parsing. A later rebooking is compared with the *original* booking ID.
@@ -26,7 +27,7 @@ function reviewedSourceDigest(
 
 // A reviewed original has no public tags. Look up the last original even
 // when intervening calls on other calendars fill the normal recent window.
-export async function carriedReviewDigest(
+export async function carriedReview(
   ctx: Pick<QueryCtx, "db">, conn: Connection, b: CalvanaBooking, tags: UtmParams | undefined,
 ) {
   if (!tags?.utm_source || !tags.utm_medium || !tags.utm_campaign || !b.prospect || !b.calendar || !b.bookedAt)
@@ -45,9 +46,16 @@ export async function carriedReviewDigest(
     q.eq("tenantId", tenantId).eq("subjectId", id)).unique();
   // A move can advance the cursor's meeting pointer, but the original
   // booking ID is stable. Scope the next comparison to this new booking.
-  if (cursor?.workspaceId === conn.workspaceId && cursor.reviewedSourceDigest &&
-      cursor.reviewedSourceDigest === await reviewedSourceDigest(conn, id, prospectId, calendarId, tags))
-    return reviewedSourceDigest(conn, b.id, prospectId, calendarId, tags);
+  if (cursor?.workspaceId !== conn.workspaceId || !cursor.reviewedSourceDigest ||
+      cursor.reviewedSourceDigest !== await reviewedSourceDigest(conn, id, prospectId, calendarId, tags)) return;
+  // A new ID could also be a fresh visit through the same reusable link.
+  // Keep the call, and carry the original review reference across repeats.
+  return {
+    reviewedSourceDigest: await reviewedSourceDigest(conn, b.id, prospectId, calendarId, tags),
+    ...(cursor.campaignReview ? { campaignReview: {
+      kind: "possibleCarryover" as const, receiptId: cursor.campaignReview.receiptId,
+    } } : {}),
+  };
 }
 
 export function teamAllowed(form: Form, team: Doc<"attributionTeams">) {
@@ -62,6 +70,7 @@ const registryBytes = 512 * 1024;
 export async function reviewTrackedCredit(
   ctx: QueryCtx, conn: Connection, bookedAt: number, campaign: Campaign,
   old: Form, current: Form, calendarId: string, closerId: Id<"users">,
+  legacy?: Pick<BookingTimeExclusion, "receiptId" | "bookingSetupId" | "reviewSetupId"> & { routeDigest: string },
 ) {
   const { tenantId } = conn;
   const migratedAt = (await ctx.db.get("tenants", tenantId))?.bookingCoverageMigratedAt;
@@ -99,7 +108,9 @@ export async function reviewTrackedCredit(
   const now = teamAllowed(current, team);
   if (before && now) return "Both the original and current form settings allow this team. Verify DM credit before importing.";
   if (before) return "Only the original form settings allow this team. Verify DM credit before importing.";
-  if (now) return "Only the current form settings allow this team. Verify DM credit before importing.";
+  // Only the signed, preactivation route review can prove this earlier
+  // exclusion independently. A later grant cannot confer historical credit.
+  if (now && !legacy) return "Only the current form settings allow this team. Verify DM credit before importing.";
 
   const closer = await ctx.db.get("users", closerId);
   const member = closer?.teamMemberId && await ctx.db.get("teamMembers", closer.teamMemberId);
@@ -107,13 +118,19 @@ export async function reviewTrackedCredit(
       closer.deletedAt || closer.invitationStatus === "pending" || member?.tenantId !== tenantId)
     return "Check the sales closer’s team member link before importing.";
 
+  const sourceDigest = await reviewedSourceDigest(conn, campaign.bookingId, campaign.prospectId, calendarId, campaign.tags);
+  const decision = now ? legacy : undefined;
   // Bind even inactive aliases and the closer link to this one approval.
-  // Only the digest on the booking cursor survives the transaction.
+  // Keep the repeat comparison independent of the eligibility decision.
+  const evidence = await sha256Hex(JSON.stringify([
+    decision ? ["excluded-at-booking-v1", decision, sourceDigest] : "excluded-by-both",
+    migratedAt, teams.rows, closers.rows, old, current, closerId, member._id,
+  ]));
   return {
-    closerMemberId: member._id,
-    sourceDigest: await reviewedSourceDigest(conn, campaign.bookingId, campaign.prospectId, calendarId, campaign.tags),
-    evidence: await sha256Hex(JSON.stringify([
-      "excluded-by-both", migratedAt, teams.rows, closers.rows, old, current, closerId, member._id,
-    ])),
+    closerMemberId: member._id, sourceDigest, evidence,
+    ...(decision ? { campaignReview: {
+      kind: "excludedAtBooking" as const, receiptId: decision.receiptId, evidence,
+      bookingSetupId: decision.bookingSetupId, reviewSetupId: decision.reviewSetupId,
+    } } : {}),
   };
 }
