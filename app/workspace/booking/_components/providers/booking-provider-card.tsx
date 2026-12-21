@@ -330,8 +330,7 @@ function BookingRouting({
               <AlertDialogHeader>
                 <AlertDialogTitle>Use {PROVIDER_NAME[target]} for new bookings?</AlertDialogTitle>
                 <AlertDialogDescription>
-                  Portal, personal and follow-up links Magnus issues from now on come from{" "}
-                  {PROVIDER_NAME[target]}.
+                  New portal, personal and follow-up links will use {PROVIDER_NAME[target]}.
                   {status.paused ? " New bookings stay paused until you resume them." : null}
                 </AlertDialogDescription>
               </AlertDialogHeader>
@@ -362,6 +361,18 @@ function BookingRouting({
                 </div>
               ) : (
                 <>
+                  {review.warnings?.length ? (
+                    <div className="grid gap-1 rounded-lg border bg-muted/30 p-3 text-sm" role="status">
+                      <p className="font-medium text-warning-ink">Missing Calvana return links</p>
+                      <ul className="max-h-24 list-inside list-disc overflow-y-auto">
+                        {review.warnings.map((label) => <li key={label}>{label}</li>)}
+                      </ul>
+                      <NoteLine>
+                        You can switch now. Keep Calendly connected for existing links.
+                        Set up matching return forms in Booking → Hosts &amp; links before sending new follow-ups.
+                      </NoteLine>
+                    </div>
+                  ) : null}
                   {review.pending > 0 ? (
                     <NoteLine>
                       {plural(review.pending, "pending return link")} can switch with the same closer.

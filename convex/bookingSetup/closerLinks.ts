@@ -11,6 +11,7 @@ import {
 	calendarHolderUri,
 	calendarStatus,
 	closerCalendarUrl,
+	isCalendlyHost,
 	isTiedToUser,
 	type CloserLinkStatus,
 } from "../lib/closerLinks";
@@ -351,8 +352,3 @@ export const setCloserLinkInPortal = mutation({
 		}
 	},
 });
-
-function isCalendlyHost(hostname: string) {
-	const host = hostname.toLowerCase();
-	return host === "calendly.com" || host.endsWith(".calendly.com");
-}

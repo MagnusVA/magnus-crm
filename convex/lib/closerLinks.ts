@@ -67,6 +67,11 @@ export function bookingUrlKey(url: string | undefined): string | null {
   }
 }
 
+export function isCalendlyHost(hostname: string) {
+  const host = hostname.toLowerCase();
+  return host === "calendly.com" || host.endsWith(".calendly.com");
+}
+
 export function sameBookingUrl(left: string | undefined, right: string | undefined) {
   const leftKey = bookingUrlKey(left);
   return leftKey !== null && leftKey === bookingUrlKey(right);

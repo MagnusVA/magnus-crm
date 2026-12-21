@@ -5,6 +5,7 @@ import { requireTenantUser } from "../requireTenantUser";
 import { WAITING_FOR_EARLIER_BOOKING } from "../pipeline/holdOrder";
 import { PERMISSIONS } from "../lib/permissions";
 import {
+  calendlyConnected,
   getTenantCalendlyConnectionState,
   updateTenantCalendlyConnection,
   webhookSetupInProgress,
@@ -34,12 +35,7 @@ function checkVersion(tenant: Doc<"tenants">, version: number) {
 
 async function calendlyState(ctx: QueryCtx, tenantId: Id<"tenants">) {
   const grant = await getTenantCalendlyConnectionState(ctx, tenantId);
-  const connected = !!(
-    grant?.refreshToken &&
-    grant.webhookSecret &&
-    grant.webhookUri &&
-    (!grant.connectionStatus || grant.connectionStatus === "connected")
-  );
+  const connected = calendlyConnected(grant);
   const events = connected
     ? await ctx.db
         .query("eventTypeConfigs")
@@ -354,8 +350,7 @@ async function retiringLinks(
 
 const SWITCH_REVIEW_MS = 5 * 60_000;
 
-// Re-read the same indexed ranges in select. A newly opened return task cannot
-// be stranded between the preview and the change of provider.
+// Re-read the same indexed ranges in select, including tasks opened since preview.
 async function switchReview(ctx: QueryCtx, tenant: Doc<"tenants">, target: BookingProvider) {
   const tenantId = tenant._id;
   const now = Date.now();
@@ -378,6 +373,8 @@ async function switchReview(ctx: QueryCtx, tenant: Doc<"tenants">, target: Booki
     listActivePhoneClosers(ctx, tenantId),
   ]);
   const blocking = new Set<string>();
+  const warnings = new Set<string>();
+  let pending = 0;
   if (tasks.length > 500 || appointments.length > 500)
     blocking.add(
       "Review the backlog. The switch preview can check up to 500 upcoming calls and 500 open tasks.",
@@ -394,20 +391,22 @@ async function switchReview(ctx: QueryCtx, tenant: Doc<"tenants">, target: Booki
       blocking.add("Resolve the pending return link with a missing owner, deal or source call.");
       continue;
     }
-    const form = target === "calvana" ? uniqueReturnForm(forms, deal, t.closerId) : null;
-    if (
-      target === "calvana"
-        ? !form || (t.calvanaFormId && t.calvanaFormId !== form.formId)
-        : !closer.calendlyUserUri ||
-          !available?.(missingSource && canReuseOriginal ? t.schedulingLinkUrl : closer.personalEventTypeUri)
+    const label = (closer.fullName || closer.email) +
+      (deal.firstBookingProgramName ? " · " + deal.firstBookingProgramName : "");
+    if (target === "calvana") {
+      const form = uniqueReturnForm(forms, deal, t.closerId);
+      if (!form || (t.calvanaFormId && t.calvanaFormId !== form.formId)) {
+        warnings.add(label);
+        continue;
+      }
+    } else if (
+      !closer.calendlyUserUri ||
+      !available?.(missingSource && canReuseOriginal ? t.schedulingLinkUrl : closer.personalEventTypeUri)
     ) {
-      blocking.add(
-        "Set up a return link for " +
-          (closer.fullName || closer.email) +
-          (deal.firstBookingProgramName ? " · " + deal.firstBookingProgramName : "") +
-          ".",
-      );
+      blocking.add("Set up a return link for " + label + ".");
+      continue;
     }
+    pending++;
   }
   const retiring = await retiringLinks(ctx, tenant, target, forms);
   // Neither API exposes the other provider's connected conflict calendars.
@@ -445,7 +444,7 @@ async function switchReview(ctx: QueryCtx, tenant: Doc<"tenants">, target: Booki
           ),
         }
       : undefined;
-  return { blocking: [...blocking], retiring, busy, pending: links.length, confirmation };
+  return { blocking: [...blocking], warnings: [...warnings], retiring, busy, pending, confirmation };
 }
 
 export const previewSwitch = query({

@@ -63,7 +63,7 @@ import {
 } from "../lib/normalization";
 import type { IdentifierType, SocialPlatformType } from "../lib/normalization";
 import { hasCalvanaInvitation } from "../lib/bookingSlots";
-import { issuedWhileSelected } from "../lib/bookingProvider";
+import { issuedWhileSelected, selectedProvider } from "../lib/bookingProvider";
 import { syncOpportunityMeetingsAssignedCloser } from "../lib/syncOpportunityMeetingsAssignedCloser";
 import { buildLeadSearchText } from "../leads/searchTextBuilder";
 import {
@@ -727,6 +727,36 @@ async function syncKnownCustomFieldKeys(
 	});
 }
 
+// A single-use URL sent before switching may have no tracking at all.
+// In that case any older pending link on the follow-up could be redeemed.
+async function checkReturnHost(
+  ctx: MutationCtx,
+  deal: Doc<"opportunities">,
+  host: Id<"users"> | undefined,
+  tracked?: { taskId?: Id<"followUps">; sourceId?: string },
+) {
+  if (host && host === deal.assignedCloserId) return;
+  const tenantId = deal.tenantId;
+  if (tracked) {
+    const workspace = await ctx.db.get("tenants", tenantId);
+    if (workspace && selectedProvider(workspace) === "calvana") blockBooking("booking_target_requires_review");
+  }
+
+  const lastSwitch = await ctx.db.query("bookingProviderChanges")
+    .withIndex("by_tenantId_and_reason_and_version", q => q.eq("tenantId", tenantId).eq("reason", "switch"))
+    .order("desc").first();
+  if (!lastSwitch) return;
+  const pending = await ctx.db.query("followUps")
+    .withIndex("by_opportunityId_and_status_and_reason", q =>
+      q.eq("opportunityId", deal._id).eq("status", "pending"))
+    .take(65);
+  if (pending.length > 64 || pending.some(task =>
+    task.tenantId === tenantId && task.type === "scheduling_link" &&
+    (task.bookingProviderVersion ?? 0) < lastSwitch.version &&
+    (!tracked || (tracked.sourceId ? task.sourceMeetingId === tracked.sourceId : task._id === tracked.taskId))
+  )) blockBooking("booking_target_requires_review");
+}
+
 export const process = internalMutation({
 	args: {
 		tenantId: v.id("tenants"),
@@ -927,6 +957,10 @@ export const process = internalMutation({
 			const targetOpportunity = await ctx.db.get("opportunities", targetOpportunityId);
       if (!targetOpportunity || targetOpportunity.tenantId !== tenantId) blockBooking("invalid_booking_link");
       if (targetOpportunity.updatedAt > now) blockBooking("historical_booking_requires_review");
+      await checkReturnHost(ctx, targetOpportunity, assignedCloserId, {
+        taskId: targetFollowUpId,
+        sourceId: isNoShowRescheduleUtm ? utmParams.utm_content : undefined,
+      });
       // A no-show URL names the missed meeting, not the task. With another
       // live invitation we cannot use the deal-wide "first pending" fallback.
       if (isNoShowRescheduleUtm && positionOf(targetOpportunity) === "booked") {
@@ -1590,6 +1624,7 @@ export const process = internalMutation({
         referenceTime: now,
 			});
     if (existingFollowUp && slackQualifiedOpportunity) blockBooking("ambiguous_booking_target");
+    if (existingFollowUp) await checkReturnHost(ctx, existingFollowUp, assignedCloserId);
 
 		const meetingAssignedCloserId = slackQualifiedOpportunity
 			? assignedCloserId ??
