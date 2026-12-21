@@ -5,6 +5,7 @@ import { query, type QueryCtx } from "../_generated/server";
 import { getCalvana, requireBookingAdmin } from "../lib/bookingProvider";
 import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
 import { WAITING_FOR_EARLIER_BOOKING } from "../pipeline/holdOrder";
+import { checkChange, reviewOnly } from "./cancellation";
 
 type Receipt = Doc<"calvanaReceipts">;
 type Tenant = Id<"tenants">;
@@ -61,12 +62,12 @@ function requestRow(row: Doc<"bookingCommands">) {
   };
 }
 
-function reviewRow(row: Receipt, owner: boolean) {
+function reviewRow(row: Receipt, owner: boolean, checkOnly = !!row.protectedDelivery) {
   return {
     id: row._id, type: row.type, subjectId: row.subjectId, receivedAt: row.receivedAt,
     waitingFor: row.waitingFor, proposal: row.proposal, snapshot: !!row.baseline,
-    mayReview: !row.proposal?.requiresOwner || owner,
-    reason: row.reason === WAITING_FOR_EARLIER_BOOKING
+    checkOnly, mayReview: !checkOnly && (!row.proposal?.requiresOwner || owner),
+    reason: row.protectedDelivery ? checkChange : row.reason === WAITING_FOR_EARLIER_BOOKING
       ? "Waiting for an earlier booking for the same person. This will retry automatically."
       : row.reason,
   };
@@ -169,14 +170,17 @@ export const list = query({
     const history = args.group === "history";
     const page = await receipts(ctx, tenant._id, args.group, args.cutoff)
       .order(history ? "desc" : "asc").paginate({ ...args.paginationOpts, ...pageBounds });
-    const conn = history ? await getCalvana(ctx, tenant._id) : null;
+    const conn = history || page.page.some((r) => r.subjectId.startsWith("bkg_")) ? await getCalvana(ctx, tenant._id) : null;
     const blocked = history && await outstandingCreate(ctx, tenant._id);
     const rows = await Promise.all(page.page.map(async (row) => {
       if (await represented(ctx, row)) return null;
       const related = history && await hasRelatedWork(ctx, row);
+      const checkOnly = !!row.protectedDelivery || (!!conn && row.subjectId.startsWith("bkg_") &&
+        await reviewOnly(ctx, conn, await ctx.db.query("calvanaObjects").withIndex("by_tenantId_and_subjectId",
+          (q) => q.eq("tenantId", tenant._id).eq("subjectId", row.subjectId)).unique()));
       return {
-        ...reviewRow(row, owner), related, blocked,
-        canDismiss: history && !blocked && !related && conn?.workspaceId === row.workspaceId &&
+        ...reviewRow(row, owner, checkOnly), related, blocked,
+        canDismiss: history && !blocked && !related && !checkOnly && conn?.workspaceId === row.workspaceId &&
           !!optionalImport(row, Date.now() - historyAge),
       };
     }));

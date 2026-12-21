@@ -23,6 +23,7 @@ import { originalImport, reviewPerson } from "./inboxQueue";
 import { inspectBookingIdentity } from "../leads/identityResolution";
 import { outsideInitialWindow } from "./routeHistory";
 import { ingest, objectState } from "./inbox";
+import { observeAfterCancellation, reviewOnly } from "./cancellation";
 
 const minute = 60_000;
 const day = 1440 * minute;
@@ -220,6 +221,7 @@ export async function repairContext(
     .order("desc")
     .take(51);
   const blocked =
+    await reviewOnly(ctx, conn, obj) ||
     !!pending ||
     held.length > 25 ||
     held.some((e) => e.waitingFor || e.type === "booking.created") ||
@@ -263,6 +265,11 @@ export const observe = internalMutation({
       return;
     const b = parseCalvanaBooking(JSON.parse(args.raw));
     const obj = await objectState(ctx, args.tenantId, b.id);
+    if (obj?.canceledBeforeImport) {
+      if (args.at >= obj.canceledBeforeImport.reviewedAt || (b.updatedAt ?? 0) > obj.canceledBeforeImport.canceledAt)
+        await observeAfterCancellation(ctx, conn, obj, args.raw);
+      return;
+    }
     if (obj && (obj.checkedAt ?? 0) > args.at) return;
     const m = obj?.meetingId && (await ctx.db.get("meetings", obj.meetingId));
     const unresolved = obj && obj.applied !== obj.observed && obj.reviewedThrough !== obj.observed;

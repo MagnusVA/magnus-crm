@@ -22,7 +22,7 @@ async function current(ctx: QueryCtx, id: Id<"calvanaReceipts">) {
   const { tenant, userId } = await requireBookingAdmin(ctx);
   const row = await ctx.db.get("calvanaReceipts", id);
   const conn = await getCalvana(ctx, tenant._id);
-  if (tenant.status !== "active" || !conn || !row || row.state !== "held" ||
+  if (tenant.status !== "active" || !conn || !row || row.state !== "held" || row.protectedDelivery ||
       tenant._id !== row.tenantId || row.workspaceId !== conn.workspaceId ||
       !row.type.startsWith("booking.") || !row.subjectId.startsWith("bkg_")) throw changed();
   return { row, conn, userId, version: tenant.bookingProviderVersion ?? 0, active: selectedProvider(tenant) === "calvana" };

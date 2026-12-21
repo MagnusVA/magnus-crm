@@ -152,7 +152,7 @@ export function rejectedBooking(error: unknown) {
     return workerIssue(error.data.slice(6));
 }
 
-async function personIssue(ctx: QueryCtx, conn: Scope["conn"], b: CalvanaBooking,
+export async function personIssue(ctx: QueryCtx, conn: Scope["conn"], b: CalvanaBooking,
   route: Scope["setup"]["forms"][number] | undefined, reviewedLead?: Id<"leads">) {
   const { tenantId } = conn;
   const prospectId = b.prospect!.id;
@@ -196,14 +196,15 @@ export async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking,
   if (b.status !== "scheduled" || !startAt || (!proof?.elapsed && startAt <= Date.now()) ||
       (bookedAt !== undefined && bookedAt >= cutover)) return null;
   const obj = proof?.tracking ?? await objectState(ctx, tenantId, id);
-  if (obj?.meetingId || await ctx.db.query("meetings").withIndex("by_tenantId_and_calvanaBookingId",
+  if (obj?.canceledBeforeImport || obj?.meetingId || await ctx.db.query("meetings").withIndex("by_tenantId_and_calvanaBookingId",
     (q) => q.eq("tenantId", tenantId).eq("calvanaBookingId", id)).first()) return null;
 
   const { rows: receipts, capped } = proof ? { rows: proof.rows, capped: false } : await readLiveQueryRows(ctx.db.query("calvanaReceipts")
     .withIndex("by_tenantId_and_subjectId_and_revision", (q) =>
       q.eq("tenantId", tenantId).eq("subjectId", id)), 50);
   const copies = receipts.filter((r) => r.baseline);
-  const events = receipts.filter((r) => !r.baseline);
+  // Only the verified history can account for equivalent, covered deliveries.
+  const events = receipts.filter((r) => !r.baseline && !(proof && r.protectedDelivery?.kind === "alias"));
   const member = conn.catalog.members.find((m) => m.id === b.host?.id);
   const calendar = conn.catalog.calendars.find((c) => c.id === b.calendar?.id);
   const route = setup.forms.find((f) => f.formId === b.form?.id);

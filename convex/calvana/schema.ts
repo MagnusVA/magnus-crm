@@ -182,6 +182,15 @@ export const calvanaTables = {
     snapshotHash: v.optional(v.string()),
     bindingHash: v.optional(v.string()),
     coveredBy: v.optional(v.id("calvanaReceipts")),
+    // Keep the delivery identity separate from the local key of a conflict.
+    // Only reviewed events and equivalent redeliveries can discard the body.
+    protectedDelivery: v.optional(v.object({
+      kind: v.union(v.literal("reviewed"), v.literal("alias"), v.literal("conflict"),
+        v.literal("change"), v.literal("snapshot")),
+      providerId: v.string(),
+      revision: v.number(),
+      digest: v.string(),
+    })),
     proposal: v.optional(
       v.object({
         fromId: v.optional(v.id("meetings")),
@@ -215,6 +224,9 @@ export const calvanaTables = {
     ])
     .index("by_waitingFor", ["waitingFor"])
     .index("by_tenantId_and_eventId", ["tenantId", "eventId"])
+    .index("by_tenantId_and_subjectId_and_type_and_digest", [
+      "tenantId", "subjectId", "type", "protectedDelivery.digest",
+    ])
     .index("by_tenantId_and_subjectId_and_revision", ["tenantId", "subjectId", "revision"])
     .index("by_tenantId_and_state_and_receivedAt", ["tenantId", "state", "receivedAt"])
     .index("by_tenantId_and_state_and_type_and_receivedAt", ["tenantId", "state", "type", "receivedAt"])
@@ -254,6 +266,17 @@ export const calvanaTables = {
     baselineAt: v.optional(v.number()),
     driftReceiptId: v.optional(v.id("calvanaReceipts")),
     reviewedThrough: v.optional(v.number()),
+    // Reviewed history for an invitation that never became a CRM meeting.
+    // The receipt IDs bind the original events, independently of later aliases.
+    canceledBeforeImport: v.optional(v.object({
+      reviewedBy: v.id("users"),
+      reviewedAt: v.number(),
+      canceledAt: v.number(),
+      revision: v.number(),
+      evidence: v.string(),
+      receipts: v.array(v.id("calvanaReceipts")),
+      terminal: v.object({ invitation: v.string(), stable: v.string(), slot: v.string(), status: v.string() }),
+    })),
     // Compare a later rebooking without copying the reviewed URL into CRM records.
     reviewedSourceDigest: v.optional(v.string()),
     // The original receipt keeps the approving user and time. An exact

@@ -7,6 +7,7 @@ import { isInternalUtm } from "../lib/attribution/resolveAttribution";
 import { isRecord } from "../lib/payloadExtraction";
 import { sha256Hex } from "../lib/secretBox";
 import { open, request } from "./api";
+import { bookingFields, canonical, deliveryDigest, terminalDigests } from "./cancellation";
 import { safeTags } from "./bookings";
 import { CalvanaError } from "./client";
 import { answerTypes, maxAnswerLabelLength, parseCalvanaEvent, type CalvanaEvent } from "./events";
@@ -29,6 +30,14 @@ export type OriginalProof = {
   campaign?: { bookingId: string; prospectId: string; tags: NonNullable<ReturnType<typeof safeTags>> };
   digest: string;
 };
+export type CancellationProof = {
+  tracking: Doc<"calvanaObjects">;
+  copy: Receipt;
+  events: { row: Receipt; digest: string }[];
+  terminal: Awaited<ReturnType<typeof terminalDigests>>;
+  canceledAt: number;
+  digest: string;
+};
 
 const limit = 5;
 export const retention = 30 * 86_400_000;
@@ -36,24 +45,6 @@ export const historyLog = v.union(
   v.array(v.string()), v.literal("busy"), v.literal("denied"), v.literal("unavailable"), v.literal("large"), v.literal("changed"),
 );
 type Log = Infer<typeof historyLog>;
-
-// Compare the original JSON, including the full answers, guest addresses and
-// attribution. The booking parser deliberately retains only a subset of these.
-function canonical(value: unknown) {
-  return JSON.stringify(value, (_, item) => isRecord(item)
-    ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]])) : item);
-}
-
-// The provider replaces private portal links with null for a reader without
-// links:read. Never send these capabilities to the browser or use them as proof.
-function bookingFields(raw: unknown): Fields {
-  if (!isRecord(raw)) throw new Error("Invalid booking history");
-  const { links, ...fields } = raw;
-  if (links != null && (!isRecord(links) || Object.entries(links).some(([k, value]) =>
-    !["manage_url", "confirm_url", "join_url", "guest_url"].includes(k) ||
-    (value !== null && typeof value !== "string")))) throw new Error("Invalid booking links");
-  return fields;
-}
 
 async function fingerprint(raw: unknown) {
   if (!isRecord(raw) || !isRecord(raw.data)) throw new Error("Invalid event history");
@@ -215,6 +206,40 @@ function checkedChange(event: BookingEvent, before: Fields, after: Fields, previ
 const elapsedSequence = [
   "booking.created", "booking.updated", "booking.host_joined", "booking.prospect_joined", "booking.outcome_recorded",
 ] as const;
+const canceledSequence = ["booking.created", "booking.updated", "booking.cancelled"];
+const canceled = z.strictObject({
+  status: z.literal("cancelled"), recorded_by: z.enum(["prospect", "host"]),
+  recorded_at: z.iso.datetime({ offset: true }), cancel_reasons: z.array(z.string()),
+});
+
+function cancellationIssue(event: BookingEvent, actor: unknown, fields: Fields, previous: unknown, before?: Fields) {
+  const b = event.booking;
+  const final = event.type === "booking.cancelled";
+  const video = event.type === "booking.updated";
+  const outcome = final && canceled.safeParse(fields.outcome).data;
+  const host = outcome && outcome.recorded_by === "host";
+  if (canonical(actor) !== canonical({
+    type: video ? "system" : host ? "member" : "prospect", reason: video ? "conferencing" : null,
+    member_id: host ? b.host!.id : null, api_key_id: null, app: null,
+  })) return "Check who made the booking and who canceled it in Calvana.";
+  if (fields.booked_by !== null || !b.form || !b.submissionId || b.updatedAt! < b.bookedAt! ||
+      b.updatedAt! > event.timestamp || event.timestamp >= b.startAt!)
+    return "Check the original form and timing of the cancellation in Calvana.";
+  if (!final) {
+    if (b.status !== "scheduled" || fields.attendance !== "upcoming" || fields.outcome !== null || fields.free !== false)
+      return "The call was already changed before the cancellation.";
+    return before ? checkedChange(event, before, fields, previous) : undefined;
+  }
+  if (!before || !outcome || b.status !== "cancelled" || fields.attendance !== "cancelled" ||
+      fields.free !== true || fields.conferencing !== null || Date.parse(outcome.recorded_at) > b.updatedAt! ||
+      Date.parse(outcome.recorded_at) < Date.parse(String(before.updated_at)))
+    return "Check the canceled status, video meeting, availability and cancellation time in Calvana.";
+  if (canonical(previous) !== canonical({ status: "scheduled", attendance: "upcoming", outcome: null }))
+    return "The cancellation doesn’t confirm the previous booking status and attendance.";
+  const changed = difference(before, fields)
+    .filter((key) => !["updated_at", "attendance", "status", "outcome", "free", "conferencing"].includes(key));
+  if (changed.length) return describe(changed);
+}
 const conducted = z.strictObject({
   status: z.literal("conducted"), recorded_by: z.literal("system"),
   recorded_at: z.iso.datetime({ offset: true }), cancel_reasons: z.tuple([]),
@@ -308,11 +333,12 @@ function recordedSource(fields: Fields, booking: BookingEvent["booking"]) {
 export async function compareHistory(
   conn: Connection, rawBooking: unknown, rows: Receipt[], tracking: Doc<"calvanaObjects"> | null,
   log: Log,
-): Promise<{ check: EventCheck; proof?: OriginalProof }> {
+): Promise<{ check: EventCheck; proof?: OriginalProof; cancellation?: CancellationProof }> {
   const changes: string[] = [];
   const hold = (message: string) => ({ check: { verified: false, message, changes } });
   const incomplete = "Magnus can’t verify the waiting events. Check the original booking and sync history.";
-  const real = rows.filter((r) => !r.baseline);
+  const aliases = rows.filter((r) => r.protectedDelivery?.kind === "alias");
+  const real = rows.filter((r) => !r.baseline && r.protectedDelivery?.kind !== "alias");
   const copies = rows.filter((r) => r.baseline);
   if (!Array.isArray(log)) return hold(historyIssue(log));
   if (real.length > limit || copies.length > 16) return hold(historyIssue("large"));
@@ -321,15 +347,19 @@ export async function compareHistory(
       tracking.applied !== -1 || tracking.meetingId || tracking.leadId || tracking.deleted || tracking.lastType ||
       tracking.baselineAt !== undefined || tracking.reviewedThrough !== undefined || tracking.driftReceiptId ||
       tracking.reviewedSourceDigest !== undefined || tracking.campaignReview !== undefined ||
-      tracking.cancellationReviewId || tracking.observed !== real.at(-1)?.revision) return hold(incomplete);
+      tracking.cancellationReviewId || tracking.canceledBeforeImport ||
+      tracking.observed !== real.at(-1)?.revision) return hold(incomplete);
   const snapshots = new Set<string>();
   const events: OriginalProof["events"] = [];
   const elapsed = real.length === elapsedSequence.length && real.every((r, i) => r.type === elapsedSequence[i]);
+  const cancellation = real.length === canceledSequence.length && real.every((r, i) => r.type === canceledSequence[i]);
+  const reviewed: CancellationProof["events"] = [];
+  if (cancellation && copies.length !== 1) return hold("Verify the single schedule copy from before this cancellation.");
   let last: { fields: Fields; event: BookingEvent } | undefined;
   try {
     for (const [i, row] of real.entries()) {
       if (row.tenantId !== conn.tenantId || row.workspaceId !== conn.workspaceId || row.subjectId !== tracking.subjectId ||
-          !row.body || row.fromLog === undefined || row.meetingId || row.coveredBy || row.waitingFor ||
+          !row.body || row.protectedDelivery || row.fromLog === undefined || row.meetingId || row.coveredBy || row.waitingFor ||
           row.proposal?.requiresOwner || row.proposal?.fromId || row.state !== (i === 0 ? "held" : "pending"))
         return hold(incomplete);
       const raw = JSON.parse(await open(conn, "event:" + row.eventId, row.body));
@@ -355,10 +385,16 @@ export async function compareHistory(
       } else {
         if (event.revision <= last.event.revision || event.timestamp < last.event.timestamp ||
             b.updatedAt < last.event.booking.updatedAt!) return hold(incomplete);
-        if (event.type === "booking.cancelled")
+        if (!cancellation && event.type === "booking.cancelled")
           return hold("Calvana recorded a cancellation. Check the current invitation before taking any action.");
       }
-      if (elapsed) {
+      if (cancellation) {
+        if (last && event.revision !== last.event.revision + 1)
+          return hold("A revision is missing from the history of this cancellation.");
+        const issue = cancellationIssue(event, raw.actor, fields, previous, last?.fields);
+        if (issue) return hold(issue);
+        if (i) changes.push(i === 1 ? "Video meeting ready" : "Canceled before the call started");
+      } else if (elapsed) {
         if (b.endAt > Date.now()) return hold("This call hasn’t ended yet. Check it again after its scheduled end.");
         if (last && event.revision !== last.event.revision + 1)
           return hold("A revision is missing from the history of this past call.");
@@ -373,9 +409,10 @@ export async function compareHistory(
         changes.push(event.type === "booking.updated" ? "Video meeting ready" :
           event.type === "booking.confirmed" ? "Invitation confirmed" : "Confirmation withdrawn");
       }
-      if (!elapsed && (b.status !== "scheduled" || b.attendance !== "upcoming" || fields.outcome !== null || b.free !== false))
+      if (!cancellation && !elapsed && (b.status !== "scheduled" || b.attendance !== "upcoming" || fields.outcome !== null || b.free !== false))
         return hold("Check the booking status, attendance and availability in Calvana.");
-      if (copies.length && (!elapsed || i < 2)) snapshots.add(await snapshotHash(b));
+      if (cancellation || aliases.length) reviewed.push({ row, digest: await deliveryDigest(raw) });
+      if (copies.length && ((!elapsed && !cancellation) || i < 2)) snapshots.add(await snapshotHash(b));
       events.push({ row, event });
       last = { fields, event };
     }
@@ -383,11 +420,27 @@ export async function compareHistory(
     const changed = difference(last.fields, bookingFields(rawBooking));
     if (changed.length) return hold(describe(changed));
     const start = last.event.booking.startAt;
-    if (!start || (!elapsed && start <= Date.now())) return hold("The scheduled time has passed. Check attendance in Calvana.");
-    if (copies.some((r) => !optionalImport(r, Infinity) || !snapshots.has(r.snapshotHash!) ||
+    if (!start || (!elapsed && !cancellation && start <= Date.now())) return hold("The scheduled time has passed. Check attendance in Calvana.");
+    if (copies.some((r) => r.tenantId !== conn.tenantId || r.workspaceId !== conn.workspaceId ||
+        r.subjectId !== tracking.subjectId || !optionalImport(r, Infinity) || !snapshots.has(r.snapshotHash!) ||
         (elapsed && (r.receivedAt < last!.event.booking.bookedAt! || r.receivedAt >= start)) ||
         r.proposal?.after !== start))
       return hold("A schedule copy differs from the recorded events. Check the earlier time and host.");
+    if (aliases.some((r) => r.tenantId !== conn.tenantId || r.workspaceId !== conn.workspaceId ||
+        r.subjectId !== tracking.subjectId || r.state !== "ignored" || r.body || r.meetingId || r.waitingFor ||
+        !reviewed.some(({ row, digest }) => row._id === r.coveredBy && row.revision === r.revision &&
+          digest === r.protectedDelivery?.digest))) return hold(incomplete);
+    const digest = await sha256Hex(canonical([tracking, rows.map((r) => ({ ...r, body: undefined })), log]));
+    if (cancellation) {
+      const canceledAt = last.event.booking.outcome?.recordedAt;
+      const [copy] = copies;
+      if (!canceledAt || copy.receivedAt < last.event.booking.bookedAt! || copy.receivedAt > canceledAt ||
+          copy.proposal?.before !== undefined || copy.protectedDelivery) return hold(incomplete);
+      return {
+        check: { verified: true, changes, message: "The original booking, schedule copy and cancellation agree with Calvana." },
+        cancellation: { tracking, copy, events: reviewed, canceledAt, digest, terminal: await terminalDigests(last.fields) },
+      };
+    }
     // Source fields are identical across the saved creation, every allowed
     // update and the live invitation. The display parser drops some URL keys.
     const { setter, booked_by, channel, url_params } = last.fields;
@@ -398,7 +451,6 @@ export async function compareHistory(
       setter !== null && channel !== null && booked_by === null ? safeTags(creation.booking) : undefined;
     const campaign = tags?.utm_source && tags.utm_medium && tags.utm_campaign && !isInternalUtm(tags)
       ? { bookingId: creation.subjectId, prospectId: creation.booking.prospect!.id, tags } : undefined;
-    const digest = await sha256Hex(canonical([tracking, rows.map((r) => ({ ...r, body: undefined })), log]));
     return {
       check: {
         verified: true, changes,
