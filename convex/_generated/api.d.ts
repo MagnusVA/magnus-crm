@@ -150,6 +150,7 @@ import type * as calvana_analyticsContract from "../calvana/analyticsContract.js
 import type * as calvana_api from "../calvana/api.js";
 import type * as calvana_apply from "../calvana/apply.js";
 import type * as calvana_appointmentReview from "../calvana/appointmentReview.js";
+import type * as calvana_bookingCheck from "../calvana/bookingCheck.js";
 import type * as calvana_bookings from "../calvana/bookings.js";
 import type * as calvana_catalog from "../calvana/catalog.js";
 import type * as calvana_client from "../calvana/client.js";
@@ -883,6 +884,7 @@ declare const fullApi: ApiFromModules<{
   "calvana/api": typeof calvana_api;
   "calvana/apply": typeof calvana_apply;
   "calvana/appointmentReview": typeof calvana_appointmentReview;
+  "calvana/bookingCheck": typeof calvana_bookingCheck;
   "calvana/bookings": typeof calvana_bookings;
   "calvana/catalog": typeof calvana_catalog;
   "calvana/client": typeof calvana_client;

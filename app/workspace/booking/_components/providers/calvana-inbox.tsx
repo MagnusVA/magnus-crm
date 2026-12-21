@@ -31,12 +31,16 @@ import { UnfinishedForms } from "./calvana-recovery";
 
 const queue = api.calvana.inboxQueue;
 const UpcomingImportDialog = dynamic(() => import("./upcoming-import-dialog"));
+const BookingCheckDialog = dynamic(() => import("./booking-check-dialog"));
 
 export function CalvanaInbox({ status }: { status: ProviderStatus }) {
   const now = useNow();
   const [selected, setSelected] = useState("attention");
   const [importing, setImporting] = useState(false);
   const importTrigger = useRef<HTMLButtonElement>(null);
+  const [checking, setChecking] = useState(false);
+  const checkTrigger = useRef<HTMLButtonElement>(null);
+  const zone = status.calvana?.timezone ?? "UTC";
   const tab = selected === "forms" && status.selected !== "calvana" ? "attention" : selected;
   const tabs = [
     { id: "attention", title: "Needs attention", icon: CircleAlertIcon, count: status.attentionCount, more: status.moreAttention },
@@ -68,7 +72,10 @@ export function CalvanaInbox({ status }: { status: ProviderStatus }) {
                 </p>
               </div>
               {status.calvana?.approvedAt && !status.calvana.needsRefresh && !status.calvana.syncError ? (
-                <Button ref={importTrigger} size="sm" variant="outline" onClick={() => setImporting(true)}>Review upcoming calls</Button>
+                <div className="flex flex-wrap gap-2">
+                  <Button ref={checkTrigger} size="sm" variant="outline" onClick={() => setChecking(true)}>Check booking</Button>
+                  <Button ref={importTrigger} size="sm" variant="outline" onClick={() => setImporting(true)}>Review upcoming calls</Button>
+                </div>
               ) : (
                 <Link className="text-sm font-semibold underline" href="/workspace/booking/providers?provider=calvana">
                   Check Calvana setup
@@ -93,7 +100,8 @@ export function CalvanaInbox({ status }: { status: ProviderStatus }) {
           )}
         </>
       )}
-      {importing && <UpcomingImportDialog zone={status.calvana?.timezone ?? "UTC"} trigger={importTrigger} close={() => setImporting(false)} />}
+      {importing && <UpcomingImportDialog zone={zone} trigger={importTrigger} close={() => setImporting(false)} />}
+      {checking && <BookingCheckDialog zone={zone} trigger={checkTrigger} close={() => setChecking(false)} />}
     </div>
   );
 }

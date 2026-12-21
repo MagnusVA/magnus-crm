@@ -92,8 +92,8 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-async function fixture() {
-  const { t, tenantId, admin, closer } = await bookingHarness({ transactionLimits: true });
+async function fixture(leadGenTeam = false) {
+  const { t, tenantId, admin, closer } = await bookingHarness({ transactionLimits: true, leadGenTeam });
   const scope = { tenantId, workspaceId };
   const [key, secret, routeHash] = await Promise.all([
     seal(scope, "key", apiKey),
@@ -1114,6 +1114,7 @@ it("freezes a drifted slot until an owner reviews the missing move and keeps bot
 
   const after = await h.state();
   const [, replacement] = after.meetings;
+  expect((await owner.query(api.calvana.bookingCheck.latest, {}))?.id).toBe(booking.id);
   expect(after.meetings).toMatchObject([
     { _id: original._id, status: "canceled", scheduledAt: original.scheduledAt },
     {
@@ -1396,6 +1397,347 @@ it("reads the signed event locally and warns of a same-time Calendly call", asyn
   const result = await h.admin.action(api.calvana.appointmentReview.details, { id });
   expect(result.matches).toMatchObject([{ calls: [{ id: meeting._id, provider: "calendly", sameTime: true, linked: false }] }]);
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it("restricts booking comparison to admins and reads only a matching booking ID", async () => {
+  const h = await fixture();
+  const lookup = api.calvana.bookingCheck.lookup;
+  const remote = {
+    ...booking,
+    prospect: { ...booking.prospect, first_name: "Test", last_name: "Guest", phone: "+12025551000" },
+    answers: [{ question_id: "qst_private", question_text: "Private", type: "text", value: "private-answer" }],
+    url_params: { utm_source: "private-tracking" },
+  };
+  let returnedId = booking.id;
+  const fetch = stubCalvana((url) => {
+    expect(url.pathname).toBe(`/v1/bookings/${booking.id}`);
+    expect(url.search).toBe("");
+    return Response.json({ ...remote, id: returnedId });
+  });
+  const before = await h.state();
+  const connection = await h.connection();
+  await expect(h.t.action(lookup, { id: booking.id })).rejects.toThrow("Not authenticated");
+  await expect(h.closer.action(lookup, { id: booking.id })).rejects.toThrow("Insufficient permissions");
+  await expect(h.closer.query(api.calvana.bookingCheck.latest, {})).rejects.toThrow("Insufficient permissions");
+  for (const id of ["bkg_", "pro_sync", "bkg_../bookings", "bkg_123%2F", `bkg_${"a".repeat(129)}`]) {
+    await expect(h.admin.action(lookup, { id })).rejects.toThrow("Enter a Calvana booking ID");
+  }
+  expect(fetch).not.toHaveBeenCalled();
+
+  const result = await h.admin.action(lookup, { id: ` ${booking.id} ` });
+  expect(result).toMatchObject({
+    id: booking.id, checkedAt: now,
+    current: { name: "Test Guest", email: remote.prospect.email, phone: remote.prospect.phone },
+  });
+  const output = JSON.stringify(result);
+  for (const value of [remote.prospect.id, "private-answer", "private-tracking", apiKey, connection!.key, connection!.secret]) {
+    expect(output).not.toContain(value);
+  }
+
+  returnedId = "bkg_another";
+  await expect(h.admin.action(lookup, { id: booking.id })).rejects.toThrow(/booking.*changed/i);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(await h.state()).toEqual(before);
+  expect(await h.connection()).toEqual(connection);
+  expect(await h.t.run(({ db }) => db.query("bookingCommands").take(1))).toEqual([]);
+  const budgets = await h.t.run(({ db }) => db.query("calvanaBudgets").take(5));
+  expect(budgets.map(({ name, count }) => ({ name, count }))).toEqual([
+    { name: "read", count: 2 }, { name: "read/hour", count: 2 },
+  ]);
+});
+
+it.each([
+  {
+    changed: "admin access",
+    update: (h: Fixture) => h.t.run(({ db }) => db.patch("users", h.adminId, { isActive: false })),
+  },
+  {
+    changed: "the authenticated actor",
+    update: (h: Fixture) => h.t.run(async ({ db }) => {
+      await db.patch("users", h.adminId, { workosUserId: "user_former_admin" });
+      await db.patch("users", h.closerId, { workosUserId: "user_admin", role: "tenant_admin" });
+    }),
+  },
+  {
+    changed: "the provider version",
+    update: (h: Fixture) => h.t.run(({ db }) => db.patch("tenants", h.tenantId, { bookingProviderVersion: 1 })),
+  },
+  {
+    changed: "the connection workspace",
+    update: (h: Fixture) => h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { workspaceId: "wsp_other" })),
+  },
+  {
+    changed: "the connection generation",
+    update: (h: Fixture) => h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { generation: 2 })),
+  },
+  {
+    changed: "admin access before a missing-booking response",
+    missing: true,
+    update: (h: Fixture) => h.t.run(({ db }) => db.patch("users", h.adminId, { isActive: false })),
+  },
+])("withholds booking comparison after $changed changes during the read", async ({ update, missing }) => {
+  const h = await fixture();
+  const before = await h.state();
+  const started = deferred<void>();
+  const response = deferred<Response>();
+  const fetch = stubCalvana(() => {
+    started.resolve();
+    return response.promise;
+  });
+  const checking = h.admin.action(api.calvana.bookingCheck.lookup, { id: booking.id });
+  try {
+    expect(await Promise.race([started.promise, checking])).toBeUndefined();
+    await update(h);
+  } finally {
+    response.resolve(missing ? Response.json({ code: "resource_not_found" }, { status: 404 }) : Response.json(booking));
+  }
+  await expect(checking).rejects.toThrow(/changed|inactive|permissions/i);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(await h.state()).toEqual(before);
+});
+
+it("shows a normalized Instagram match in booking comparison without exposing the person in bulk preview", async () => {
+  const h = await fixture();
+  const remote = await withInstagramForm(h);
+  const email = "existing@example.org";
+  const name = "Private CRM Name";
+  const leadId = await seedPerson(h, email, name, handle);
+  const before = await h.state();
+  const fetch = stubCalvana((url) => {
+    if (url.pathname === "/v1/bookings") return page([remote]);
+    expect(url.pathname).toBe(`/v1/bookings/${remote.id}`);
+    return Response.json(remote);
+  });
+
+  const preview = await h.admin.action(api.calvana.upcoming.preview, {});
+  expect(preview.rows).toMatchObject([{ id: remote.id, issue: expect.stringMatching(/Instagram/i) }]);
+  expect(preview.rows[0].key).toBeUndefined();
+  const output = JSON.stringify(preview).toLowerCase();
+  for (const value of [leadId, email, name, handle, remote.prospect.email]) {
+    expect(output).not.toContain(value.toLowerCase());
+  }
+
+  const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+  expect(result).toMatchObject({ person: { id: leadId, via: expect.stringMatching(/Instagram/i), deals: [] } });
+  expect(result.linked).toBeUndefined();
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(await h.state()).toEqual(before);
+
+  await observeBooking(h, remote);
+  const id = (await h.state()).receipts[0]._id;
+  const details = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(details.matches).toEqual([{ name, calls: [] }]);
+  expect(details.instagram).toBe(handle);
+});
+
+it.each(["free text", "mismatched submission", "deleted submission"])(
+  "does not display or match a configured handle from %s", async (source) => {
+    const h = await fixture();
+    const remote = { ...await withInstagramForm(h), submission_id: "sub_handle" };
+    const answer = source === "free text" ? "My private answer says call me on Friday" : handle;
+    remote.answers[0].value = answer;
+    await seedPerson(h, "unrelated@example.org", "Unrelated person", answer.toLowerCase());
+    if (source !== "free text") await h.t.run(({ db }) => db.insert("calvanaObjects", {
+      tenantId: h.tenantId, workspaceId, subjectId: remote.submission_id, observed: 1, applied: 1,
+      bookingId: source === "mismatched submission" ? "bkg_unrelated" : remote.id,
+      deleted: source === "deleted submission",
+    }));
+    await observeBooking(h, remote);
+    stubCalvana(() => Response.json(remote));
+    const id = (await h.state()).receipts[0]._id;
+    const details = await h.admin.action(api.calvana.appointmentReview.details, { id });
+    expect(details.instagram).toBeUndefined();
+    expect(details.matches).toEqual([]);
+    expect(JSON.stringify(details).toLowerCase()).not.toContain(answer.toLowerCase());
+    const check = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+    expect(check.current.instagram).toBeUndefined();
+    expect(check.person).toBeUndefined();
+    expect(JSON.stringify(check).toLowerCase()).not.toContain(answer.toLowerCase());
+  },
+);
+
+it("does not treat a backdated identifier from a Calvana import as prior Instagram evidence", async () => {
+  const h = await fixture();
+  const remote = await withInstagramForm(h);
+  await seedPerson(h, "another@example.org", "Private Name", handle);
+  await h.t.run(async ({ db }) => {
+    const ig = (await db.query("leadIdentifiers").take(3)).find((r) => r.type === "instagram")!;
+    await db.patch("leadIdentifiers", ig._id, {
+      createdAt: Date.parse(remote.booked_at) - hour, source: "calvana_booking",
+    });
+  });
+  stubCalvana(() => Response.json(remote));
+  const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+  expect(result.person?.via).toBe("Instagram");
+  expect(result.person?.evidence).toEqual([]);
+  expect(result.warnings).toContain("Magnus recorded the handle after this call was booked.");
+});
+
+it("distinguishes an earlier Instagram capture from a voided submission in the booking check", async () => {
+  const h = await fixture(true);
+  const remote = await withInstagramForm(h);
+  vi.setSystemTime(Date.parse(remote.booked_at) - hour);
+  await h.admin.mutation(api.leadGen.capture.submit, {
+    source: "instagram", rawHandleOrProfileUrl: handle, originKind: "follower",
+  });
+  vi.setSystemTime(now);
+  stubCalvana(() => Response.json(remote));
+  const lookup = () => h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+  const result = await lookup();
+  expect(result.person?.evidence).toContain("Instagram captured by Lead Gen before booking");
+  await h.t.run(async ({ db }) => {
+    const submission = await db.query("leadGenSubmissions").first();
+    await db.patch("leadGenSubmissions", submission!._id, { voidedAt: now });
+  });
+  const after = await lookup();
+  expect(after.person?.id).toBe(result.person?.id);
+  expect(after.person?.evidence).not.toContain("Instagram captured by Lead Gen before booking");
+});
+
+async function comparisonSnapshot(h: Fixture) {
+  const remote = {
+    ...preConnectionBooking,
+    id: "bkg_reviewed_snapshot",
+    start_at: movedBooking.start_at,
+    end_at: movedBooking.end_at,
+    prospect: { id: "pro_reviewed_snapshot", email: "snapshot@example.com" },
+    url_params: { utm_source: "private-tracking" },
+  };
+  await observeBooking(h, remote);
+  const receipt = (await h.state()).receipts.find((row) => row.subjectId === remote.id)!;
+  stubCalvana((url) => {
+    expect(url.pathname).toBe(`/v1/bookings/${remote.id}`);
+    return Response.json(remote);
+  });
+  await h.admin.mutation(api.calvana.inbox.review, { id: receipt._id, decision: "retry" });
+  await h.process(receipt._id);
+  const state = await h.state();
+  expect(state.receipts.find((row) => row._id === receipt._id)).toMatchObject({
+    state: "applied", type: "booking.snapshot", baseline: true,
+  });
+  return { remote, state };
+}
+
+it("compares an applied snapshot with its verified CRM link and no booking acquisition credit", async () => {
+  const h = await fixture();
+  const { remote, state: before } = await comparisonSnapshot(h);
+  const [meeting] = before.meetings;
+  const [deal] = before.deals;
+  const credits = () => h.t.run(({ db }) => db.query("dealAttributions").take(10));
+  const originalCredits = await credits();
+  expect(meeting.utmParams).toBeUndefined();
+  expect(originalCredits.some((credit) => credit.source.kind === "booking_utm")).toBe(false);
+  const lookup = api.calvana.bookingCheck.lookup;
+  const result = await h.admin.action(lookup, { id: remote.id });
+  expect(result).toMatchObject({
+    id: remote.id,
+    history: { held: 0, pending: 0, applied: 1 },
+    linked: {
+      id: meeting._id, at: meeting.scheduledAt, sameSlot: true, stage: deal.stage, outcome: deal.outcome,
+      program: "Sales", acquisition: "No DM credit on this call",
+    },
+  });
+  expect(deal.stage).toBe("booked");
+  expect(JSON.stringify(result)).not.toContain("private-tracking");
+  expect(await h.state()).toEqual(before);
+  expect(await credits()).toEqual(originalCredits);
+
+  await h.t.run(({ db }) => db.patch("meetings", meeting._id, { calvanaBookingId: "bkg_other" }));
+  const inconsistent = await h.state();
+  const mismatch = await h.admin.action(lookup, { id: remote.id });
+  expect(mismatch.linked).toBeUndefined();
+  expect(mismatch.warnings).toEqual(expect.arrayContaining([expect.stringMatching(/link|record/i)]));
+  expect(await h.state()).toEqual(inconsistent);
+});
+
+it("shows actionable hold reasons without exposing an unknown worker error", async () => {
+  const h = await fixture();
+  await observeBooking(h, preConnectionBooking);
+  const [receipt] = (await h.state()).receipts;
+  stubCalvana(() => Response.json(preConnectionBooking));
+  const read = () => h.admin.action(api.calvana.bookingCheck.lookup, { id: preConnectionBooking.id });
+  expect((await read()).history.reasons).toEqual([expect.stringMatching(/unlinked schedule copy/i)]);
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", receipt._id, {
+    reason: "The original scheduling task was already used or changed.",
+  }));
+  expect((await read()).history.reasons).toEqual([expect.stringMatching(/scheduling task.*return link/i)]);
+  const missingMove = "A prior move or transfer is missing. Replay the booking history.";
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", receipt._id, { reason: missingMove }));
+  expect((await read()).history.reasons).toEqual([missingMove]);
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", receipt._id, { reason: "private worker message" }));
+  const next = await read();
+  expect(next.history.held).toBe(1);
+  expect(JSON.stringify(next)).not.toContain("private worker message");
+});
+
+it("shows a previous meeting for a returning prospect without treating it as an identity match", async () => {
+  const h = await trackedBooking();
+  const [call] = (await h.state()).meetings;
+  const remote = { ...movedBooking, id: "bkg_return", prospect: { id: booking.prospect.id, email: "new@example.org" } };
+  stubCalvana(() => Response.json(remote));
+  const read = () => h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+  const result = await read();
+  expect(result.previous).toMatchObject({ id: call._id, at: call.scheduledAt, stage: "booked", outcome: "open" });
+  expect(result.linked).toBeUndefined();
+  expect(result.person).toBeUndefined();
+  expect(JSON.stringify(result)).not.toContain(booking.prospect.email);
+  const [object] = (await h.state()).objects;
+  await h.t.run(({ db }) => db.patch("calvanaObjects", object._id, { workspaceId: "wsp_another" }));
+  expect((await read()).previous).toBeUndefined();
+});
+
+it("suggests a linked live creation for booking comparison ahead of newer updates and applied snapshots", async () => {
+  const h = await trackedBooking();
+  const [signed] = (await h.state()).receipts;
+  vi.setSystemTime(now + 60_000);
+  const { state } = await comparisonSnapshot(h);
+  expect(state.receipts[1].receivedAt).toBeGreaterThan(signed.receivedAt);
+  await h.t.run(async ({ db }) => {
+    for (let i = 0; i < 65; i++) await db.insert("calvanaReceipts", {
+      tenantId: h.tenantId, workspaceId, subjectId: "sub_later", eventId: "evt_later_" + i,
+      type: "submission.updated", revision: i, state: "applied", receivedAt: Date.now(), occurredAt: Date.now(),
+    });
+  });
+  const latest = api.calvana.bookingCheck.latest;
+  expect(await h.admin.query(latest, {})).toEqual({ id: booking.id, receivedAt: signed.receivedAt });
+  await h.t.run(({ db }) => db.patch("tenants", h.tenantId, { bookingProvider: "calendly" }));
+  expect(await h.admin.query(latest, {})).toBeNull();
+  await h.t.run(({ db }) => db.patch("tenants", h.tenantId, { bookingProvider: "calvana" }));
+  vi.setSystemTime(now + hour);
+  expect(await h.admin.query(latest, {})).toBeNull();
+  vi.setSystemTime(now + 60_000);
+  expect((await h.admin.query(latest, {}))?.id).toBe(booking.id);
+
+  const object = state.objects.find((row) => row.subjectId === booking.id)!;
+  await h.t.run(({ db }) => db.patch("calvanaObjects", object._id, { meetingId: undefined }));
+  expect(await h.admin.query(latest, {})).toBeNull();
+});
+
+it("reads the current linked meeting directly past the bounded history of replaced calls", async () => {
+  const h = await trackedBooking();
+  const before = await h.state();
+  const [call] = before.meetings;
+  const { _id, _creationTime: _unused, ...fields } = call;
+  const currentId = await h.t.run(async ({ db }) => {
+    await db.patch("meetings", _id, { status: "canceled" });
+    await db.insert("dealAttributions", {
+      tenantId: h.tenantId, opportunityId: fields.opportunityId, role: "dm_team",
+      source: { kind: "booking_utm" }, meetingId: _id, meetingScheduledAt: fields.scheduledAt,
+      attributedAt: fields.createdAt, createdAt: now,
+    });
+    for (let i = 0; i < 16; i++) await db.insert("meetings", { ...fields, status: "canceled" });
+    const meetingId = await db.insert("meetings", fields);
+    await db.patch("calvanaObjects", before.objects[0]._id, { meetingId });
+    return meetingId;
+  });
+  stubCalvana(() => Response.json(booking));
+  const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: booking.id });
+  expect(result.linked?.id).toBe(currentId);
+  expect(result.linked?.acquisition).toBe("No DM credit on this call");
+  expect(result.linked?.original).toMatchObject({
+    id: _id, at: fields.scheduledAt, status: "canceled", acquisition: "DM credit recorded on this call",
+  });
+  expect(result.warnings).toContain("Some records could not be checked. Review this booking before making changes.");
 });
 
 it.each(["move", "restore"])("shows the actual closer after a remap for a %s", async (operation) => {

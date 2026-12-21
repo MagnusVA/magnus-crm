@@ -37,17 +37,22 @@ type Result = { imported: boolean; issue?: string };
 type Receipt = Doc<"calvanaReceipts">;
 type Candidate = { row: Row; copies: Receipt[]; signed?: { receipt: Receipt; raw: string } };
 
-const connection = {
+export const connection = {
   tenantId: v.id("tenants"), userId: v.id("users"), generation: v.number(), workspaceId: v.string(),
 };
 
-async function scope(ctx: QueryCtx, expected?: ObjectType<typeof connection>) {
-  const { tenant, userId } = await requireBookingAdmin(ctx);
+export async function activeSetup(ctx: QueryCtx, tenant: Doc<"tenants">) {
   const conn = await getCalvana(ctx, tenant._id);
   if (tenant.status !== "active" || selectedProvider(tenant) !== "calvana" ||
-      !conn?.mappings || !approved(conn) || conn.syncError) {
-    throw new ConvexError("Check the Calvana connection and confirm the setup in Booking before importing.");
-  }
+      !conn?.mappings || !approved(conn) || conn.syncError) return null;
+  return { conn, setup: conn.mappings };
+}
+
+export async function scope(ctx: QueryCtx, expected?: ObjectType<typeof connection>) {
+  const { tenant, userId } = await requireBookingAdmin(ctx);
+  const active = await activeSetup(ctx, tenant);
+  if (!active) throw new ConvexError("Check the Calvana connection and confirm the setup in Booking before continuing.");
+  const { conn, setup } = active;
   if (expected && (expected.userId !== userId || expected.tenantId !== tenant._id ||
       expected.workspaceId !== conn.workspaceId || expected.generation !== conn.generation)) {
     throw new ConvexError("The Calvana connection changed. Check upcoming calls again.");
@@ -69,7 +74,7 @@ async function scope(ctx: QueryCtx, expected?: ObjectType<typeof connection>) {
         (!first || initial.changedAt <= first.changedAt)) cutover = initial.changedAt;
   }
   return {
-    conn, setup: conn.mappings, version: tenant.bookingProviderVersion ?? 0, cutover,
+    conn, setup, version: tenant.bookingProviderVersion ?? 0, cutover,
     actor: { tenantId: tenant._id, userId, workspaceId: conn.workspaceId, generation: conn.generation },
   };
 }
@@ -135,7 +140,7 @@ const issues = {
 
 // Worker errors can contain private identity evidence. Only translate known
 // business outcomes, and let authentication, transport and unexpected errors surface.
-function workerIssue(reason?: string) {
+export function workerIssue(reason?: string) {
   switch (reason) {
     case "phone_match_new_email": return issues.phoneChange;
     case "identity_conflict":
@@ -152,7 +157,7 @@ function workerIssue(reason?: string) {
   }
 }
 
-function rejectedBooking(error: unknown) {
+export function rejectedBooking(error: unknown) {
   const reason = blockedReason(error);
   if (reason) return workerIssue(reason);
   if (error instanceof ConvexError && typeof error.data === "string" && error.data.startsWith("Hold: "))

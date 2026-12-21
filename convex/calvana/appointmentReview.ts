@@ -1,4 +1,5 @@
 import { ConvexError, v, type ObjectType } from "convex/values";
+import { normalizeInstagramHandle } from "../../lib/lead-gen/instagram-handle";
 import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import { action, internalQuery, type QueryCtx } from "../_generated/server";
@@ -7,6 +8,7 @@ import { getCalvana, requireBookingAdmin } from "../lib/bookingProvider";
 import { isPlaceholderEmail, normalizeEmail, normalizePhone } from "../lib/normalization";
 import { requireIdentity } from "../requireIdentity";
 import { open, providerError, request } from "./api";
+import { submissionMismatch } from "./bookings";
 import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking } from "./events";
 import { objectState } from "./inbox";
 import { repairContext, snapshotHash } from "./sync";
@@ -32,14 +34,15 @@ export const source = internalQuery({
 // This is a read-only duplicate warning. The identity resolver also writes
 // identifiers and must only run during actual ingestion.
 export async function crmMatches(ctx: QueryCtx, tenantId: Id<"tenants">, booking: {
-  id: string; prospectId?: string; email?: string; phone?: string; start?: number;
+  id: string; prospectId?: string; email?: string; phone?: string; instagram?: string; start?: number;
 }) {
   const ids = new Set<Id<"leads">>();
   let partial = false;
   const email = booking.email && normalizeEmail(booking.email);
   const phone = booking.phone && normalizePhone(booking.phone);
-  for (const type of ["email", "phone"] as const) {
-    const value = type === "email" ? email : phone;
+  const contact = { email, phone, instagram: booking.instagram };
+  for (const type of ["email", "phone", "instagram"] as const) {
+    const value = contact[type];
     if (!value || (type === "email" && isPlaceholderEmail(value))) continue;
     const hits = await ctx.db.query("leadIdentifiers").withIndex("by_tenantId_and_type_and_value",
       (q) => q.eq("tenantId", tenantId).eq("type", type).eq("value", value)).take(5);
@@ -101,6 +104,7 @@ const check = {
   bookingId: v.string(), prospectId: v.optional(v.string()), email: v.optional(v.string()),
   phone: v.optional(v.string()), start: v.optional(v.number()), end: v.optional(v.number()), calendarId: v.optional(v.string()),
   hostId: v.optional(v.string()),
+  submissionId: v.optional(v.string()), formId: v.optional(v.string()), instagram: v.optional(v.string()),
 };
 
 async function context(ctx: QueryCtx, args: ObjectType<typeof check>) {
@@ -131,8 +135,13 @@ async function context(ctx: QueryCtx, args: ObjectType<typeof check>) {
         (obj && (obj.driftReceiptId !== row._id || !row.proposal?.requiresOwner)))
       stale = "Magnus has newer records or pending changes for this booking.";
   }
+  const submission = args.submissionId ? await objectState(ctx, conn.tenantId, args.submissionId) : null;
+  if (submission && submission.workspaceId !== conn.workspaceId) throw changed();
+  const instagram = submission && (submission.deleted || submissionMismatch(submission, args))
+    ? undefined : args.instagram;
   return {
-    ...await crmMatches(ctx, conn.tenantId, { ...args, id: args.bookingId }),
+    ...await crmMatches(ctx, conn.tenantId, { ...args, instagram, id: args.bookingId }),
+    instagram,
     stale, meetingId: existing?._id,
     closer: closer?.tenantId === conn.tenantId ? closer.fullName || closer.email : undefined,
     program: existing ? (existing.bookingProgramMappingStatus === "direct" ? "Direct · unassigned" : existing.bookingProgramName)
@@ -173,12 +182,17 @@ export const details = action({
         booking = event.booking;
       }
       if (booking.id !== row.subjectId) throw changed();
+      const question = conn.mappings?.forms.find((form) => form.formId === booking.form?.id)?.handleQuestion;
+      const answer = question && booking.answers?.find((item) => item.id === question);
       const local = await ctx.runQuery(internal.calvana.appointmentReview.verify, {
         id, tenantId: conn.tenantId, userId, version, generation: conn.generation, workspaceId: conn.workspaceId,
         eventId: row.eventId, reviewedAt: row.reviewedAt, proposalVersion: row.proposal?.setupVersion,
         digest: row.baseline ? await snapshotHash(booking) : undefined, bookingId: booking.id,
         prospectId: booking.prospect?.id, email: booking.prospect?.email, phone: booking.prospect?.phone,
         calendarId: booking.calendar?.id, hostId: booking.host?.id, start: booking.startAt, end: booking.endAt,
+        submissionId: booking.submissionId ?? undefined, formId: booking.form?.id,
+        instagram: answer && answer.type === "text" && answer.value.length <= 256
+          ? normalizeInstagramHandle(answer.value) : undefined,
       });
       return { ...labels(conn, booking), ...local };
     } catch (error) {
