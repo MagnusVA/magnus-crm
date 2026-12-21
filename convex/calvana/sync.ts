@@ -16,6 +16,7 @@ import { request } from "./api";
 import { book, bookingInputs, evidence, hold, type ReviewedTarget } from "./bookings";
 import { applySlot } from "./apply";
 import { CalvanaError } from "./client";
+import { CATALOG_REFRESH_INTERVAL } from "./catalog";
 import { discardSetup } from "./connections";
 import { parseCalvanaBooking, type CalvanaBooking } from "./events";
 import { originalImport, reviewPerson } from "./inboxQueue";
@@ -44,10 +45,12 @@ export const tick = internalMutation({
     for (const c of batch.page) {
       const tenantId = c.tenantId;
       if ((await ctx.db.get("tenants", tenantId))?.status !== "active") continue;
-      if (now - c.checkedAt >= 10 * minute) {
-        await ctx.scheduler.runAfter(0, internal.calvana.connections.refreshScheduled, { tenantId });
-      }
       await ctx.scheduler.runAfter(0, internal.calvana.sync.pull, { tenantId });
+      if (now - c.checkedAt >= CATALOG_REFRESH_INTERVAL) {
+        // Leave the queued job compatible with the previous worker. The job
+        // chooses the current connection and rechecks freshness when it runs.
+        await ctx.scheduler.runAfter(20_000, internal.calvana.connections.refreshScheduled, { tenantId });
+      }
       const stale = await ctx.db
         .query("calvanaReceipts")
         .withIndex("by_tenantId_and_state_and_receivedAt", (q) =>

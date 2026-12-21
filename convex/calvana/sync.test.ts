@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { ConvexError } from "convex/values";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { bookingHarness } from "../../tests/bookingHarness";
 import { api, internal } from "../_generated/api";
@@ -13,7 +14,7 @@ import { bookedProgramPatch } from "../pipeline/bookedProgram";
 import { reconcileBookingFact, recordBookingFact } from "../pipeline/bookingFacts";
 import { recordInsertedBooking, syncLeadFromBooking } from "../pipeline/inviteeCreated";
 import { expireStaleSlackOpportunity } from "../slack/staleExpiry";
-import { seal } from "./api";
+import { CatalogReservations, request, seal } from "./api";
 import type { CalvanaEventType } from "./events";
 import { reviewPerson } from "./inboxQueue";
 
@@ -208,6 +209,191 @@ async function fixture(leadGenTeam = false) {
       })),
   };
 }
+
+it("starts sync immediately and staggers a due catalog refresh for the same connection", async () => {
+  const h = await fixture();
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { checkedAt: now - hour }));
+  await h.t.mutation(internal.calvana.sync.tick, {});
+  const jobs = await h.t.run(({ db }) => db.system.query("_scheduled_functions").take(10));
+  expect(jobs.find((j) => j.name === "calvana/sync:pull")).toMatchObject({ scheduledTime: now });
+  const refresh = jobs.find((j) => j.name === "calvana/connections:refreshScheduled");
+  expect(refresh?.scheduledTime).toBeGreaterThan(now);
+  expect(refresh?.scheduledTime).toBeLessThan(now + 120_000);
+  // A worker from before the rollout can still execute this queued job.
+  expect(refresh?.args).toEqual([{ tenantId: h.tenantId }]);
+});
+
+it.each(["already checked", "reconnected"])("skips a delayed refresh when %s", async (scenario) => {
+  const h = await fixture();
+  if (scenario === "reconnected")
+    await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { generation: 2, checkedAt: now - 1_000 }));
+  const before = await h.connection();
+  const fetch = stubCalvana(() => new Response("", { status: 403 }));
+  const job = { tenantId: h.tenantId };
+  await h.t.action(internal.calvana.connections.refreshScheduled, job);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await h.connection()).toEqual(before);
+});
+
+it("keeps a delayed scope denial until a later good refresh without backdating its checkpoint", async () => {
+  const h = await fixture();
+  const update = internal.calvana.connections.updateCatalog;
+  const scope = { tenantId: h.tenantId, generation: 1 };
+  const denial = { ...scope, checkedAt: now + 1_000, error: "insufficient_scope" };
+  const newer = { ...scope, checkedAt: now + 2_000, error: "configuration_changed" };
+  const catalog = (await h.connection())!.catalog;
+  await h.t.mutation(update, newer);
+  await h.t.mutation(update, { ...denial, generation: 0 });
+  expect((await h.connection())?.error).toBe("configuration_changed");
+  await h.t.mutation(update, denial);
+  expect(await h.connection()).toMatchObject({
+    checkedAt: newer.checkedAt, lastGoodCatalogAt: now, error: "insufficient_scope",
+  });
+  await h.t.mutation(update, { ...scope, checkedAt: now + 3_000, catalog });
+  await h.t.mutation(update, denial);
+  expect((await h.connection())?.error).toBeUndefined();
+  await h.t.mutation(update, { ...newer, checkedAt: now + 4_000 });
+  await h.t.mutation(update, denial);
+  expect((await h.connection())?.error).toBe("configuration_changed");
+});
+
+it("never shortens an active Calvana cooldown when responses finish out of order", async () => {
+  const h = await fixture();
+  const args = { tenantId: h.tenantId, generation: 1, bucket: "read" as const };
+  const reserve = () => h.t.mutation(internal.calvana.api.reserve, args);
+  expect(await reserve()).toBe(0);
+  await h.t.mutation(internal.calvana.api.waitUntilReset, { ...args, delayMs: 90_000 });
+  vi.setSystemTime(now + 10_000);
+  await h.t.mutation(internal.calvana.api.waitUntilReset, { ...args, delayMs: 2_000 });
+  expect(await reserve()).toBe(80_000);
+  vi.setSystemTime(now + 90_000);
+  expect(await reserve()).toBe(0);
+});
+
+it("keeps provider cooldowns visible to the previous worker and restores the local window once", async () => {
+  const h = await fixture();
+  const args = { tenantId: h.tenantId, generation: 1, bucket: "read" as const };
+  const counter = () => h.t.run(({ db }) => db.query("calvanaBudgets")
+    .withIndex("by_tenantId_and_name", (q) => q.eq("tenantId", h.tenantId).eq("name", "read")).unique());
+  const reserve = () => h.t.mutation(internal.calvana.api.reserve, args);
+  expect(await reserve()).toBe(0);
+  await h.t.mutation(internal.calvana.api.waitUntilReset, { ...args, delayMs: 2_000 });
+  vi.setSystemTime(now + 1_000);
+  await h.t.mutation(internal.calvana.api.waitUntilReset, { ...args, delayMs: 3_000 });
+  expect(await counter()).toMatchObject({ count: Number.MAX_SAFE_INTEGER, resetAt: now + 4_000 });
+  vi.setSystemTime(now + 4_000);
+  expect(await reserve()).toBe(0);
+  expect(await reserve()).toBe(0);
+  expect(await counter()).toMatchObject({ count: 3, resetAt: now + 60_000 });
+  await h.t.mutation(internal.calvana.api.waitUntilReset, { ...args, delayMs: 1_000 });
+  vi.setSystemTime(now + 5_000);
+  expect(await reserve()).toBe(0);
+  expect(await counter()).toMatchObject({ count: 4, resetAt: now + 60_000 });
+});
+
+it("resumes after a short provider cooldown without refilling the current local window", async () => {
+  const h = await fixture();
+  const args = { tenantId: h.tenantId, generation: 1, bucket: "read" as const };
+  await h.t.run(({ db }) => db.insert("calvanaBudgets", {
+    tenantId: h.tenantId, name: "read", count: 299, resetAt: now + 60_000,
+  }));
+  await h.t.mutation(internal.calvana.api.waitUntilReset, { ...args, delayMs: 2_000 });
+  const reserve = () => h.t.mutation(internal.calvana.api.reserve, { ...args, bucket: "availability" });
+  expect(await reserve()).toBe(2_000);
+  vi.setSystemTime(now + 2_000);
+  expect(await reserve()).toBe(0);
+  expect(await reserve()).toBe(58_000);
+});
+
+it.each(["calvanaConnections", "calvanaBudgets"])("retries a conflicting %s reservation before sending the GET", async (table) => {
+  const h = await fixture();
+  const conn = (await h.connection())!;
+  const fetch = stubCalvana(() => Response.json({ ok: true }));
+  const catalog = new CatalogReservations();
+  let attempts = 0;
+  // Inject the mutation boundary error. convex-test serializes database writes.
+  const result = h.t.action(async (ctx) => request({
+    ...ctx,
+    runMutation: (ref, ...args) => {
+      if (++attempts === 1)
+        throw new Error(`Documents read from or written to the "${table}" table changed while this mutation was being run and on every subsequent retry.`);
+      return ctx.runMutation(ref, ...args);
+    },
+  }, conn, "/workspace", { catalog }));
+  await vi.waitFor(() => expect(attempts).toBe(1), { interval: 5 });
+  expect(fetch).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(200);
+  expect(await result).toEqual({ ok: true });
+  expect(attempts).toBe(2);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  const counts = await h.t.run(({ db }) => db.query("calvanaBudgets").take(4));
+  expect(counts.map((row) => row.count)).toEqual([1, 1]);
+});
+
+it.each(["conflict", "unknown", "changed connection", "deadline"])(
+  "stops further catalog reservations after a %s", async (kind) => {
+    const catalog = new CatalogReservations();
+    if (kind === "deadline") vi.setSystemTime(now + 120_000);
+    const take = vi.fn(async () => {
+      if (kind === "changed connection") throw new ConvexError("Booking connection changed.");
+      if (kind === "unknown") throw new Error("Unknown fault");
+      throw new Error("Documents changed while this mutation was being run");
+    });
+    const failed = Promise.allSettled([catalog.take(take), catalog.take(take)]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect((await failed).map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(take).toHaveBeenCalledTimes(kind === "deadline" ? 0 : kind === "conflict" ? 3 : 1);
+  },
+);
+
+it.each([
+  { elapsed: 900, queued: 0 }, { elapsed: 1_500, queued: 0 },
+  { elapsed: 900, queued: 50 }, { elapsed: 900, queued: 200 },
+])("keeps the original cooldown after a $elapsed ms failure and $queued ms queue delay", async ({ elapsed, queued }) => {
+  const h = await fixture();
+  const conn = (await h.connection())!;
+  const fetch = stubCalvana(() => Response.json({ code: "rate_limited" }, {
+    status: 429, headers: { "Retry-After": "1" },
+  }));
+  let calls = 0;
+  await expect(h.t.action((ctx) => request({
+    ...ctx, runMutation: (ref, ...args) => {
+      if (++calls === 2) {
+        vi.setSystemTime(now + elapsed);
+        return Promise.reject(new Error("Interrupted cooldown write"));
+      }
+      if (calls === 3) vi.setSystemTime(now + elapsed + queued);
+      return ctx.runMutation(ref, ...args);
+    },
+  }, conn, "/members"))).rejects.toMatchObject({ status: 429 });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(await h.t.mutation(internal.calvana.api.reserve, {
+    tenantId: h.tenantId, generation: 1, bucket: "read",
+  })).toBe(Math.max(0, 1_000 - elapsed - queued));
+});
+
+it("uses the longer rate-limit header once, without retrying a booking write", async () => {
+  const h = await fixture();
+  const conn = (await h.connection())!;
+  const fetch = vi.fn(() => Response.json({ code: "rate_limited" }, {
+    status: 429, headers: { RateLimit: '"book";r=0;t=70', "Retry-After": "2" },
+  }));
+  vi.stubGlobal("fetch", fetch);
+  let mutations = 0;
+  await expect(h.t.action((ctx) => request({
+    ...ctx, runMutation: (ref, ...args) => {
+      mutations++;
+      return ctx.runMutation(ref, ...args);
+    },
+  }, conn, "/bookings", { method: "POST", body: {} }))).rejects.toMatchObject({
+    code: "rate_limited", retryAfterMs: 70_000,
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(mutations).toBe(2);
+  expect(await h.t.mutation(internal.calvana.api.reserve, {
+    tenantId: h.tenantId, generation: 1, bucket: "book",
+  })).toBe(70_000);
+});
 
 it("rejects a stale checkpoint after another worker advances the cursor", async () => {
   const h = await fixture();

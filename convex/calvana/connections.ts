@@ -20,8 +20,9 @@ import {
   recordProviderChange,
 } from "../lib/bookingProvider";
 import { randomToken, sha256Hex } from "../lib/secretBox";
-import { open, providerError, request, seal, tokenKey } from "./api";
-import { needsApproval, readCatalog } from "./catalog";
+import { log } from "../lib/observability/log";
+import { CatalogReservations, open, providerError, request, ReservationError, seal, tokenKey } from "./api";
+import { CATALOG_REFRESH_INTERVAL, needsApproval, readCatalog } from "./catalog";
 import { closeApproval } from "./routeHistory";
 import { catalog } from "./schema";
 import { CalvanaError, calvanaRequest } from "./client";
@@ -421,11 +422,24 @@ export const updateCatalog = internalMutation({
   },
   handler: async (ctx, args) => {
     const conn = await getCalvana(ctx, args.tenantId);
-    if (!conn || conn.generation !== args.generation || conn.checkedAt > args.checkedAt) return;
+    if (!conn || conn.generation !== args.generation) return "stale";
+    if (conn.checkedAt > args.checkedAt) {
+      // A newer failed check cannot clear a denial that was still in flight.
+      // Preserve the newer timestamp and never undo a later successful check.
+      if (args.error === "insufficient_scope" && conn.error && conn.error !== args.error &&
+          (conn.lastGoodCatalogAt ?? 0) <= args.checkedAt) {
+        await ctx.db.patch("calvanaConnections", conn._id, { error: args.error });
+        return "updated";
+      }
+      return "stale";
+    }
+    if (conn.checkedAt === args.checkedAt && conn.error === "insufficient_scope" && !args.error) return "stale";
     const changed = args.catalog && needsApproval(conn, args.catalog);
     if (changed) await closeApproval(ctx, conn);
     await ctx.db.patch("calvanaConnections", conn._id, {
-      error: args.error,
+      // Only a complete successful inspection can establish that the event
+      // log is visible again. A different error must not restart polling.
+      error: args.error && conn.error === "insufficient_scope" ? conn.error : args.error,
       checkedAt: args.checkedAt,
       lastGoodCatalogAt: args.catalog && !args.error ? args.checkedAt : conn.lastGoodCatalogAt ?? conn.checkedAt,
       // An endpoint can stay healthy while Calvana silently filters event
@@ -442,51 +456,86 @@ export const updateCatalog = internalMutation({
       ...(args.catalog ? { catalog: args.catalog, timezone: args.timezone ?? conn.timezone } : {}),
       ...(changed ? { approvedAt: undefined } : {}),
     });
+    return !args.error && conn.error ? "rewound" : "updated";
   },
 });
 
-async function inspectCatalog(ctx: ActionCtx, conn: Doc<"calvanaConnections">) {
+function temporary(error: unknown) {
+  return error instanceof ReservationError || (error instanceof CalvanaError &&
+    (error.status === 429 || error.status >= 500 ||
+      (error.status === 0 && (error.code === "network_error" || error.code === "request_timeout"))));
+}
+
+export async function inspectCatalog(ctx: ActionCtx, conn: Doc<"calvanaConnections">, scheduled = false) {
   const { tenantId, generation } = conn;
   const checkedAt = Date.now();
-  try {
-    const [ws, e, snapshot] = await Promise.all([
-      request(ctx, conn, "/workspace").then((w) => workspace.parse(w)),
-      request(ctx, conn, "/webhook_endpoints/" + conn.endpointId).then((r) => endpoint.parse(r)),
-      readCatalog((path, query) => request(ctx, conn, path, { query })),
-      ...["/bookings", "/submissions", "/prospects"].map((path) =>
-        request(ctx, conn, path, { query: { limit: 1 } }),
-      ),
-    ]);
-    if (
-      ws.id !== conn.workspaceId ||
-      !healthy(e) ||
-      e.id !== conn.endpointId ||
-      (conn.keyId && e.owner.api_key_id !== conn.keyId) ||
-      !e.url.startsWith(env.CONVEX_SITE_URL + WEBHOOK_PREFIX) ||
-      (await sha256Hex(e.url.slice((env.CONVEX_SITE_URL + WEBHOOK_PREFIX).length))) !== conn.routeHash
-    ) {
-      throw new ConvexError("Restore the Calvana endpoint or reconnect the workspace.");
-    }
-    await ctx.runMutation(internal.calvana.connections.updateCatalog, {
-      tenantId,
-      generation,
-      checkedAt,
-      catalog: snapshot,
-      timezone: ws.timezone,
-    });
-  } catch (error) {
-    if (
-      !(error instanceof CalvanaError && (error.status === 429 || error.status === 0 || error.status >= 500))
-    ) {
+  let denial: { error: CalvanaError; at: number } | undefined;
+  const holds: Promise<boolean>[] = [];
+  const catalog = new CatalogReservations((error) => {
+    // A successful inspection must have started strictly after the denial.
+    // Submit each hold immediately. Retry the latest if it failed to persist.
+    denial = { error, at: Date.now() };
+    holds.push(ctx.runMutation(internal.calvana.connections.updateCatalog, {
+      tenantId, generation, checkedAt: denial.at, error: error.code,
+    }).then(() => true, () => false));
+  });
+  const read = (path: string, query?: Record<string, string | number | undefined>) =>
+    request(ctx, conn, path, { query, catalog });
+  const failures: unknown[] = [];
+  const failed = (error: unknown) => {
+    // A single unavailable endpoint does not tell us whether the other
+    // permissions still work. Keep probing unless we lost budget or access.
+    if (error instanceof ReservationError ||
+        (error instanceof CalvanaError && [401, 403, 429].includes(error.status))) catalog.stop();
+    failures.push(error);
+    return null;
+  };
+  const restore = () => new ConvexError("Restore the Calvana endpoint or reconnect the workspace.");
+  // Validate each response as it arrives. A transient failure must not hide
+  // a revoked permission or a changed endpoint in another in-flight read.
+  const [ws, snapshot] = await Promise.all([
+    read("/workspace").then((raw) => {
+      const value = workspace.parse(raw);
+      if (value.id !== conn.workspaceId) throw restore();
+      return value;
+    }).catch(failed),
+    readCatalog(read, failed).catch(failed),
+    read("/webhook_endpoints/" + conn.endpointId).then(async (raw) => {
+      const e = endpoint.parse(raw);
+      const prefix = env.CONVEX_SITE_URL + WEBHOOK_PREFIX;
+      if (!healthy(e) || e.id !== conn.endpointId || (conn.keyId && e.owner.api_key_id !== conn.keyId) ||
+          !e.url.startsWith(prefix) || (await sha256Hex(e.url.slice(prefix.length))) !== conn.routeHash) throw restore();
+    }).catch(failed),
+    ...["/bookings", "/submissions", "/prospects"].map((path) => read(path, { limit: 1 }).catch(failed)),
+  ]);
+  const scope = { tenantId, generation, checkedAt };
+  const stats = { tenantId, scheduled, reservationRetries: catalog.retries, durationMs: Date.now() - checkedAt };
+  if (failures.length || !ws || !snapshot) {
+    // Sync must stop for a confirmed scope denial even when a malformed
+    // catalog row arrived first. CalvanaError only carries allowlisted codes.
+    const error = denial?.error ?? failures.find((e) => !temporary(e)) ??
+      failures.find((e) => !(e instanceof ReservationError) || e.original !== undefined) ?? failures[0];
+    const transient = temporary(error);
+    const reason = error instanceof ReservationError ? "reservation" :
+      error instanceof CalvanaError ? error.code : "configuration_changed";
+    log.warn("calvana.catalog.refresh", { ...stats, reason, outcome: transient ? "interrupted" : "invalid" });
+    const held = (await Promise.all(holds)).at(-1);
+    if (!transient && !held) {
       await ctx.runMutation(internal.calvana.connections.updateCatalog, {
-        tenantId,
-        generation,
-        checkedAt,
-        error: error instanceof CalvanaError ? error.code : "configuration_changed",
+        ...scope, checkedAt: denial?.at ?? checkedAt, error: reason,
       });
+    }
+    if (error instanceof ReservationError) {
+      if (error.original instanceof ConvexError) throw error.original;
+      throw new ConvexError("The Calvana refresh was interrupted. Try again shortly.");
     }
     throw providerError(error);
   }
+  // A failed database write says nothing about the validity of the provider.
+  const outcome = await ctx.runMutation(internal.calvana.connections.updateCatalog, {
+    ...scope, catalog: snapshot, timezone: ws.timezone,
+  });
+  log.info("calvana.catalog.refresh", { ...stats, outcome });
 }
 
 export const refresh = action({
@@ -501,9 +550,10 @@ export const refresh = action({
 
 export const refreshScheduled = internalAction({
   args: { tenantId: v.id("tenants") },
-  handler: async (ctx, args) => {
-    const conn = await ctx.runQuery(internal.calvana.connections.current, args);
-    if (conn) await inspectCatalog(ctx, conn);
+  handler: async (ctx, { tenantId }) => {
+    const conn = await ctx.runQuery(internal.calvana.connections.current, { tenantId });
+    if (!conn || Date.now() - conn.checkedAt < CATALOG_REFRESH_INTERVAL) return;
+    await inspectCatalog(ctx, conn, true);
   },
 });
 
