@@ -20,6 +20,7 @@ import { reconcileBookingFact, recordBookingFact } from "../pipeline/bookingFact
 import { recordInsertedBooking, syncLeadFromBooking } from "../pipeline/inviteeCreated";
 import { expireStaleSlackOpportunity } from "../slack/staleExpiry";
 import { CatalogReservations, request, seal } from "./api";
+import { createLock } from "./commands";
 import { parseCalvanaBooking, type CalvanaEventType } from "./events";
 import { reviewPerson } from "./inboxQueue";
 import type { Mappings } from "./schema";
@@ -3505,30 +3506,43 @@ async function linkedHistoryFixture() {
 
 const linkedReconciliationRevisions = {
   "elapsed cancellation": 4,
+  "contact answer cancellation": 4,
   "future cancellation": 7,
   "attendance": 2,
   "confirmed attendance": 2,
   "member move": 6,
   "two host moves": 2,
+  "two host moves during middle slot": 2,
   "prospect move": 1,
 };
 
-async function linkedReconciliationFixture(scenario: keyof typeof linkedReconciliationRevisions, withForm = false) {
+type LinkedContactAnswerVariant = "submitted value" | "displayed value" | "case mismatch" | "padded answer" |
+  "form edited after start" | "submission after booking" | "valid profile link" |
+  "misleading second contact" | "unanswered required contact" | "campaign" | "channel" |
+  "booked host cancellation" | "different move actor" | "outcome before import" | "outcome at import";
+
+async function linkedReconciliationFixture(
+  scenario: keyof typeof linkedReconciliationRevisions,
+  withForm = false,
+  contactVariant?: LinkedContactAnswerVariant,
+) {
   const cancel = scenario.endsWith("cancellation");
+  const contactAnswer = scenario === "contact answer cancellation";
   const future = scenario === "future cancellation";
   const prospectMove = scenario === "prospect move";
   const memberMove = scenario === "member move";
-  const twoMoves = scenario === "two host moves";
+  const moveDuringMiddle = scenario === "two host moves during middle slot";
+  const twoMoves = scenario === "two host moves" || moveDuringMiddle;
   const move = prospectMove || memberMove || twoMoves;
   const drift = scenario === "elapsed cancellation" || memberMove;
-  const confirmed = future || scenario === "confirmed attendance" || prospectMove;
+  const confirmed = future || contactAnswer || scenario === "confirmed attendance" || prospectMove;
   const firstRevision = linkedReconciliationRevisions[scenario];
   const bookedAt = now - 2 * day;
   const startAt = now + hour;
   const endAt = startAt + hour;
   vi.setSystemTime(bookedAt - hour);
   const h = await fixture();
-  const intake = withForm || scenario === "confirmed attendance" || prospectMove ? await withInstagramForm(h) : undefined;
+  const intake = withForm || contactAnswer || scenario === "confirmed attendance" || prospectMove ? await withInstagramForm(h) : undefined;
   const connection = (await h.connection())!;
   const otherMember = { id: "mem_operator", email: "operator@example.com", name: "Operator",
     active: true, takesCalls: false, pickable: false };
@@ -3543,12 +3557,24 @@ async function linkedReconciliationFixture(scenario: keyof typeof linkedReconcil
     await ensureUserTeamMember(ctx, userId);
     return userId;
   }) : undefined;
-  if (future || staff || memberMove) await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+  const secondContact = {
+    id: "qst_contact_email", text: "Contact email", type: "email", required: true, contact: "email", options: [],
+  };
+  if (future || staff || memberMove || contactAnswer) await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
     catalog: { ...connection.catalog,
       members: [...connection.catalog.members, otherMember, ...(prospectMove ? [secondHost] : [])],
       calendars: prospectMove ? connection.catalog.calendars.map((calendar) => ({
         ...calendar, hosts: [...calendar.hosts, secondHost.id],
       })) : connection.catalog.calendars,
+      forms: contactAnswer ? connection.catalog.forms.map((form) => ({
+        ...form,
+        updatedAt: iso(bookedAt - day),
+        questions: [
+          ...form.questions.map((q) => ({ ...q, contact: "none", required: true })),
+          ...(contactVariant === "misleading second contact" || contactVariant === "unanswered required contact"
+            ? [secondContact] : []),
+        ],
+      })) : connection.catalog.forms,
     },
   }));
   const mappings = secondCloserId ? { ...connection.mappings!,
@@ -3559,17 +3585,40 @@ async function linkedReconciliationFixture(scenario: keyof typeof linkedReconcil
   const original = {
     ...linkedHistoryBooking(), booked_at: iso(bookedAt), created_at: iso(bookedAt), updated_at: iso(bookedAt),
     host: { id: booking.host.id, name: "Closer", email: "closer@example.com" },
-    start_at: iso(startAt), end_at: iso(endAt), url_params: {},
+    start_at: iso(contactAnswer ? startAt + day : startAt),
+    end_at: iso(contactAnswer ? endAt + day : endAt),
+    url_params: contactVariant === "campaign" ? { utm_source: "private-campaign" } : {},
+    channel: contactVariant === "channel" ? "private-channel" : null,
     booked_by: staff ? { id: otherMember.id, email: otherMember.email, name: otherMember.name } : null,
     ...(intake && {
       form: { ...intake.form, name: "Intake" }, submission_id: "sub_sync_form",
-      answers: intake.answers.map((a) => ({ ...a, text: a.value, truncated: false })),
+      answers: intake.answers.map((a) => {
+        const email = booking.prospect.email;
+        const answer = contactAnswer ? (contactVariant === "case mismatch" ? email.toUpperCase() :
+          contactVariant === "padded answer" ? ` ${email} ` : email) : a.value;
+        return { ...a, value: contactVariant === "submitted value" ? "another@example.net" : answer,
+          text: contactVariant === "displayed value" ? "another@example.net" : answer, truncated: false };
+      }),
     }),
   };
+  if (contactVariant === "misleading second contact") original.answers!.push({
+    question_id: secondContact.id, question_text: secondContact.text, type: secondContact.type,
+    value: "another@example.net", text: "another@example.net", truncated: false,
+  });
+  if (contactVariant === "form edited after start") original.created_at = iso(bookedAt - day - 1);
+  if (contactVariant === "submission after booking") original.created_at = iso(bookedAt + 1);
+  if (contactVariant === "valid profile link") {
+    const link = "instagram.com/coach?ref=user@example.com";
+    original.prospect.email = link;
+    Object.assign(original.answers![0], { text: link, value: link });
+  }
   const ready = { ...original, updated_at: iso(bookedAt + 60_000), conferencing: { provider: "zoom", status: "ready" } };
-  const confirmationAt = bookedAt + 120_000;
+  const beforeConfirmation = contactAnswer ? {
+    ...ready, updated_at: iso(bookedAt + 120_000), start_at: iso(startAt), end_at: iso(endAt), reschedule_count: 1,
+  } : ready;
+  const confirmationAt = Date.parse(beforeConfirmation.updated_at) + 60_000;
   const anchor = confirmed ? {
-    ...ready, updated_at: iso(confirmationAt),
+    ...beforeConfirmation, updated_at: iso(confirmationAt),
     confirmation: { confirmed: true, confirmed_at: iso(confirmationAt), source: "email" },
   } : ready;
   const created = bookingHistoryEvent(firstRevision, "booking.created", original, null);
@@ -3577,20 +3626,35 @@ async function linkedReconciliationFixture(scenario: keyof typeof linkedReconcil
   const video = bookingHistoryEvent(firstRevision + 1, "booking.updated", ready,
     { conferencing: original.conferencing }, "conferencing");
   const prefix = [created, video];
-  if (confirmed) prefix.push(bookingHistoryEvent(firstRevision + 2, "booking.confirmed", anchor,
-    { confirmation: ready.confirmation }));
+  if (contactAnswer) {
+    const move = bookingHistoryEvent(firstRevision + 2, "booking.rescheduled", beforeConfirmation,
+      { start_at: ready.start_at, end_at: ready.end_at });
+    if (contactVariant === "different move actor") Object.assign(move.actor, { type: "member", member_id: booking.host.id });
+    prefix.push(move);
+  }
+  if (confirmed) prefix.push(bookingHistoryEvent(firstRevision + prefix.length, "booking.confirmed", anchor,
+    { confirmation: beforeConfirmation.confirmation }));
   const anchorRevision = prefix.at(-1)!.revision;
 
-  vi.setSystemTime(now - 120_000);
-  await observeBooking(h, ready);
-  const [earlierCopy] = (await h.state()).receipts;
-  await h.admin.mutation(api.calvana.inbox.review, { id: earlierCopy._id, decision: "dismiss" });
+  if (!contactAnswer) {
+    vi.setSystemTime(now - 120_000);
+    await observeBooking(h, ready);
+    const [earlierCopy] = (await h.state()).receipts;
+    await h.admin.mutation(api.calvana.inbox.review, { id: earlierCopy._id, decision: "dismiss" });
+  }
   vi.setSystemTime(now - 60_000);
   await saveHistorySetup(h, mappings, 1);
-  await observeBooking(h, anchor);
-  const [, copy] = (await h.state()).receipts;
+  // Keep the original CRM fields clean even in tests where the authenticated
+  // history carries tracking parameters or disagrees on the raw answer.
+  const approved = contactAnswer ? {
+    ...anchor, url_params: {}, channel: null,
+    answers: anchor.answers!.map((a) => a.question_id === intake!.answers[0].question_id
+      ? { ...a, value: booking.prospect.email, text: booking.prospect.email } : a),
+  } : anchor;
+  await observeBooking(h, approved);
+  const copy = (await h.state()).receipts.at(-1)!;
   vi.setSystemTime(now);
-  stubCalvana(() => Response.json(anchor));
+  stubCalvana(() => Response.json(approved));
   await h.admin.mutation(api.calvana.inbox.review, { id: copy._id, decision: "retry" });
   await h.process(copy._id);
 
@@ -3601,7 +3665,7 @@ async function linkedReconciliationFixture(scenario: keyof typeof linkedReconcil
     expect(qualification).toMatchObject({ kind: "existing_opportunity_bump" });
   }
 
-  const at = cancel || move ? now + 30 * 60_000 : endAt + 60_000;
+  const at = moveDuringMiddle ? now + 3 * hour + 10 * 60_000 : cancel || move ? now + 30 * 60_000 : endAt + 60_000;
   const moved = (prior: typeof anchor, starts: number, changedAt: number) => ({
     ...prior, start_at: iso(starts), end_at: iso(starts + hour), updated_at: iso(changedAt),
   });
@@ -3616,7 +3680,10 @@ async function linkedReconciliationFixture(scenario: keyof typeof linkedReconcil
   };
   const terminal = move ? movedTerminal : cancel ? {
     ...anchor, status: "cancelled", attendance: "cancelled", free: true, conferencing: null, updated_at: iso(at),
-    outcome: { status: "cancelled", recorded_at: iso(at), recorded_by: "host", cancel_reasons: [] },
+    outcome: { status: "cancelled",
+      recorded_at: iso(contactVariant === "outcome before import" ? now - 1 :
+        contactVariant === "outcome at import" ? now : at),
+      recorded_by: "host", cancel_reasons: [] },
   } : {
     ...anchor, attendance: "conducted", updated_at: iso(at + 1_000),
     outcome: { status: "conducted", recorded_at: iso(at), recorded_by: "system", cancel_reasons: [] },
@@ -3626,9 +3693,10 @@ async function linkedReconciliationFixture(scenario: keyof typeof linkedReconcil
     ...(prospectMove && { host: anchor.host, confirmation: anchor.confirmation }),
   });
   const earlyJoin = { ...bookingHistoryEvent(anchorRevision + 2, "booking.host_joined", middle, null),
-    timestamp: iso(now + 20 * 60_000) };
+    timestamp: iso(moveDuringMiddle ? now + 3 * hour + 5 * 60_000 : now + 20 * 60_000) };
   const secondMove = bookingHistoryEvent(anchorRevision + 3, "booking.rescheduled", movedTerminal,
     { start_at: middle.start_at, end_at: middle.end_at });
+  if (moveDuringMiddle) secondMove.timestamp = iso(at + 60_000);
   for (const delivery of twoMoves ? [firstMove, earlyJoin, secondMove] : memberMove ? [firstMove] : []) {
     Object.assign(delivery.actor, { type: "member", member_id: memberMove ? otherMember.id : original.host.id });
   }
@@ -3640,10 +3708,13 @@ async function linkedReconciliationFixture(scenario: keyof typeof linkedReconcil
     { ...bookingHistoryEvent(anchorRevision + 3, "booking.outcome_recorded", terminal,
       { attendance: "upcoming", outcome: null }, "attendance"), timestamp: iso(at + 2_000) },
   ];
-  if (!move) Object.assign(suffix[0].actor, { type: "member", member_id: future ? otherMember.id : original.host.id });
+  if (!move) Object.assign(suffix[0].actor, {
+    type: "member",
+    member_id: future || (contactAnswer && contactVariant !== "booked host cancellation") ? otherMember.id : original.host.id,
+  });
   const events = [...prefix, ...suffix];
   const last = suffix.at(-1)!;
-  const reviewedAt = future ? startAt - 60_000 : endAt + 2 * 60_000;
+  const reviewedAt = future ? startAt - 60_000 : moveDuringMiddle ? now + 5 * hour : endAt + 2 * 60_000;
   vi.setSystemTime(reviewedAt);
   await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { checkedAt: reviewedAt }));
   // Process the real late deliveries before looking up the full linked history.
@@ -3654,7 +3725,7 @@ async function linkedReconciliationFixture(scenario: keyof typeof linkedReconcil
   await h.process(videoRow._id);
   for (const item of suffix) await h.receive(item);
   const failed = (await h.state()).receipts.find(({ eventId }) => eventId === last.id)!;
-  const processingFailed = cancel || confirmed || memberMove;
+  const processingFailed = !contactAnswer && (cancel || confirmed || memberMove);
   if (processingFailed) {
     stubCalvana(() => new Response(null, { status: 503 }));
     for (let attempt = 0; attempt < 4; attempt++) await h.process(failed._id);
@@ -3707,6 +3778,418 @@ async function linkedReconciliationFixture(scenario: keyof typeof linkedReconcil
   return { h, id, at, startAt, reviewedAt, anchorRevision, last, prefix, suffix, before, meeting, deal, lead, terminal,
     respond, lookup, reconcile, readResult, queue, driftId, secondCloserId, middle };
 }
+
+async function linkedContactAnswerFixture(variant?: LinkedContactAnswerVariant) {
+  const f = await linkedReconciliationFixture("contact answer cancellation", true, variant);
+  const args = { id: f.id, reviewLinkedHistory: true, reviewLinkedChanges: true, reviewLinkedContactAnswers: true };
+  const check = () => f.h.admin.action(api.calvana.bookingCheck.lookup, args);
+  const { before, meeting, lead, terminal } = f;
+  expect(before.receipts.filter(({ baseline }) => baseline)).toHaveLength(1);
+  expect(before.receipts.filter(({ baseline }) => !baseline).map(({ revision, state }) => [revision, state])).toEqual([
+    [4, "ignored"], [5, "held"], [6, "pending"], [7, "pending"], [8, "pending"],
+  ]);
+  expect(before.receipts.find(({ revision }) => revision === 4)?.body).toBeUndefined();
+  expect(before.objects[0].driftReceiptId).toBeUndefined();
+  expect(meeting.utmParams).toBeUndefined();
+  expect(meeting.attributionResolution).toBe("none");
+  expect(before.identifiers).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: "email", value: terminal.prospect.email, leadId: lead._id,
+      source: "calvana_booking", sourceMeetingId: meeting._id, confidence: "verified" }),
+    expect.objectContaining({ type: "phone", value: terminal.prospect.phone, leadId: lead._id,
+      source: "calvana_booking", sourceMeetingId: meeting._id, confidence: "verified" }),
+  ]));
+  return { ...f, check };
+}
+
+it("reconciles a linked contact answer only with the current client and applies only the cancellation", async () => {
+  const f = await linkedContactAnswerFixture();
+  const { h, before, meeting, deal, lead, terminal } = f;
+  expect(lead.socialHandles).toEqual([{ type: "instagram", handle: terminal.prospect.email }]);
+  expect(before.identifiers).toContainEqual(expect.objectContaining({
+    type: "instagram", value: terminal.prospect.email, leadId: lead._id, sourceMeetingId: meeting._id,
+  }));
+  expect(before.responses).toMatchObject([{ meetingId: meeting._id, leadId: lead._id,
+    questionLabelSnapshot: "Instagram", answerText: terminal.prospect.email }]);
+  expect(f.reviewedAt).toBeGreaterThan(f.startAt + hour);
+  const fetch = stubCalvana(f.respond);
+  const old = await f.lookup();
+  expect(old.reconciliation).toBeUndefined();
+  expect(old.reconciliationIssue).toMatch(/displayed Instagram answer.*valid handle/i);
+  const identity = await import("../leads/identityResolution");
+  const inspect = vi.spyOn(identity, "inspectBookingIdentity");
+  let preview: Awaited<ReturnType<typeof f.check>>;
+  try {
+    preview = await f.check();
+    expect(inspect.mock.calls.length).toBeGreaterThanOrEqual(2);
+    for (const [, input] of inspect.mock.calls) {
+      expect(input).toMatchObject({ email: terminal.prospect.email, phone: terminal.prospect.phone });
+      expect(input.socialHandle).toBeUndefined();
+    }
+  } finally {
+    inspect.mockRestore();
+  }
+  expect(preview.current.instagram).toBeUndefined();
+  expect(preview.person?.evidence.join(" ")).not.toMatch(/instagram/i);
+  expect(preview.reconciliation, preview.reconciliationIssue).toMatchObject({
+    anchor: 7, through: 8, effect: "cancel", at: f.at,
+    decisions: expect.arrayContaining([
+      expect.stringMatching(/move.*already in the approved copy/i),
+      expect.stringMatching(/email/i),
+      expect.stringMatching(/apply the cancellation and close the deal as lost/i),
+    ]),
+  });
+  expect(preview.reconciliation!.decisions.join(" ")).not.toContain(terminal.prospect.email);
+  expect(await recoveryState(h)).toEqual(before);
+  const { key } = preview.reconciliation!;
+  fetch.mockClear();
+  const writer = await import("./apply");
+  const spy = vi.spyOn(writer, "applySlot");
+  try {
+    expect(await f.reconcile(key)).toMatchObject({ applied: true });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0][3]).toMatchObject({ revision: 8, type: "booking.cancelled" });
+  } finally {
+    spy.mockRestore();
+  }
+  const requests = fetch.mock.calls.map(([input]) => new URL(input));
+  expect(requests.some((url) => url.pathname === `/v1/bookings/${f.id}`)).toBe(true);
+  expect(requests.some((url) => url.pathname === "/v1/events" && url.searchParams.get("cursor") === "history-end")).toBe(true);
+  const after = await recoveryState(h);
+  expect(after.meetings).toMatchObject([{ _id: meeting._id, opportunityId: deal._id, assignedCloserId: h.closerId,
+    calvanaBookingId: f.id, calvanaFormId: meeting.calvanaFormId, calvanaSubmissionId: meeting.calvanaSubmissionId,
+    calvanaProspectId: meeting.calvanaProspectId, calvanaCalendarId: meeting.calvanaCalendarId,
+    calvanaHostId: meeting.calvanaHostId, scheduledAt: f.startAt,
+    attributionResolution: "none", status: "canceled", canceledAt: f.at, calvanaCancellationLoss: true,
+    calvanaConfirmed: true, calvanaFree: true,
+    calvanaEvidence: { attendance: "cancelled", outcome: "cancelled", outcomeRecordedAt: f.at, outcomeRecordedBy: "host" },
+  }]);
+  expect(after.meetings[0].rescheduledFromMeetingId).toBeUndefined();
+  expect(after.deals).toMatchObject([{ _id: deal._id, assignedCloserId: h.closerId, leadId: lead._id,
+    stage: "closed", outcome: "lost", lostAt: f.at, lostReason: "canceled" }]);
+  expect(after.deals[0].lostByUserId).toBeUndefined();
+  const contact = ({ _id, fullName, email, phone, socialHandles, customFields, customFieldLabels }: typeof lead) => ({
+    _id, fullName, email, phone, socialHandles, customFields, customFieldLabels,
+  });
+  expect(after.leads.map(contact)).toEqual(before.leads.map(contact));
+  expect(after.identifiers).toEqual(before.identifiers);
+  expect(after.responses).toEqual(before.responses);
+  expect(after.credits).toEqual(before.credits);
+  expect(after.commands).toEqual(before.commands);
+  const copy = before.receipts.find(({ baseline }) => baseline)!;
+  expect(after.receipts.find(({ _id }) => _id === copy._id)).toEqual(copy);
+  expect(after.receipts.filter(({ baseline }) => !baseline)).toMatchObject([4, 5, 6, 7, 8].map((revision) => ({
+    revision, state: revision === 8 ? "applied" : "ignored", reviewedBy: h.adminId,
+    ...(revision === 8 ? { meetingId: meeting._id } : { coveredBy: copy._id }),
+    protectedDelivery: { kind: "reviewed", revision, digest: expect.any(String) },
+  })));
+  expect(after.receipts.filter(({ baseline }) => !baseline).every(({ body }) => body === undefined)).toBe(true);
+  expect(after.objects).toMatchObject([{ applied: 8, observed: 8, meetingId: meeting._id, leadId: lead._id,
+    linkedReview: { anchor: 7, through: 8, original: meeting._id, final: meeting._id, effect: "cancel", copy: copy._id,
+      events: ["covered", "covered", "covered", "covered", "applied"].map((action) => ({ action })) },
+  }]);
+  const readback = { anchor: 7, through: 8, effect: "cancel", reviewedAt: f.reviewedAt, changed: false };
+  expect((await f.lookup()).history.reconciled).toMatchObject(readback);
+  const offline = stubCalvana(() => new Response(null, { status: 503 }));
+  await expect(f.readResult()).resolves.toMatchObject(readback);
+  await expect(f.reconcile(key)).resolves.toMatchObject({ applied: true });
+  for (const item of [...f.prefix, ...f.suffix]) await h.receive(item);
+  expect(offline).not.toHaveBeenCalled();
+  expect(await recoveryState(h)).toEqual(after);
+});
+
+it.each([
+  "submitted value", "displayed value", "case mismatch", "padded answer", "misleading second contact",
+  "unanswered required contact", "campaign", "channel", "booked host cancellation", "different move actor",
+  "outcome before import", "outcome at import", "form edited after start", "submission after booking",
+] as const)("keeps a linked contact answer held with conflicting provider evidence (%s)", async (variant) => {
+  const f = await linkedContactAnswerFixture(variant);
+  expect(f.lead.socialHandles).toEqual([{ type: "instagram", handle: f.terminal.prospect.email }]);
+  stubCalvana(f.respond);
+  const result = await f.check();
+  expect(result.reconciliation).toBeUndefined();
+  expect(result.reconciliationIssue).toBeTruthy();
+  expect(result.reconciliationIssue).not.toMatch(/@|private-campaign|private-channel/);
+  expect(await f.readResult()).toBeNull();
+  expect(await recoveryState(f.h)).toEqual(f.before);
+});
+
+it.each([
+  "another person's email", "another person's phone", "another person's Instagram key", "different profile phone",
+  "unverified phone", "missing email", "other identifier source", "other source meeting",
+  "alternate Instagram identifier", "alternate Instagram contact", "different deal with same provider prospect",
+  "different stored answer", "pending submission recovery",
+] as const)("keeps a linked contact answer held with conflicting CRM evidence (%s)", async (variant) => {
+  const f = await linkedContactAnswerFixture();
+  const { h, before, lead, meeting, terminal } = f;
+  const type = variant === "another person's phone" || variant === "unverified phone" ? "phone" :
+    variant === "another person's Instagram key" || variant === "alternate Instagram identifier" ? "instagram" : "email";
+  const identifier = before.identifiers.find((row) => row.type === type)!;
+  const other = variant.startsWith("another person") || variant === "different deal with same provider prospect"
+    ? await seedPerson(h, "other-person@example.org") : undefined;
+  await h.t.run(async ({ db }) => {
+    if (variant.startsWith("another person")) {
+      const { _id, _creationTime, ...fields } = identifier;
+      await db.insert("leadIdentifiers", {
+        ...fields, leadId: other!, sourceMeetingId: undefined, source: "manual_entry", createdAt: f.reviewedAt,
+      });
+    } else if (variant === "different profile phone") {
+      await db.patch("leads", lead._id, { phone: "+12025550117" });
+    } else if (variant === "unverified phone") {
+      await db.patch("leadIdentifiers", identifier._id, { confidence: "inferred" });
+    } else if (variant === "missing email") {
+      await db.delete("leadIdentifiers", identifier._id);
+    } else if (variant === "other identifier source") {
+      await db.patch("leadIdentifiers", identifier._id, { source: "calendly_booking" });
+    } else if (variant === "other source meeting" || variant === "different deal with same provider prospect") {
+      const opportunityId = await db.insert("opportunities", {
+        tenantId: h.tenantId, leadId: other ?? lead._id, source: "calendly", stage: "booked", outcome: "open",
+        createdAt: now, updatedAt: now,
+      });
+      const otherMeetingId = await db.insert("meetings", {
+        tenantId: h.tenantId, opportunityId, assignedCloserId: h.closerId, status: "scheduled",
+        bookingProvider: variant === "other source meeting" ? "calendly" : "calvana",
+        ...(variant === "different deal with same provider prospect" ? {
+          calvanaBookingId: "bkg_different_deal", calvanaProspectId: terminal.prospect.id,
+        } : {}),
+        scheduledAt: f.startAt + 2 * day, durationMinutes: meeting.durationMinutes, createdAt: now,
+      });
+      if (variant === "other source meeting") {
+        await db.patch("leadIdentifiers", identifier._id, { sourceMeetingId: otherMeetingId });
+      }
+    } else if (variant === "pending submission recovery") {
+      await db.insert("calvanaObjects", {
+        tenantId: h.tenantId, workspaceId, subjectId: meeting.calvanaSubmissionId!,
+        observed: 3, applied: 3, recoveryAt: now, progress: "partial",
+        prospectId: terminal.prospect.id, formId: meeting.calvanaFormId,
+      });
+    } else if (variant === "alternate Instagram identifier") {
+      await db.patch("leadIdentifiers", identifier._id, { rawValue: "different_profile", value: "different_profile" });
+    } else if (variant === "alternate Instagram contact") {
+      await db.patch("leads", lead._id, { socialHandles: [
+        ...lead.socialHandles!, { type: "instagram", handle: "different_profile" },
+      ] });
+    } else {
+      await db.patch("meetingFormResponses", before.responses[0]._id, { answerText: "changed answer" });
+    }
+  });
+  const held = await recoveryState(h);
+  stubCalvana(f.respond);
+  const result = await f.check();
+  expect(result.reconciliation).toBeUndefined();
+  expect(result.reconciliationIssue).toBeTruthy();
+  expect(await f.readResult()).toBeNull();
+  expect(await recoveryState(h)).toEqual(held);
+});
+
+it.each(["stored response", "mapped catalog contact field"] as const)(
+  "rejects stale linked contact answer approval after a change to the %s", async (variant) => {
+    const f = await linkedContactAnswerFixture();
+    stubCalvana(f.respond);
+    const { reconciliation, reconciliationIssue } = await f.check();
+    expect(reconciliation, reconciliationIssue).toBeDefined();
+    let during = f.before;
+    let raced = false;
+    stubCalvana(async (url) => {
+      if (url.searchParams.has("cursor") && !raced) {
+        raced = true;
+        const { catalog } = (await f.h.connection())!;
+        await f.h.t.run(async ({ db }) => {
+          if (variant === "stored response")
+            await db.patch("meetingFormResponses", f.before.responses[0]._id, { answerText: "changed answer" });
+          else await db.patch("calvanaConnections", f.h.connectionId, {
+            catalog: { ...catalog, forms: catalog.forms.map((form) => ({
+              ...form, questions: form.questions.map((question) => ({ ...question, contact: "email" })),
+            })) },
+          });
+        });
+        during = await recoveryState(f.h);
+      }
+      return f.respond(url);
+    });
+    expect(await f.reconcile(reconciliation!.key)).toMatchObject({ applied: false });
+    expect(raced).toBe(true);
+    expect(await f.readResult()).toBeNull();
+    expect(await recoveryState(f.h)).toEqual(during);
+  },
+);
+
+it.each(["held by phone", "pending by email", "same prospect", "unreadable", "sent but held", "unrelated applied"] as const)(
+  "checks another creation before offering a linked contact answer cancellation (%s)", async (scenario) => {
+    const f = await linkedContactAnswerFixture();
+    const { h, terminal } = f;
+    const other = { ...booking, id: "bkg_competing", booked_at: iso(now + 120_000), updated_at: iso(now + 120_000), prospect: {
+      id: scenario === "same prospect" ? terminal.prospect.id : "pro_competing",
+      email: scenario === "pending by email" ? terminal.prospect.email : "other@example.net",
+      phone: scenario === "held by phone" ? terminal.prospect.phone : "+12025550119",
+    } };
+    await h.receive(bookingHistoryEvent(15, "booking.created", other, null));
+    const receipt = (await h.state()).receipts.find((r) => r.subjectId === other.id)!;
+    if (scenario === "unrelated applied") {
+      stubCalvana((url) => url.pathname === "/v1/events" ? page([]) : Response.json(other));
+      await h.process(receipt._id);
+      const applied = (await h.state()).receipts.find((r) => r._id === receipt._id)!;
+      expect(applied.state, applied.reason).toBe("applied");
+    } else {
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", receipt._id, {
+        state: scenario === "pending by email" ? "pending" : "held", identityKey: undefined,
+        ...(scenario === "unreadable" ? { body: "unreadable" } : {}),
+      }));
+    }
+    if (scenario === "sent but held" || scenario === "unrelated applied") {
+      await h.t.run(({ db }) => db.insert("bookingCommands", {
+        tenantId: h.tenantId, userId: h.adminId, provider: "calvana", operation: "create",
+        requestId: "other", keyId: "key_other", key: "other", fingerprint: "other", generation: 1, version: 1,
+        state: "sent", eventId: receipt.eventId, providerBookingId: other.id,
+        createdAt: now, updatedAt: now,
+      }));
+    }
+    const before = await recoveryState(h);
+    stubCalvana(f.respond);
+    const result = await f.check();
+    if (scenario === "unrelated applied") expect(result.reconciliation, result.reconciliationIssue).toBeDefined();
+    else {
+      expect(result.reconciliation).toBeUndefined();
+      expect(result.reconciliationIssue).toMatch(/competing bookings/i);
+    }
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+it.each(["log", "invitation"] as const)("stops a linked contact answer check when time runs out after the %s", async (step) => {
+  const f = await linkedContactAnswerFixture();
+  stubCalvana(f.respond);
+  const { key } = (await f.check()).reconciliation!;
+  const fetch = stubCalvana((url) => {
+    if (step === "log" || url.pathname.startsWith("/v1/bookings/")) vi.setSystemTime(f.reviewedAt + 60_000);
+    return f.respond(url);
+  });
+  expect(await f.reconcile(key)).toMatchObject({ applied: false });
+  expect(fetch).toHaveBeenCalledTimes(step === "log" ? 1 : 2);
+  expect(await f.readResult()).toBeNull();
+  expect(await recoveryState(f.h)).toEqual(f.before);
+});
+
+it.each([undefined, "valid profile link"] as const)("keeps the linked contact answer deadline out of an ordinary cancellation (%s)", async (variant) => {
+  const f = await linkedReconciliationFixture("elapsed cancellation", !!variant, variant);
+  stubCalvana(f.respond);
+  const { key } = (await f.lookup()).reconciliation!;
+  const fetch = stubCalvana((url) => {
+    if (url.pathname === "/v1/events" && !url.searchParams.has("cursor"))
+      vi.setSystemTime(f.reviewedAt + 60_000);
+    return f.respond(url);
+  });
+  expect(await f.reconcile(key)).toEqual({ applied: true });
+  expect(fetch).toHaveBeenCalledTimes(3);
+  expect(await f.readResult()).toMatchObject({ effect: "cancel" });
+});
+
+it.each(["sending", "uncertain", "sent", "single use", "booking lock", "contact lock", "expired"] as const)(
+  "checks the linked contact answer again at commit (%s)", async (scenario) => {
+    const f = await linkedContactAnswerFixture();
+    const { h, deal, id, terminal } = f;
+    stubCalvana(f.respond);
+    const { key } = (await f.check()).reconciliation!;
+    let raced = false;
+    let during = f.before;
+    stubCalvana(async (url) => {
+      if (url.searchParams.has("cursor") && !raced) {
+        raced = true;
+        if (scenario === "expired") vi.setSystemTime(f.reviewedAt + 60_000);
+        else {
+          const lock = scenario === "single use" ? "single-use:" + deal._id :
+            await sha256Hex(h.tenantId + ":" + (scenario === "booking lock" ? id :
+              createLock(terminal.calendar.id, terminal.prospect.email)));
+          const create = scenario === "sending" || scenario === "uncertain" || scenario === "sent";
+          await h.t.run(({ db }) => db.insert("bookingCommands", {
+            tenantId: h.tenantId, userId: h.adminId, provider: scenario === "single use" ? "calendly" : "calvana",
+            operation: create ? "create" : "scheduling_link", lock: create ? "different-lock" : lock,
+            requestId: "request", key: "key", keyId: "key_id", fingerprint: "test", generation: 1, version: 1,
+            providerBookingId: "bkg_other", eventId: "evt_unseen", state: create ? scenario : "sending",
+            createdAt: now, updatedAt: now,
+          }));
+        }
+        during = await recoveryState(h);
+      }
+      return f.respond(url);
+    });
+    const answer = await f.reconcile(key);
+    expect(raced).toBe(true);
+    expect(answer).toMatchObject({ applied: false });
+    expect(await f.readResult()).toBeNull();
+    expect(await recoveryState(h)).toEqual(during);
+  },
+);
+
+it("records one loss for overlapping confirmations of a linked contact answer after worker failures", async () => {
+  const f = await linkedContactAnswerFixture();
+  const cancel = f.before.receipts.find((r) => r.revision === 8)!;
+  stubCalvana(() => new Response(null, { status: 503 }));
+  for (let i = 0; i < 4; i++) await f.h.process(cancel._id);
+  expect((await f.h.state()).receipts.find((r) => r._id === cancel._id)).toMatchObject({
+    state: "held", attempts: 4, reason: expect.stringMatching(/processing failed/i),
+  });
+  stubCalvana(f.respond);
+  const { key } = (await f.check()).reconciliation!;
+  let overlap = false;
+  stubCalvana(async (url) => {
+    if (url.searchParams.has("cursor") && !overlap) {
+      overlap = true;
+      expect(await f.reconcile(key)).toMatchObject({ applied: true });
+    }
+    return f.respond(url);
+  });
+  expect(await f.reconcile(key)).toMatchObject({ applied: true });
+  expect(overlap).toBe(true);
+  const after = await recoveryState(f.h);
+  expect(after.events.filter((e) => e.eventType === "opportunity.marked_lost")).toHaveLength(1);
+  expect(after.meetings).toHaveLength(1);
+  expect(after.credits).toEqual(f.before.credits);
+});
+
+it("rolls back a linked contact answer cancellation if the real writer changes the recorded contact", async () => {
+  const f = await linkedContactAnswerFixture();
+  stubCalvana(f.respond);
+  const { reconciliation, reconciliationIssue } = await f.check();
+  expect(reconciliation, reconciliationIssue).toBeDefined();
+  const writer = await import("./apply");
+  const apply = writer.applySlot;
+  const spy = vi.spyOn(writer, "applySlot").mockImplementation(async (...args) => {
+    const result = await apply(...args);
+    const { db } = args[0];
+    expect(await db.get("meetings", f.meeting._id)).toMatchObject({ status: "canceled", canceledAt: f.at });
+    expect(await db.get("opportunities", f.deal._id)).toMatchObject({ stage: "closed", outcome: "lost" });
+    await db.patch("leads", f.lead._id, { socialHandles: [{ type: "instagram", handle: "different_profile" }] });
+    return result;
+  });
+  try {
+    expect(await f.reconcile(reconciliation!.key)).toMatchObject({ applied: false });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(await f.readResult()).toBeNull();
+    expect(await recoveryState(f.h)).toEqual(f.before);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it("keeps a host move held after a middle-slot join when the linked contact answer capability is present", async () => {
+  const f = await linkedReconciliationFixture("two host moves during middle slot");
+  const [, join] = f.suffix;
+  const clocks = [f.middle.start_at, join.timestamp, f.terminal.updated_at, f.last.timestamp, f.middle.end_at];
+  expect(clocks).toEqual([...clocks].sort());
+  expect(new Set(clocks).size).toBe(clocks.length);
+  stubCalvana(f.respond);
+  const args = { id: f.id, reviewLinkedHistory: true, reviewLinkedChanges: true, reviewLinkedMoves: true,
+    reviewLinkedContactAnswers: true };
+  const result = await f.h.admin.action(api.calvana.bookingCheck.lookup, args);
+  expect(result.reconciliation).toBeUndefined();
+  expect(result.reconciliationIssue).toMatch(/^Revision 6.*before both scheduled start times/);
+  expect(result.reconciliationIssue).toContain("Move recorded during the prior slot");
+  expect(result.reconciliationIssue).toContain("Booking updated during the prior slot");
+  expect(result.reconciliationIssue).toContain("after the host join");
+  expect(result.reconciliationIssue).toContain("Host join recorded during the prior slot");
+  expect(await f.readResult(true)).toBeNull();
+  expect(await recoveryState(f.h)).toEqual(f.before);
+});
 
 async function linkedCancellationWithSibling(scenario: "future cancellation" | "elapsed cancellation" = "elapsed cancellation") {
   const f = await linkedReconciliationFixture(scenario, scenario === "future cancellation");

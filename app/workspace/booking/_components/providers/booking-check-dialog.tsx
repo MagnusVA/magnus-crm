@@ -190,7 +190,8 @@ function Result({ id, zone, receiptId, retry, busy, lock }: {
     void Promise.resolve().then(() => active ? lookup({
       id, reviewOriginals: true, reviewRouteGaps: true, reviewLegacyCancellation: true,
       reviewTrackedOriginals: true, reviewElapsedOriginals: true, reviewCancellations: true, reviewLinkedHistory: true,
-      reviewLinkedChanges: true, reviewLinkedMoves: true, reviewLinkedCancellations: true, reviewReceiptId: receiptId,
+      reviewLinkedChanges: true, reviewLinkedMoves: true, reviewLinkedCancellations: true, reviewLinkedContactAnswers: true,
+      reviewReceiptId: receiptId,
     }) : undefined).then((value) => {
       if (active && value) setInfo(value);
     }, (e) => {

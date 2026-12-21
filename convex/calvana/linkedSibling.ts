@@ -103,15 +103,18 @@ export async function siblingSource(ctx: QueryCtx, state?: LinkedState): Promise
 // after the primary tail. Calvana offers no cross-booking read lock.
 export async function readLinkedReview(
   ctx: ActionCtx, conn: Scope["conn"], id: string, stamp: string, current: () => Promise<unknown>,
-  review: boolean | undefined, other: SiblingSource, started = Date.now(),
-): Promise<{ log: typeof linkedLog.type; raw?: string; sibling?: SiblingProof }> {
+  review: boolean | undefined, other: SiblingSource, started = Date.now(), reviewContactAnswers = false,
+): Promise<{ log: typeof linkedLog.type; raw?: string; sibling?: SiblingProof; contactExpiresAt?: number }> {
   const expiresAt = started + 60_000;
   const paired = other && typeof other !== "string" ? other : undefined;
   const getOther = (booking: string) => request(ctx, conn, "/bookings/" + encodeURIComponent(booking),
     { history: true, maxResponseBytes: 768 * 1024 });
   const before = paired && await readLinkedHistory(ctx, conn, paired.id, paired.stamp,
     () => getOther(paired.id), true, expiresAt);
-  const primary = await readLinkedHistory(ctx, conn, id, stamp, current, review, paired ? expiresAt : undefined);
+  const checkContact = !!review && !other && reviewContactAnswers;
+  const primary = await readLinkedHistory(ctx, conn, id, stamp, current, review,
+    paired || checkContact ? expiresAt : undefined, checkContact);
+  if (primary.log.contactForm) return { ...primary, contactExpiresAt: expiresAt };
   const decline = (issue: string) => ({ ...primary, sibling: { issue } });
   if (typeof other === "string") return decline(other);
   if (!paired || !before || !primary.log.terminal) return primary;
@@ -133,7 +136,7 @@ export async function readLinkedReview(
 
 // The original ledger records who received credit when each call was
 // booked. Do not run the current campaign routing rules over old bookings.
-async function meetingCredit(ctx: QueryCtx, m: Meeting, all: Credit[]) {
+export async function meetingCredit(ctx: QueryCtx, m: Meeting, all: Credit[]) {
   const { rows, capped } = await readLiveQueryRows(ctx.db.query("dealAttributions")
     .withIndex("by_tenantId_and_meetingId", (q) =>
       q.eq("tenantId", m.tenantId).eq("meetingId", m._id)), 32);
