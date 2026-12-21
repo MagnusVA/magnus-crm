@@ -13,6 +13,8 @@ import schema from "../schema";
 import { convexTestModules } from "../test.setup";
 import { open } from "./api";
 import { inspectCatalog } from "./connections";
+import { approvalReview, compareApproval } from "./approvalReview";
+import { approvedRoutes } from "./routeHistory";
 import type { BookingProvider, Mappings } from "./schema";
 
 const NOW = Date.parse("2026-12-11T12:00:00Z");
@@ -1442,5 +1444,391 @@ it("does not revert a Calvana activation or a newer provisioning attempt after a
   expect(await f.t.run(({ db }) => db.get("tenants", f.tenantId))).toMatchObject({
     status: "active",
     bookingProvider: "calvana",
+  });
+});
+
+it("shows the recorded cutoff before approval when a form edit leaves its routes unchanged", async () => {
+  const f = await fixture();
+  const remote = fakeCalvana();
+  expect((await f.status()).calvana).toBeNull();
+  await f.connect();
+  expect((await f.status()).calvana).toBeNull();
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+  expect((await f.status()).calvana).not.toHaveProperty("approvalReview");
+
+  await f.activateCloser();
+  const editedAt = NOW + 500;
+  const checkedAt = NOW + 1_000;
+  const approvedAt = NOW + 2_000;
+  remote.form.updated_at = new Date(editedAt).toISOString();
+  remote.form.calendar_ids.reverse();
+  const started = deferred<void>();
+  const finish = deferred<void>();
+  const providerFetch = remote.fetch.getMockImplementation()!;
+  remote.fetch.mockImplementation(async (input, init) => {
+    if (new URL(input).pathname === "/v1/forms") {
+      started.resolve();
+      await finish.promise;
+    }
+    return providerFetch(input, init);
+  });
+
+  vi.setSystemTime(checkedAt);
+  const refresh = f.admin.action(connections.refresh);
+  let version: number;
+  try {
+    await Promise.race([started.promise, refresh]);
+    vi.setSystemTime(approvedAt);
+    version = await f.save();
+    const approved = (await f.status()).calvana;
+    expect(approved).toMatchObject({ approvedAt, ready: true });
+    expect(approved).not.toHaveProperty("approvalReview");
+  } finally {
+    finish.resolve();
+    await refresh;
+  }
+
+  const current = (await f.connection())!;
+  const readState = () => f.t.run(async ({ db }) => ({
+    connection: await db.get("calvanaConnections", current._id),
+    tenant: await db.get("tenants", f.tenantId),
+    history: await db.query("bookingProviderChanges").take(10),
+    budgets: await db.query("calvanaBudgets").take(10),
+    scheduled: await db.system.query("_scheduled_functions").take(10),
+  }));
+  const before = await readState();
+  remote.fetch.mockClear();
+
+  const { calvana, selected } = await f.status();
+  expect(selected).toBe("calendly");
+  expect(calvana).toMatchObject({ checkedAt, ready: false, mappings: f.mappings });
+  expect(calvana?.approvedAt).toBeUndefined();
+  expect(calvana?.approvalReview).toEqual({
+    state: "compared",
+    approvedAt,
+    cutoff: NOW,
+    checkedAt,
+    expiresAt: checkedAt + 20 * 60_000,
+    mappings: "same",
+    routes: "same",
+    forms: 1,
+    calendars: 2,
+    groups: [],
+    edits: [{ index: 0, at: editedAt }],
+    omittedGroups: 0,
+    omittedEdges: 0,
+    omittedEdits: 0,
+  });
+  expect((await f.owner.query(settings.status, {})).calvana?.approvalReview).toEqual(calvana?.approvalReview);
+  expect((await f.other.query(settings.status, {})).calvana).toBeNull();
+  await expect(f.closer.query(settings.status, {})).rejects.toThrow("Insufficient permissions");
+  await expect(f.wrongOrg.query(settings.status, {})).rejects.toThrow("Organization mismatch");
+  await expect(f.t.query(settings.status, {})).rejects.toThrow("Not authenticated");
+  expect(remote.fetch).not.toHaveBeenCalled();
+  expect(await readState()).toEqual(before);
+
+  await f.t.run(({ db }) => db.patch("tenants", f.tenantId, { status: "calendly_disconnected" }));
+  expect((await f.status()).calvana).not.toHaveProperty("approvalReview");
+  await f.t.run(({ db }) => db.patch("tenants", f.tenantId, { status: "active" }));
+
+  await expect(
+    f.admin.mutation(settings.saveMappings, { checkedAt: NOW, expectedVersion: version, mappings: f.mappings }),
+  ).rejects.toThrow("Refresh Calvana before confirming");
+  vi.setSystemTime(NOW + 3_000);
+  await expect(f.save()).resolves.toBe(version + 1);
+  const reapproved = (await f.status()).calvana;
+  expect(reapproved).toMatchObject({ ready: true, approvedAt: NOW + 3_000 });
+  expect(reapproved).not.toHaveProperty("approvalReview");
+});
+
+it("uses the replacement catalog for an equal-count host swap outside forms at the same check time", async () => {
+  const f = await fixture();
+  const remote = fakeCalvana();
+  remote.form.calendar_ids = ["cal_primary"];
+  await f.connect();
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+  await f.activateCloser();
+  const approvedAt = NOW + 1_000;
+  vi.setSystemTime(approvedAt);
+  await f.save();
+
+  const checkedAt = NOW + 2_000;
+  vi.setSystemTime(checkedAt);
+  remote.form.updated_at = new Date(checkedAt).toISOString();
+  await f.admin.action(connections.refresh);
+  const first = await f.status();
+  expect(first.calvana?.approvalReview).toMatchObject({ state: "compared", routes: "same" });
+
+  const label = "<private-provider-label>".repeat(1_000);
+  remote.form.name = label;
+  remote.form.booking_link = "https://calvana.com/book/private-workspace/private-form";
+  const providerFetch = remote.fetch.getMockImplementation()!;
+  remote.fetch.mockImplementation(async (input, init) => {
+    const response = await providerFetch(input, init);
+    const path = new URL(input).pathname;
+    if (path === "/v1/members") {
+      const page = await response.json();
+      page.data.reverse();
+      return Response.json(page);
+    }
+    if (path === "/v1/calendars") {
+      const page = await response.json();
+      const [primary, secondary] = page.data;
+      return Response.json({
+        ...page,
+        data: [{ ...secondary, name: label, hosts: primary.hosts }, primary],
+      });
+    }
+    return response;
+  });
+  await f.admin.action(connections.refresh);
+
+  remote.fetch.mockClear();
+  const second = await f.status();
+  expect(second.version).toBe(first.version);
+  expect(second.calvana).toMatchObject({
+    checkedAt,
+    generation: first.calvana?.generation,
+    catalog: {
+      forms: [{ name: label, url: remote.form.booking_link, calendars: ["cal_primary"] }],
+      calendars: [
+        { id: "cal_secondary", name: label, hosts: ["mem_primary"] },
+        { id: "cal_primary", hosts: ["mem_primary"] },
+      ],
+      members: [
+        { id: "mem_secondary", email: "secondary@calvana.example" },
+        { id: "mem_primary", email: "primary@calvana.example" },
+      ],
+    },
+  });
+  expect(second.calvana?.approvalReview).toBeDefined();
+  expect(JSON.parse(JSON.stringify(second.calvana?.approvalReview))).toEqual({
+    state: "compared",
+    approvedAt,
+    cutoff: NOW,
+    checkedAt,
+    expiresAt: checkedAt + 20 * 60_000,
+    mappings: "same",
+    routes: "changed",
+    forms: 1,
+    calendars: 2,
+    groups: [{ kind: "calendar", index: 0, added: [1], removed: [0] }],
+    edits: [{ index: 0, at: checkedAt }],
+    omittedGroups: 0,
+    omittedEdges: 0,
+    omittedEdits: 0,
+  });
+  expect(remote.fetch).not.toHaveBeenCalled();
+});
+
+it("withholds evidence for stale or failed checks even when no setup history survives", async () => {
+  const { f, remote } = await refreshFixture();
+  await f.t.run(async ({ db }) => {
+    const latest = await db.query("bookingProviderChanges")
+      .withIndex("by_tenantId_and_reason_and_version", (q) => q.eq("tenantId", f.tenantId).eq("reason", "setup"))
+      .first();
+    await db.delete("bookingProviderChanges", latest!._id);
+  });
+  remote.form.updated_at = new Date(Date.now()).toISOString();
+  await f.admin.action(connections.refresh);
+  expect((await f.status()).calvana?.approvalReview).toEqual({ state: "unavailable" });
+
+  vi.setSystemTime(NOW + 60 * 60_000);
+  expect((await f.status()).calvana).toMatchObject({
+    needsRefresh: true,
+    approvalReview: { state: "stale" },
+  });
+  remote.endpoints[0].enabled = false;
+  await expect(f.admin.action(connections.refresh)).rejects.toThrow("Restore the Calvana endpoint");
+  expect((await f.status()).calvana).toMatchObject({
+    checkedAt: Date.now(),
+    needsRefresh: true,
+    approvalReview: { state: "stale" },
+  });
+});
+
+it("uses only the latest corroborated setup and accepts later key rotation within its workspace", async () => {
+  const { f, remote } = await refreshFixture();
+  const firstCheck = Date.now();
+  remote.form.updated_at = new Date(firstCheck).toISOString();
+  await f.admin.action(connections.refresh);
+
+  const approvedAt = NOW + 2_000;
+  vi.setSystemTime(approvedAt);
+  const version = await f.save();
+  vi.setSystemTime(NOW + 3_000);
+  remote.form.updated_at = new Date(Date.now()).toISOString();
+  await f.admin.action(connections.refresh);
+  const [earlier, latest] = await f.t.run(({ db }) => db.query("bookingProviderChanges")
+    .withIndex("by_tenantId_and_reason_and_version", (q) => q.eq("tenantId", f.tenantId).eq("reason", "setup"))
+    .take(2),
+  );
+  expect(earlier.invalidatedAt).toBe(NOW);
+  expect(latest.invalidatedAt).toBe(firstCheck);
+
+  const { _id, _creationTime, ...history } = latest;
+  await f.t.run(async ({ db }) => {
+    const otherAdmin = await db.query("users")
+      .withIndex("by_workosUserId", (q) => q.eq("workosUserId", "user_other_admin"))
+      .unique();
+    await db.insert("bookingProviderChanges", {
+      ...history,
+      tenantId: otherAdmin!.tenantId,
+      userId: otherAdmin!._id,
+      version: version + 1,
+      changedAt: Date.now(),
+    });
+  });
+  expect((await f.status()).calvana?.approvalReview).toMatchObject({
+    state: "compared", approvedAt, cutoff: firstCheck,
+  });
+
+  const failures = [
+    { name: "tied versions", row: earlier, patch: { version } },
+    { name: "tied timestamps", row: earlier, patch: { changedAt: approvedAt } },
+    { name: "index disagreement", row: earlier, patch: { changedAt: approvedAt + 1 } },
+    { name: "version ahead of the tenant", row: latest, patch: { version: version + 1 } },
+    { name: "missing cutoff", row: latest, patch: { invalidatedAt: undefined } },
+    { name: "legacy row without routes", row: latest, patch: { routes: undefined } },
+    { name: "wrong workspace", row: latest, patch: { routes: { ...latest.routes!, workspaceId: "wsp_other" } } },
+    { name: "wrong approving user", row: latest, patch: { userId: f.ownerId } },
+  ];
+  for (const { name, row, patch } of failures) {
+    await f.t.run(({ db }) => db.patch("bookingProviderChanges", row._id, patch));
+    expect((await f.status()).calvana?.approvalReview, name).toEqual({ state: "unavailable" });
+    const { version, changedAt, invalidatedAt, routes, userId } = row;
+    await f.t.run(({ db }) => db.patch("bookingProviderChanges", row._id, {
+      version, changedAt, invalidatedAt, routes, userId,
+    }));
+  }
+
+  vi.setSystemTime(NOW + 4_000);
+  await f.connect(REPLACEMENT_KEY);
+  vi.setSystemTime(NOW + 5_000);
+  expect(await deliver(f.t, remote.endpoints[1])).toBe(204);
+  expect(await f.status()).toMatchObject({
+    version: version + 1,
+    calvana: {
+      generation: 2,
+      workspaceId: WORKSPACE,
+      approvalReview: {
+        state: "compared",
+        approvedAt,
+        cutoff: firstCheck,
+        checkedAt: NOW + 4_000,
+        mappings: "same",
+        routes: "same",
+      },
+    },
+  });
+});
+
+it("distinguishes equal-size destination changes, removed parents and incomplete host evidence", async () => {
+  const { f, conn } = await refreshFixture();
+  const { catalog } = conn;
+  const [primary, secondary] = catalog.calendars;
+  const [form] = catalog.forms;
+  const routes = approvedRoutes(conn, f.mappings);
+  const check = (change: Partial<typeof catalog>, before = routes) =>
+    compareApproval({ ...catalog, ...change }, f.mappings, f.mappings, before, NOW, Date.now());
+  const swap = check({ forms: [{ ...form, calendars: [secondary.id] }] },
+    { ...routes, forms: [{ id: form.id, calendars: [primary.id] }] });
+  expect(swap).toMatchObject({
+    routes: "changed", groups: [{ kind: "form", index: 0, added: [1], removed: [0] }],
+  });
+  expect(check({ forms: [], calendars: [secondary] })).toMatchObject({
+    routes: "changed",
+    groups: [
+      { kind: "form", index: null, issue: "missing" },
+      { kind: "calendar", index: null, issue: "missing" },
+    ],
+  });
+  const duplicated = { ...routes, forms: [{ id: form.id, calendars: [primary.id, primary.id] }] };
+  expect(check({ forms: [] }, duplicated)).toMatchObject({
+    routes: "partial", groups: [{ kind: "form", index: null, issue: "missing" }],
+  });
+  expect(check({ forms: [{ ...form, live: false }] })).toMatchObject({
+    routes: "same", groups: [{ unpublished: true }],
+  });
+  expect(check({ calendars: [{ ...primary, active: false }, secondary] })).toMatchObject({
+    routes: "changed", groups: [{ disabled: true }],
+  });
+  expect(check({ members: catalog.members.slice(1) })).toMatchObject({
+    routes: "unknown", groups: [{ index: 0, unresolved: 1, removed: [] }],
+  });
+  expect(check({ calendars: [{ ...primary, hosts: [...primary.hosts, ...primary.hosts] }, secondary] }))
+    .toMatchObject({ routes: "unknown", groups: [{ issue: "ambiguous" }] });
+  expect(check({ calendars: [primary, secondary, primary] })).toMatchObject({
+    routes: "unknown", groups: [{ unresolved: 1 }, { issue: "ambiguous", index: null }],
+  });
+  const before = { ...f.mappings, calendars: f.mappings.calendars.slice(0, 1) };
+  const uncovered = approvedRoutes(conn, before);
+  expect(compareApproval(catalog, before, before, uncovered, NOW, Date.now())).toMatchObject({
+    routes: "unknown", groups: [{ index: 1, issue: "unrecorded" }],
+  });
+  expect(compareApproval({ ...catalog, calendars: [secondary] }, before, before, uncovered, NOW, Date.now()))
+    .toMatchObject({ routes: "partial" });
+  for (const updatedAt of ["not a date", "2026-12-11T12:00:00", "2026-02-30T12:00:00Z", new Date(NOW + 2_000).toISOString()]) {
+    expect(check({ forms: [{ ...form, updatedAt }] }).edits).toEqual([{ index: 0, at: null }]);
+  }
+});
+
+it("compares saved choices by identity, including explicit Direct, host unlinks and Reports", async () => {
+  const { f, conn } = await refreshFixture();
+  const saved = f.mappings;
+  const routes = approvedRoutes(conn, saved);
+  const check = (current: Partial<Mappings>, prior = saved) =>
+    compareApproval(conn.catalog, { ...saved, ...current }, prior, routes, NOW, Date.now()).mappings;
+  const [form] = saved.forms;
+  const [primary, secondary] = saved.calendars;
+  const direct = { ...saved, calendars: [{ ...primary, programId: null }, secondary] };
+  expect(check({ calendars: [secondary, primary], hosts: [...saved.hosts].reverse() })).toBe("same");
+  expect(check(direct)).toBe("changed");
+  expect(check({ calendars: [secondary] }, direct)).toBe("changed");
+  expect(check({ hosts: saved.hosts.slice(1) })).toBe("changed");
+  expect(check({ analytics: true })).toBe("changed");
+  expect(check({ forms: [{ ...form, purpose: "personal" }] })).toBe("changed");
+  expect(check({ forms: [{ ...form, handleQuestion: "another" }] })).toBe("changed");
+  expect(check({ forms: [{ ...form, shared: false }] })).toBe("changed");
+  expect(check({ calendars: [primary, primary] })).toBe("unknown");
+  expect(check({ hosts: saved.hosts.map(h => ({ ...h, userId: f.closerId })) })).toBe("unknown");
+});
+
+it("bounds route details and form times without discarding the overall difference", async () => {
+  const { f, conn } = await refreshFixture();
+  const forms = Array.from({ length: 55 }, (_, i) => ({
+    ...conn.catalog.forms[0], id: `frm_${i}`, calendars: [], updatedAt: new Date(NOW + 1).toISOString(),
+  }));
+  const catalog = { ...conn.catalog, forms };
+  const choices = { ...f.mappings, forms: forms.map(form => ({ ...f.mappings.forms[0], formId: form.id })) };
+  const current = { ...catalog, forms: forms.map(form => ({
+    ...form, calendars: catalog.calendars.map(cal => cal.id),
+  })) };
+  const routes = approvedRoutes({ ...conn, catalog }, choices);
+  const comparison = compareApproval(current, choices, choices, routes, NOW, Date.now());
+  expect(comparison).toMatchObject({ routes: "changed", omittedGroups: 5, omittedEdges: 10, omittedEdits: 5 });
+  expect(comparison.groups).toHaveLength(50);
+  expect(comparison.groups.flatMap(group => group.added)).toHaveLength(100);
+  expect(comparison.edits).toHaveLength(50);
+});
+
+it("skips optional history before starting any query when transaction headroom is low", async () => {
+  const { f, conn } = await refreshFixture();
+  await f.t.run(async (ctx) => {
+    const tenant = (await ctx.db.get("tenants", f.tenantId))!;
+    const metrics = await ctx.meta.getTransactionMetrics();
+    const query = vi.spyOn(ctx.db, "query");
+    const measure = vi.spyOn(ctx.meta, "getTransactionMetrics");
+    try {
+      for (const metric of ["bytesRead", "databaseQueries", "documentsRead"] as const) {
+        measure.mockResolvedValueOnce({ ...metrics, [metric]: { ...metrics[metric], remaining: 1 } });
+        expect(await approvalReview(ctx, tenant, { ...conn, approvedAt: undefined })).toEqual({ state: "unavailable" });
+      }
+      expect(measure).toHaveBeenCalledTimes(3);
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      measure.mockRestore();
+      query.mockRestore();
+    }
   });
 });
