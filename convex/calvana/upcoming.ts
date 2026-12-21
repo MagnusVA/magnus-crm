@@ -39,6 +39,7 @@ type Receipt = Doc<"calvanaReceipts">;
 type Candidate = {
   row: Row; copies: Receipt[]; signed?: { receipt: Receipt; raw: string };
   hasPriorSetup?: boolean; assignmentNotes?: string[];
+  exclusion?: { closerMemberId: Id<"teamMembers">; sourceDigest: string };
 };
 
 export const connection = {
@@ -268,7 +269,8 @@ export async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking,
     b, row, closer.id, programId, receipts.map((r) => [r._id, r.eventId, r.snapshotHash, r.bindingHash]),
     ...(assignment ? [assignment, route, calendar.hosts] : []),
   ]));
-  return { row, copies, signed, hasPriorSetup, assignmentNotes: assignment?.assignmentNotes };
+  return { row, copies, signed, hasPriorSetup, assignmentNotes: assignment?.assignmentNotes,
+    exclusion: assignment?.exclusion };
 }
 
 const read = { ...connection, raw: v.string() };

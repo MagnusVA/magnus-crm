@@ -1633,6 +1633,9 @@ export default defineSchema({
     .index("by_tenantId_and_calvanaSubmissionId", ["tenantId", "calvanaSubmissionId"])
     .index("by_tenantId_and_calvanaBookingId", ["tenantId", "calvanaBookingId"])
     .index("by_tenantId_and_calvanaProspectId_and_createdAt", ["tenantId", "calvanaProspectId", "createdAt"])
+    .index("by_tenant_calvanaProspect_calendar_rescheduledFrom_createdAt", [
+      "tenantId", "calvanaProspectId", "calvanaCalendarId", "rescheduledFromMeetingId", "createdAt",
+    ])
     .index("by_tenantId_and_calendlyEventUri", ["tenantId", "calendlyEventUri"])
     .index("by_tenantId_and_status_and_scheduledAt", [
       "tenantId",

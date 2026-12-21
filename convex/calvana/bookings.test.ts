@@ -6,6 +6,7 @@ import type { Doc, Id } from "../_generated/dataModel";
 import { sha256Hex } from "../lib/secretBox";
 import { seal } from "./api";
 import { parseCalvanaEvent } from "./events";
+import { objectState } from "./inbox";
 import { approvedRoutes, reviewedOriginalRoute, routeStillMatches } from "./routeHistory";
 import { reconcileBookingFact, recordBookingFact } from "../pipeline/bookingFacts";
 
@@ -1472,6 +1473,127 @@ it("a sibling survives cancellation and an inherited rebook never steals first t
     { stage: "booked", nextMeetingId: meetings[1]._id, firstMeetingId: meetings[0]._id },
   ]);
   expect(credits.filter((c) => c.role === "dm_closer")).toHaveLength(1);
+});
+
+it.each([
+  { scenario: "identical parameters in a different order", inherited: true },
+  { scenario: "a moved original", inherited: true, move: true },
+  { scenario: "61 intervening meetings on other calendars", inherited: true, otherCalendars: 61 },
+  { scenario: "a later same-calendar original", inherited: false, newerOriginal: true },
+  { scenario: "a later same-calendar original beyond the recent window", inherited: false, newerOriginal: true, otherCalendars: 61 },
+  { scenario: "an unmarked original", inherited: false, omitMarker: true },
+  { scenario: "a cursor from another workspace", inherited: false, otherWorkspace: true },
+  { scenario: "a new prospect on the same calendar", inherited: false, otherProspect: true },
+  { scenario: "a changed campaign", inherited: false, extraParams: { utm_campaign: "new-campaign" } },
+  { scenario: "an extra raw parameter", inherited: false, extraParams: { campaign_id: "new-campaign" } },
+])("checks reviewed tracking before awarding DM credit with $scenario", async ({
+  inherited, move, otherCalendars, newerOriginal, omitMarker, otherWorkspace, otherProspect, extraParams,
+}) => {
+  const h = await harness();
+  const submit = async (revision: number, object: object) => {
+    const receipt = (await h.receive(delivery("booking.created", revision, object), { signed: true }))!;
+    await h.t.action(internal.calvana.inbox.process, { id: receipt._id });
+    return h.t.run(({ db }) => db.get("calvanaReceipts", receipt._id));
+  };
+  await h.t.run(({ db }) => db.patch("attributionTeams", h.teamId, { usesSharedEventTypes: false }));
+  const originalReceipt = (await submit(1, booking))!;
+  expect(originalReceipt).toMatchObject({ state: "applied", meetingId: expect.any(String) });
+  const { meetings: [original], deals: [deal], credits } = await h.state();
+  expect(credits.filter((credit) => credit.source.kind === "booking_utm")).toEqual([]);
+
+  // The reviewed writer clears the public tracking and retains comparison evidence on the cursor.
+  const reviewedSourceDigest = await sha256Hex(JSON.stringify([
+    "reviewed-source-v1", h.tenantId, workspaceId, booking.id, booking.prospect.id, booking.calendar.id,
+    Object.entries(booking.url_params).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
+  ]));
+  await h.t.run(async ({ db }) => {
+    const cursor = (await objectState({ db }, h.tenantId, booking.id))!;
+    await db.patch("calvanaObjects", cursor._id, {
+      ...(!omitMarker && { reviewedSourceDigest }),
+      workspaceId: otherWorkspace ? "wsp_previous" : workspaceId,
+    });
+    await db.patch("calvanaReceipts", originalReceipt._id, { reviewedBy: h.adminId, reviewedAt: Date.now() });
+    await db.patch("meetings", original._id, { utmParams: undefined, attributionResolution: "none" });
+    await db.patch("opportunities", deal._id, { utmParams: undefined });
+  });
+
+  if (move) {
+    expect(await h.apply(delivery("booking.rescheduled", 2, { ...booking, ...slot(8) }, slot(24))))
+      .toMatchObject({ state: "applied" });
+    const replacement = (await h.state()).meetings[1];
+    expect(replacement).toMatchObject({ rescheduledFromMeetingId: original._id });
+    expect(replacement.utmParams).toBeUndefined();
+    expect(replacement.attributionResolution).toBe("none");
+    expect(await h.t.run((ctx) => objectState(ctx, h.tenantId, booking.id))).toMatchObject({
+      meetingId: replacement._id,
+      reviewedSourceDigest,
+    });
+  }
+  if (newerOriginal) {
+    expect(await submit(3, {
+      ...booking, id: "bkg_unmarked", submission_id: "sub_unmarked", ...slot(48),
+      booked_at: iso(now + 2500), updated_at: iso(now + 2500), url_params: {},
+    })).toMatchObject({ state: "applied" });
+  }
+  await h.t.run(async ({ db }) => {
+    for (let i = 0; i < (otherCalendars ?? 0); i++) {
+      await db.insert("meetings", {
+        tenantId: h.tenantId,
+        opportunityId: deal._id,
+        assignedCloserId: h.firstId,
+        bookingProvider: "calvana",
+        calvanaBookingId: `bkg_interleaved_${i}`,
+        calvanaCalendarId: `cal_interleaved_${i}`,
+        calvanaProspectId: booking.prospect.id,
+        createdAt: now + 3000 + i,
+        scheduledAt: Date.parse(booking.start_at),
+        durationMinutes: 60,
+        status: "canceled",
+      });
+    }
+    await db.patch("attributionTeams", h.teamId, { usesSharedEventTypes: true });
+  });
+
+  const rebook = {
+    ...booking,
+    id: "bkg_rebook",
+    submission_id: "sub_rebook",
+    ...(otherProspect && { prospect: { id: "pro_other", email: "other@example.com", first_name: "Other" } }),
+    ...slot(70),
+    booked_at: iso(now + 5000),
+    updated_at: iso(now + 5000),
+    url_params: {
+      utm_campaign: booking.url_params.utm_campaign,
+      utm_medium: booking.url_params.utm_medium,
+      utm_source: booking.url_params.utm_source,
+      ...extraParams,
+    },
+  };
+  const receipt = await submit(6, rebook);
+  expect(receipt).toMatchObject({ state: "applied", meetingId: expect.any(String) });
+  const earnedCredits = (await h.state()).credits.filter((credit) => credit.source.kind === "booking_utm");
+  expect(earnedCredits.map((credit) => credit.role).sort()).toEqual(inherited ? [] : ["dm_closer", "dm_team"]);
+  expect(earnedCredits.every((credit) => credit.meetingId === receipt?.meetingId)).toBe(true);
+  if (!inherited) return;
+  const repeat = (await h.state()).meetings.find((m) => m._id === receipt!.meetingId)!;
+  expect(repeat.utmParams).toBeUndefined();
+  expect(repeat.attributionResolution).toBe("none");
+  await expect(h.admin.query(api.operations.unmappedUtms.listRecentUnmappedUtms, {})).resolves.toEqual([]);
+  if (move || otherCalendars) return;
+
+  // Every exact repeat remains private. A new acquisition can differ by
+  // a key outside the normal display parser, even after several repeats.
+  const third = { ...rebook, id: "bkg_third", submission_id: "sub_third", ...slot(90),
+    booked_at: iso(now + 6000), updated_at: iso(now + 6000) };
+  expect(await submit(7, third)).toMatchObject({ state: "applied" });
+  expect((await h.state()).credits.some((c) => c.source.kind === "booking_utm")).toBe(false);
+  const distinct = { ...third, id: "bkg_distinct", submission_id: "sub_distinct", ...slot(110),
+    booked_at: iso(now + 7000), updated_at: iso(now + 7000),
+    url_params: { ...third.url_params, campaign_id: "different" } };
+  const fresh = await submit(8, distinct);
+  expect(fresh).toMatchObject({ state: "applied" });
+  expect((await h.state()).credits.filter((c) => c.source.kind === "booking_utm")
+    .map((c) => c.meetingId)).toEqual([fresh!.meetingId, fresh!.meetingId]);
 });
 
 it("restores only the matching system loss and keeps attendance separate from the result", async () => {

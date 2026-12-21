@@ -469,8 +469,9 @@ async function firstCheck(ctx: ActionCtx, input: ComparisonInput, inspect: boole
 // preview. Recheck the active admin and workspace after the provider read.
 export const lookup = action({
   args: { id: v.string(), reviewOriginals: v.optional(v.boolean()), reviewRouteGaps: v.optional(v.boolean()),
-    reviewLegacyCancellation: v.optional(v.boolean()) },
-  handler: async (ctx, { id: idText, reviewOriginals, reviewRouteGaps, reviewLegacyCancellation }): Promise<Comparison> => {
+    reviewLegacyCancellation: v.optional(v.boolean()), reviewTrackedOriginals: v.optional(v.boolean()) },
+  handler: async (ctx, { id: idText, reviewOriginals, reviewRouteGaps, reviewLegacyCancellation,
+    reviewTrackedOriginals }): Promise<Comparison> => {
     await requireIdentity(ctx);
     const id = idText.trim();
     if (!/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id)) throw new ConvexError("Enter a Calvana booking ID.");
@@ -504,7 +505,8 @@ export const lookup = action({
     // Older tabs describe a schedule copy and cannot show the revision
     // chain, so they must never receive an approval key for an original.
     const canShow = (result: Comparison) => !result.recovery?.original ||
-      (reviewOriginals && (!result.recovery.original.assignmentNotes?.length || reviewRouteGaps));
+      (reviewOriginals && (!result.recovery.original.assignmentNotes?.length || reviewRouteGaps) &&
+        (!result.recovery.original.tracked || reviewTrackedOriginals));
     if (!canShow(details)) {
       return { ...details, recovery: undefined, recoveryIssue: "Reload Magnus to review the original booking and its updates." };
     }
@@ -583,6 +585,12 @@ export const commitReviewed = internalMutation({
     const meetingId = approval.proof
       ? await commitOriginal(ctx, s, approval.proof, approval.candidate.row, target)
       : await commitCandidate(ctx, s, args.raw, approval.candidate, target);
+    const exclusion = approval.candidate.exclusion;
+    if (exclusion) {
+      if (!approval.proof || approval.proof.tracking.reviewedSourceDigest || !recovery.original?.tracked)
+        throw changed();
+      await ctx.db.patch("calvanaObjects", approval.proof.tracking._id, { reviewedSourceDigest: exclusion.sourceDigest });
+    }
     // An unexpected result must roll back even the receipt and its siblings.
     const call = await meetingFor(ctx, args.tenantId, b.id, meetingId);
     const deal = call && await ctx.db.get("opportunities", call.opportunityId);
@@ -601,6 +609,7 @@ export const commitReviewed = internalMutation({
         (recovery.reopens && (lead.dispositionSetAt !== b.bookedAt || lead.dispositionSource !== "system")) ||
         !await verifiedCredit(ctx, call, approval.credit) ||
         obj?.meetingId !== meetingId || obj.leadId !== person.id || obj.workspaceId !== args.workspaceId ||
+        (exclusion && (obj.reviewedSourceDigest !== exclusion.sourceDigest || deal.utmParams)) ||
         (approval.proof && (obj.applied !== obj.observed || obj.observed !== approval.proof.tracking.observed)))
       throw new ConvexError({ kind: "reviewed_changed" });
     return { imported: true, meetingId };

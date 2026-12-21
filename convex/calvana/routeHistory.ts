@@ -4,6 +4,7 @@ import { issuedWhileSelected } from "../lib/bookingProvider";
 import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
 import type { OriginalProof } from "./bookingHistory";
 import type { Mappings } from "./schema";
+import { reviewTrackedCredit } from "./trackedCredit";
 
 type Connection = Doc<"calvanaConnections">;
 type Change = Doc<"bookingProviderChanges">;
@@ -166,9 +167,9 @@ async function assignmentHistory(
 // unrecorded destination by explicit consent. Saved IDs always take priority
 // over the labels in an old Inbox proposal.
 export async function reviewedOriginalRoute(
-  ctx: Reader, conn: Connection, { hostId, calendarId, formId }: Route, bookedAt: number,
+  ctx: QueryCtx, conn: Connection, { hostId, calendarId, formId }: Route, bookedAt: number,
   receipt: Pick<Doc<"calvanaReceipts">, "receivedAt" | "proposal" | "fromLog">, version: number,
-  source: Pick<OriginalProof, "hasTracking">,
+  source: Pick<OriginalProof, "hasTracking" | "campaign">,
 ) {
   const current = conn.mappings;
   const closer = current?.hosts.find((h) => h.memberId === hostId);
@@ -184,6 +185,7 @@ export async function reviewedOriginalRoute(
   const history = await assignmentHistory(ctx, conn, bookedAt, receipt, version);
   if (typeof history === "string") return history;
   const { prior, possible, notes, rows } = history;
+  let exclusion: Exclude<Awaited<ReturnType<typeof reviewTrackedCredit>>, string> | undefined;
   for (const row of rows) {
     const atBooking = row._id === prior?._id;
     if (!atBooking && !possible.includes(row)) continue;
@@ -205,6 +207,7 @@ export async function reviewedOriginalRoute(
     }
     if (!hosts.length) notes.push("The original setup didn’t record a closer for this host.");
     if (!calendars.length) notes.push("The original setup didn’t record a program or Direct assignment for this calendar.");
+    const pools = edges?.calendars.filter((c) => c.id === calendarId);
     if (form) {
       const forms = saved.forms.filter((f) => f.formId === formId);
       const [old] = forms;
@@ -236,24 +239,34 @@ export async function reviewedOriginalRoute(
       }
       if (issues.length) return [...issues, ...audience].join(" ");
       if (audience.length) {
-        // Team settings control tracked links. Only a signed original with
-        // no recorded tracking and a proven destination can use this review.
+        // A change in team settings requires signed evidence, a proven
+        // destination and, for a campaign, exclusion under both audiences.
         const change = audience.join(" ");
         if (receipt.fromLog !== false) return change + " Check the original signed booking before importing.";
-        if (source.hasTracking) return change + " Check the booking source and team credit before importing.";
+        if (source.hasTracking && !source.campaign)
+          return change + " Check the booking source and team credit before importing.";
         const catalog = conn.catalog.forms.filter((f) => f.id === formId);
         if (!form.handleQuestion || form.purpose === "return" || !routes || catalog.length !== 1 ||
             conn.catalog.calendars.filter((c) => c.id === calendarId).length !== 1 ||
             [routes[0], catalog[0]].some((f) => f.calendars.filter((id) => id === calendarId).length !== 1))
           return change + " Check the original form and its route to this calendar.";
-        notes.push(change + " The invitation has no recorded tracking. Importing it leaves access to the form unchanged.");
+        if (source.campaign) {
+          if (pools?.length !== 1 || !pools[0].hosts.includes(hostId))
+            return change + " The original setup doesn’t confirm this host on the booked calendar.";
+          const result = await reviewTrackedCredit(ctx, conn, bookedAt, source.campaign, old, form, calendarId, closer.userId);
+          if (typeof result === "string") return change + " " + result;
+          exclusion = result;
+          notes.push(change + " Neither the original nor the current form settings include the team matched to this campaign. " +
+            "This import adds no DM credit and leaves access to the form unchanged.");
+        } else {
+          notes.push(change + " The invitation has no recorded tracking. Importing it leaves access to the form unchanged.");
+        }
       }
     }
-    if (!edges) {
+    if (!pools) {
       notes.push("The earlier setup didn’t record which hosts and forms used this calendar.");
       continue;
     }
-    const pools = edges.calendars.filter((c) => c.id === calendarId);
     if (pools.length !== calendars.length) return incomplete;
     if (pools.length) {
       const pool = pools[0].hosts;
@@ -263,7 +276,7 @@ export async function reviewedOriginalRoute(
     }
   }
   // Only the server-side consent digest consumes the bounded change history.
-  return { hasPriorSetup: !!prior, assignmentNotes: notes, evidence: rows };
+  return { hasPriorSetup: !!prior, assignmentNotes: notes, evidence: rows, exclusion };
 }
 
 export async function routeStillMatches(
