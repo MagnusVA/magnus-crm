@@ -59,7 +59,7 @@ export async function mappedHost(ctx: MutationCtx, conn: Connection, memberId: s
   return user;
 }
 
-function safeTags(booking: CalvanaBooking) {
+export function safeTags(booking: CalvanaBooking) {
   const tags = extractUtmParams(booking.urlParams);
   if (!tags) return;
   for (const name of Object.keys(tags) as (keyof UtmParams)[]) {
@@ -264,6 +264,7 @@ export async function book(
   b: CalvanaBooking,
   move?: Meeting,
   staffCreate?: Doc<"bookingCommands">,
+  importUpcoming = false,
 ) {
   const { tenantId } = conn;
   const { calendar, host, prospect, startAt, endAt } = b;
@@ -384,6 +385,10 @@ export async function book(
       createIdentifiers: false,
       initialLifecycle: { stage: "booked", at: now },
     });
+    // A historical batch must never join or modify an existing person.
+    // The resolver also checks handles and ambiguous matches absent from the preview.
+    if (importUpcoming && (!resolution.isNewLead || resolution.potentialDuplicateLeadId || resolution.withheld?.length))
+      hold("Review the possible CRM match for this person.");
     if (resolution.conflicts?.length) hold("The submitted identifiers match different people.");
     if (resolution.withheld?.includes("phone")) leadIdentifiers.phone = undefined;
     lead = resolution.lead;

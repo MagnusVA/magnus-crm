@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useMutation, usePaginatedQuery, type PaginatedQueryItem } from "convex/react";
 import { toast } from "sonner";
@@ -29,10 +30,13 @@ import type { ProviderStatus } from "./booking-provider-card";
 import { UnfinishedForms } from "./calvana-recovery";
 
 const queue = api.calvana.inboxQueue;
+const UpcomingImportDialog = dynamic(() => import("./upcoming-import-dialog"));
 
 export function CalvanaInbox({ status }: { status: ProviderStatus }) {
   const now = useNow();
   const [selected, setSelected] = useState("attention");
+  const [importing, setImporting] = useState(false);
+  const importTrigger = useRef<HTMLButtonElement>(null);
   const tab = selected === "forms" && status.selected !== "calvana" ? "attention" : selected;
   const tabs = [
     { id: "attention", title: "Needs attention", icon: CircleAlertIcon, count: status.attentionCount, more: status.moreAttention },
@@ -55,6 +59,23 @@ export function CalvanaInbox({ status }: { status: ProviderStatus }) {
         ? <p className="px-4 py-5 text-sm">Unfinished forms are unavailable while bookings are paused.</p>
         : <UnfinishedForms now={now} />) : (
         <>
+          {tab === "attention" && status.selected === "calvana" && (
+            <section className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3">
+              <div className="max-w-2xl">
+                <h2 className="text-[15px] font-semibold">Upcoming calls booked before the switch</h2>
+                <p className="mt-1 text-[13px] leading-5 text-muted-foreground">
+                  Check Calvana for upcoming calls missing from Magnus. Review the host and program before importing. No invitations will be sent.
+                </p>
+              </div>
+              {status.calvana?.approvedAt && !status.calvana.needsRefresh && !status.calvana.syncError ? (
+                <Button ref={importTrigger} size="sm" variant="outline" onClick={() => setImporting(true)}>Review upcoming calls</Button>
+              ) : (
+                <Link className="text-sm font-semibold underline" href="/workspace/booking/providers?provider=calvana">
+                  Check Calvana setup
+                </Link>
+              )}
+            </section>
+          )}
           <div className="border-b px-4 py-3">
             <h2 className="text-[15px] font-semibold">{tab === "history" ? "Optional imports from Calvana" : "Booking changes to review"}</h2>
             <p className="mt-1 max-w-3xl text-[13px] leading-5 text-muted-foreground">
@@ -72,6 +93,7 @@ export function CalvanaInbox({ status }: { status: ProviderStatus }) {
           )}
         </>
       )}
+      {importing && <UpcomingImportDialog zone={status.calvana?.timezone ?? "UTC"} trigger={importTrigger} close={() => setImporting(false)} />}
     </div>
   );
 }

@@ -384,8 +384,9 @@ export const commit = internalMutation({
     raw: v.string(),
     generation: v.number(),
     verifiedBaselineAt: v.optional(v.number()),
+    importUpcoming: v.optional(v.boolean()),
   },
-  handler: async (ctx, { id, raw, generation, verifiedBaselineAt }) => {
+  handler: async (ctx, { id, raw, generation, verifiedBaselineAt, importUpcoming }) => {
     const row = await ctx.db.get("calvanaReceipts", id);
     if (!row || row.state !== "pending") return;
     const { tenantId, subjectId } = row;
@@ -453,6 +454,7 @@ export const commit = internalMutation({
           raw,
           generation,
           commandId: match?.command?._id,
+          importUpcoming,
         });
         await ctx.db.patch("calvanaObjects", object._id, {
           applied: row.revision,

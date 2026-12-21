@@ -296,6 +296,99 @@ it("reuses the existing CRM writers and credits each original booking once", asy
   ).toEqual(["dm_closer", "dm_team"]);
 });
 
+async function upcomingFixture(signed = true) {
+  const h = await harness();
+  const key = await seal({ tenantId: h.tenantId, workspaceId }, "key", "calvana_fixture_key");
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { key, connectedAt: now + 5_000 }));
+  await h.t.mutation(internal.calvana.sync.observe, {
+    tenantId: h.tenantId, generation: 1, at: Date.now(), raw: JSON.stringify(booking),
+  });
+  const raw = delivery("booking.created", 1);
+  const receipt = (await h.receive(raw, { signed }))!;
+  await h.t.mutation(internal.calvana.inbox.commit, { id: receipt._id, raw, generation: 1 });
+  const fetch = vi.fn((input: string, init: RequestInit) => {
+    expect(init.method).toBe("GET");
+    const url = new URL(input);
+    if (url.pathname === "/v1/bookings")
+      return Response.json({ data: [booking], next_cursor: null, has_more: false });
+    expect(url.pathname).toBe("/v1/bookings/" + booking.id);
+    return Response.json(booking);
+  });
+  vi.stubGlobal("fetch", fetch);
+  return { ...h, receipt, raw };
+}
+
+it("leaves an event log replay for individual review even when it matches the current call", async () => {
+  const h = await upcomingFixture(false);
+  const before = await h.state();
+  expect(h.receipt.fromLog).toBe(true);
+  const { rows } = await h.admin.action(api.calvana.upcoming.preview, {});
+  expect(rows).toMatchObject([{ id: booking.id, source: "event", issue: expect.any(String) }]);
+  expect(rows[0].key).toBeUndefined();
+  expect(await h.state()).toEqual(before);
+});
+
+it("uses the verified original event once when an upcoming import also has snapshots", async () => {
+  const h = await upcomingFixture();
+  const before = await h.state();
+  expect(before.receipts).toMatchObject([
+    { state: "held", baseline: true },
+    { state: "held", type: "booking.created", reason: expect.stringContaining("earlier link") },
+  ]);
+  const { rows } = await h.admin.action(api.calvana.upcoming.preview, {});
+  expect(rows).toMatchObject([{ id: booking.id, source: "event", key: expect.any(String), host: "Sam" }]);
+  expect(await h.state()).toEqual(before);
+  const approval = { id: booking.id, key: rows[0].key! };
+  expect(await h.admin.action(api.calvana.upcoming.applyOne, approval)).toEqual({ imported: true });
+  await h.apply(h.raw);
+  expect(await h.admin.action(api.calvana.upcoming.applyOne, approval)).toMatchObject({ imported: false });
+  const result = await h.state();
+  expect(result.receipts).toMatchObject([
+    { state: "ignored", coveredBy: h.receipt._id },
+    { state: "applied", reviewedBy: h.adminId },
+  ]);
+  expect(result.meetings).toMatchObject([{
+    calvanaBookingId: booking.id, assignedCloserId: h.firstId, createdAt: now, attributionResolution: "mapped",
+  }]);
+  expect(result.credits.filter((c) => c.source.kind === "booking_utm").map((c) => c.role).sort())
+    .toEqual(["dm_closer", "dm_team"]);
+});
+
+it.each(["unproven route", "changed host", "newer event", "queued Calendly booking", "dismissal"] as const)(
+  "does not bypass a signed booking review through a snapshot after a %s",
+  async (change) => {
+    const h = await upcomingFixture();
+    const { rows: [row] } = await h.admin.action(api.calvana.upcoming.preview, {});
+    expect(row.key).toEqual(expect.any(String));
+    if (change === "unproven route") {
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", h.receipt._id, {
+        reason: "The original Calvana route is uncertain or has changed.",
+      }));
+    } else if (change === "newer event") {
+      await h.receive(delivery("booking.cancelled", 2, { ...booking, status: "cancelled" }));
+    } else if (change === "queued Calendly booking") {
+      const payload = bookingPayload("other-provider", booking.prospect.email);
+      await h.t.mutation(internal.webhooks.calendlyMutations.persistRawEvent, {
+        tenantId: h.tenantId, calendlyEventUri: payload.uri, eventType: "invitee.created",
+        payload: JSON.stringify({ created_at: iso(now + 1), payload }),
+      });
+    } else if (change === "dismissal") {
+      await h.admin.mutation(api.calvana.inbox.review, { id: h.receipt._id, decision: "dismiss" });
+    } else {
+      const changed = { ...booking, host: nextHost };
+      vi.stubGlobal("fetch", (input: string) => Response.json(new URL(input).pathname === "/v1/bookings"
+        ? { data: [changed], next_cursor: null, has_more: false } : changed));
+    }
+    const before = await h.state();
+    expect(await h.admin.action(api.calvana.upcoming.applyOne, { id: row.id, key: row.key! }))
+      .toMatchObject({ imported: false });
+    const again = await h.admin.action(api.calvana.upcoming.preview, {});
+    expect(again.rows[0].key).toBeUndefined();
+    expect(again.rows[0].issue).toBeTruthy();
+    expect(await h.state()).toEqual(before);
+  },
+);
+
 it("stores intentional Direct calls without a program and keeps their snapshot when moved after a remap", async () => {
   const h = await harness({ direct: true });
   await h.t.run(({ db }) => db.patch("tenantPrograms", h.programId, { linkCode: "blue" }));

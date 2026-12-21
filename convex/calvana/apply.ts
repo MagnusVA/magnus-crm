@@ -79,6 +79,7 @@ export async function applySlot(
   row: Doc<"calvanaReceipts">,
   event: BookingEvent,
   staffCreate?: Doc<"bookingCommands">,
+  importUpcoming = false,
 ): Promise<Applied> {
   const { tenantId } = conn;
   const { type, booking: b, timestamp: at } = event;
@@ -92,7 +93,7 @@ export async function applySlot(
   }
   if (!object.meetingId) {
     if (type !== "booking.created") hold("The original booking is missing. Sync its history first.");
-    const created = await book(ctx, conn, row, b, undefined, staffCreate);
+    const created = await book(ctx, conn, row, b, undefined, staffCreate, importUpcoming);
     await ctx.db.patch("calvanaObjects", object._id, { prospectId: b.prospect?.id, formId: b.form?.id });
     return created;
   }
@@ -428,8 +429,9 @@ export const event = internalMutation({
     raw: v.string(),
     generation: v.number(),
     commandId: v.optional(v.id("bookingCommands")),
+    importUpcoming: v.optional(v.boolean()),
   },
-  handler: async (ctx, { id, raw, generation, commandId }): Promise<Applied> => {
+  handler: async (ctx, { id, raw, generation, commandId, importUpcoming }): Promise<Applied> => {
     const row = await ctx.db.get("calvanaReceipts", id);
     const payload = JSON.parse(raw);
     const e = parseCalvanaEvent(payload);
@@ -472,6 +474,6 @@ export const event = internalMutation({
       command.operation === "create" &&
       command.eventId === e.id &&
       command.providerBookingId === e.booking.id ? command : undefined;
-    return applySlot(ctx, conn, object, row, e, staffCreate);
+    return applySlot(ctx, conn, object, row, e, staffCreate, importUpcoming);
   },
 });
