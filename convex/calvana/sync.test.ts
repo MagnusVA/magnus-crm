@@ -3320,6 +3320,23 @@ it("requires the individual comparison for a historical original and its schedul
   expect(await recoveryState(h)).toEqual(before);
 });
 
+it("explains a cleared Instagram question even when the original cannot identify a person", async () => {
+  const { h, original, terminal, created, later } = await heldBookingHistory({ history: { prior: (setup) => setup } });
+  const { mappings, version } = await h.t.run(async ({ db }) => ({
+    mappings: (await db.get("calvanaConnections", h.connectionId))!.mappings!,
+    version: (await db.get("tenants", h.tenantId))!.bookingProviderVersion!,
+  }));
+  await saveHistorySetup(h, { ...mappings, forms: mappings.forms.map((f) => ({ ...f, handleQuestion: undefined })) }, version);
+  stubHistoryCheck(terminal, created, later);
+  const before = await recoveryState(h);
+  const result = await lookupOriginalRoute(h, original.id);
+  expect(result.history.eventCheck?.verified).toBe(true);
+  expect(result.person).toBeUndefined();
+  expect(result.recovery).toBeUndefined();
+  expect(result.recoveryIssue).toMatch(/current setup.*no Instagram question/i);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
 it("shows the current assignment when the earlier proposal had no mapped closer or program", async () => {
   const { h, original, terminal, created, later, qualified } = await heldBookingHistory();
   const receipt = (await h.state()).receipts.find(({ eventId }) => eventId === created.id)!;

@@ -82,6 +82,7 @@ function sameIds(a: string[], b: string[]) {
 
 const historyRows = 24;
 const historyBytes = 768 * 1024;
+export const noInstagramQuestion = "The current setup selects no Instagram question for this form.";
 const incomplete = "The saved Calvana setup history is incomplete. Check the original assignment in the Inbox.";
 const conflict = "The saved Calvana setup has an ambiguous assignment. Check the closer and program.";
 
@@ -205,9 +206,32 @@ export async function reviewedOriginalRoute(
     if (form) {
       const forms = saved.forms.filter((f) => f.formId === formId);
       const [old] = forms;
-      if (forms.length !== 1 || old.purpose !== form.purpose || old.handleQuestion !== form.handleQuestion ||
-          old.shared !== form.shared || new Set(old.teamIds).size !== old.teamIds.length || !sameIds(old.teamIds, form.teamIds))
-        return "The original form, Instagram question or team assignment differs from the current setup.";
+      if (forms.length > 1) return "The original setup lists this form more than once. Review the saved setup.";
+      if (!old) {
+        if (edges?.forms.some((f) => f.id === formId))
+          return "The original setup lists a calendar route for this form without a form assignment.";
+        return "The original setup didn’t include this form. Check how this invitation was routed.";
+      }
+      const issues = [];
+      if (old.purpose !== form.purpose) issues.push(old.purpose === "return"
+        ? "The original setup used this form for return calls."
+        : "The original setup used this form for a different purpose.");
+      if (old.handleQuestion !== form.handleQuestion) {
+        if (!old.handleQuestion) issues.push("The original setup selected no Instagram question for this form.");
+        else if (!form.handleQuestion) issues.push(noInstagramQuestion);
+        else issues.push("The original setup used a different Instagram question for this form.");
+      }
+      if (old.shared !== form.shared) issues.push("The form’s sharing settings changed.");
+      if (new Set(old.teamIds).size !== old.teamIds.length)
+        issues.push("The original setup lists a team more than once for this form.");
+      else if (!sameIds(old.teamIds, form.teamIds)) issues.push("The teams assigned to this form changed.");
+      if (edges) {
+        const routes = edges.forms.filter((f) => f.id === formId);
+        if (routes.length > 1) issues.push("The original setup lists multiple routes for this form.");
+        else if (!routes.length || !routes[0].calendars.includes(calendarId))
+          issues.push("The original setup doesn’t show this form leading to the booked calendar.");
+      }
+      if (issues.length) return issues.join(" ");
     }
     if (!edges) {
       notes.push("The earlier setup didn’t record which hosts and forms used this calendar.");
@@ -220,11 +244,6 @@ export async function reviewedOriginalRoute(
       if (new Set(pool).size !== pool.length || (calendar.programId === null && pool.length !== 1)) return conflict;
       if (!pool.includes(hostId)) return "The booked host wasn’t on the calendar in the original setup.";
       if (!sameIds(pool, live.hosts)) notes.push("The calendar’s host list changed. The booked host is on both lists.");
-    }
-    if (form) {
-      const routes = edges.forms.filter((f) => f.id === formId);
-      if (routes.length !== 1 || !routes[0].calendars.includes(calendarId))
-        return "The original setup doesn’t show this form leading to the booked calendar.";
     }
   }
   // Only the server-side consent digest consumes the bounded change history.
