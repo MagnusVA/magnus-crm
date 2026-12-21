@@ -352,6 +352,12 @@ it("uses the verified original event once when an upcoming import also has snaps
   }]);
   expect(result.credits.filter((c) => c.source.kind === "booking_utm").map((c) => c.role).sort())
     .toEqual(["dm_closer", "dm_team"]);
+  const { history } = await h.admin.action(api.calvana.bookingCheck.lookup, { id: booking.id });
+  expect(history).toMatchObject({ observedRevision: 1, appliedRevision: 1, truncated: false });
+  expect(history.receipts).toEqual([
+    { id: before.receipts[0]._id, type: "booking.snapshot", state: "ignored", revision: -1, coveredBy: h.receipt._id },
+    { id: h.receipt._id, type: "booking.created", state: "applied", revision: 1, delivery: "Signed webhook" },
+  ]);
 });
 
 it.each(["unproven route", "changed host", "newer event", "queued Calendly booking", "dismissal"] as const)(
@@ -388,6 +394,242 @@ it.each(["unproven route", "changed host", "newer event", "queued Calendly booki
     expect(await h.state()).toEqual(before);
   },
 );
+
+async function preActivationOriginal(atSwitch = false) {
+  const h = await harness();
+  const existing = bookingPayload("before-first-calvana-activation", booking.prospect.email);
+  await h.t.run(async ({ db }) => {
+    await db.patch("tenants", h.tenantId, { bookingProvider: "calendly" });
+    await db.insert("tenantCalendlyConnections", {
+      tenantId: h.tenantId,
+      connectionStatus: "connected",
+      calendlyRefreshToken: "fixture-refresh",
+      calendlyWebhookSigningKey: "fixture-signing",
+      calendlyWebhookUri: "https://api.calendly.com/webhook_subscriptions/fixture",
+      lastWebhookVerifiedAt: now,
+    });
+    await db.insert("eventTypeConfigs", {
+      tenantId: h.tenantId,
+      calendlyEventTypeUri: existing.scheduled_event.event_type,
+      displayName: "Strategy",
+      bookingBaseUrl: "https://calendly.com/closer/strategy",
+      bookingProgramId: h.programId,
+      bookingProgramName: "Blue",
+      bookingProgramMappingStatus: "mapped",
+      createdAt: now - 2_000,
+    });
+  });
+  const existingAt = iso(now - 1_000);
+  const rawEventId = (await h.t.mutation(internal.webhooks.calendlyMutations.persistRawEvent, {
+    tenantId: h.tenantId, calendlyEventUri: existing.uri, eventType: "invitee.created",
+    payload: JSON.stringify({ created_at: existingAt, payload: { ...existing, created_at: existingAt } }),
+  }))!;
+  await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId });
+  async function select(provider: "calvana" | "calendly", expectedVersion: number) {
+    const { blocking, confirmation } = await h.admin.query(api.calvana.settings.previewSwitch, { provider });
+    expect(blocking).toEqual([]);
+    return h.admin.mutation(api.calvana.settings.select, { provider, expectedVersion, confirmation });
+  }
+  const startedAt = Date.now();
+  const setupVersion = await select("calvana", 0);
+  const observe = (value: typeof booking) => h.t.mutation(internal.calvana.sync.observe, {
+    tenantId: h.tenantId, generation: 1, at: Date.now(), raw: JSON.stringify(value),
+  });
+  const originalBooking = {
+    ...booking,
+    ...(atSwitch && { booked_at: iso(startedAt), updated_at: iso(startedAt) }),
+    prospect: { ...booking.prospect, phone: "+12025550123" },
+  };
+  const updatedBooking = {
+    ...booking,
+    ...(atSwitch && { booked_at: iso(startedAt) }),
+    updated_at: iso(atSwitch ? startedAt + 1_000 : now + 2_000),
+    prospect: { ...booking.prospect, email: "updated@example.net" },
+  };
+  // The snapshot existed before the signed event created any local booking history.
+  const snapshotId = (await observe(updatedBooking))!;
+  const { _id } = (await h.receive(delivery("booking.created", 1, originalBooking), { signed: true }))!;
+  await h.t.action(internal.calvana.inbox.process, { id: _id });
+  const original = (await h.t.run(({ db }) => db.get("calvanaReceipts", _id)))!;
+  const update = (await h.receive(delivery("booking.updated", 2, updatedBooking, originalBooking)))!;
+  const snapshot = (await h.t.run(({ db }) => db.get("calvanaReceipts", snapshotId)))!;
+  expect(original).toMatchObject({
+    state: "held", body: expect.any(String),
+    proposal: { setupVersion, requiresOwner: false, after: Date.parse(booking.start_at) },
+  });
+  expect(original.identityKey).toBeUndefined();
+  expect(original.meetingId).toBeUndefined();
+  expect(update.state).toBe("pending");
+  expect(snapshot).toMatchObject({ state: "held", proposal: { requiresOwner: false } });
+  return { ...h, select, observe, startedAt, setupVersion, original, update, snapshot };
+}
+
+it("protects an existing person when the booking is stamped exactly at the first switch", async () => {
+  const h = await preActivationOriginal(true);
+  expect(h.original.occurredAt).toBe(h.startedAt);
+  for (const decision of ["retry", "dismiss"] as const) {
+    await expect(h.admin.mutation(api.calvana.inbox.review, {
+      id: h.original._id, decision, setupVersion: h.setupVersion,
+    })).rejects.toThrow(/person/i);
+  }
+});
+
+it.each([
+  ["known.person", "different.person", "held"],
+  ["different.person", "known.person", "held"],
+  ["different.person", "different.person", "applied"],
+] as const)("checks both retained and completed Instagram answers (%s to %s)", async (retained, completed, state) => {
+  const h = await preActivationOriginal();
+  const [lead] = (await h.state()).leads;
+  await h.t.run(async ({ db }) => {
+    const conn = (await db.get("calvanaConnections", h.connectionId))!;
+    await db.patch("calvanaConnections", h.connectionId, { mappings: {
+      ...conn.mappings!, forms: [{ ...conn.mappings!.forms[0], handleQuestion: "qst_handle" }],
+    } });
+    await db.insert("leadIdentifiers", {
+      tenantId: h.tenantId, leadId: lead._id, type: "instagram", value: "known.person", rawValue: "known.person",
+      source: "manual_entry", confidence: "verified", createdAt: now - 1,
+    });
+  });
+  const raw = (value: string, truncated: boolean) => delivery("booking.created", 3, {
+    ...booking, id: "bkg_enriched", submission_id: "sub_enriched",
+    prospect: { id: "pro_enriched", email: "enriched@example.org", first_name: "Separate" },
+    answers: [
+      { question_id: "qst_handle", question_text: "Instagram", type: "text", value },
+      { question_id: "qst_goals", question_text: "Goals", type: "long_text", value: "Goals", truncated },
+    ],
+  });
+  const row = (await h.apply(raw(retained, true)))!;
+  expect(row).toMatchObject({ state: "held", proposal: { setupVersion: h.setupVersion } });
+  // Skip does not fetch the full answers. Even a new-looking handle may
+  // become an existing match when the retry reads the current submission.
+  await expect(h.admin.mutation(api.calvana.inbox.review, {
+    id: row._id, decision: "dismiss",
+  })).rejects.toThrow(/person/i);
+  const { receipts: _, ...before } = await h.state();
+  // A pre-deploy Retry was queued before completeAnswers fetched the full submission.
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", row._id, {
+    state: "pending", reviewedBy: h.adminId, reviewedAt: Date.now(), reason: undefined,
+  }));
+  await h.t.mutation(internal.calvana.inbox.commit, { id: row._id, generation: 1, raw: raw(completed, false) });
+  const { receipts, ...after } = await h.state();
+  expect(receipts.find((r) => r._id === row._id)?.state).toBe(state);
+  if (state === "held") {
+    expect(after).toEqual(before);
+    await expect(h.admin.mutation(api.calvana.inbox.review, {
+      id: row._id, decision: "dismiss",
+    })).rejects.toThrow(/person/i);
+    expect((await h.state()).receipts.find((r) => r._id === row._id)?.body).toBe(row.body);
+  }
+});
+
+it.each([
+  ["original", "retry"],
+  ["original", "dismiss"],
+  ["snapshot", "retry"],
+  ["snapshot", "dismiss"],
+] as const)("blocks generic review of the protected %s via %s", async (source, decision) => {
+  const h = await preActivationOriginal();
+  const row = h[source];
+  const before = await h.state();
+  await expect(h.admin.mutation(api.calvana.inbox.review, {
+    id: row._id, decision, setupVersion: row.proposal?.setupVersion,
+  })).rejects.toThrow();
+  expect(await h.state()).toEqual(before);
+});
+
+it.each(["original", "snapshot"] as const)(
+  "rolls back a generic review batch that includes the protected %s",
+  async (source) => {
+    const h = await preActivationOriginal();
+    vi.setSystemTime(Date.parse(booking.end_at) + 2 * 86_400_000);
+    const unrelated = (await h.observe({
+      ...booking,
+      id: "bkg_unrelated_snapshot",
+      prospect: { id: "pro_unrelated_snapshot", email: "unrelated@example.org", first_name: "New" },
+    }))!;
+    const before = await h.state();
+    await expect(h.admin.mutation(api.calvana.inbox.dismissHistory, {
+      ids: [unrelated, h[source]._id],
+    })).rejects.toThrow();
+    expect(await h.state()).toEqual(before);
+    expect(await h.admin.mutation(api.calvana.inbox.dismissHistory, { ids: [unrelated] })).toBe(1);
+  },
+);
+
+it.each(["with the same setup version", "after switching back to Calendly"] as const)(
+  "rechecks a queued generic review %s before writing CRM state",
+  async (scenario) => {
+    const h = await preActivationOriginal();
+    const { _id: id } = h.original;
+    const readRelated = () => h.t.run(async ({ db }) => ({
+      identifiers: await db.query("leadIdentifiers").take(20),
+      booking: await db.query("calvanaObjects")
+        .withIndex("by_tenantId_and_subjectId", (q) => q.eq("tenantId", h.tenantId).eq("subjectId", booking.id))
+        .unique(),
+    }));
+    const related = await readRelated();
+    const before = await h.state();
+    expect(before.leads).toMatchObject([{ email: booking.prospect.email }]);
+    expect(before.meetings).toHaveLength(1);
+    expect(before.deals).toHaveLength(1);
+    expect(before.credits.length).toBeGreaterThan(0);
+    expect(related.identifiers).toContainEqual(expect.objectContaining({ type: "email", value: booking.prospect.email }));
+    expect(related.booking).toMatchObject({ applied: -1, observed: h.update.revision });
+    expect(related.booking?.meetingId).toBeUndefined();
+    // Reproduce a generic Retry queued by the previous build.
+    await h.t.run(({ db }) => db.patch("calvanaReceipts", id, {
+      state: "pending", reviewedBy: h.adminId, reviewedAt: Date.now(), attempts: 0, reason: undefined,
+    }));
+    if (scenario === "after switching back to Calendly") {
+      vi.setSystemTime(Date.now() + 1_000);
+      expect(await h.select("calendly", h.setupVersion)).toBe(h.setupVersion + 1);
+    }
+    await h.t.action(internal.calvana.inbox.process, { id });
+    const { receipts, ...crm } = await h.state();
+    const { receipts: priorReceipts, ...priorCrm } = before;
+    expect(crm).toEqual(priorCrm);
+    expect(await readRelated()).toEqual(related);
+    const held = receipts.find((row) => row._id === id);
+    expect(held?.state).toBe("held");
+    expect(held?.body).toBe(h.original.body);
+    expect(held?.proposal).toEqual(h.original.proposal);
+    expect(held?.meetingId).toBeUndefined();
+    const check = await h.admin.action(api.calvana.appointmentReview.details, { id });
+    expect(check.reviewPerson).toBe(scenario !== "after switching back to Calendly");
+    if (!check.reviewPerson) expect(check.stale).toMatch(/person/i);
+    expect(receipts.filter((row) => row._id !== id)).toEqual(priorReceipts.filter((row) => row._id !== id));
+  },
+);
+
+it("keeps generic review for an unmatched older original and normal ingestion for a live match", async () => {
+  const h = await preActivationOriginal();
+  const unmatched = (await h.apply(delivery("booking.created", 3, {
+    ...booking,
+    id: "bkg_unmatched",
+    submission_id: "sub_unmatched",
+    prospect: { id: "pro_unmatched", email: "new@example.org", first_name: "New" },
+  })))!;
+  expect(unmatched.state).toBe("held");
+  await h.admin.mutation(api.calvana.inbox.review, {
+    id: unmatched._id, decision: "retry", setupVersion: unmatched.proposal?.setupVersion,
+  });
+  await h.t.action(internal.calvana.inbox.process, { id: unmatched._id });
+  vi.setSystemTime(h.startedAt + 2_000);
+  const live = (await h.receive(delivery("booking.created", 101, {
+    ...booking, id: "bkg_live_match", submission_id: "sub_live_match",
+    booked_at: iso(h.startedAt + 1), updated_at: iso(h.startedAt + 1),
+  }), { signed: true }))!;
+  await h.t.action(internal.calvana.inbox.process, { id: live._id });
+  const { deals, leads, meetings, receipts } = await h.state();
+  expect(receipts.find((row) => row._id === unmatched._id)?.state).toBe("applied");
+  expect(receipts.find((row) => row._id === live._id)?.state).toBe("applied");
+  expect(receipts.find((row) => row._id === h.original._id)).toEqual(h.original);
+  expect(leads).toHaveLength(2);
+  expect(meetings.map((meeting) => meeting.calvanaBookingId)).toEqual([undefined, "bkg_unmatched", "bkg_live_match"]);
+  expect(deals.find((deal) => deal._id === meetings[2].opportunityId)?.leadId)
+    .toBe(leads.find((lead) => lead.email === booking.prospect.email)?._id);
+});
 
 it("stores intentional Direct calls without a program and keeps their snapshot when moved after a remap", async () => {
   const h = await harness({ direct: true });

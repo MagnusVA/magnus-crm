@@ -43,6 +43,10 @@ function when(at: number | undefined, zone: string) {
 }
 
 const words = (value: string | undefined) => value?.replaceAll("_", " ");
+// A revision of -1 means no event carried it.
+const revision = (value: number | undefined) =>
+  value === undefined ? "unknown" : value < 0 ? "no event" : `revision ${value}`;
+const receiptType = (type: string) => type === "booking.snapshot" ? "Schedule copy" : type;
 
 // Mounted while open. The ID, the answer and any request still in flight
 // belong to this instance and are discarded when it closes.
@@ -168,7 +172,7 @@ function Result({ id, zone, retry, busy, lock }: {
 function Evidence({ info, zone, retry, busy, lock }: {
   info: Check; zone: string; retry: () => void; busy: boolean; lock: (busy: boolean) => void;
 }) {
-  const { current: now, history, person, linked, recovery } = info;
+  const { current: now, person, linked, recovery, history } = info;
   const apply = useAction(api.calvana.bookingCheck.applyReviewed);
   const [outcome, setOutcome] = useState<Outcome>();
   // One attempt per comparison. A second import needs a fresh check and key.
@@ -221,9 +225,46 @@ function Evidence({ info, zone, retry, busy, lock }: {
       <section className="grid gap-1.5 border-t pt-3" aria-labelledby="booking-check-record">
         <h3 id="booking-check-record" className={LABEL}>What Magnus received</h3>
         <p>{history.origin}</p>
+        {history.origin === "Event log" && (
+          <p className="text-[13px] text-muted-foreground">Magnus saw this booking in Calvana’s event log. Its original delivery method is unknown.</p>
+        )}
         <p className="text-muted-foreground">
           {history.applied} applied · {history.pending} pending · {history.held} held
+          {history.receipts?.some((receipt) => receipt.state === "ignored") &&
+            ` · ${history.receipts.filter((receipt) => receipt.state === "ignored").length} ignored`}
         </p>
+        {Math.max(history.observedRevision ?? -1, history.appliedRevision ?? -1) >= 0 && (
+          <p className="text-[13px] text-muted-foreground">
+            Latest received {revision(history.observedRevision)} · {history.appliedRevision === -1
+              ? "No events applied" : `Latest applied ${revision(history.appliedRevision)}`}
+          </p>
+        )}
+        {history.truncated && (
+          <p className="text-[13px] text-warning-ink">Magnus couldn’t verify all the receipts for this booking. This history is incomplete.</p>
+        )}
+        {history.receipts && history.receipts.length > 0 && (
+          <details className="text-[13px]">
+            <summary className="w-fit cursor-pointer rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
+              Receipts ({history.receipts.length}{history.truncated ? ", incomplete" : ""})
+            </summary>
+            <ol className="mt-1.5 grid gap-1">
+              {history.receipts.map((receipt) => (
+                <li key={receipt.id} className="rounded-md bg-muted/60 px-2.5 py-1.5">
+                  <span className="block font-mono break-all">{receipt.id}</span>
+                  <span className="text-muted-foreground">
+                    {receiptType(receipt.type)} · {revision(receipt.revision)} · {words(receipt.state)}
+                    {receipt.delivery && ` · ${receipt.delivery}`}
+                  </span>
+                  {receipt.coveredBy && (
+                    <span className="block text-muted-foreground">
+                      Covered by <span className="font-mono break-all">{receipt.coveredBy}</span>
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ol>
+          </details>
+        )}
         {history.reasons?.map((reason) => (
           <p className="text-warning-ink" key={reason}>{reason}</p>
         ))}
@@ -301,12 +342,13 @@ function Evidence({ info, zone, retry, busy, lock }: {
                     {[deal.stage, deal.outcome].map(words).filter(Boolean).join(" · ")}
                   </Link>
                   <p className="text-[13px] text-muted-foreground">
-                    {words(deal.source)} · Created {when(deal.createdAt, zone)}{deal.closer ? ` · ${deal.closer}` : ""}
+                    {words(deal.source)} · Created {when(deal.createdAt, zone)}{deal.lostAt ? ` · Lost ${when(deal.lostAt, zone)}` : ""}{deal.closer ? ` · ${deal.closer}` : ""}
                   </p>
                   {deal.calls.map((call) => (
                     <Link key={call.id} className="block text-[13px] underline underline-offset-2"
                       href={`/workspace/pipeline/meetings/${call.id}`}>
                       {call.provider === "calvana" ? "Calvana" : call.provider === "calendly" ? "Calendly" : call.provider} · {when(call.at, zone)} · {words(call.status)}
+                      {call.canceledAt ? ` · Canceled ${when(call.canceledAt, zone)}` : ""}
                       {call.id === linked?.id ? " · Linked" : call.sameTime ? " · Same time" : ""}
                     </Link>
                   ))}
@@ -346,6 +388,9 @@ function ImportPlan({ info, plan, person, zone, busy, run }: {
   const displayName = person.name || (info.current.instagram ? "@" + info.current.instagram : "this person");
   const deal = plan.dealId ? person.deals.find((d) => d.id === plan.dealId) : undefined;
   const dealHref = plan.dealId && `/workspace/leads-customers/${person.id}?opportunityId=${plan.dealId}`;
+  const prior = plan.prior;
+  const priorHref = prior && `/workspace/leads-customers/${person.id}?opportunityId=${prior.dealId}`;
+  const leadGen = plan.target === "new" ? plan.leadGen ?? [] : [];
 
   useEffect(() => {
     if (review) prompt.current?.focus();
@@ -376,12 +421,36 @@ function ImportPlan({ info, plan, person, zone, busy, run }: {
             </>
           )}
         </dd>
+        {prior && (
+          <>
+            <dt>Earlier deal</dt>
+            <dd>
+              {priorHref && !busy ? (
+                <Link className="underline underline-offset-2" href={priorHref}>Lost {when(prior.lostAt, zone)}</Link>
+              ) : `Lost ${when(prior.lostAt, zone)}`}
+              {prior.canceledAt ? <span className="block text-[13px] text-muted-foreground">Canceled {when(prior.canceledAt, zone)}</span> : null}
+            </dd>
+          </>
+        )}
+        {leadGen.length > 0 && (
+          <>
+            <dt>Credit</dt>
+            <dd>{leadGen.includes("capture") && leadGen.includes("respark") ? "Lead gen capture and respark"
+              : leadGen.includes("capture") ? "Lead gen capture" : "Lead gen respark"}</dd>
+          </>
+        )}
         <dt>Call time</dt><dd>{when(info.current.at, zone)}</dd>
         <dt>Closer</dt><dd>{info.current.closer || <span className="text-warning-ink">No closer mapped</span>}</dd>
         <dt>Program</dt><dd>{info.current.program || "No program mapped"}</dd>
       </dl>
+      {plan.reopens && (
+        <p className="font-medium">
+          This booking returns {displayName} to Open. Magnus previously marked this person Unresponsive automatically.
+        </p>
+      )}
       <p className="text-[13px] text-muted-foreground">
         {plan.target === "qualified" && "The deal keeps its setter credit. "}
+        {prior && "The earlier deal stays closed and keeps its credit. "}
         Magnus keeps the person’s contact details unchanged. Importing this copy sends no invitation and adds no DM credit.
       </p>
       {review ? (

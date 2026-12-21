@@ -170,8 +170,8 @@ async function taskFromLink(
   return { deal, task, from };
 }
 
-async function targetDeal(
-  ctx: MutationCtx,
+export async function targetDeal(
+  ctx: QueryCtx,
   tenantId: Id<"tenants">,
   leadId: Id<"leads">,
   programId: Id<"tenantPrograms"> | undefined,
@@ -624,6 +624,7 @@ export async function book(
     leadIdentifiers: move || target ? {} : leadIdentifiers,
     socialHandle: move || target ? undefined : socialHandle,
     bookingQuestionsAndAnswers: answers.map((q) => ({ question: q.label, answer: q.value })),
+    preserveLeadFields: !!target,
     createdOpportunityId,
     slackJoinEventOpportunityId,
     receivedAt: receipt.receivedAt,

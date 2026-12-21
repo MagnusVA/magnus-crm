@@ -73,12 +73,10 @@ async function slackUserTeamMember(
   return (await ctx.db.get("slackUsers", slackUser._id))?.teamMemberId;
 }
 
-async function leadGenWorkerTeamMember(ctx: MutationCtx, workerId: Id<"leadGenWorkers">) {
-  const worker = await ctx.db.get("leadGenWorkers", workerId);
-  if (!worker) return undefined;
+async function leadGenWorkerTeamMember(ctx: MutationCtx, worker: Doc<"leadGenWorkers">) {
   if (worker.teamMemberId) return worker.teamMemberId;
-  await linkLeadGenWorkerTeamMember(ctx, workerId);
-  return (await ctx.db.get("leadGenWorkers", workerId))?.teamMemberId;
+  await linkLeadGenWorkerTeamMember(ctx, worker._id);
+  return (await ctx.db.get("leadGenWorkers", worker._id))?.teamMemberId;
 }
 
 // ---------------------------------------------------------------------------
@@ -331,38 +329,49 @@ function parsedMetadata(metadata: string | undefined): Record<string, unknown> {
   }
 }
 
-/**
- * The lead gen row a deal should hold (§4.3): when its first touch is a
- * capture, the capture's worker. Null otherwise, or when the capture's
- * prospect or worker is gone.
- */
-export async function expectedLeadGenRow(
-  ctx: MutationCtx,
-  opportunity: Doc<"opportunities">,
-): Promise<Omit<DealAttribution, "_id" | "_creationTime" | "createdAt"> | null> {
+// Keep source eligibility read-only so the booking review can predict the
+// same credit without linking a worker or creating an attribution row.
+export async function captureCredit(
+  ctx: ReadCtx, opportunity: Pick<Doc<"opportunities">, "tenantId" | "firstTouch">,
+) {
   const touch = opportunity.firstTouch;
-  if (touch?.channel !== "lead_gen") return null;
+  if (touch?.eventType !== "lead.captured" || touch.channel !== "lead_gen") return null;
   const event = await ctx.db.get("domainEvents", touch.eventId);
-  if (!event || event.tenantId !== opportunity.tenantId) return null;
+  if (!event || event.tenantId !== opportunity.tenantId || event.eventType !== touch.eventType) return null;
   const metadata = parsedMetadata(event.metadata);
   const prospectId = ctx.db.normalizeId("leadGenProspects", String(metadata.prospectId ?? ""));
   const workerId = ctx.db.normalizeId("leadGenWorkers", String(metadata.workerId ?? ""));
   if (!prospectId || !workerId) return null;
+  const worker = await ctx.db.get("leadGenWorkers", workerId);
+  if (worker?.tenantId !== opportunity.tenantId) return null;
+  return { worker, source: { kind: "capture" as const, prospectId, workerId, eventId: event._id },
+    attributedAt: event.occurredAt };
+}
+
+/** Credit the first capture's worker (§4.3). */
+export async function expectedLeadGenRow(
+  ctx: MutationCtx,
+  opportunity: Doc<"opportunities">,
+): Promise<Omit<DealAttribution, "_id" | "_creationTime" | "createdAt"> | null> {
+  const credit = await captureCredit(ctx, opportunity);
+  if (!credit) return null;
   // Credit names the worker's team member; a worker always has one (Phase 1).
-  const teamMemberId = await leadGenWorkerTeamMember(ctx, workerId);
+  const teamMemberId = await leadGenWorkerTeamMember(ctx, credit.worker);
   if (!teamMemberId) return null;
   return {
     tenantId: opportunity.tenantId,
     opportunityId: opportunity._id,
     role: "lead_gen",
     teamMemberId,
-    source: { kind: "capture", prospectId, workerId, eventId: event._id },
-    attributedAt: event.occurredAt,
+    source: credit.source,
+    attributedAt: credit.attributedAt,
   };
 }
 
+type BuyingAttempt = Pick<Doc<"opportunities">, "tenantId" | "leadId" | "createdAt">;
+
 /** The newest other deal created strictly before this buying attempt. */
-export async function previousDealCreatedAt(ctx: ReadCtx, opportunity: Doc<"opportunities">) {
+export async function previousDealCreatedAt(ctx: ReadCtx, opportunity: BuyingAttempt) {
   let previous: number | undefined;
   for (const leadId of await mergedLeadIds(ctx, opportunity.tenantId, opportunity.leadId)) {
     const deal = await ctx.db.query("opportunities")
@@ -379,13 +388,22 @@ export async function previousDealCreatedAt(ctx: ReadCtx, opportunity: Doc<"oppo
  * The respark that started this buying attempt (§4.6): the person's latest
  * Resparked item worked before the deal and after their previous deal.
  */
-export async function qualifyingResparkItem(ctx: ReadCtx, opportunity: Doc<"opportunities">) {
+export async function qualifyingResparkItem(ctx: ReadCtx, opportunity: BuyingAttempt) {
   return await latestResparkedItemBetween(ctx, {
     tenantId: opportunity.tenantId,
     leadId: opportunity.leadId,
     after: await previousDealCreatedAt(ctx, opportunity),
     before: opportunity.createdAt,
   });
+}
+
+export async function resparkCredit(ctx: ReadCtx, opportunity: BuyingAttempt) {
+  const item = await qualifyingResparkItem(ctx, opportunity);
+  if (!item?.eventId || item.workedAt === undefined) return null;
+  const worker = await ctx.db.get("leadGenWorkers", item.workerId);
+  if (worker?.tenantId !== opportunity.tenantId) return null;
+  return { worker, source: { kind: "respark" as const, itemId: item._id, workerId: worker._id, eventId: item.eventId },
+    attributedAt: item.workedAt };
 }
 
 /**
@@ -407,20 +425,17 @@ export async function recordDealCreation(
     if (capture) await insertRow(ctx, capture);
   }
   if (!existing.some((row) => row.source.kind === "respark")) {
-    const item = await qualifyingResparkItem(ctx, opportunity);
-    if (item?.eventId && item.workedAt !== undefined) {
-      const worker = await ctx.db.get("leadGenWorkers", item.workerId);
-      if (worker?.tenantId === opportunity.tenantId) {
-        const teamMemberId = await leadGenWorkerTeamMember(ctx, worker._id);
-        if (teamMemberId) await insertRow(ctx, {
-          tenantId: opportunity.tenantId,
-          opportunityId: opportunity._id,
-          role: "lead_gen",
-          teamMemberId,
-          source: { kind: "respark", itemId: item._id, workerId: worker._id, eventId: item.eventId },
-          attributedAt: item.workedAt,
-        });
-      }
+    const credit = await resparkCredit(ctx, opportunity);
+    if (credit) {
+      const teamMemberId = await leadGenWorkerTeamMember(ctx, credit.worker);
+      if (teamMemberId) await insertRow(ctx, {
+        tenantId: opportunity.tenantId,
+        opportunityId: opportunity._id,
+        role: "lead_gen",
+        teamMemberId,
+        source: credit.source,
+        attributedAt: credit.attributedAt,
+      });
     }
   }
 

@@ -9,14 +9,14 @@ import { normalizePhone } from "../lib/normalization";
 import { sha256Hex } from "../lib/secretBox";
 import { holdKeyFor } from "../pipeline/holdOrder";
 import { requireIdentity } from "../requireIdentity";
-import { open, providerError, request } from "./api";
+import { providerError, request } from "./api";
 import { inspectBookingIdentity } from "../leads/identityResolution";
 import { blockedReason } from "../pipeline/blocked";
 import { bookingInputs, OUTSIDE_BOOKING_WINDOW, safeTags, type ReviewedTarget } from "./bookings";
 import { approved, roster, routeIssue } from "./catalog";
 import { CalvanaError } from "./client";
-import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking } from "./events";
-import { objectState } from "./inbox";
+import { parseCalvanaBooking, type CalvanaBooking } from "./events";
+import { objectState, retainedCreation } from "./inbox";
 import { optionalImport, outstandingCreate } from "./inboxQueue";
 import { firstCalvanaActivation, routeStillMatches, setupAt } from "./routeHistory";
 import { adoptSnapshot, page } from "./sync";
@@ -95,15 +95,9 @@ async function original(conn: Scope["conn"], receipt: Receipt, b: CalvanaBooking
       receipt.state !== "held" || receipt.baseline || !receipt.body || receipt.waitingFor ||
       receipt.reviewedAt !== undefined || receipt.reviewedBy || receipt.meetingId || receipt.coveredBy ||
       receipt.proposal?.requiresOwner !== false || receipt.proposal.fromId) return;
-  try {
-    const raw = await open(conn, "event:" + receipt.eventId, receipt.body);
-    const event = parseCalvanaEvent(JSON.parse(raw));
-    if (event.kind === "booking" && event.type === receipt.type && event.id === receipt.eventId &&
-        event.revision === receipt.revision && !event.test && event.workspaceId === conn.workspaceId &&
-        JSON.stringify(event.booking) === JSON.stringify(b)) return { receipt, raw };
-  } catch {
-    // Keep unreadable events for individual repair.
-  }
+  const original = await retainedCreation(conn, receipt);
+  if (original && JSON.stringify(original.booking) === JSON.stringify(b))
+    return { receipt, raw: original.raw };
 }
 
 const issues = {

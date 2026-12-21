@@ -1,5 +1,6 @@
 import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { issuedWhileSelected } from "../lib/bookingProvider";
 import type { Mappings } from "./schema";
 
 type Connection = Doc<"calvanaConnections">;
@@ -25,6 +26,15 @@ export async function firstCalvanaActivation(ctx: Reader, conn: Connection) {
         (!first || initial.changedAt <= first.changedAt)) cutover = initial.changedAt;
   }
   return cutover;
+}
+
+// A booking exactly at a switch is outside both providers' active windows.
+// A verified first connection can accept bookings from that instant.
+export async function outsideInitialWindow(ctx: Reader, conn: Connection, bookedAt: number) {
+  const at = await firstCalvanaActivation(ctx, conn);
+  if (bookedAt !== at) return bookedAt < at;
+  const tenant = await ctx.db.get("tenants", conn.tenantId);
+  return !tenant || !await issuedWhileSelected(ctx, tenant, "calvana", bookedAt);
 }
 
 // A setting can change after someone books, or after a staff create is
