@@ -47,11 +47,9 @@ export const tick = internalMutation({
       if ((await ctx.db.get("tenants", tenantId))?.status !== "active") continue;
       await ctx.scheduler.runAfter(0, internal.calvana.sync.pull, { tenantId });
       if (now - c.checkedAt >= CATALOG_REFRESH_INTERVAL) {
-        // Let the initial sync checkpoint finish before the catalog's burst of reads.
-        await ctx.scheduler.runAfter(20_000, internal.calvana.connections.refreshScheduled, {
-          tenantId,
-          generation: c.generation,
-        });
+        // Leave the queued job compatible with the previous worker. The job
+        // chooses the current connection and rechecks freshness when it runs.
+        await ctx.scheduler.runAfter(20_000, internal.calvana.connections.refreshScheduled, { tenantId });
       }
       const stale = await ctx.db
         .query("calvanaReceipts")

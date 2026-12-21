@@ -1146,7 +1146,7 @@ it.each([
   expect((await f.status()).calvana?.ready).toBe(false);
 });
 
-it.each(["503", "network"])("checks remaining permissions after an early %s", async (failure) => {
+it.each(["503", "network", "malformed workspace"])("checks remaining permissions after an early %s", async (failure) => {
   const { f, remote, conn } = await refreshFixture();
   remote.scopes.submissionsRead = false;
   const providerFetch = remote.fetch.getMockImplementation()!;
@@ -1155,6 +1155,7 @@ it.each(["503", "network"])("checks remaining permissions after an early %s", as
     if (new URL(input).pathname !== "/v1/workspace") return providerFetch(input, init);
     first.resolve();
     if (failure === "network") throw new TypeError("Network unavailable");
+    if (failure === "malformed workspace") return Response.json({});
     return Response.json({ code: "unavailable" }, { status: 503 });
   });
   let reservations = 0;
@@ -1168,6 +1169,176 @@ it.each(["503", "network"])("checks remaining permissions after an early %s", as
   await expect(result).rejects.toThrow("insufficient_scope");
   expect((await f.connection())?.error).toBe("insufficient_scope");
   expect(remote.fetch.mock.calls.filter(([url]) => url.includes("/v1/workspace"))).toHaveLength(1);
+});
+
+it("holds sync when an in-flight scope denial follows a malformed catalog response", async () => {
+  const { f, remote } = await refreshFixture();
+  const providerFetch = remote.fetch.getMockImplementation()!;
+  const forms = deferred<void>();
+  const submissions = deferred<void>();
+  remote.fetch.mockImplementation(async (input, init) => {
+    const path = new URL(input).pathname;
+    if (path === "/v1/forms") {
+      await forms.promise;
+      return Response.json({ data: [null], has_more: false, next_cursor: null });
+    }
+    if (path === "/v1/submissions") {
+      await submissions.promise;
+      return Response.json({ code: "insufficient_scope" }, { status: 403 });
+    }
+    return providerFetch(input, init);
+  });
+
+  const result = f.admin.action(connections.refresh).then(() => null, (error: unknown) => error);
+  try {
+    await vi.waitFor(() => {
+      const paths = remote.fetch.mock.calls.map(([url]) => new URL(url).pathname);
+      expect(paths).toEqual(expect.arrayContaining(["/v1/forms", "/v1/submissions"]));
+    });
+    forms.resolve();
+    await setImmediate();
+  } finally {
+    forms.resolve();
+    submissions.resolve();
+    await result;
+  }
+  expect(await f.connection()).toMatchObject({ error: "insufficient_scope", ...refreshCheckpoint });
+  expect(await result).toMatchObject({ message: expect.stringContaining("insufficient_scope") });
+
+  remote.fetch.mockClear();
+  await f.t.action(internal.calvana.sync.pull, { tenantId: f.tenantId });
+  expect(remote.fetch).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("stops polling during an in-flight catalog read and pending cooldown (%s)", async (exhausted) => {
+  const { f, remote, conn } = await refreshFixture();
+  const providerFetch = remote.fetch.getMockImplementation()!;
+  const release = deferred<void>();
+  const denied = deferred<void>();
+  remote.fetch.mockImplementation(async (input, init) => {
+    const path = new URL(input).pathname;
+    if (path === "/v1/forms") await release.promise;
+    if (path === "/v1/submissions") {
+      if (!exhausted) denied.resolve();
+      return Response.json({ code: "insufficient_scope" }, {
+        status: 403, headers: exhausted ? { RateLimit: '"read";r=0;t=30' } : undefined,
+      });
+    }
+    return providerFetch(input, init);
+  });
+  const inspection = runInspection(f, conn, (runMutation) => async (ref, ...args) => {
+    if (getFunctionName(ref) === cooldownName) {
+      denied.resolve();
+      await release.promise;
+    }
+    return runMutation(ref, ...args);
+  }).catch((error: unknown) => error);
+  try {
+    await denied.promise;
+    await vi.waitFor(async () => {
+      expect((await f.connection())?.error).toBe("insufficient_scope");
+    });
+    await f.t.action(internal.calvana.sync.pull, { tenantId: f.tenantId });
+    expect(remote.fetch.mock.calls.some(([url]) => new URL(url).pathname === "/v1/events")).toBe(false);
+  } finally {
+    release.resolve();
+    await inspection;
+  }
+  expect(await inspection).toMatchObject({ message: expect.stringContaining("insufficient_scope") });
+});
+
+it("retries a failed scope hold without repeating any permission probe or changing the observation time", async () => {
+  const { f, remote, conn } = await refreshFixture();
+  remote.scopes.submissionsRead = false;
+  const attempts: number[] = [];
+  const inspection = runInspection(f, conn, (runMutation) => async (ref, ...args) => {
+    if (getFunctionName(ref) === updateCatalogName) {
+      attempts.push(Date.now());
+      if (attempts.length === 1) {
+        vi.setSystemTime(NOW + 2_000);
+        throw new Error("Interrupted hold write");
+      }
+    }
+    return runMutation(ref, ...args);
+  });
+  await expect(inspection).rejects.toThrow("insufficient_scope");
+  expect(attempts).toEqual([NOW + 1_000, NOW + 2_000]);
+  expect(await f.connection()).toMatchObject({ checkedAt: NOW + 1_000, error: "insufficient_scope" });
+  expect(remote.fetch.mock.calls.filter(([url]) => new URL(url).pathname === "/v1/submissions")).toHaveLength(1);
+});
+
+it("requires a refresh started after the scope denial was observed, even when the denied probe started first", async () => {
+  const { f, remote } = await refreshFixture();
+  const providerFetch = remote.fetch.getMockImplementation()!;
+  const waiting = deferred<void>();
+  const respond = deferred<void>();
+  let first = true;
+  remote.fetch.mockImplementation(async (input, init) => {
+    if (first && new URL(input).pathname === "/v1/submissions") {
+      first = false;
+      waiting.resolve();
+      await respond.promise;
+      return Response.json({ code: "insufficient_scope" }, { status: 403 });
+    }
+    return providerFetch(input, init);
+  });
+  const inspection = f.admin.action(connections.refresh).catch((error: unknown) => error);
+  try {
+    await waiting.promise;
+    vi.setSystemTime(NOW + 2_000);
+    await f.admin.action(connections.refresh);
+    expect((await f.connection())?.error).toBeUndefined();
+  } finally {
+    vi.setSystemTime(NOW + 3_000);
+    respond.resolve();
+    await inspection;
+  }
+  expect(await inspection).toMatchObject({ message: expect.stringContaining("insufficient_scope") });
+  expect(await f.connection()).toMatchObject({
+    checkedAt: NOW + 3_000, lastGoodCatalogAt: NOW + 2_000, error: "insufficient_scope", ...refreshCheckpoint,
+  });
+  // The timestamp alone cannot order another check begun in the same millisecond.
+  await f.admin.action(connections.refresh);
+  expect((await f.connection())?.error).toBe("insufficient_scope");
+  vi.setSystemTime(NOW + 3_001);
+  await f.admin.action(connections.refresh);
+  const restored = await f.connection();
+  expect(restored?.error).toBeUndefined();
+  expect(restored?.syncCursor).toBeUndefined();
+});
+
+it("keeps an existing scope hold through a malformed refresh until a successful recheck rewinds sync", async () => {
+  const { f, remote, conn } = await refreshFixture();
+  remote.scopes.submissionsRead = false;
+  await expect(f.admin.action(connections.refresh)).rejects.toThrow("insufficient_scope");
+  expect(await f.connection()).toMatchObject({ error: "insufficient_scope", ...refreshCheckpoint });
+
+  vi.setSystemTime(NOW + 2_000);
+  remote.scopes.submissionsRead = true;
+  const providerFetch = remote.fetch.getMockImplementation()!;
+  remote.fetch.mockImplementation(async (input, init) =>
+    new URL(input).pathname === "/v1/forms"
+      ? Response.json({ data: [null], has_more: false, next_cursor: null })
+      : providerFetch(input, init),
+  );
+  await expect(f.admin.action(connections.refresh)).rejects.toThrow();
+  expect(await f.connection()).toMatchObject({ error: "insufficient_scope", ...refreshCheckpoint });
+
+  remote.fetch.mockClear();
+  await f.t.action(internal.calvana.sync.pull, { tenantId: f.tenantId });
+  expect(remote.fetch).not.toHaveBeenCalled();
+
+  vi.setSystemTime(NOW + 3_000);
+  remote.fetch.mockImplementation(providerFetch);
+  await f.admin.action(connections.refresh);
+  const repaired = (await f.connection())!;
+  expect(repaired.error).toBeUndefined();
+  expect(repaired.syncCursor).toBeUndefined();
+  expect(repaired.syncSince).toBe(conn.connectedAt - 1);
+  expect(repaired.snapshotCursor).toBeUndefined();
+  expect(repaired.snapshotSince).toBeUndefined();
+  expect(repaired.snapshotStartedAt).toBeUndefined();
+  expect((await f.status()).calvana?.ready).toBe(true);
 });
 
 it.each(["catalog", "credentials"])("fails closed on malformed Calvana %s", async (malformed) => {

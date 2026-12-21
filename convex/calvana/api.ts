@@ -49,6 +49,9 @@ function limits(forRequest: Bucket): [string, number, number][] {
 }
 
 const budgetArgs = { tenantId: v.id("tenants"), generation: v.number(), bucket };
+// Keep the existing block marker on the ordinary bucket so a rollback can
+// still honor the provider deadline. Save the interrupted local window once.
+const blockedCount = Number.MAX_SAFE_INTEGER;
 export const reserve = internalMutation({
   args: { ...budgetArgs, history: v.optional(v.boolean()) },
   handler: async (ctx, args) => {
@@ -63,17 +66,15 @@ export const reserve = internalMutation({
       .unique();
     const all = await Promise.all(
       limits(args.bucket).map(async ([name, max, window]) => {
-        // Provider resets and our per-request counters have independent
-        // clocks. An early reset must not refill an existing local window.
-        const [row, cooldown] = await Promise.all([
-          find(name), name.includes("/") ? null : find(name + "/cooldown"),
-        ]);
-        const current = row && row.resetAt > now ? row : null;
+        const row = await find(name);
+        // The first successful reservation after a short block restores the
+        // remaining allowance in the same transaction that spends one unit.
+        const source = row?.count === blockedCount && row.resetAt <= now ? await find(name + "/window") : row;
+        const current = source && source.resetAt > now ? source : null;
         return {
           row,
           name,
-          cooldown: cooldown?.resetAt ?? 0,
-          count: (current?.count ?? 0) + 1,
+          count: current?.count === blockedCount ? blockedCount : (current?.count ?? 0) + 1,
           // Optional booking comparisons share these exact counters with sync
           // and scheduling. Leave the last 10% of both read windows for live work.
           max: args.history && args.bucket === "read" ? Math.floor(max * 0.9) : max,
@@ -81,7 +82,7 @@ export const reserve = internalMutation({
         };
       }),
     );
-    const blockedUntil = Math.max(...all.map((r) => Math.max(r.cooldown, r.count > r.max ? r.resetAt : 0)));
+    const blockedUntil = Math.max(...all.map((r) => r.count > r.max ? r.resetAt : 0));
     if (blockedUntil > now) return blockedUntil - now;
     for (const { row, name, count, resetAt } of all) {
       if (row) await ctx.db.patch("calvanaBudgets", row._id, { count, resetAt });
@@ -95,15 +96,24 @@ export const waitUntilReset = internalMutation({
   args: { ...budgetArgs, delayMs: v.number(), observedAt: v.optional(v.number()) },
   handler: async (ctx, { tenantId, bucket, generation, delayMs, observedAt }) => {
     if ((await getCalvana(ctx, tenantId))?.generation !== generation) return;
-    const name = bucket + "/cooldown";
-    const row = await ctx.db
-      .query("calvanaBudgets")
+    // Count queueing and any retry against the original provider deadline.
+    const resetAt = (observedAt ?? Date.now()) + Math.max(1000, delayMs);
+    if (resetAt <= Date.now()) return;
+    const find = (name: string) => ctx.db.query("calvanaBudgets")
       .withIndex("by_tenantId_and_name", (q) => q.eq("tenantId", tenantId).eq("name", name))
       .unique();
-    const resetAt = (observedAt ?? Date.now()) + Math.max(1000, delayMs);
-    if (resetAt <= Date.now() || (row && row.resetAt >= resetAt)) return;
-    if (row) await ctx.db.patch("calvanaBudgets", row._id, { resetAt });
-    else await ctx.db.insert("calvanaBudgets", { tenantId, name, count: 0, resetAt });
+    const row = await find(bucket);
+    if (row?.count === blockedCount && row.resetAt >= resetAt) return;
+    if (row && row.count !== blockedCount) {
+      const name = bucket + "/window";
+      const saved = await find(name);
+      const window = { resetAt: row.resetAt, count: row.count };
+      if (saved) await ctx.db.patch("calvanaBudgets", saved._id, window);
+      else await ctx.db.insert("calvanaBudgets", { tenantId, name, ...window });
+    }
+    const block = { count: blockedCount, resetAt };
+    if (row) await ctx.db.patch("calvanaBudgets", row._id, block);
+    else await ctx.db.insert("calvanaBudgets", { tenantId, name: bucket, ...block });
   },
 });
 
@@ -114,6 +124,8 @@ export class CatalogReservations {
   private stopped = false;
   private readonly deadline = Date.now() + 60_000;
   retries = 0;
+
+  constructor(readonly onScopeDenied?: (error: CalvanaError) => void) {}
 
   stop() {
     this.stopped = true;
@@ -185,6 +197,11 @@ export async function request(
       },
     });
   } catch (error) {
+    if (catalog && error instanceof CalvanaError && error.status === 403 && error.code === "insufficient_scope") {
+      // Start the sync hold before the response's cooldown write can delay it.
+      catalog.stop();
+      catalog.onScopeDenied?.(error);
+    }
     if (error instanceof CalvanaError && error.status === 429) {
       catalog?.stop();
       cooldown = Math.max(cooldown, error.retryAfterMs ?? 1000 + Math.floor(1000 * Math.random()), 1000);
@@ -198,6 +215,7 @@ export async function request(
       const limit = { ...args, delayMs: cooldown, observedAt: Date.now() };
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
+          if (Date.now() >= limit.observedAt + cooldown) break;
           await ctx.runMutation(internal.calvana.api.waitUntilReset, limit);
           break;
         } catch (error) {

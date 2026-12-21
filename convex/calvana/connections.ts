@@ -422,11 +422,24 @@ export const updateCatalog = internalMutation({
   },
   handler: async (ctx, args) => {
     const conn = await getCalvana(ctx, args.tenantId);
-    if (!conn || conn.generation !== args.generation || conn.checkedAt > args.checkedAt) return "stale";
+    if (!conn || conn.generation !== args.generation) return "stale";
+    if (conn.checkedAt > args.checkedAt) {
+      // A newer failed check cannot clear a denial that was still in flight.
+      // Preserve the newer timestamp and never undo a later successful check.
+      if (args.error === "insufficient_scope" && conn.error && conn.error !== args.error &&
+          (conn.lastGoodCatalogAt ?? 0) <= args.checkedAt) {
+        await ctx.db.patch("calvanaConnections", conn._id, { error: args.error });
+        return "updated";
+      }
+      return "stale";
+    }
+    if (conn.checkedAt === args.checkedAt && conn.error === "insufficient_scope" && !args.error) return "stale";
     const changed = args.catalog && needsApproval(conn, args.catalog);
     if (changed) await closeApproval(ctx, conn);
     await ctx.db.patch("calvanaConnections", conn._id, {
-      error: args.error,
+      // Only a complete successful inspection can establish that the event
+      // log is visible again. A different error must not restart polling.
+      error: args.error && conn.error === "insufficient_scope" ? conn.error : args.error,
       checkedAt: args.checkedAt,
       lastGoodCatalogAt: args.catalog && !args.error ? args.checkedAt : conn.lastGoodCatalogAt ?? conn.checkedAt,
       // An endpoint can stay healthy while Calvana silently filters event
@@ -456,14 +469,24 @@ function temporary(error: unknown) {
 export async function inspectCatalog(ctx: ActionCtx, conn: Doc<"calvanaConnections">, scheduled = false) {
   const { tenantId, generation } = conn;
   const checkedAt = Date.now();
-  const catalog = new CatalogReservations();
+  let denial: { error: CalvanaError; at: number } | undefined;
+  const holds: Promise<boolean>[] = [];
+  const catalog = new CatalogReservations((error) => {
+    // A successful inspection must have started strictly after the denial.
+    // Submit each hold immediately. Retry the latest if it failed to persist.
+    denial = { error, at: Date.now() };
+    holds.push(ctx.runMutation(internal.calvana.connections.updateCatalog, {
+      tenantId, generation, checkedAt: denial.at, error: error.code,
+    }).then(() => true, () => false));
+  });
   const read = (path: string, query?: Record<string, string | number | undefined>) =>
     request(ctx, conn, path, { query, catalog });
   const failures: unknown[] = [];
   const failed = (error: unknown) => {
     // A single unavailable endpoint does not tell us whether the other
     // permissions still work. Keep probing unless we lost budget or access.
-    if (!(error instanceof CalvanaError && temporary(error) && error.status !== 429)) catalog.stop();
+    if (error instanceof ReservationError ||
+        (error instanceof CalvanaError && [401, 403, 429].includes(error.status))) catalog.stop();
     failures.push(error);
     return null;
   };
@@ -488,14 +511,19 @@ export async function inspectCatalog(ctx: ActionCtx, conn: Doc<"calvanaConnectio
   const scope = { tenantId, generation, checkedAt };
   const stats = { tenantId, scheduled, reservationRetries: catalog.retries, durationMs: Date.now() - checkedAt };
   if (failures.length || !ws || !snapshot) {
-    const error = failures.find((e) => !temporary(e)) ??
+    // Sync must stop for a confirmed scope denial even when a malformed
+    // catalog row arrived first. CalvanaError only carries allowlisted codes.
+    const error = denial?.error ?? failures.find((e) => !temporary(e)) ??
       failures.find((e) => !(e instanceof ReservationError) || e.original !== undefined) ?? failures[0];
     const transient = temporary(error);
     const reason = error instanceof ReservationError ? "reservation" :
       error instanceof CalvanaError ? error.code : "configuration_changed";
     log.warn("calvana.catalog.refresh", { ...stats, reason, outcome: transient ? "interrupted" : "invalid" });
-    if (!transient) {
-      await ctx.runMutation(internal.calvana.connections.updateCatalog, { ...scope, error: reason });
+    const held = (await Promise.all(holds)).at(-1);
+    if (!transient && !held) {
+      await ctx.runMutation(internal.calvana.connections.updateCatalog, {
+        ...scope, checkedAt: denial?.at ?? checkedAt, error: reason,
+      });
     }
     if (error instanceof ReservationError) {
       if (error.original instanceof ConvexError) throw error.original;
@@ -521,12 +549,10 @@ export const refresh = action({
 });
 
 export const refreshScheduled = internalAction({
-  // Older jobs were queued with just the tenant ID.
-  args: { tenantId: v.id("tenants"), generation: v.optional(v.number()) },
-  handler: async (ctx, { tenantId, generation }) => {
+  args: { tenantId: v.id("tenants") },
+  handler: async (ctx, { tenantId }) => {
     const conn = await ctx.runQuery(internal.calvana.connections.current, { tenantId });
-    if (!conn || (generation !== undefined && generation !== conn.generation) ||
-        Date.now() - conn.checkedAt < CATALOG_REFRESH_INTERVAL) return;
+    if (!conn || Date.now() - conn.checkedAt < CATALOG_REFRESH_INTERVAL) return;
     await inspectCatalog(ctx, conn, true);
   },
 });
