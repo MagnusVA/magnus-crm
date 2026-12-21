@@ -4015,6 +4015,91 @@ it.each(["middle", "final"] as const)("rejects overlapping work on the %s slot o
   expect(await recoveryState(f.h)).toEqual(before);
 });
 
+it.each(["recorded at start", "updated during slot", "recorded at new end", "conflicting times", "wrong prior slot"] as const)(
+  "explains linked move timing against the preceding slot (%s)", async (scenario) => {
+    const f = await linkedReconciliationFixture("two host moves");
+    const { h, last, middle, terminal, prefix, suffix } = f;
+    const priorStart = Date.parse(middle.start_at);
+    const updatedAt = priorStart + (scenario === "updated during slot" || scenario === "conflicting times" ? 5 : -15) * 60_000;
+    const occurredAt = scenario === "recorded at new end" ? Date.parse(terminal.end_at)
+      : scenario === "updated during slot" ? updatedAt + 60_000 : priorStart;
+    const object = { ...terminal, updated_at: iso(updatedAt) };
+    const changed = { ...last, timestamp: iso(occurredAt), data: {
+      ...last.data, object,
+      previous: scenario === "wrong prior slot" ? {
+        start_at: iso(f.startAt), end_at: iso(f.startAt + hour),
+      } : last.data.previous,
+    } };
+    const row = f.before.receipts.find(({ eventId }) => eventId === last.id)!;
+    const body = await seal({ tenantId: h.tenantId, workspaceId }, "event:" + last.id, JSON.stringify(changed));
+    vi.setSystemTime(Math.max(occurredAt, updatedAt) + 60_000);
+    await h.t.run(async ({ db }) => {
+      await db.patch("calvanaReceipts", row._id, { body, occurredAt });
+      await db.patch("calvanaConnections", h.connectionId, { checkedAt: Date.now() });
+    });
+    stubCalvana(historyResponses(object, [...prefix, ...suffix.slice(0, -1), changed]));
+    const before = await recoveryState(h);
+    const checked = await f.lookup(true, true);
+    expect(checked.reconciliation).toBeUndefined();
+    const issue = checked.reconciliationIssue;
+    if (scenario === "wrong prior slot") {
+      expect(issue).toBe("Revision 6 · The move does not match the preceding time, host and invitation.");
+    } else if (scenario === "conflicting times") {
+      expect(issue).toBe("Revision 6 · The booking update is dated after Calvana recorded the move.");
+    } else if (scenario === "recorded at new end") {
+      expect(issue).toContain("Move recorded after the prior slot ended, at the new end.");
+    } else {
+      expect(issue).toMatch(/^Revision 6 · Calvana did not verify the move before both scheduled start times\./);
+      if (scenario === "recorded at start") {
+        expect(issue).toContain("Booking updated before the prior slot started");
+        expect(issue).toContain("Move recorded at the prior start");
+      } else {
+        expect(issue).toMatch(/updated during the prior slot/i);
+      }
+      expect(issue).toContain("Host join recorded before the prior slot started");
+      expect(issue).toContain("before the new start");
+      expect(issue).toContain("after the host join");
+      expect(issue).not.toMatch(/\b\d{4}-\d{2}-\d{2}\b|\b\d{13}\b/);
+    }
+    expect(await f.readResult(true)).toBeNull();
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+it("explains conflicting original answers without disclosing them in linked history", async () => {
+  const f = await linkedReconciliationFixture("confirmed attendance");
+  const [created, ...later] = f.prefix;
+  const original = created.data.object as typeof f.terminal;
+  const answer = { ...original.answers[0], question_text: "Private fixture answer label",
+    value: "@private_submitted_fixture", text: "@private_display_fixture" };
+  const changed = { ...created, data: { ...created.data, object: { ...original, answers: [answer] } } };
+  stubCalvana(historyResponses(f.terminal, [changed, ...later, ...f.suffix]));
+  const checked = await f.lookup(true, true);
+  expect(checked.reconciliation).toBeUndefined();
+  expect(checked.reconciliationIssue).toBe("Revision 2 · The submitted and displayed Instagram handles do not match.");
+  expect(checked.history.eventCheck?.changes).toContainEqual(expect.stringMatching(/^Revision 2 .*handles do not match/));
+  const diagnostic = JSON.stringify([checked.reconciliationIssue, checked.history.eventCheck]);
+  for (const privateValue of [answer.question_text, answer.value, answer.text, answer.question_id, created.id]) {
+    expect(diagnostic).not.toContain(privateValue);
+  }
+  expect(await f.readResult(true)).toBeNull();
+  expect(await recoveryState(f.h)).toEqual(f.before);
+});
+
+it("keeps other booking details out of the revision-level answer diagnostic", async () => {
+  const f = await linkedReconciliationFixture("attendance");
+  const [created, ...later] = f.prefix;
+  const object = { ...created.data.object, timezone: "" };
+  const changed = { ...created, data: { ...created.data, object } };
+  stubCalvana(historyResponses(f.terminal, [changed, ...later, ...f.suffix]));
+  const checked = await f.lookup(true);
+  expect(checked.reconciliationIssue).toMatch(/time zone/);
+  const changes = checked.history.eventCheck?.changes;
+  expect(changes).toContainEqual(expect.stringMatching(/^Revision 3 .*changed video, time zone/));
+  expect(changes?.join(" ")).not.toContain("Check the time zone and invitation creation time.");
+  expect(checked.reconciliation).toBeUndefined();
+});
+
 it("keeps deleted answers erased when moving a linked call with an applied submission deletion", async () => {
   const f = await linkedReconciliationFixture("prospect move");
   stubCalvana(f.respond);

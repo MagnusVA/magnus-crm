@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { isRecord } from "../lib/payloadExtraction";
+import { bookingFieldIssue } from "./bookingHistory";
 import { CALVANA_EVENT_TYPES, parseCalvanaBooking, parseCalvanaEvent } from "./events";
 
 const publishedExamples = readFileSync(
@@ -313,6 +314,48 @@ describe("parseCalvanaBooking", () => {
     expect(() => parseCalvanaBooking({ object: "booking", id: "secret" })).toThrow(
       /^Invalid Calvana booking$/,
     );
+  });
+});
+
+describe("Calvana history answer diagnostics", () => {
+  const answer = { ...booking.answers[0], question_text: "private-label", value: "@private.profile", text: "private.profile" };
+  function issue(answers: unknown) {
+    const raw = { ...booking, calendar: { ...booking.calendar, duration_minutes: 30 },
+      conferencing: null, setter: null, booked_by: null, reschedule_count: 0, answers };
+    return bookingFieldIssue(raw, parseCalvanaBooking(raw), answer.question_id)?.message;
+  }
+
+  it("preserves accepted handles and optional unanswered questions", () => {
+    expect(issue([answer])).toBeUndefined();
+    expect(issue([])).toBeUndefined();
+    expect(issue([{ ...answer, value: null, text: "" }])).toBeUndefined();
+    expect(issue([{ ...answer, question_id: "qst_another", value: true, type: "checkbox", text: "Yes" }])).toBeUndefined();
+  });
+
+  it.each([
+    [null, /missing or malformed/],
+    [[{ ...answer, question_id: "private-id" }], /invalid identifier/],
+    [[{ ...answer, question_text: " " }], /label/],
+    [[{ ...answer, type: "private-type" }], /unsupported question type/],
+    [[{ ...answer, truncated: true }], /shortened/],
+    [[{ ...answer, truncated: undefined }], /truncation flag/],
+    [[{ ...answer, value: 42 }], /unsupported value/],
+    [[{ ...answer, text: null }], /missing its display text/],
+    [Array.from({ length: 51 }, (_, i) => ({ ...answer, question_id: "qst_" + i })), /review limit/],
+    [[answer, answer], /more than once/],
+    [[{ ...answer, value: null }], /unanswered question/],
+    [[{ ...answer, value: "", text: "" }], /Instagram.*blank/],
+    [[{ ...answer, question_id: "qst_blank", value: " ", text: "" }], /blank text answer/],
+    [[{ ...answer, type: "multi_select", value: [], text: "" }], /empty selection/],
+    [[{ ...answer, text: "a".repeat(3001) }], /display an answer in full/],
+    [[{ ...answer, type: "long_text" }], /not a text response/],
+    [[{ ...answer, text: "?" }], /displayed Instagram answer is not a valid handle/],
+    [[{ ...answer, value: "?" }], /submitted Instagram answer is not a valid handle/],
+    [[{ ...answer, value: "private_other" }], /do not match/],
+  ] as const)("holds and identifies the failed rule without disclosing input %#", (answers, reason) => {
+    const message = issue(answers);
+    expect(message).toMatch(reason);
+    expect(message).not.toMatch(/private|qst_|@/i);
   });
 });
 
