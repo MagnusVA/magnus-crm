@@ -3,6 +3,7 @@ import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { inOutcomeQueue } from "../closer/dashboard";
 import { inspectBookingIdentity } from "../leads/identityResolution";
+import { isInternalUtm } from "../lib/attribution/resolveAttribution";
 import { currentSlot, hasOtherScheduledCall, hasPayment, hasPendingWork } from "../lib/bookingSlots";
 import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
 import { sha256Hex } from "../lib/secretBox";
@@ -10,7 +11,7 @@ import { systemLossReasonOf } from "../opportunities/stages";
 import { open } from "./api";
 import { applySlot, cancellationClosesDeal } from "./apply";
 import { bookingFieldIssue, fingerprint, retention } from "./bookingHistory";
-import { bookingInputs, evidence } from "./bookings";
+import { bookingInputs, evidence, safeTags } from "./bookings";
 import { bookingFields, canonical, deliveryDigest, predatesImport } from "./cancellation";
 import { parseCalvanaEvent, type CalvanaBooking, type CalvanaEvent } from "./events";
 import { recordApplied } from "./inbox";
@@ -92,8 +93,33 @@ type Step = { row: Receipt; event: RealEvent; delivery: string };
 const realEvent = (r: Receipt) => !r.baseline && r.protectedDelivery?.kind !== "alias";
 type Chain = {
   copy: Receipt; retired?: Receipt; steps: Step[]; anchor: number; through: number;
-  effect: Effect; terminal: string; decisions: string[]; at: number; contact: boolean;
+  effect: Effect; terminal: string; decisions: string[]; at: number; contact: boolean; importedMove: boolean;
 };
+
+// The approved copy already contains the prospect's move. Only the three
+// attendance events may be applied, with no separate proposal to retire.
+function importedMoveAttendance(
+  state: LinkedState, prefix: Step[], suffix: Step[], fields: Record<string, unknown>,
+) {
+  const { meeting, baselineAt, obj } = state;
+  const [, confirmation, move] = prefix;
+  const [host, prospect, outcome] = suffix;
+  if (obj.driftReceiptId || state.rows.some((r) => r.baseline && r.state === "held") ||
+      [...prefix.slice(1), ...suffix].some(({ row }) => row.state !== "pending") ||
+      confirmation.event.type !== "booking.confirmed" || !confirmation.event.booking.confirmation?.confirmed ||
+      move.event.type !== "booking.rescheduled" || move.event.actor?.type !== "prospect" ||
+      move.event.timestamp >= baselineAt || move.event.booking.confirmation?.confirmed !== false ||
+      confirmation.event.booking.host?.id !== meeting.calvanaHostId) return false;
+  const recorded = outcome.event.booking.outcome?.recordedAt;
+  if (!recorded || host.event.timestamp <= baselineAt || prospect.event.timestamp > recorded) return false;
+
+  // The full-field transitions preserve the raw source from creation through
+  // the terminal read. The schedule copy alone cannot establish attribution.
+  const tags = safeTags(outcome.event.booking);
+  return !!tags?.utm_source && !!tags.utm_medium && !!tags.utm_campaign && Object.keys(tags).length === 3 &&
+    !isInternalUtm(tags) && canonical(fields.url_params) === canonical(tags) &&
+    fields.setter === null && fields.channel === null && fields.booked_by === null;
+}
 
 async function reviewedChain(s: Scope, state: LinkedState, b: CalvanaBooking, raw: unknown, log: LinkedLog, keepOther: boolean)
   : Promise<Chain | string> {
@@ -184,8 +210,10 @@ async function reviewedChain(s: Scope, state: LinkedState, b: CalvanaBooking, ra
       prior = { fields, event, complete: true };
       steps.push({ row, event, delivery: f.review.delivery });
       const label = processingFailed ? "Earlier processing failed" : row.state === "pending" ? "Waiting" : "Held";
-      const action = contact && event.type === "booking.rescheduled"
-        ? "Move already in the approved copy. Keep the existing call time." : disposition(event.type, keepOther);
+      const action = event.type === "booking.rescheduled" && row.revision <= anchor
+        ? "Move already in the approved copy. Keep the existing call time."
+        : event.type === "booking.confirmed" && row.revision < anchor
+          ? "The later move reset this confirmation." : disposition(event.type, keepOther);
       decisions.push("Revision " + row.revision + " · " + label + " · " + action);
     } catch {
       return checkChain;
@@ -193,8 +221,9 @@ async function reviewedChain(s: Scope, state: LinkedState, b: CalvanaBooking, ra
   }
   const prefix = steps.filter((step) => step.row.revision <= anchor);
   const original = prefix.at(-1)?.event.booking;
-  if (!original || (contact ? prefix.length !== 3 :
-      prefix.length > 2 || (prefix.length === 2 && prefix[1].row.type !== "booking.confirmed")) ||
+  const importedMove = !contact && prefix.length === 3;
+  const ordinary = prefix.length === 1 || (prefix.length === 2 && prefix[1].row.type === "booking.confirmed");
+  if (!original || (contact ? prefix.length !== 3 : !ordinary && !importedMove) ||
       !matchesProposal(s, copy, original) || !sameSlot(m, original) || original.timezone !== m.calvanaTimeZone ||
       m.calvanaConfirmed !== original.confirmation?.confirmed || m.calvanaFree !== original.free ||
       m.calvanaEvidence?.attendance !== original.attendance || m.calvanaEvidence?.outcome ||
@@ -206,6 +235,8 @@ async function reviewedChain(s: Scope, state: LinkedState, b: CalvanaBooking, ra
       sequence === "booking.rescheduled,booking.host_joined,booking.rescheduled" ? "move" :
     sequence === "booking.host_joined,booking.prospect_joined,booking.outcome_recorded" ? "attendance" : undefined;
   if (!effect || !prior || canonical(prior.fields) !== canonical(bookingFields(raw))) return checkChain;
+  if (importedMove && (keepOther || effect !== "attendance" || !importedMoveAttendance(state, prefix, suffix, prior.fields)))
+    return checkCopy;
   if (contact) {
     const recorded = b.outcome?.recordedAt;
     if (effect !== "cancel" || !recorded || recorded <= baselineAt || !b.updatedAt ||
@@ -238,7 +269,7 @@ async function reviewedChain(s: Scope, state: LinkedState, b: CalvanaBooking, ra
   }
   const at = effect === "attendance" ? b.outcome?.recordedAt : prior.event.timestamp;
   if (!at) return checkChain;
-  return { copy, retired, steps, anchor, through: obj.observed, effect, terminal, decisions, at, contact };
+  return { copy, retired, steps, anchor, through: obj.observed, effect, terminal, decisions, at, contact, importedMove };
 }
 
 async function records(
@@ -358,7 +389,7 @@ async function verifyLocal(
   const prospect = b.prospect && await ctx.db.query("calvanaObjects")
     .withIndex("by_tenantId_and_subjectId", (q) => q.eq("tenantId", tenantId).eq("subjectId", b.prospect!.id)).unique();
   if (prospect && (prospect.workspaceId !== workspaceId || prospect.deleted || prospect.spam ||
-      ((other || chain.contact) && prospect.observed !== prospect.applied) ||
+      ((other || chain.contact || chain.importedMove) && prospect.observed !== prospect.applied) ||
       (prospect.leadId && prospect.leadId !== lead._id))) return checkRecords;
   const saved = await records(ctx, state, [], other);
   if (!saved) return checkRecords;
@@ -376,8 +407,8 @@ async function verifyLocal(
     const { identity, answers, submission } = await bookingInputs(ctx, s.conn, b, route);
     if (submission && (submission.workspaceId !== workspaceId ||
         (submission.leadId && submission.leadId !== lead._id) ||
-        ((effect === "move" || other || contact) && submission.observed !== submission.applied) ||
-        (contact && (submission.spam || submission.recoveryAt !== undefined)))) return checkRecords;
+        ((effect === "move" || other || contact || chain.importedMove) && submission.observed !== submission.applied) ||
+        ((contact || chain.importedMove) && (submission.spam || submission.recoveryAt !== undefined)))) return checkRecords;
     // A completed deletion deliberately clears the contact and booking
     // references. Bind via the original meeting's submission ID and its
     // applied deletion. Never restore answers from an older event.
@@ -507,6 +538,7 @@ export async function applyLinked(
         !await meetingCredit(ctx, m, saved.credit)) abort();
   }
   const expected = evidence(b, chain.steps.at(-1)!.row.receivedAt);
+  if (chain.importedMove && canonical(m) !== canonical({ ...meeting, ...expected })) abort();
   if (m.calvanaFree !== expected.calvanaFree || m.calvanaConfirmed !== expected.calvanaConfirmed ||
       canonical(m.calvanaEvidence) !== canonical(expected.calvanaEvidence)) abort();
   if (effect === "cancelOnly") {
