@@ -10,7 +10,8 @@ import { missedMeetingLoss, transitionOpportunity } from "../lib/opportunityActi
 import { systemLossReasonOf } from "../opportunities/stages";
 import { requestMeetingProjection } from "../operations/meetingStats";
 import { positionOf } from "../pipeline/bookingTargets";
-import { book, evidence, hold, mappedHost, type OriginalTarget } from "./bookings";
+import { book, evidence, hold, mappedHost, safeTags, type OriginalTarget } from "./bookings";
+import { carriedReviewDigest } from "./trackedCredit";
 import { contact, parseCalvanaEvent, type CalvanaEvent } from "./events";
 import { resolveExistingLeadIdentity } from "../leads/identityResolution";
 import { assertContactMatches } from "./contacts";
@@ -18,7 +19,7 @@ import { objectState } from "./inbox";
 
 type BookingEvent = Pick<
   Extract<CalvanaEvent, { kind: "booking" }>,
-  "type" | "booking" | "timestamp" | "previous"
+  "type" | "booking" | "timestamp" | "previous" | "exactCampaign"
 >;
 type ObjectState = Doc<"calvanaObjects">;
 type Applied = { meetingId?: Id<"meetings">; leadId?: Id<"leads">; ignored?: boolean; deleted?: boolean };
@@ -94,8 +95,12 @@ export async function applySlot(
   }
   if (!object.meetingId) {
     if (type !== "booking.created") hold("The original booking is missing. Sync its history first.");
-    const created = await book(ctx, conn, row, b, undefined, staffCreate, importUpcoming, target);
-    await ctx.db.patch("calvanaObjects", object._id, { prospectId: b.prospect?.id, formId: b.form?.id });
+    const carried = event.exactCampaign && !target && !staffCreate && !row.baseline
+      ? await carriedReviewDigest(ctx, conn, b, safeTags(b)) : undefined;
+    const created = await book(ctx, conn, row, carried ? { ...b, urlParams: undefined } : b,
+      undefined, staffCreate, importUpcoming, target);
+    await ctx.db.patch("calvanaObjects", object._id, { prospectId: b.prospect?.id, formId: b.form?.id,
+      ...(carried ? { reviewedSourceDigest: carried } : {}) });
     return created;
   }
   if (type === "booking.created") return { meetingId: object.meetingId, ignored: true };
@@ -106,6 +111,9 @@ export async function applySlot(
   checkSlot(m, event);
   const current = { meetingId: m._id, leadId: deal.leadId };
   const info = evidence(b, row.receivedAt);
+  // Moving or restoring the same reviewed invitation cannot introduce
+  // campaign data that was deliberately kept off its first meeting.
+  const replacementBooking = object.reviewedSourceDigest ? { ...b, urlParams: undefined } : b;
   const restore = type === "booking.restored";
   const cancel = type === "booking.cancelled";
   const move = type === "booking.rescheduled" || type === "booking.brought_forward";
@@ -148,7 +156,7 @@ export async function applySlot(
       });
     } else if (positionOf(deal) === "lost") hold("A different decision closed this deal.");
     if (b.startAt !== m.scheduledAt || b.endAt !== m.scheduledAt + m.durationMinutes * 60_000) {
-      const newSlot = await book(ctx, conn, row, b, m);
+      const newSlot = await book(ctx, conn, row, replacementBooking, m);
       await requestMeetingProjection(ctx, tenantId, m._id);
       return newSlot;
     }
@@ -194,7 +202,7 @@ export async function applySlot(
       });
     }
     if (move) {
-      const replacement = await book(ctx, conn, row, b, m);
+      const replacement = await book(ctx, conn, row, replacementBooking, m);
       await requestMeetingProjection(ctx, tenantId, m._id);
       return replacement;
     }

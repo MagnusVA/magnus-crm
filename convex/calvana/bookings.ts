@@ -24,6 +24,7 @@ import { insertOpportunityAggregate } from "../reporting/writeHooks";
 import { roster, routeIssue } from "./catalog";
 import { matchesReturnProgram, returnForm } from "./links";
 import { routeStillMatches } from "./routeHistory";
+import { teamAllowed } from "./trackedCredit";
 import type { BookedProgram } from "../pipeline/bookedProgram";
 import type { CalvanaBooking } from "./events";
 import type { Mappings } from "./schema";
@@ -85,10 +86,7 @@ async function credit(
     return resolved;
   }
   const team = await ctx.db.get("attributionTeams", resolved.teamId);
-  const allowed =
-    team &&
-    team.tenantId === tenantId &&
-    (route.teamIds.includes(team._id) || (route.shared && team.usesSharedEventTypes !== false));
+  const allowed = team?.tenantId === tenantId && teamAllowed(route, team);
   // Parameterless rebooks can inherit the previous set. A shared link used by
   // a different prospect is independent. Never count a move as an acquisition.
   const previous = b.prospect

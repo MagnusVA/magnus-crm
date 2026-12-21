@@ -151,7 +151,7 @@ function Result({ id, zone, retry, busy, lock }: {
   const [error, setError] = useState("");
   useEffect(() => {
     let active = true;
-    void Promise.resolve().then(() => active ? lookup({ id, reviewOriginals: true, reviewRouteGaps: true, reviewLegacyCancellation: true }) : undefined).then((value) => {
+    void Promise.resolve().then(() => active ? lookup({ id, reviewOriginals: true, reviewRouteGaps: true, reviewLegacyCancellation: true, reviewTrackedOriginals: true }) : undefined).then((value) => {
       if (active && value) setInfo(value);
     }, (e) => {
       if (active) setError(getErrorMessage(e, "Couldn’t check this booking. Check the Calvana connection and try again."));

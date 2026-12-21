@@ -142,6 +142,8 @@ export type CalvanaEvent = EventEnvelope &
         type: (typeof bookingEventTypes)[number];
         subjectId: string;
         booking: CalvanaBooking;
+        // Keep this outside the booking used for stored schedule fingerprints.
+        exactCampaign?: true;
         previous?: CalvanaBookingPrevious | null;
       }
     | {
@@ -431,12 +433,19 @@ export function parseCalvanaEvent(value: unknown): CalvanaEvent {
   if (contains(bookingEventTypes, type)) {
     const { value: bookingValue, subjectId } = requireSubject(subject, "booking");
     const previous = isRecord(data) ? data.previous : undefined;
+    const booking = parseCalvanaBooking(bookingValue);
+    const params = bookingValue.url_params;
+    // A filtered key or a trimmed value must never look like an exact rebook.
+    const exactCampaign = type === "booking.created" && isRecord(params) && Object.keys(params).length === 3 &&
+      (["utm_source", "utm_medium", "utm_campaign"] as const).every((key) =>
+        typeof params[key] === "string" && params[key] === booking.urlParams?.[key]);
     return {
       ...envelope,
       kind: "booking",
       type,
       subjectId,
-      booking: parseCalvanaBooking(bookingValue),
+      booking,
+      ...(exactCampaign ? { exactCampaign: true as const } : {}),
       previous: previous === null ? null : isRecord(previous) ? bookingState(previous) : undefined,
     };
   }

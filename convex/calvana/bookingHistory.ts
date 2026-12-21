@@ -25,6 +25,7 @@ export type OriginalProof = {
   rows: Receipt[];
   events: { row: Receipt; event: BookingEvent }[];
   hasTracking: boolean;
+  campaign?: { bookingId: string; prospectId: string; tags: NonNullable<ReturnType<typeof safeTags>> };
   digest: string;
 };
 
@@ -271,6 +272,7 @@ export async function compareHistory(
   if (!tracking || tracking.workspaceId !== conn.workspaceId || tracking.tenantId !== conn.tenantId ||
       tracking.applied !== -1 || tracking.meetingId || tracking.leadId || tracking.deleted || tracking.lastType ||
       tracking.baselineAt !== undefined || tracking.reviewedThrough !== undefined || tracking.driftReceiptId ||
+      tracking.reviewedSourceDigest !== undefined ||
       tracking.cancellationReviewId || tracking.observed !== real.at(-1)?.revision) return hold(incomplete);
   const snapshots = new Set<string>();
   const events: OriginalProof["events"] = [];
@@ -332,6 +334,11 @@ export async function compareHistory(
     const { setter, booked_by, channel, url_params } = last.fields;
     const hasTracking = setter !== null || booked_by !== null || channel !== null ||
       !isRecord(url_params) || Object.keys(url_params).length > 0;
+    const creation = events[0].event;
+    const tags = creation.exactCampaign && creation.actor?.type === "prospect" &&
+      setter !== null && channel !== null && booked_by === null ? safeTags(creation.booking) : undefined;
+    const campaign = tags?.utm_source && tags.utm_medium && tags.utm_campaign && !isInternalUtm(tags)
+      ? { bookingId: creation.subjectId, prospectId: creation.booking.prospect!.id, tags } : undefined;
     const digest = await sha256Hex(canonical([tracking, rows.map((r) => ({ ...r, body: undefined })), log]));
     return {
       check: {
@@ -339,7 +346,7 @@ export async function compareHistory(
         message: "The saved events match Calvana’s event log and the current invitation." +
           recordedSource(last.fields, last.event.booking),
       },
-      proof: { tracking, rows, events, hasTracking, digest },
+      proof: { tracking, rows, events, hasTracking, campaign, digest },
     };
   } catch {
     return hold(incomplete);

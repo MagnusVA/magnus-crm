@@ -1,9 +1,10 @@
 import { createHmac } from "node:crypto";
 import { ConvexError } from "convex/values";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { bookingHarness, testLeadGenTeam } from "../../tests/bookingHarness";
+import { bookingHarness, qualifiedLifecycle, testLeadGenTeam } from "../../tests/bookingHarness";
 import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
+import type { MutationCtx } from "../_generated/server";
 import { resolveLeadIdentity } from "../leads/identityResolution";
 import { resolveAttributionForTenant, resolutionPatch } from "../lib/attribution/resolveAttribution";
 import { recordProviderChange } from "../lib/bookingProvider";
@@ -3831,6 +3832,406 @@ it.each([
     `/v1/bookings/${original.id}`, "/v1/events", `/v1/bookings/${original.id}`, "/v1/events",
   ]);
   expect(await recoveryState(h)).toEqual(before);
+});
+
+const reviewedCampaignParams = {
+  utm_source: "private-team-source",
+  utm_medium: "private-dm-medium",
+  utm_campaign: "private-campaign",
+};
+const reviewedCampaignSource = {
+  setter: { id: "mem_campaign_setter", name: "Campaign Setter", email: "campaign-setter@example.com" },
+  channel: "private-campaign-channel",
+  booked_by: null,
+  url_params: reviewedCampaignParams,
+};
+
+async function seedCampaignRegistry(ctx: MutationCtx, h: Fixture, currentAllows: boolean) {
+  const { db } = ctx;
+  const { tenantId } = h;
+  const at = Date.now();
+  const sourceTeamId = await testLeadGenTeam(ctx, tenantId, reviewedCampaignParams.utm_source);
+  await db.patch("attributionTeams", sourceTeamId, {
+    usesSharedEventTypes: currentAllows, createdAt: at, updatedAt: at,
+  });
+  const mediumId = await db.insert("dmClosers", {
+    tenantId, teamId: sourceTeamId, slug: "campaign-dm", displayName: "Campaign DM",
+    utmMedium: reviewedCampaignParams.utm_medium, normalizedUtmMedium: reviewedCampaignParams.utm_medium,
+    isActive: true, createdAt: at, updatedAt: at,
+  });
+  const teamMemberId = await db.insert("teamMembers", {
+    tenantId, displayName: "Sales Closer", createdAt: at, updatedAt: at,
+  });
+  await db.patch("users", h.closerId, { teamMemberId });
+  await db.patch("tenants", tenantId, { bookingCoverageMigratedAt: at });
+  return { sourceTeamId, mediumId, teamMemberId, at };
+}
+
+type CampaignRegistry = Awaited<ReturnType<typeof seedCampaignRegistry>>;
+type CampaignRegistryChange = (ctx: MutationCtx, registry: CampaignRegistry, h: Fixture) => Promise<void>;
+
+async function heldCampaignBookingHistory({
+  originalAllows = false, currentAllows = false, missingOriginalCloser = false, missingOriginalCalendar = false,
+  fields = {}, changeRegistry,
+}: {
+  originalAllows?: boolean;
+  currentAllows?: boolean;
+  missingOriginalCloser?: boolean;
+  missingOriginalCalendar?: boolean;
+  fields?: Record<string, unknown>;
+  changeRegistry?: CampaignRegistryChange;
+} = {}) {
+  const seeded: { registry?: CampaignRegistry } = {};
+  const history = await heldBookingHistory({
+    fields: { ...reviewedCampaignSource, ...fields },
+    history: { direct: missingOriginalCalendar, prior: async (setup, h) => {
+      const teamIds = await h.t.run(async (ctx) => {
+        const registry = await seedCampaignRegistry(ctx, h, currentAllows);
+        seeded.registry = registry;
+        const otherTeam = await testLeadGenTeam(ctx, h.tenantId);
+        await ctx.db.patch("attributionTeams", otherTeam, { createdAt: registry.at, updatedAt: registry.at });
+        await changeRegistry?.(ctx, registry, h);
+        return originalAllows ? [otherTeam, registry.sourceTeamId] : [otherTeam];
+      });
+      return {
+        ...setup, hosts: missingOriginalCloser ? [] : setup.hosts,
+        calendars: missingOriginalCalendar ? [] : setup.calendars,
+        forms: setup.forms.map((form) => ({ ...form, shared: false, teamIds })),
+      };
+    } },
+  });
+  if (!seeded.registry) throw new Error("Expected the campaign registry to be saved before the booking");
+  stubHistoryCheck(history.terminal, history.created, history.later);
+  const { h, original } = history;
+  const lookup = () => h.admin.action(api.calvana.bookingCheck.lookup, {
+    id: original.id, reviewOriginals: true, reviewRouteGaps: true, reviewTrackedOriginals: true,
+  });
+  const apply = (key: string) => h.admin.action(api.calvana.bookingCheck.applyReviewed, { id: original.id, key });
+  return { ...history, registry: seeded.registry, lookup, apply };
+}
+
+it("holds a reviewed campaign when the original form led to a calendar with no saved host list", async () => {
+  const { h, lookup } = await heldCampaignBookingHistory({ missingOriginalCalendar: true });
+  const before = await recoveryState(h);
+  const result = await lookup();
+  expect(result.history.eventCheck?.verified).toBe(true);
+  expect(result.recovery).toBeUndefined();
+  expect(result.recoveryIssue).toContain("The original setup doesn’t confirm this host on the booked calendar.");
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it("imports the reviewed campaign when both audiences exclude its DM team and the client confirms the explanation", async () => {
+  const { h, original, qualified, registry, lookup, apply } = await heldCampaignBookingHistory({ missingOriginalCloser: true });
+  const before = await recoveryState(h);
+  const connection = await h.connection();
+  const closer = await h.t.run(({ db }) => db.get("users", h.closerId));
+  const oldClient = await lookupOriginalRoute(h, original.id);
+  expect(oldClient.history.eventCheck?.verified).toBe(true);
+  expect(oldClient.recovery).toBeUndefined();
+  expect(oldClient.recoveryIssue).toMatch(/reload/i);
+  const trackedFlagAlone = await h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id, reviewTrackedOriginals: true });
+  expect(trackedFlagAlone.recovery).toBeUndefined();
+
+  const approved = await lookup();
+  expect(approved.recovery, approved.recoveryIssue).toMatchObject({
+    target: "qualified", dealId: qualified.opportunityId, key: expect.any(String),
+    original: { assignmentNotes: expect.arrayContaining([expect.stringMatching(/no DM credit/i)]) },
+  });
+  expect(await recoveryState(h)).toEqual(before);
+
+  const applied = await apply(approved.recovery!.key);
+  expect(applied, applied.issue).toMatchObject({ imported: true, meetingId: expect.any(String) });
+  const after = await recoveryState(h);
+  expect(before.credits).toContainEqual(expect.objectContaining({
+    role: "setter", opportunityId: qualified.opportunityId,
+    source: expect.objectContaining({ kind: "slack_qualification", slackUserId: "U1" }),
+  }));
+  expect(after.credits).toEqual([...before.credits, expect.objectContaining({
+    role: "closer", opportunityId: qualified.opportunityId, meetingId: applied.meetingId,
+    teamMemberId: registry.teamMemberId, source: { kind: "booking_closer", userId: h.closerId },
+  })]);
+  expect(after.meetings).toMatchObject([{
+    _id: applied.meetingId, opportunityId: qualified.opportunityId, calvanaBookingId: original.id,
+    assignedCloserId: h.closerId, attributionResolution: "none",
+  }]);
+  expect(after.meetings[0].utmParams).toBeUndefined();
+  expect(after.deals[0].utmParams).toBeUndefined();
+  expect(after.leads[0]).not.toHaveProperty("utmParams");
+  expect(await h.connection()).toEqual(connection);
+  expect(await h.t.run(({ db }) => db.get("users", h.closerId))).toEqual(closer);
+  expect(after.receipts.map(({ state }) => state)).toEqual(["applied", "applied"]);
+  expect(after.objects.find(({ subjectId }) => subjectId === original.id)).toMatchObject({
+    meetingId: applied.meetingId, reviewedSourceDigest: expect.stringMatching(/\S/),
+  });
+  const linked = await lookup();
+  expect(linked.linked).toMatchObject({ id: applied.meetingId, acquisition: "No DM credit on this call" });
+  const report = await h.admin.query(api.operations.phoneSales.listPhoneSalesMeetings, {
+    paginationOpts: { cursor: null, numItems: 1 },
+  });
+  expect(report.page).toMatchObject([{
+    meetingId: applied.meetingId, attributionResolution: "none", attributionTeamName: null, dmCloserName: null, slackUserId: "U1",
+  }]);
+  await expect(h.admin.query(api.operations.unmappedUtms.listRecentUnmappedUtms, {})).resolves.toEqual([]);
+  for (const value of [approved, linked, report, after.meetings, after.leads, after.deals]) {
+    expect(JSON.stringify(value)).not.toMatch(/private-team-source|private-dm-medium|private-campaign|mem_campaign_setter|reviewedSourceDigest/);
+  }
+  expect(JSON.stringify(after.objects)).not.toMatch(/private-team-source|private-dm-medium|private-campaign|mem_campaign_setter/);
+
+  // Exercise the real reviewed writer and the ordinary signed reader together.
+  const repeat = {
+    ...original, id: "bkg_repeat", submission_id: "sub_repeat",
+    booked_at: iso(now), updated_at: iso(now), start_at: iso(now + 48 * hour), end_at: iso(now + 49 * hour),
+  };
+  const live = bookingHistoryEvent(15, "booking.created", repeat, null);
+  await h.receive(live);
+  await h.process((await h.state()).receipts.find((r) => r.eventId === live.id)!._id);
+  const follow = await recoveryState(h);
+  const call = follow.meetings.find((m) => m.calvanaBookingId === repeat.id);
+  expect(call).toMatchObject({ attributionResolution: "none" });
+  expect(call!.utmParams).toBeUndefined();
+  expect(follow.credits.filter((r) => r.source.kind === "booking_utm")).toEqual([]);
+  await expect(h.admin.query(api.operations.unmappedUtms.listRecentUnmappedUtms, {})).resolves.toEqual([]);
+});
+
+it.each([
+  ["the original audience", /only.*original.*DM credit/i, true, false],
+  ["the current audience", /only.*current.*DM credit/i, false, true],
+  ["both audiences", /both.*DM credit/i, true, true],
+] as const)("holds a campaign that may receive DM credit under %s", async (_audience, issue, originalAllows, currentAllows) => {
+  const { h, lookup } = await heldCampaignBookingHistory({ originalAllows, currentAllows });
+  const before = await recoveryState(h);
+  const checked = await lookup();
+  expect(checked.history.eventCheck?.verified).toBe(true);
+  expect(checked.recovery).toBeUndefined();
+  expect(checked.recoveryIssue).toMatch(issue);
+  expect(JSON.stringify(checked)).not.toContain(reviewedCampaignParams.utm_medium);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+const campaignRegistryHolds = [
+  ["inactive team", async ({ db }, { sourceTeamId }) => {
+    await db.patch("attributionTeams", sourceTeamId, { isActive: false });
+  }],
+  ["inactive medium", async ({ db }, { mediumId }) => {
+    await db.patch("dmClosers", mediumId, { isActive: false });
+  }],
+  ["inactive alias for the same source", async (ctx, { at }, h) => {
+    const aliasId = await testLeadGenTeam(ctx, h.tenantId, "retired-campaign-team");
+    await ctx.db.patch("attributionTeams", aliasId, {
+      utmSource: reviewedCampaignParams.utm_source, normalizedUtmSource: reviewedCampaignParams.utm_source, isActive: false,
+      createdAt: at, updatedAt: at,
+    });
+  }],
+  ["second active medium", async (ctx, { at }, h) => {
+    const teamId = await testLeadGenTeam(ctx, h.tenantId, "other-campaign-team");
+    await ctx.db.patch("attributionTeams", teamId, { createdAt: at, updatedAt: at });
+    await ctx.db.insert("dmClosers", {
+      tenantId: h.tenantId, teamId, slug: "other-campaign-dm", displayName: "Other Campaign DM",
+      utmMedium: reviewedCampaignParams.utm_medium, normalizedUtmMedium: reviewedCampaignParams.utm_medium,
+      isActive: true, createdAt: at, updatedAt: at,
+    });
+  }],
+  ["missing medium", async ({ db }, { mediumId }) => {
+    await db.delete("dmClosers", mediumId);
+  }],
+  ["medium-only fallback", async ({ db }, { sourceTeamId }) => {
+    await db.patch("attributionTeams", sourceTeamId, { utmSource: "moved-source", normalizedUtmSource: "moved-source" });
+  }],
+  ["medium linked to a different team", async (ctx, { mediumId, at }, h) => {
+    const teamId = await testLeadGenTeam(ctx, h.tenantId, "other-campaign-team");
+    await ctx.db.patch("attributionTeams", teamId, { createdAt: at, updatedAt: at });
+    await ctx.db.patch("dmClosers", mediumId, { teamId });
+  }],
+  ["an oversized team registry", async ({ db }, { at }, { tenantId }) => {
+    for (let i = 0; i < 63; i++) {
+      const slug = `other-team-${i}`;
+      await db.insert("attributionTeams", {
+        tenantId, slug, displayName: slug, utmSource: slug, normalizedUtmSource: slug,
+        isActive: false, createdAt: at, updatedAt: at,
+      });
+    }
+  }],
+  ["an oversized DM closer registry", async ({ db }, { at, sourceTeamId }, { tenantId }) => {
+    for (let i = 0; i < 256; i++) {
+      const slug = `other-dm-${i}`;
+      await db.insert("dmClosers", {
+        tenantId, teamId: sourceTeamId, slug, displayName: slug, utmMedium: slug, normalizedUtmMedium: slug,
+        isActive: false, createdAt: at, updatedAt: at,
+      });
+    }
+  }],
+  ["no booking coverage migration marker", async ({ db }, _registry, h) => {
+    await db.patch("tenants", h.tenantId, { bookingCoverageMigratedAt: undefined });
+  }],
+  ["booking coverage migrated on the booking timestamp", async ({ db }, { at }, h) => {
+    await db.patch("tenants", h.tenantId, { bookingCoverageMigratedAt: at + 2 * hour });
+  }],
+  ["an unlinked sales closer", async ({ db }, _registry, h) => {
+    await db.patch("users", h.closerId, { teamMemberId: undefined });
+  }],
+] satisfies [string, CampaignRegistryChange][];
+
+it.each(campaignRegistryHolds)("holds a reviewed campaign with %s", async (_case, changeRegistry) => {
+  const { h, lookup } = await heldCampaignBookingHistory({ changeRegistry });
+  const before = await recoveryState(h);
+  const checked = await lookup();
+  expect(checked.history.eventCheck?.verified).toBe(true);
+  expect(checked.recovery).toBeUndefined();
+  expect(checked.recoveryIssue).toEqual(expect.any(String));
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it.each(["team updated", "medium updated", "other team created"] as const)(
+  "holds a reviewed campaign when its registry has a postbooking change (%s)", async (change) => {
+    const { h, registry, lookup } = await heldCampaignBookingHistory();
+    await h.t.run(async (ctx) => {
+      if (change === "team updated") {
+        await ctx.db.patch("attributionTeams", registry.sourceTeamId, { updatedAt: now });
+      } else if (change === "medium updated") {
+        await ctx.db.patch("dmClosers", registry.mediumId, { updatedAt: now });
+      } else {
+        // The normal timestamp fields alone don't establish a historical registry.
+        const teamId = await testLeadGenTeam(ctx, h.tenantId, "late-campaign-team");
+        await ctx.db.patch("attributionTeams", teamId, { createdAt: registry.at, updatedAt: registry.at });
+      }
+    });
+    const before = await recoveryState(h);
+    const checked = await lookup();
+    expect(checked.history.eventCheck?.verified).toBe(true);
+    expect(checked.recovery).toBeUndefined();
+    expect(checked.recoveryIssue).toEqual(expect.any(String));
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+it.each([
+  { description: "a noncanonical UTM key", fields: { url_params: { ...reviewedCampaignParams, " UTM_Medium ": reviewedCampaignParams.utm_medium } }, verified: true },
+  { description: "an extra URL key hidden by the display parser", fields: { url_params: { ...reviewedCampaignParams, visitorID: "private-extra-value" } }, verified: true },
+  { description: "an extra UTM content parameter", fields: { url_params: { ...reviewedCampaignParams, utm_content: "private-task-value" } }, verified: true },
+  { description: "an invalid raw campaign value", fields: { url_params: { ...reviewedCampaignParams, utm_campaign: 123 } }, verified: false },
+  { description: "no recorded setter", fields: { setter: null }, verified: true },
+  { description: "no recorded channel", fields: { channel: null }, verified: true },
+])("holds a reviewed campaign with $description", async ({ fields, verified }) => {
+  const { h, lookup } = await heldCampaignBookingHistory({ fields });
+  const before = await recoveryState(h);
+  const checked = await lookup();
+  expect(checked.history.eventCheck?.verified).toBe(verified);
+  expect(checked.recovery).toBeUndefined();
+  expect(JSON.stringify(checked)).not.toMatch(/private-extra-value|private-task-value/);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it.each(["sales closer", "DM closer"] as const)("requires fresh campaign consent when the %s's member link changes during confirmation", async (role) => {
+  const { h, terminal, created, later, registry, lookup, apply } = await heldCampaignBookingHistory();
+  const approved = await lookup();
+  expect(approved.recovery, approved.recoveryIssue).toMatchObject({ key: expect.any(String) });
+  const readingTail = deferred<void>();
+  const releaseTail = deferred<void>();
+  const respond = historyResponses(terminal, [created, ...later]);
+  stubCalvana(async (url) => {
+    if (url.pathname === "/v1/events" && url.searchParams.has("cursor")) {
+      readingTail.resolve();
+      await releaseTail.promise;
+    }
+    return respond(url);
+  });
+  const applying = apply(approved.recovery!.key);
+  let before;
+  try {
+    expect(await Promise.race([readingTail.promise, applying])).toBeUndefined();
+    await h.t.run(async ({ db }) => {
+      const teamMemberId = await db.insert("teamMembers", {
+        tenantId: h.tenantId, displayName: "Relinked Closer", createdAt: now, updatedAt: now,
+      });
+      if (role === "sales closer") await db.patch("users", h.closerId, { teamMemberId });
+      else await db.patch("dmClosers", registry.mediumId, { teamMemberId });
+    });
+    before = await recoveryState(h);
+  } finally {
+    releaseTail.resolve();
+  }
+  await expect(applying).resolves.toMatchObject({ imported: false, issue: expect.any(String) });
+  expect(await recoveryState(h)).toEqual(before);
+  const fresh = await lookup();
+  expect(fresh.recovery, fresh.recoveryIssue).toMatchObject({ key: expect.any(String) });
+  expect(fresh.recovery!.key).not.toBe(approved.recovery!.key);
+  expect(fresh.recovery!.original!.assignmentNotes).toEqual(approved.recovery!.original!.assignmentNotes);
+});
+
+it("rolls back the private comparison and every booking write if the closer credit loses its member link", async () => {
+  const { h, lookup, apply } = await heldCampaignBookingHistory();
+  const before = await recoveryState(h);
+  const approved = await lookup();
+  expect(approved.recovery, approved.recoveryIssue).toBeDefined();
+  const writer = await import("./apply");
+  const applySlot = writer.applySlot;
+  const spy = vi.spyOn(writer, "applySlot").mockImplementation(async (...args) => {
+    const result = await applySlot(...args);
+    if (args[4].type === "booking.created") {
+      const db = args[0].db;
+      const row = (await db.query("dealAttributions").take(8)).find((r) => r.role === "closer")!;
+      await db.patch("dealAttributions", row._id, { teamMemberId: undefined });
+    }
+    return result;
+  });
+  try {
+    await expect(apply(approved.recovery!.key)).resolves.toMatchObject({
+      imported: false, issue: expect.stringMatching(/changed/i),
+    });
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(await recoveryState(h)).toEqual(before);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+async function seedHistoricalCloserCalls(h: Fixture, count = 575) {
+  const { tenantId } = h;
+  await h.t.run(async ({ db }) => {
+    for (let i = 0; i < count; i++) {
+      const at = now - day - i * 2 * hour;
+      const leadId = await db.insert("leads", {
+        tenantId, status: "active", firstSeenAt: at, updatedAt: at, ...qualifiedLifecycle(at),
+      });
+      const opportunityId = await db.insert("opportunities", {
+        tenantId, leadId, source: "calendly", stage: "booked", outcome: "open", createdAt: at, updatedAt: at,
+      });
+      await db.insert("meetings", {
+        tenantId, opportunityId, assignedCloserId: h.closerId, status: "scheduled", bookingProvider: "calendly",
+        scheduledAt: at, durationMinutes: 60, createdAt: at,
+      });
+    }
+  });
+}
+
+it("imports a reviewed campaign with 575 older disjoint calls for the assigned closer", async () => {
+  const { h, original, lookup, apply } = await heldCampaignBookingHistory();
+  await seedHistoricalCloserCalls(h);
+  const checked = await lookup();
+  expect(checked.recovery, checked.recoveryIssue).toMatchObject({ key: expect.any(String) });
+  await expect(apply(checked.recovery!.key)).resolves.toMatchObject({ imported: true });
+  expect((await lookup()).linked).toMatchObject({ at: Date.parse(original.start_at), sameSlot: true });
+});
+
+it("keeps the call held if the closer’s scheduled history still exceeds the bounded scan", async () => {
+  const { h, lookup } = await heldCampaignBookingHistory();
+  await seedHistoricalCloserCalls(h, 1025);
+  const checked = await lookup();
+  expect(checked.recovery).toBeUndefined();
+  expect(checked.recoveryIssue).toMatch(/full schedule for overlap/);
+});
+
+it("imports a reviewed schedule copy with 575 older disjoint calls for the assigned closer", async () => {
+  const h = await recoveryFixture();
+  const remote = await reviewedBooking(h);
+  await captureBeforeBooking(h, remote);
+  await observeBooking(h, remote);
+  await seedHistoricalCloserCalls(h);
+  stubReviewedBooking(() => remote);
+  const checked = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+  expect(checked.recovery, checked.recoveryIssue).toMatchObject({ key: expect.any(String) });
+  await expect(h.admin.action(api.calvana.bookingCheck.applyReviewed, { id: remote.id, key: checked.recovery!.key }))
+    .resolves.toMatchObject({ imported: true });
 });
 
 it.each(["same closer label", "different member for the closer", "fixed program replaced with Direct"] as const)(

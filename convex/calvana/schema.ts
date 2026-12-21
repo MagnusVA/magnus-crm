@@ -254,6 +254,8 @@ export const calvanaTables = {
     baselineAt: v.optional(v.number()),
     driftReceiptId: v.optional(v.id("calvanaReceipts")),
     reviewedThrough: v.optional(v.number()),
+    // Compare a later rebooking without copying the reviewed URL into CRM records.
+    reviewedSourceDigest: v.optional(v.string()),
   })
     .index("by_tenantId_and_subjectId", ["tenantId", "subjectId"])
     .index("by_tenantId_and_cancellationReviewId", ["tenantId", "cancellationReviewId"])

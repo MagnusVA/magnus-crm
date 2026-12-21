@@ -26,10 +26,11 @@ type LeadGen = Extract<DealAttributionSource, { kind: "capture" | "respark" }>;
 type Consent = {
   key: string; target: "new" | "qualified"; dealId?: Id<"opportunities">;
   prior?: { dealId: Id<"opportunities">; lostAt: number; canceledAt?: number; providerCanceledAt?: number };
-  original?: { revisions: number[]; copies: number; currentAssignment: boolean; assignmentNotes?: string[] };
+  original?: { revisions: number[]; copies: number; currentAssignment: boolean; assignmentNotes?: string[];
+    tracked?: true };
   reopens: boolean; leadGen: LeadGen["kind"][];
 };
-type CreditPlan = { retained: Doc<"dealAttributions">[]; leadGen: LeadGen[] };
+type CreditPlan = { retained: Doc<"dealAttributions">[]; leadGen: LeadGen[]; closerMemberId?: Id<"teamMembers"> };
 type FormCheck = { version: string; eventId: string; body: string; question: string; required: boolean };
 export type ScheduleCheck = { contacts: string[]; checked: string[] };
 type Decision = { issue: string; invitation?: LegacyInvitation; forms?: FormCheck[] } | {
@@ -259,10 +260,12 @@ async function slotIssue(ctx: QueryCtx, s: Scope, closerId: Id<"users">, start: 
   const { tenantId } = s.conn;
   const busy = "Another call or a pending calendar change may overlap this slot. Check the closer’s schedule.";
   const incomplete = "Magnus couldn’t check the closer’s full schedule for overlap. Review it before importing.";
+  // Past calls without a recorded result can still be scheduled. Keep a
+  // byte limit and scan the full range since a long call can span days.
   const calls = await readLiveQueryRows(ctx.db.query("meetings")
     .withIndex("by_tenantId_and_assignedCloserId_and_status_and_scheduledAt", (q) =>
       q.eq("tenantId", tenantId).eq("assignedCloserId", closerId).eq("status", "scheduled")
-        .lt("scheduledAt", end)), 512, undefined, 2 * 1024 * 1024);
+        .lt("scheduledAt", end)), 1024, undefined, 2 * 1024 * 1024);
   if (calls.capped || calls.rows.some((m) =>
     !Number.isFinite(m.scheduledAt) || !Number.isFinite(m.durationMinutes) || m.durationMinutes <= 0))
     return incomplete;
@@ -313,6 +316,7 @@ export async function verifiedCredit(ctx: QueryCtx, call: Doc<"meetings">, plan:
       q.eq("tenantId", call.tenantId).eq("opportunityId", call.opportunityId)), 20);
   if (capped || rows.length !== plan.retained.length + plan.leadGen.length + 1) return false;
   return rows.some((r) => r.meetingId === call._id && r.role === "closer" &&
+      (!plan.closerMemberId || r.teamMemberId === plan.closerMemberId) &&
       r.source.kind === "booking_closer" && r.source.userId === call.assignedCloserId) &&
     plan.retained.every((old) => rows.some((r) => r._id === old._id && JSON.stringify(r) === JSON.stringify(old))) &&
     plan.leadGen.every((source) => rows.some((r) => !r.meetingId && r.role === "lead_gen" &&
@@ -321,7 +325,7 @@ export async function verifiedCredit(ctx: QueryCtx, call: Doc<"meetings">, plan:
         : r.source.kind === "respark" && r.source.itemId === source.itemId)));
 }
 
-function originalTerms(proof: OriginalProof, { row: assignment, copies, hasPriorSetup, assignmentNotes }: Candidate) {
+function originalTerms(proof: OriginalProof, { row: assignment, copies, hasPriorSetup, assignmentNotes, exclusion }: Candidate) {
   const [{ row, event }, ...later] = proof.events;
   const p = row.proposal;
   // A queued generic retry can replace a different hold with a person
@@ -342,6 +346,7 @@ function originalTerms(proof: OriginalProof, { row: assignment, copies, hasPrior
     copies: copies.length,
     currentAssignment: !hasPriorSetup || missingCloser || missingProgram || !!assignmentNotes?.length,
     ...(assignmentNotes?.length ? { assignmentNotes } : {}),
+    ...(exclusion ? { tracked: true as const } : {}),
   };
 }
 
@@ -390,6 +395,8 @@ export async function reviewBooking(
   const older = deals[deal ? 1 : 0];
   // Original events can only confirm a single existing Slack qualification.
   if (proof && (!deal || older)) return { issue: checkSlack };
+  if (candidate.exclusion && deal?.utmParams)
+    return { issue: "Check the existing deal’s campaign before importing this invitation." };
   if (!deal && deals.length > 1) return { issue: checkHistory };
   const attemptAt = Math.min(bookedAt, deal?.createdAt ?? bookedAt, deal?.qualifiedBy?.submittedAt ?? bookedAt);
   const prior = older && await priorLoss(ctx, older, handle, attemptAt, !!legacy && !deal && !proof);
@@ -455,12 +462,13 @@ export async function reviewBooking(
   // the booking ID. The shared candidate key includes setup, actor and copies.
   const leadGen = deal ? [] : await newDealCredit(ctx, lead, bookedAt);
   const key = await sha256Hex(JSON.stringify([
-    proof ? ["reviewed-original-v2", proof.digest, original] :
+    proof ? [candidate.exclusion ? "reviewed-campaign-v1" : "reviewed-original-v2", proof.digest, original] :
       confirmed ? ["legacy-cancellation", confirmed] : "reviewed-copy",
     candidate.row.key, lead, aliases.rows, handle, capture, deal, slack, prospect, submission, prior, leadGen,
   ]));
   return {
-    candidate, forms, proof, credit: { retained: slack?.credit ?? [], leadGen },
+    candidate, forms, proof, credit: { retained: slack?.credit ?? [], leadGen,
+      closerMemberId: candidate.exclusion?.closerMemberId },
     consent: { key, target: deal ? "qualified" : "new", dealId: deal?._id,
       prior: confirmed ? { ...prior!.summary, providerCanceledAt: confirmed.providerCanceledAt } : prior?.summary,
       reopens, leadGen: leadGen.map((r) => r.kind), original },
