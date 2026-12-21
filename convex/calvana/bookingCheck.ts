@@ -18,6 +18,7 @@ import { CALVANA_EVENT_TYPES, parseCalvanaBooking, type CalvanaBooking } from ".
 import { objectState, recordApplied, resumeQueue } from "./inbox";
 import { originalImport, reviewPerson } from "./inboxQueue";
 import { legacyProof, type LegacyProof } from "./legacyCancellation";
+import { checkLegacyRoute } from "./legacyRoute";
 import { noInstagramQuestion } from "./routeHistory";
 import { sameSlot } from "./sync";
 import { checkSchedule, otherAppointments, reviewBooking, verifiedCredit, type ScheduleCheck } from "./reviewed";
@@ -418,7 +419,7 @@ const comparison = {
   ...connection, version: v.number(), approvedAt: v.optional(v.number()), id: v.string(), raw: v.string(),
 };
 const schedule = v.union(v.object({
-  contacts: v.array(v.string()), checked: v.array(v.string()),
+  contacts: v.array(v.string()), checked: v.array(v.string()), routeDigest: v.optional(v.string()),
 }), v.null());
 type Comparison = Awaited<ReturnType<typeof compare>>["details"];
 
@@ -465,6 +466,15 @@ async function firstCheck(ctx: ActionCtx, input: ComparisonInput, inspect: boole
   return { checked, legacy };
 }
 
+// A failed provider read can bypass the final query or mutation. Recheck
+// access before returning any details about this invitation.
+async function recheckAccess(ctx: ActionCtx, { actor, conn, version }: Pick<Scope, "actor" | "conn" | "version">) {
+  const current = await ctx.runQuery(internal.calvana.upcoming.source, {});
+  if (current.actor.tenantId !== actor.tenantId || current.actor.userId !== actor.userId ||
+      current.actor.generation !== actor.generation || current.actor.workspaceId !== actor.workspaceId ||
+      current.version !== version || current.conn.approvedAt !== conn.approvedAt) throw changed();
+}
+
 // Details are requested for one appointment at a time, never in the batch
 // preview. Recheck the active admin and workspace after the provider read.
 export const lookup = action({
@@ -478,11 +488,7 @@ export const lookup = action({
     const { conn, actor, version } = await ctx.runQuery(internal.calvana.upcoming.source, {});
     const path = "/bookings/" + encodeURIComponent(id);
     const currentBooking = (refresh = false) => request(ctx, conn, path, { history: true }).catch(async (error: unknown) => {
-      // Even a missing-booking diagnostic belongs only to the same active admin.
-      const current = await ctx.runQuery(internal.calvana.upcoming.source, {});
-      if (current.actor.tenantId !== actor.tenantId || current.actor.userId !== actor.userId ||
-          current.actor.generation !== actor.generation || current.actor.workspaceId !== actor.workspaceId ||
-          current.version !== version || current.conn.approvedAt !== conn.approvedAt) throw changed();
+      await recheckAccess(ctx, { actor, conn, version });
       if (error instanceof CalvanaError && error.status === 404)
         throw new ConvexError("Calvana could not find that booking in this workspace.");
       if (refresh && error instanceof CalvanaError && [401, 403, 429].includes(error.status)) throw error;
@@ -514,8 +520,23 @@ export const lookup = action({
     // still permits comparison, but can never produce consent.
     let scheduleIssue: string | undefined;
     const current = JSON.parse(input.raw);
-    const others = await otherAppointments(ctx, conn, parseCalvanaBooking(current), forms,
-      details.recovery.original ? current : undefined).catch((error: unknown) => {
+    const booking = parseCalvanaBooking(current);
+    const others = await otherAppointments(ctx, conn, booking, forms,
+      details.recovery.original ? current : undefined).then(async (schedule) => {
+      if (!schedule || !details.recovery?.original?.legacyRoute) return schedule;
+      // Check the route after pagination, immediately before the final
+      // invitation and event tail. Even a failed read goes through verify.
+      let routeDigest: string | undefined;
+      const fresh = await readHistory(ctx, conn, id, async () => {
+        const route = await checkLegacyRoute(ctx, conn, booking);
+        if ("issue" in route) scheduleIssue = route.issue;
+        else routeDigest = route.digest;
+        return currentBooking(true);
+      });
+      log = fresh.log;
+      input.raw = fresh.raw ?? input.raw;
+      return routeDigest ? { ...schedule, routeDigest } : null;
+    }).catch((error: unknown) => {
       if (error instanceof CalvanaError && error.status === 429) {
         scheduleIssue = historyIssue("busy");
         return null;
@@ -647,9 +668,14 @@ export const applyReviewed = action({
           if (!plan?.original || plan.key !== key) throw new ConvexError(checked.details.recoveryIssue ?? stale);
           others = await otherAppointments(ctx, conn, b, checked.forms, item);
           if (!others) throw new ConvexError(checkSchedule);
+          if (plan.original.legacyRoute) {
+            const route = await checkLegacyRoute(ctx, conn, b);
+            if ("issue" in route) throw new ConvexError(route.issue);
+            others.routeDigest = route.digest;
+          }
           return request(ctx, conn, path, { history: true });
         });
-        if (!Array.isArray(fresh.log)) return { imported: false, issue: historyIssue(fresh.log) };
+        if (!Array.isArray(fresh.log)) throw new ConvexError(historyIssue(fresh.log));
         if (!fresh.raw) return { imported: false, issue: stale };
         raw = fresh.raw;
         log = fresh.log;
@@ -670,6 +696,7 @@ export const applyReviewed = action({
       }
       if (!others) return { imported: false, issue: checkSchedule };
     } catch (error) {
+      await recheckAccess(ctx, { actor, conn, version });
       if (item === undefined && error instanceof CalvanaError && error.status === 404)
         return { imported: false, issue: "Calvana could not find this booking. Check the original invitation." };
       return { imported: false, issue: providerError(error).data };

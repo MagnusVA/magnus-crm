@@ -15,6 +15,7 @@ import { CalvanaError } from "./client";
 import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking } from "./events";
 import { completeAnswers, objectState, retainedCreation } from "./inbox";
 import { legacyIssue, verifyLegacyLoss, type LegacyInvitation, type LegacyProof } from "./legacyCancellation";
+import { routeIssue } from "./legacyRoute";
 import { page } from "./sync";
 import { assess, queued, rejectedBooking, type scope } from "./upcoming";
 
@@ -27,12 +28,12 @@ type Consent = {
   key: string; target: "new" | "qualified"; dealId?: Id<"opportunities">;
   prior?: { dealId: Id<"opportunities">; lostAt: number; canceledAt?: number; providerCanceledAt?: number };
   original?: { revisions: number[]; copies: number; currentAssignment: boolean; assignmentNotes?: string[];
-    tracked?: true };
+    tracked?: true; legacyRoute?: true };
   reopens: boolean; leadGen: LeadGen["kind"][];
 };
 type CreditPlan = { retained: Doc<"dealAttributions">[]; leadGen: LeadGen[]; closerMemberId?: Id<"teamMembers"> };
 type FormCheck = { version: string; eventId: string; body: string; question: string; required: boolean };
-export type ScheduleCheck = { contacts: string[]; checked: string[] };
+export type ScheduleCheck = { contacts: string[]; checked: string[]; routeDigest?: string };
 type Decision = { issue: string; invitation?: LegacyInvitation; forms?: FormCheck[] } | {
   consent: Consent; candidate: Candidate; credit: CreditPlan; forms: FormCheck[]; proof?: OriginalProof;
 };
@@ -325,7 +326,9 @@ export async function verifiedCredit(ctx: QueryCtx, call: Doc<"meetings">, plan:
         : r.source.kind === "respark" && r.source.itemId === source.itemId)));
 }
 
-function originalTerms(proof: OriginalProof, { row: assignment, copies, hasPriorSetup, assignmentNotes, exclusion }: Candidate) {
+function originalTerms(proof: OriginalProof, {
+  row: assignment, copies, hasPriorSetup, assignmentNotes, exclusion, routeDigest,
+}: Candidate) {
   const [{ row, event }, ...later] = proof.events;
   const p = row.proposal;
   // A queued generic retry can replace a different hold with a person
@@ -347,6 +350,7 @@ function originalTerms(proof: OriginalProof, { row: assignment, copies, hasPrior
     currentAssignment: !hasPriorSetup || missingCloser || missingProgram || !!assignmentNotes?.length,
     ...(assignmentNotes?.length ? { assignmentNotes } : {}),
     ...(exclusion ? { tracked: true as const } : {}),
+    ...(routeDigest ? { legacyRoute: true as const } : {}),
   };
 }
 
@@ -442,6 +446,7 @@ export async function reviewBooking(
   const waiting = await competingCreate(ctx, s.conn, b.id, keys, forms);
   if (waiting) return { issue: waiting };
   if (others === null) return { issue: checkSchedule };
+  if (others && others.routeDigest !== candidate.routeDigest) return { issue: routeIssue };
   if (others && forms.some((f) => !others.checked.includes(f.version))) return { issue: checkReceipts };
   if (others?.contacts.some((key) => keys.has(key)))
     return { issue: "Another Calvana booking shares this person’s contact details. Compare both calls." };

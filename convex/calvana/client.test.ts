@@ -222,4 +222,77 @@ describe("calvanaRequest", () => {
     expect(error).toMatchObject({ status: 200, code: "invalid_response" });
     expect(String(error)).not.toContain(KEY);
   });
+
+  it("decodes split UTF-8 at the exact byte limit without sending the option to Calvana", async () => {
+    const payload = { name: "José" };
+    const bytes = new TextEncoder().encode(JSON.stringify(payload));
+    const split = bytes.indexOf(0xc3) + 1;
+    fetchStub.mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes.subarray(0, split));
+        controller.enqueue(bytes.subarray(split));
+        controller.close();
+      },
+    })));
+
+    await expect(calvanaRequest(KEY, "/forms/form_example", { maxResponseBytes: bytes.byteLength }))
+      .resolves.toEqual(payload);
+
+    const [target, request] = fetchStub.mock.calls[0];
+    expect(target).toBe("https://api.calvana.com/v1/forms/form_example");
+    expect(request?.method).toBe("GET");
+    expect(request).not.toHaveProperty("maxResponseBytes");
+    expect(new Headers(request?.headers).has("Max-Response-Bytes")).toBe(false);
+  });
+
+  it.each([
+    { status: 200, code: "invalid_response", retryAfterMs: undefined },
+    { status: 403, code: "http_error", retryAfterMs: undefined },
+    { status: 429, code: "rate_limited", retryAfterMs: 12_000 },
+  ])("cancels an oversized HTTP $status body and observes its rate limit", async ({ status, code, retryAfterMs }) => {
+    const privateDetail = "José@example.com";
+    const bytes = new TextEncoder().encode(JSON.stringify({ code: "insufficient_scope", detail: privateDetail }));
+    const readyChunks = [bytes.subarray(0, 8), bytes.subarray(8)];
+    const pull = vi.fn((controller: ReadableStreamDefaultController<Uint8Array>) => {
+      const chunk = readyChunks.shift();
+      if (chunk) controller.enqueue(chunk);
+      else controller.close();
+    });
+    const cancel = vi.fn().mockRejectedValue(new Error(privateDetail));
+    const headers = new Headers({ RateLimit: '"api_read_minute";r=0;t=9' });
+    if (retryAfterMs) headers.set("Retry-After", "12");
+    fetchStub.mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({ pull, cancel }, {
+      highWaterMark: 0,
+    }), { status, headers }));
+
+    const onRateLimit = vi.fn();
+    const error = await calvanaRequest(KEY, "/workspace", {
+      maxResponseBytes: bytes.byteLength - 1,
+      onRateLimit,
+    }).catch((error: unknown) => error);
+
+    expect(error).toBeInstanceOf(CalvanaError);
+    expect(error).toMatchObject({ status, code, retryAfterMs });
+    expect(String(error) + JSON.stringify(error)).not.toContain(privateDetail);
+    expect(onRateLimit).toHaveBeenCalledExactlyOnceWith({ remaining: 0, resetAfterMs: 9_000 });
+    expect(pull).toHaveBeenCalledTimes(2);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(fetchStub).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves scope denial for an in-bounds problem document", async () => {
+    fetchStub.mockResolvedValueOnce(Response.json({ code: "insufficient_scope", detail: KEY }, {
+      status: 403,
+      headers: { RateLimit: '"api_read_minute";r=1;t=10' },
+    }));
+
+    const onRateLimit = vi.fn();
+    const error = await calvanaRequest(KEY, "/workspace", { maxResponseBytes: 256, onRateLimit })
+      .catch((error: unknown) => error);
+
+    expect(error).toMatchObject({ status: 403, code: "insufficient_scope" });
+    expect(String(error) + JSON.stringify(error)).not.toContain(KEY);
+    expect(onRateLimit).toHaveBeenCalledExactlyOnceWith({ remaining: 1, resetAfterMs: 10_000 });
+    expect(fetchStub).toHaveBeenCalledTimes(1);
+  });
 });

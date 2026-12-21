@@ -3,6 +3,7 @@ import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { issuedWhileSelected } from "../lib/bookingProvider";
 import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
 import type { OriginalProof } from "./bookingHistory";
+import { expectedRouteDigest } from "./legacyRoute";
 import type { Mappings } from "./schema";
 import { reviewTrackedCredit } from "./trackedCredit";
 
@@ -160,7 +161,77 @@ async function assignmentHistory(
   if (possible.some((row) => row.invalidatedAt !== undefined))
     notes.push("Magnus couldn’t confirm that the saved setup was still approved when the booking was reviewed.");
   if (!prior && notes.length) notes.unshift("There was no saved Calvana setup when this call was booked.");
-  return { prior, possible, notes, rows };
+  return { prior, possible, notes, rows, state, version };
+}
+
+// #292 introduced both Direct and saved edges. The first merge to main
+// (995fb602) is an upper bound on eligible legacy data, never proof alone.
+const firstRouteRelease = Date.parse("2026-12-21T04:02:00Z");
+const legacyIssue = "Magnus couldn’t verify that this setup predates saved calendar routes.";
+type AssignmentHistory = Exclude<Awaited<ReturnType<typeof assignmentHistory>>, string>;
+
+async function legacyAssignment(
+  ctx: Reader, conn: Connection, history: AssignmentHistory, bookedAt: number,
+  form: Mappings["forms"][number], calendarId: string, hostId: string, creation?: OriginalProof["events"][number],
+) {
+  const { prior, possible, rows, state, version } = history;
+  const b = creation?.event.booking;
+  if (!prior?.mappings || prior.routes !== undefined || prior.selected !== "calendly" ||
+      !(conn.connectedAt <= prior._creationTime && prior._creationTime < bookedAt &&
+        prior.changedAt < bookedAt && bookedAt < firstRouteRelease) ||
+      prior.mappings.calendars.some((c) => c.programId === null)) return legacyIssue;
+  if (!creation || creation.row.fromLog !== false || creation.event.actor?.type !== "prospect" ||
+      !b || b.bookedById !== null || b.bookedAt !== bookedAt || !b.submissionId ||
+      b.form?.id !== form.formId || b.calendar?.id !== calendarId || b.host?.id !== hostId)
+    return "The signed booking doesn’t confirm this form, calendar and host.";
+  const mapped = conn.mappings!.calendars.find((c) => c.calendarId === calendarId)!;
+  if (mapped.programId !== null && !prior.mappings.calendars.some((c) => c.calendarId === calendarId))
+    return "The original setup didn’t assign this calendar to the current program.";
+
+  // The normal bounded interval starts at the booking-time setup. Check
+  // its prefix too, using the remaining budget, for a later missing snapshot.
+  const setups = () => ctx.db.query("bookingProviderChanges");
+  const prefix = await readLiveQueryRows(setups().withIndex("by_tenantId_and_reason_and_changedAt", (q) =>
+    q.eq("tenantId", conn.tenantId).eq("reason", "setup").lt("changedAt", prior.changedAt)),
+    historyRows - rows.length, state, historyBytes);
+  if (prefix.capped || prefix.rows.some((r, i) => {
+    const next = prefix.rows[i + 1] ?? prior;
+    return r.routes !== undefined || !r.mappings || r.mappings.calendars.some((c) => c.programId === null) ||
+      !Number.isSafeInteger(r.version) || r.version < 1 || r.version >= next.version ||
+      r.changedAt >= next.changedAt || r._creationTime >= next._creationTime;
+  })) return legacyIssue;
+  const covered = rows.find((r) => r.reason === "setup" && r.changedAt === conn.approvedAt);
+  const latest = covered ?? (await readLiveQueryRows(setups().withIndex("by_tenantId_and_reason_and_changedAt", (q) =>
+    q.eq("tenantId", conn.tenantId).eq("reason", "setup").eq("changedAt", conn.approvedAt!)),
+    Math.min(1, historyRows - rows.length - prefix.rows.length), state, historyBytes)).rows[0];
+  if (state.capped || !latest?.routes || latest.changedAt <= bookedAt || latest.invalidatedAt !== undefined ||
+      !Number.isSafeInteger(latest.version) || latest.version <= prior.version || latest.version > version ||
+      JSON.stringify(latest.mappings) !== JSON.stringify(conn.mappings))
+    return "Check the current Calvana setup. Magnus couldn’t verify the latest approved routes.";
+  for (const row of new Set([...possible, latest])) {
+    const forms = row.mappings!.forms.filter((f) => f.formId === form.formId);
+    if (forms.length !== 1 || forms[0].purpose !== form.purpose || forms[0].handleQuestion !== form.handleQuestion)
+      return "A saved review setup doesn’t confirm the original form and Instagram question.";
+    if (!row.routes) {
+      if (row.changedAt >= firstRouteRelease || row._creationTime >= firstRouteRelease ||
+          row.mappings!.calendars.some((c) => c.programId === null)) return legacyIssue;
+      continue;
+    }
+    const edges = row.routes.forms.filter((f) => f.id === form.formId);
+    const pools = row.routes.calendars.filter((c) => c.id === calendarId);
+    if (row.routes.workspaceId !== conn.workspaceId || edges.length !== 1 ||
+        new Set(edges[0].calendars).size !== edges[0].calendars.length || !edges[0].calendars.includes(calendarId))
+      return "A saved review setup doesn’t confirm the original form and calendar.";
+    if (pools.length !== 1 || !pools[0].hosts.includes(hostId) || new Set(pools[0].hosts).size !== pools[0].hosts.length ||
+        (mapped.programId === null && pools[0].hosts.length !== 1))
+      return "A saved review setup doesn’t confirm this host on the booked calendar.";
+    if (row === latest && (!sameIds(edges[0].calendars, conn.catalog.forms.find((f) => f.id === form.formId)!.calendars) ||
+        !sameIds(pools[0].hosts, conn.catalog.calendars.find((c) => c.id === calendarId)!.hosts)))
+      return "The approved form or host list changed. Check the current Calvana setup.";
+  }
+  const digest = await expectedRouteDigest(conn, b);
+  if (!digest) return "Refresh Calvana and check the approved form, host list and calendar health.";
+  return { digest, evidence: [prefix.rows, latest] };
 }
 
 // Only a verified original, with one person and one invitation, may fill an
@@ -169,7 +240,7 @@ async function assignmentHistory(
 export async function reviewedOriginalRoute(
   ctx: QueryCtx, conn: Connection, { hostId, calendarId, formId }: Route, bookedAt: number,
   receipt: Pick<Doc<"calvanaReceipts">, "receivedAt" | "proposal" | "fromLog">, version: number,
-  source: Pick<OriginalProof, "hasTracking" | "campaign">,
+  source: Pick<OriginalProof, "hasTracking" | "campaign"> & Partial<Pick<OriginalProof, "events">>,
 ) {
   const current = conn.mappings;
   const closer = current?.hosts.find((h) => h.memberId === hostId);
@@ -186,6 +257,7 @@ export async function reviewedOriginalRoute(
   if (typeof history === "string") return history;
   const { prior, possible, notes, rows } = history;
   let exclusion: Exclude<Awaited<ReturnType<typeof reviewTrackedCredit>>, string> | undefined;
+  let legacy: Exclude<Awaited<ReturnType<typeof legacyAssignment>>, string> | undefined;
   for (const row of rows) {
     const atBooking = row._id === prior?._id;
     if (!atBooking && !possible.includes(row)) continue;
@@ -246,15 +318,21 @@ export async function reviewedOriginalRoute(
         if (source.hasTracking && !source.campaign)
           return change + " Check the booking source and team credit before importing.";
         const catalog = conn.catalog.forms.filter((f) => f.id === formId);
-        if (!form.handleQuestion || form.purpose === "return" || !routes || catalog.length !== 1 ||
+        if (!form.handleQuestion || form.purpose === "return" || catalog.length !== 1 ||
             conn.catalog.calendars.filter((c) => c.id === calendarId).length !== 1 ||
-            [routes[0], catalog[0]].some((f) => f.calendars.filter((id) => id === calendarId).length !== 1))
+            catalog[0].calendars.filter((id) => id === calendarId).length !== 1 ||
+            (routes ? routes[0].calendars.filter((id) => id === calendarId).length !== 1 : !source.campaign))
           return change + " Check the original form and its route to this calendar.";
         if (source.campaign) {
-          if (pools?.length !== 1 || !pools[0].hosts.includes(hostId))
+          if (edges && (pools?.length !== 1 || !pools[0].hosts.includes(hostId)))
             return change + " The original setup doesn’t confirm this host on the booked calendar.";
+          const earlier = edges ? undefined :
+            await legacyAssignment(ctx, conn, history, bookedAt, form, calendarId, hostId, source.events?.[0]);
           const result = await reviewTrackedCredit(ctx, conn, bookedAt, source.campaign, old, form, calendarId, closer.userId);
+          if (typeof earlier === "string")
+            return [change, earlier, typeof result === "string" ? result : undefined].filter(Boolean).join(" ");
           if (typeof result === "string") return change + " " + result;
+          legacy = earlier;
           exclusion = result;
           notes.push(change + " Neither the original nor the current form settings include the team matched to this campaign. " +
             "This import adds no DM credit and leaves access to the form unchanged.");
@@ -264,7 +342,9 @@ export async function reviewedOriginalRoute(
       }
     }
     if (!pools) {
-      notes.push("The earlier setup didn’t record which hosts and forms used this calendar.");
+      notes.push(legacy
+        ? "Magnus didn’t save the original route. The signed booking identifies the host and the submission confirms the calendar."
+        : "The earlier setup didn’t record which hosts and forms used this calendar.");
       continue;
     }
     if (pools.length !== calendars.length) return incomplete;
@@ -276,7 +356,7 @@ export async function reviewedOriginalRoute(
     }
   }
   // Only the server-side consent digest consumes the bounded change history.
-  return { hasPriorSetup: !!prior, assignmentNotes: notes, evidence: rows, exclusion };
+  return { hasPriorSetup: !!prior, assignmentNotes: notes, evidence: rows, exclusion, ...(legacy ? { legacy } : {}) };
 }
 
 export async function routeStillMatches(
