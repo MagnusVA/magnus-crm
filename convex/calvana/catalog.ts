@@ -271,25 +271,25 @@ export function routeIssue(
   return null;
 }
 
+export function formChange(previous: Catalog, next: Catalog, formId: string) {
+  const a = previous.forms.find((f) => f.id === formId);
+  const b = next.forms.find((f) => f.id === formId);
+  if (!a || !b) return b ? "New form" : "Form unavailable";
+  if (a.calendars.join() !== b.calendars.join()) return "Calendars changed";
+  if (
+    a.calendars.some(
+      (id) =>
+        previous.calendars.find((c) => c.id === id)?.hosts.join() !==
+        next.calendars.find((c) => c.id === id)?.hosts.join(),
+    )
+  ) return "Hosts changed";
+  if (a.live !== b.live) return b.live ? "Published" : "Unpublished";
+  if (a.url !== b.url) return "Booking link changed";
+  return a.updatedAt !== b.updatedAt ? "Form edited" : null;
+}
+
 export function needsApproval(old: Doc<"calvanaConnections">, next: Catalog) {
-  if (!old.mappings) return false;
-  return old.mappings.forms.some(({ formId }) => {
-    const a = old.catalog.forms.find((f) => f.id === formId);
-    const b = next.forms.find((f) => f.id === formId);
-    return (
-      !a ||
-      !b ||
-      a.url !== b.url ||
-      a.live !== b.live ||
-      a.updatedAt !== b.updatedAt ||
-      a.calendars.join() !== b.calendars.join() ||
-      a.calendars.some(
-        (id) =>
-          old.catalog.calendars.find((c) => c.id === id)?.hosts.join() !==
-          next.calendars.find((c) => c.id === id)?.hosts.join(),
-      )
-    );
-  });
+  return old.mappings?.forms.some(({ formId }) => formChange(old.catalog, next, formId)) ?? false;
 }
 
 export const CATALOG_TTL = 20 * 60_000;

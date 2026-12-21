@@ -93,7 +93,7 @@ export async function buildHealth(ctx: QueryCtx, me: Admin, area?: Area) {
     }
     if (selected==="calvana" && tenant?.newBookingsPaused) codes.push("bookings_paused");
     push("calvana",!conn?.verifiedAt?"unknown":conn.error?"error":codes.length?"warning":"ok",
-      codes,conn?.lastSyncAt ?? conn?.checkedAt ?? null,"/workspace/booking");
+      codes,conn?.lastSyncAt ?? conn?.checkedAt ?? null,"/workspace/settings?tab=booking&provider=calvana");
   }
   if (area === "calendly" || (!area && selected === "calendly")) {
     const c = await buildCalendlyConnectionStatus(ctx, me.tenantId);
@@ -120,7 +120,7 @@ export async function buildHealth(ctx: QueryCtx, me: Admin, area?: Area) {
               ? ["webhook_incomplete"]
               : [],
       observations.length ? Math.max(...observations) : null,
-      "/workspace/settings",
+      "/workspace/settings?tab=booking&provider=calendly",
     );
   }
   if (wants("slack")) {

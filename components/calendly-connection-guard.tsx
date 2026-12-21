@@ -187,7 +187,7 @@ function CalendlyConnectionBanner() {
       const params = new URLSearchParams({
         tenantId: connectionStatus.tenantId,
         mode: "reconnect",
-        returnTo: pathname,
+        returnTo: pathname === "/workspace/settings" ? "/workspace/settings?tab=booking&provider=calendly" : pathname,
       });
       // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- /api/calendly/start is a route handler and needs a full page load
       window.location.href = `/api/calendly/start?${params.toString()}`;

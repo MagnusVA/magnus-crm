@@ -3,18 +3,13 @@ import type { api } from "@/convex/_generated/api";
 import { getCalendlyTokenTiming } from "@/lib/calendly-connection-status";
 import type { Tone } from "../settings-ui";
 
-// One status word per integration, shared by its card's title row and the
-// band's Integrations tab count.
+// Status words are shared by the provider panels and Settings tab indicators.
 
 export type CalendlyStatus = NonNullable<FunctionReturnType<typeof api.calendly.oauthQueries.getConnectionStatus>>;
 export type SlackStatus = FunctionReturnType<typeof api.slack.channels.getInstallationStatus>;
 export type SlackConnected = Extract<SlackStatus, { kind: "connected" }>;
 
 export type IntegrationState = { word: string; tone: Tone; connected: boolean };
-
-export function calendlyConnected(status: CalendlyStatus) {
-  return status.hasAccessToken && !status.needsReconnect;
-}
 
 export function calendlyWebhookReady(status: CalendlyStatus) {
   return status.calendlyWebhookUri !== null && status.hasWebhookSigningKey;

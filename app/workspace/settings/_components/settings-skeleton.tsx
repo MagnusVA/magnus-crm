@@ -4,10 +4,6 @@ import { cn } from "@/lib/utils";
 import { SETTINGS_TABS, SettingsBandFrame, TAB_CLASS } from "./settings-band-frame";
 import { SETTINGS_ROOT } from "./settings-ui";
 
-// Skeletons at the real heights and container steps: the band with its tabs,
-// then the Integrations layout (Calendly and Slack side by side from @4xl,
-// then Fathom and AI assistants, API keys under them).
-
 function TitleRow({ width = "w-24", word = true }: { width?: string; word?: boolean }) {
   return (
     <div className="flex min-h-11 items-center gap-2.5 border-b border-border px-4 py-2">
@@ -30,7 +26,7 @@ function FactRows({ count }: { count: number }) {
   );
 }
 
-/** A Calendly or Slack card: title row, fact groups, the 40px action row. */
+/** An integration card: title row, fact groups, the 40px action row. */
 export function IntegrationCardSkeleton({ label, groups = [2, 1, 2] }: { label: string; groups?: number[] }) {
   return (
     <div role="status" aria-label={label} className={CARD}>
@@ -88,10 +84,10 @@ export function FormCardSkeleton({ label, rows, id }: { label: string; rows: num
 export function IntegrationsSkeleton() {
   return (
     <div className="grid gap-3.5 @4xl:grid-cols-2 @4xl:items-start">
-      <IntegrationCardSkeleton label="Loading Calendly connection" />
       <IntegrationCardSkeleton label="Loading Slack integration" groups={[2, 5]} />
-      <IntegrationCardSkeleton label="Loading Fathom" groups={[1, 2]} />
+      <IntegrationCardSkeleton label="Loading Fathom" groups={[2]} />
       <IntegrationCardSkeleton label="Loading AI assistant settings" groups={[3]} />
+      <IntegrationCardSkeleton label="Loading Call insights" groups={[1]} />
       <div className="@4xl:col-span-2">
         <ApiKeysCardSkeleton />
       </div>
@@ -103,8 +99,8 @@ export function SettingsPageSkeleton() {
   return (
     <div className={SETTINGS_ROOT} role="status" aria-label="Loading settings">
       <SettingsBandFrame
-        tabs={SETTINGS_TABS.map((tab, index) => (
-          <span key={tab.value} aria-current={index === 0 ? "page" : undefined} className={TAB_CLASS}>
+        tabs={SETTINGS_TABS.map((tab) => (
+          <span key={tab.value} aria-current={tab.value === "integrations" ? "page" : undefined} className={TAB_CLASS}>
             {tab.label}
           </span>
         ))}

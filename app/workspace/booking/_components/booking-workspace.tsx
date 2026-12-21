@@ -81,7 +81,7 @@ export function BookingWorkspace({ children }: { children: React.ReactNode }) {
           >
             Link portal
           </Link>
-          <Link className="py-3 text-board-muted" href="/workspace/settings?tab=integrations">
+          <Link className="py-3 text-board-muted" href="/workspace/settings?tab=booking&provider=calendly">
             Switch provider
           </Link>
           {status.calendly.connected ? (

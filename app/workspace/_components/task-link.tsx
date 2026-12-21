@@ -18,7 +18,7 @@ import { cn } from "@/lib/utils";
 // for the link again, refused when the version this tab shows is stale.
 
 export const TASK_LINK_UNAVAILABLE =
-  "This link can’t be sent right now. New bookings may be paused, or the closer has no booking page for this deal’s program. An admin can check Settings → Integrations.";
+  "This link can’t be sent right now. New bookings may be paused, or the closer has no booking page for this deal’s program. An admin can check Settings → Booking.";
 
 /**
  * Writes the text to the clipboard. The ClipboardItem takes the pending
