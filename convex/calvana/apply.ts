@@ -10,7 +10,7 @@ import { missedMeetingLoss, transitionOpportunity } from "../lib/opportunityActi
 import { systemLossReasonOf } from "../opportunities/stages";
 import { requestMeetingProjection } from "../operations/meetingStats";
 import { positionOf } from "../pipeline/bookingTargets";
-import { book, evidence, hold, mappedHost } from "./bookings";
+import { book, evidence, hold, mappedHost, type OriginalTarget } from "./bookings";
 import { contact, parseCalvanaEvent, type CalvanaEvent } from "./events";
 import { resolveExistingLeadIdentity } from "../leads/identityResolution";
 import { assertContactMatches } from "./contacts";
@@ -80,6 +80,7 @@ export async function applySlot(
   event: BookingEvent,
   staffCreate?: Doc<"bookingCommands">,
   importUpcoming = false,
+  target?: OriginalTarget,
 ): Promise<Applied> {
   const { tenantId } = conn;
   const { type, booking: b, timestamp: at } = event;
@@ -93,7 +94,7 @@ export async function applySlot(
   }
   if (!object.meetingId) {
     if (type !== "booking.created") hold("The original booking is missing. Sync its history first.");
-    const created = await book(ctx, conn, row, b, undefined, staffCreate, importUpcoming);
+    const created = await book(ctx, conn, row, b, undefined, staffCreate, importUpcoming, target);
     await ctx.db.patch("calvanaObjects", object._id, { prospectId: b.prospect?.id, formId: b.form?.id });
     return created;
   }

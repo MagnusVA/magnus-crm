@@ -1,5 +1,6 @@
 import { ConvexError, v, type Infer } from "convex/values";
 import { z } from "zod";
+import { normalizeInstagramHandle } from "../../lib/lead-gen/instagram-handle";
 import type { Doc } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
 import { isRecord } from "../lib/payloadExtraction";
@@ -15,6 +16,14 @@ type Receipt = Doc<"calvanaReceipts">;
 type BookingEvent = Extract<CalvanaEvent, { kind: "booking" }>;
 type Fields = Record<string, unknown>;
 export type EventCheck = { verified: boolean; message: string; changes: string[] };
+// Only the read model goes to the browser. Reconstruct this proof from local
+// receipts inside the transaction, never from an approval or a client payload.
+export type OriginalProof = {
+  tracking: Doc<"calvanaObjects">;
+  rows: Receipt[];
+  events: { row: Receipt; event: BookingEvent }[];
+  digest: string;
+};
 
 const limit = 5;
 export const retention = 30 * 86_400_000;
@@ -56,7 +65,7 @@ function validCursor(cursor: string | null | undefined): cursor is string {
 
 // Unlike predecessor recovery, a comparison never ingests a delivery. Only
 // fingerprints of the returned events cross the boundary to the query.
-export async function readHistory(ctx: ActionCtx, conn: Connection, id: string, currentBooking: () => Promise<unknown>)
+export async function readHistory(ctx: ActionCtx, conn: Connection, id: string, currentBooking: (log: string[]) => Promise<unknown>)
   : Promise<{ log: Log; raw?: string }> {
   const hashes: string[] = [];
   const seen = new Set<string>();
@@ -81,7 +90,7 @@ export async function readHistory(ctx: ActionCtx, conn: Connection, id: string, 
       if (!response.has_more) {
         // Contact details can change without a revision. Conversely a join can
         // advance the revision while leaving the invitation unchanged.
-        raw = JSON.stringify(await currentBooking());
+        raw = JSON.stringify(await currentBooking(hashes));
         const tail = await read(cursor);
         if (!validCursor(tail.next_cursor)) return { log: "unavailable", raw };
         return { log: tail.has_more || tail.data.length ? "changed" : hashes, raw };
@@ -104,7 +113,9 @@ const confirmation = z.discriminatedUnion("confirmed", [
   z.strictObject({ confirmed: z.literal(true), confirmed_at: z.iso.datetime({ offset: true }), source: z.string().min(1) }),
 ]);
 const meeting = z.strictObject({ provider: z.enum(["zoom", "google_meet"]), status: z.enum(["pending", "ready"]) });
-const member = z.object({ id: z.string().regex(/^mem_[A-Za-z0-9_-]{1,128}$/), name: z.string(), email: z.string() });
+const member = z.object({
+  id: z.string().regex(/^mem_[A-Za-z0-9_-]{1,128}$/), name: z.string(), email: z.email({ pattern: z.regexes.html5Email }),
+});
 // The normal worker can use partial summaries. A history match requires the
 // actual fields, even when every copy would otherwise omit the same value.
 const metadata = z.object({
@@ -124,7 +135,9 @@ const source = z.object({
   setter: member.nullable(),
   booked_by: member.nullable(),
   channel: z.string().trim().min(1).nullable(),
-  url_params: z.record(z.string().trim().min(1), z.string().trim().min(1)),
+  // Check every raw entry, including keys a record parser would discard.
+  url_params: z.custom((value) => isRecord(value) && Object.entries(value).every(([key, item]) =>
+    !!key.trim() && typeof item === "string" && !!item.trim())),
 });
 const answers = z.array(z.object({
   question_id: z.string().regex(/^qst_[A-Za-z0-9_-]{1,128}$/),
@@ -135,17 +148,33 @@ const answers = z.array(z.object({
   truncated: z.literal(false),
 }));
 
-function completeAnswers(raw: unknown, booking: BookingEvent["booking"]) {
+// The display parser prefers text. Never let a different display answer
+// conceal the submitted identity when checking this or a competing booking.
+export function sameHandle(value: unknown, text: unknown) {
+  return typeof value === "string" && typeof text === "string" &&
+    normalizeInstagramHandle(value) === normalizeInstagramHandle(text);
+}
+
+function completeAnswers(raw: unknown, booking: BookingEvent["booking"], handleQuestion?: string) {
   const fields = answers.safeParse(raw).data;
   if (!fields || booking.truncated || new Set(fields.map((a) => a.question_id)).size !== fields.length) return false;
   // The display parser intentionally skips unanswered questions. Their exact
   // JSON is still checked against every event and the live invitation.
   const parsed = new Set(booking.answers?.map((a) => a.id));
-  return fields.every((a) => a.value === null ? a.text === "" : parsed.has(a.question_id));
+  return fields.every((a) => {
+    if (a.value === null) return a.text === "";
+    if (!parsed.has(a.question_id)) return false;
+    if (a.question_id !== handleQuestion) return true;
+    return a.type === "text" && !!normalizeInstagramHandle(a.text) && sameHandle(a.value, a.text);
+  });
 }
 
 function difference(a: Fields, b: Fields) {
   return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => canonical(a[k]) !== canonical(b[k]));
+}
+
+export function sameInvitation(a: unknown, b: unknown) {
+  return difference(bookingFields(a), bookingFields(b)).length === 0;
 }
 
 function describe(keys: string[]) {
@@ -178,27 +207,34 @@ function checkedChange(event: BookingEvent, before: Fields, after: Fields, previ
   }
 }
 
+export function historyIssue(failure: Exclude<Log, string[]>) {
+  switch (failure) {
+    case "changed": return "Another event arrived during this check. Check the booking again.";
+    case "busy": return "Calvana is busy. Check the booking again in a few minutes.";
+    case "denied": return "Calvana denied access to booking history. Check the Calvana connection in Booking.";
+    case "unavailable": return "Calvana’s event history is unavailable. Check the booking again.";
+    case "large": return "This history is too large to verify here. Review the changes in Calvana.";
+  }
+}
+
 export async function compareHistory(
   conn: Connection, rawBooking: unknown, rows: Receipt[], tracking: Doc<"calvanaObjects"> | null,
   log: Log,
-): Promise<EventCheck> {
+): Promise<{ check: EventCheck; proof?: OriginalProof }> {
   const changes: string[] = [];
-  const hold = (message: string): EventCheck => ({ verified: false, message, changes });
+  const hold = (message: string) => ({ check: { verified: false, message, changes } });
   const incomplete = "Magnus can’t verify the waiting events. Check the original booking and sync history.";
   const real = rows.filter((r) => !r.baseline);
   const copies = rows.filter((r) => r.baseline);
-  if (log === "changed") return hold("Another event arrived during this check. Check the booking again.");
-  if (log === "busy") return hold("Calvana is busy. Check the booking again in a few minutes.");
-  if (log === "denied") return hold("Calvana denied access to booking history. Check the Calvana connection in Booking.");
-  if (log === "unavailable") return hold("Calvana’s event history is unavailable. Check the booking again.");
-  if (log === "large" || real.length > limit || copies.length > 16)
-    return hold("This history is too large to verify here. Review the changes in Calvana.");
+  if (!Array.isArray(log)) return hold(historyIssue(log));
+  if (real.length > limit || copies.length > 16) return hold(historyIssue("large"));
   if (!real.length || log.length !== real.length) return hold("Calvana and Magnus returned different event lists. Check the sync before deciding.");
   if (!tracking || tracking.workspaceId !== conn.workspaceId || tracking.tenantId !== conn.tenantId ||
       tracking.applied !== -1 || tracking.meetingId || tracking.leadId || tracking.deleted || tracking.lastType ||
       tracking.baselineAt !== undefined || tracking.reviewedThrough !== undefined || tracking.driftReceiptId ||
       tracking.cancellationReviewId || tracking.observed !== real.at(-1)?.revision) return hold(incomplete);
   const snapshots = new Set<string>();
+  const events: OriginalProof["events"] = [];
   let last: { fields: Fields; event: BookingEvent } | undefined;
   try {
     for (const [i, row] of real.entries()) {
@@ -219,7 +255,8 @@ export async function compareHistory(
       const b = event.booking;
       if (!source.safeParse(fields).success)
         return hold("Magnus couldn’t verify the booking source or credit details. Check the original booking.");
-      if (!completeAnswers(fields.answers, b))
+      const handleQuestion = conn.mappings?.forms.find((f) => f.formId === b.form?.id)?.handleQuestion;
+      if (!completeAnswers(fields.answers, b, handleQuestion))
         return hold("Magnus couldn’t read every original form answer. Compare the submission in Calvana.");
       if (!b.bookedAt || !b.startAt || !b.endAt || !b.updatedAt || b.endAt <= b.startAt ||
           !b.calendar || !b.host || !b.prospect || !metadata.safeParse(fields).success) return hold(incomplete);
@@ -240,6 +277,7 @@ export async function compareHistory(
       if (b.status !== "scheduled" || b.attendance !== "upcoming" || fields.outcome !== null || b.free !== false)
         return hold("Check the booking status, attendance and availability in Calvana.");
       if (copies.length) snapshots.add(await snapshotHash(b));
+      events.push({ row, event });
       last = { fields, event };
     }
     if (!last) return hold(incomplete);
@@ -250,7 +288,11 @@ export async function compareHistory(
     if (copies.some((r) => !optionalImport(r, Infinity) || !snapshots.has(r.snapshotHash!) ||
         r.proposal?.after !== start))
       return hold("A schedule copy differs from the recorded events. Check the earlier time and host.");
-    return { verified: true, changes, message: "The saved events match Calvana’s event log and the current invitation." };
+    const digest = await sha256Hex(canonical([tracking, rows.map((r) => ({ ...r, body: undefined })), log]));
+    return {
+      check: { verified: true, changes, message: "The saved events match Calvana’s event log and the current invitation." },
+      proof: { tracking, rows, events, digest },
+    };
   } catch {
     return hold(incomplete);
   }

@@ -2,7 +2,7 @@ import { ConvexError, v } from "convex/values";
 import { normalizeInstagramHandle } from "../../lib/lead-gen/instagram-handle";
 import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
-import { action, internalMutation, internalQuery, query, type QueryCtx } from "../_generated/server";
+import { action, internalMutation, internalQuery, query, type MutationCtx, type QueryCtx } from "../_generated/server";
 import { inspectBookingIdentity, isPlaceholderPollutedLead } from "../leads/identityResolution";
 import { issuedWhileSelected, requireBookingAdmin } from "../lib/bookingProvider";
 import { readLiveQueryRows } from "../lib/liveQueryBounds";
@@ -10,14 +10,15 @@ import { isPlaceholderEmail, normalizeEmail, normalizePhone } from "../lib/norma
 import { WAITING_FOR_EARLIER_BOOKING } from "../pipeline/holdOrder";
 import { requireIdentity } from "../requireIdentity";
 import { providerError, request } from "./api";
+import { applySlot } from "./apply";
 import { bookingInputs, CHANGED_ROUTE, LATE_BOOKING, OUTSIDE_BOOKING_WINDOW } from "./bookings";
-import { compareHistory, historyLog, readHistory, retention, type EventCheck } from "./bookingHistory";
+import { compareHistory, historyIssue, historyLog, readHistory, retention, type EventCheck, type OriginalProof } from "./bookingHistory";
 import { CalvanaError } from "./client";
 import { CALVANA_EVENT_TYPES, parseCalvanaBooking, type CalvanaBooking } from "./events";
-import { objectState } from "./inbox";
+import { objectState, recordApplied, resumeQueue } from "./inbox";
 import { originalImport, reviewPerson } from "./inboxQueue";
 import { sameSlot } from "./sync";
-import { checkSchedule, otherAppointments, reviewCopy, verifiedCredit, type ScheduleCheck } from "./reviewed";
+import { checkSchedule, otherAppointments, reviewBooking, verifiedCredit, type ScheduleCheck } from "./reviewed";
 import { activeSetup, commitCandidate, connection, rejectedBooking, scope, workerIssue } from "./upcoming";
 
 type Scope = Awaited<ReturnType<typeof scope>>;
@@ -320,11 +321,12 @@ async function compare(
   const historical = !truncated && creation?.state === "held" && !tracking?.meetingId &&
     creation.occurredAt < s.cutover && !creation.waitingFor && !creation.proposal?.requiresOwner;
   let eventCheck: EventCheck | undefined;
+  let original: OriginalProof | undefined;
   if (historical) {
     if (creation.occurredAt < Date.now() - retention) {
       eventCheck = { verified: false, message: "This booking predates Calvana’s 30-day event history.", changes: [] };
     } else if (log !== undefined) {
-      eventCheck = await compareHistory(s.conn, data, rows, tracking, log);
+      ({ check: eventCheck, proof: original } = await compareHistory(s.conn, data, rows, tracking, log));
     }
   }
   const history = {
@@ -346,7 +348,7 @@ async function compare(
     })),
     original: first && { at: first.after, host: first.afterHost, program: first.program, closer: first.afterCloser },
   };
-  if (history.pending) warnings.add(historical && rows.some((r) => r.state === "pending" && r.revision > creation.revision)
+  if (history.pending && !original) warnings.add(historical && rows.some((r) => r.state === "pending" && r.revision > creation.revision)
     ? "Later changes are waiting for review of the original booking."
     : "Updates are still processing. Check again before deciding.");
   const firstApplied = creation?.state === "applied" ? creation :
@@ -389,9 +391,9 @@ async function compare(
       q.eq("tenantId", tenantId).eq("assignedCloserId", closerId).eq("status", "scheduled")
         .eq("scheduledAt", b.startAt!)).first())
     warnings.add("This closer has a scheduled CRM meeting at the same time. Check both invitations.");
-  const decision = !link && !warnings.size && lead && instagram && history.origin === "Schedule copy" &&
+  const decision = !link && !warnings.size && lead && instagram && (original || history.origin === "Schedule copy") &&
     b.status === "scheduled" && b.startAt && b.startAt > Date.now() && b.bookedAt && b.bookedAt < s.cutover
-    ? await reviewCopy(ctx, s, b, lead, instagram, proof?.priorCapture, others) : undefined;
+    ? await reviewBooking(ctx, s, b, lead, instagram, proof?.priorCapture, others, original) : undefined;
   const recovery = decision && "consent" in decision ? decision.consent : undefined;
   return {
     details: {
@@ -435,8 +437,8 @@ export const verify = internalQuery({
 // Details are requested for one appointment at a time, never in the batch
 // preview. Recheck the active admin and workspace after the provider read.
 export const lookup = action({
-  args: { id: v.string() },
-  handler: async (ctx, { id: idText }): Promise<Comparison> => {
+  args: { id: v.string(), reviewOriginals: v.optional(v.boolean()) },
+  handler: async (ctx, { id: idText, reviewOriginals }): Promise<Comparison> => {
     await requireIdentity(ctx);
     const id = idText.trim();
     if (!/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id)) throw new ConvexError("Enter a Calvana booking ID.");
@@ -455,29 +457,85 @@ export const lookup = action({
     });
     const item = await currentBooking();
     const input = { ...actor, id, version, approvedAt: conn.approvedAt, raw: JSON.stringify(item) };
-    const { details, forms, needsLog } = await ctx.runQuery(internal.calvana.bookingCheck.verify, input);
-    if (needsLog) {
-      const { log, raw = input.raw } = await readHistory(ctx, conn, id, () => currentBooking(true));
-      const current = await ctx.runQuery(internal.calvana.bookingCheck.verify, { ...input, raw, log });
-      if (current.details.recovery || current.needsLog) throw changed();
-      return current.details;
+    let log: typeof historyLog.type | undefined;
+    let checked = await ctx.runQuery(internal.calvana.bookingCheck.verify, input);
+    if (checked.needsLog) {
+      const history = await readHistory(ctx, conn, id, () => currentBooking(true));
+      log = history.log;
+      input.raw = history.raw ?? input.raw;
+      checked = await ctx.runQuery(internal.calvana.bookingCheck.verify, { ...input, log });
+      if (checked.needsLog || (checked.details.recovery && !checked.details.recovery.original)) throw changed();
     }
+    const { details, forms } = checked;
     if (!details.recovery) return details;
+    // Older tabs describe a schedule copy and cannot show the revision
+    // chain, so they must never receive an approval key for an original.
+    if (details.recovery.original && !reviewOriginals) {
+      return { ...details, recovery: undefined, recoveryIssue: "Reload Magnus to review the original booking and its updates." };
+    }
     // Only read the schedule for a locally eligible match. A partial response
     // still permits comparison, but can never produce consent.
-    const others = await otherAppointments(ctx, conn, parseCalvanaBooking(item), forms).catch((error: unknown) => {
+    let scheduleIssue: string | undefined;
+    const current = JSON.parse(input.raw);
+    const others = await otherAppointments(ctx, conn, parseCalvanaBooking(current), forms,
+      details.recovery.original ? current : undefined).catch((error: unknown) => {
+      if (error instanceof CalvanaError && error.status === 429) {
+        scheduleIssue = historyIssue("busy");
+        return null;
+      }
       if (error instanceof CalvanaError || error instanceof ConvexError) throw providerError(error);
       return null;
     });
-    return (await ctx.runQuery(internal.calvana.bookingCheck.verify, { ...input, others })).details;
+    const final = await ctx.runQuery(internal.calvana.bookingCheck.verify, { ...input, others, log });
+    if (final.details.recovery && final.details.recovery.key !== details.recovery.key) throw changed();
+    if (scheduleIssue && final.details.recoveryIssue === checkSchedule) return { ...final.details, recoveryIssue: scheduleIssue };
+    return final.details;
   },
 });
 
 type ReviewedResult = { imported: boolean; meetingId?: Id<"meetings">; issue?: string };
 const stale = "The booking, person or deal changed. Check this booking again before importing.";
 
+async function commitOriginal(
+  ctx: MutationCtx, s: Scope, proof: OriginalProof,
+  assignment: { closer?: string; program?: string },
+  target: { leadId: Id<"leads">; dealId?: Id<"opportunities"> },
+) {
+  const { leadId, dealId } = target;
+  const { tracking, events, rows } = proof;
+  const creation = events[0].row;
+  if (!dealId || !creation.proposal || !assignment.closer || !assignment.program) throw changed();
+  // The receipt retains the proposal Magnus actually showed at the time
+  // of the hold. Only the booking writer needs the newly approved mapping.
+  const review = { reviewedBy: s.actor.userId, reviewedAt: Date.now(), reason: undefined };
+  const approved = {
+    ...creation, ...review, state: "pending" as const,
+    proposal: { ...creation.proposal, afterCloser: assignment.closer, program: assignment.program, setupVersion: s.version },
+  };
+  await ctx.db.patch("calvanaReceipts", creation._id, review);
+  let meetingId: Id<"meetings"> | undefined;
+  for (const [index, step] of events.entries()) {
+    const row = index ? step.row : approved;
+    const obj = await ctx.db.get("calvanaObjects", tracking._id);
+    if (row.state !== "pending" || !obj || obj.meetingId !== meetingId ||
+        obj.applied !== (index ? events[index - 1].row.revision : -1)) throw changed();
+    const result = await applySlot(ctx, s.conn, obj, row, step.event, undefined, false,
+      index ? undefined : { original: true, leadId, dealId });
+    if (result.ignored || result.deleted || !result.meetingId || result.leadId !== leadId ||
+        (meetingId && result.meetingId !== meetingId)) throw changed();
+    meetingId = result.meetingId;
+    await recordApplied(ctx, obj, row, result);
+  }
+  if (!meetingId) throw changed();
+  for (const row of rows) {
+    if (row.baseline) await ctx.db.patch("calvanaReceipts", row._id, { state: "ignored", coveredBy: creation._id });
+  }
+  await resumeQueue(ctx, creation);
+  return meetingId;
+}
+
 export const commitReviewed = internalMutation({
-  args: { ...comparison, others: schedule, key: v.string() },
+  args: { ...comparison, others: schedule, key: v.string(), log: v.optional(v.array(v.string())) },
   handler: async (ctx, args): Promise<ReviewedResult> => {
     const { s, b, details, approval } = await readCase(ctx, args);
     const { recovery, person } = details;
@@ -485,7 +543,9 @@ export const commitReviewed = internalMutation({
       return { imported: false, issue: details.recoveryIssue ?? stale };
     }
     const target = { leadId: person.id, dealId: recovery.dealId };
-    const meetingId = await commitCandidate(ctx, s, args.raw, approval.candidate, target);
+    const meetingId = approval.proof
+      ? await commitOriginal(ctx, s, approval.proof, approval.candidate.row, target)
+      : await commitCandidate(ctx, s, args.raw, approval.candidate, target);
     // An unexpected result must roll back even the receipt and its siblings.
     const call = await meetingFor(ctx, args.tenantId, b.id, meetingId);
     const deal = call && await ctx.db.get("opportunities", call.opportunityId);
@@ -502,7 +562,8 @@ export const commitReviewed = internalMutation({
         lead?.tenantId !== args.tenantId || lead.disposition !== "open" ||
         (recovery.reopens && (lead.dispositionSetAt !== b.bookedAt || lead.dispositionSource !== "system")) ||
         !await verifiedCredit(ctx, call, approval.credit) ||
-        obj?.meetingId !== meetingId || obj.leadId !== person.id || obj.workspaceId !== args.workspaceId)
+        obj?.meetingId !== meetingId || obj.leadId !== person.id || obj.workspaceId !== args.workspaceId ||
+        (approval.proof && (obj.applied !== obj.observed || obj.observed !== approval.proof.tracking.observed)))
       throw new ConvexError({ kind: "reviewed_changed" });
     return { imported: true, meetingId };
   },
@@ -516,17 +577,37 @@ export const applyReviewed = action({
       throw new ConvexError("Check this booking before importing.");
     const { conn, actor, version } = await ctx.runQuery(internal.calvana.upcoming.source, {});
     let item: unknown;
-    let others: ScheduleCheck | null;
+    let others: ScheduleCheck | null = null;
+    let log: string[] | undefined;
+    let raw: string;
     try {
-      item = await request(ctx, conn, "/bookings/" + encodeURIComponent(id));
+      const path = "/bookings/" + encodeURIComponent(id);
+      item = await request(ctx, conn, path, { history: true });
       const b = parseCalvanaBooking(item);
       if (b.id !== id || b.status !== "scheduled" || !b.startAt || b.startAt <= Date.now())
         return { imported: false, issue: stale };
-      const { details, forms } = await ctx.runQuery(internal.calvana.bookingCheck.verify, {
-        ...actor, version, approvedAt: conn.approvedAt, id, raw: JSON.stringify(item),
-      });
-      if (details.recovery?.key !== key) return { imported: false, issue: details.recoveryIssue ?? stale };
-      others = await otherAppointments(ctx, conn, b, forms);
+      raw = JSON.stringify(item);
+      const input = { ...actor, version, approvedAt: conn.approvedAt, id, raw };
+      const { details, forms, needsLog } = await ctx.runQuery(internal.calvana.bookingCheck.verify, input);
+      if (needsLog) {
+        // Verify the approved evidence before scanning the schedule. Finish
+        // with a fresh invitation and a check for events during that scan.
+        const fresh = await readHistory(ctx, conn, id, async (hashes) => {
+          const checked = await ctx.runQuery(internal.calvana.bookingCheck.verify, { ...input, log: hashes });
+          const plan = checked.details.recovery;
+          if (!plan?.original || plan.key !== key) throw new ConvexError(checked.details.recoveryIssue ?? stale);
+          others = await otherAppointments(ctx, conn, b, checked.forms, item);
+          if (!others) throw new ConvexError(checkSchedule);
+          return request(ctx, conn, path, { history: true });
+        });
+        if (!Array.isArray(fresh.log)) return { imported: false, issue: historyIssue(fresh.log) };
+        if (!fresh.raw) return { imported: false, issue: stale };
+        raw = fresh.raw;
+        log = fresh.log;
+      } else {
+        if (details.recovery?.key !== key) return { imported: false, issue: details.recoveryIssue ?? stale };
+        others = await otherAppointments(ctx, conn, b, forms);
+      }
       if (!others) return { imported: false, issue: checkSchedule };
     } catch (error) {
       if (item === undefined && error instanceof CalvanaError && error.status === 404)
@@ -535,7 +616,7 @@ export const applyReviewed = action({
     }
     try {
       return await ctx.runMutation(internal.calvana.bookingCheck.commitReviewed, {
-        ...actor, version, approvedAt: conn.approvedAt, id, key, others, raw: JSON.stringify(item),
+        ...actor, version, approvedAt: conn.approvedAt, id, key, others, raw, log,
       });
     } catch (error) {
       if (rejectedBooking(error) || (error instanceof ConvexError &&

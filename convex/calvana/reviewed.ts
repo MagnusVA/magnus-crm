@@ -5,10 +5,12 @@ import { captureCredit, resparkCredit, type DealAttributionSource } from "../lib
 import { hasPayment, hasPendingWork } from "../lib/bookingSlots";
 import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
 import { isPlaceholderEmail, normalizeEmail, normalizePhone } from "../lib/normalization";
+import { isRecord } from "../lib/payloadExtraction";
 import { sha256Hex } from "../lib/secretBox";
 import { computePersonTouches } from "../lib/touches";
 import { open, request } from "./api";
-import { targetDeal } from "./bookings";
+import { sameHandle, sameInvitation, type OriginalProof } from "./bookingHistory";
+import { CHANGED_ROUTE, OUTSIDE_BOOKING_WINDOW, targetDeal } from "./bookings";
 import { CalvanaError } from "./client";
 import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking } from "./events";
 import { completeAnswers, objectState, retainedCreation } from "./inbox";
@@ -23,12 +25,15 @@ type LeadGen = Extract<DealAttributionSource, { kind: "capture" | "respark" }>;
 type Consent = {
   key: string; target: "new" | "qualified"; dealId?: Id<"opportunities">;
   prior?: { dealId: Id<"opportunities">; lostAt: number; canceledAt?: number };
+  original?: { revisions: number[]; copies: number; currentAssignment: boolean };
   reopens: boolean; leadGen: LeadGen["kind"][];
 };
 type CreditPlan = { retained: Doc<"dealAttributions">[]; leadGen: LeadGen[] };
 type FormCheck = { version: string; eventId: string; body: string; question: string; required: boolean };
 export type ScheduleCheck = { contacts: string[]; checked: string[] };
-type Decision = { issue: string } | { consent: Consent; candidate: Candidate; credit: CreditPlan; forms: FormCheck[] };
+type Decision = { issue: string } | {
+  consent: Consent; candidate: Candidate; credit: CreditPlan; forms: FormCheck[]; proof?: OriginalProof;
+};
 
 const checkHistory = "Check the person’s deals, tasks and previous calls before importing.";
 const checkIdentity = "Magnus couldn’t verify a unique Instagram match from before this booking.";
@@ -37,7 +42,7 @@ export const checkSchedule = "Magnus couldn’t verify the full Calvana schedule
 const checkReceipts = "Magnus couldn’t verify all waiting Calvana bookings. Check the Inbox before importing.";
 
 function contactKeys(
-  conn: Scope["conn"], b: CalvanaBooking, keys: Set<string>,
+  conn: Scope["conn"], b: CalvanaBooking, raw: unknown, keys: Set<string>,
   source: "booking" | "retained" | "required" | "verified-absent" = "booking",
 ) {
   if (!b.prospect) return false;
@@ -51,6 +56,18 @@ function contactKeys(
   const form = conn.mappings?.forms.find((f) => f.formId === b.form?.id);
   if (b.truncated && b.submissionId && !b.form) return false;
   const question = form?.handleQuestion;
+  if (question && isRecord(raw) && Array.isArray(raw.answers)) {
+    const answers = raw.answers.filter((a) => isRecord(a) && a.question_id === question);
+    if (answers.length > 1) return false;
+    const answer = answers[0];
+    if (answer && answer.truncated !== true && !(answer.value === null && answer.text === "")) {
+      if (answer.type !== "text" || !sameHandle(answer.value, answer.text ?? answer.value)) return false;
+      // The parser can omit an answer with an unreadable label. Keep the
+      // submitted handle in the collision check even when it isn't shown.
+      const typed = normalizeInstagramHandle(answer.value);
+      if (typed) keys.add("instagram:" + typed);
+    }
+  }
   let foundHandle = false;
   for (const answer of b.answers ?? []) {
     if (!question || answer.id !== question) continue;
@@ -82,7 +99,8 @@ async function competingCreate(
       if (row.workspaceId !== conn.workspaceId || row.subjectId === id) continue;
       const other = await retainedCreation(conn, row);
       const contacts = new Set<string>();
-      if (!other || !contactKeys(conn, other.booking, contacts, "retained")) return checkReceipts;
+      if (!other || !contactKeys(conn, other.booking, JSON.parse(other.raw).data.object, contacts, "retained"))
+        return checkReceipts;
       if ([...contacts].some((key) => keys.has(key)))
         return "Another waiting Calvana booking shares this person’s contact details. Compare both calls.";
       // Events may omit trailing answers without a truncation marker. The
@@ -104,6 +122,7 @@ async function competingCreate(
 // email. Read a bounded schedule, keeping only comparison keys inside Convex.
 export async function otherAppointments(
   ctx: ActionCtx, conn: Scope["conn"], booking: CalvanaBooking, forms: FormCheck[],
+  original?: unknown,
 ): Promise<ScheduleCheck | null> {
   const contacts = new Set<string>();
   for (const form of forms) {
@@ -122,13 +141,15 @@ export async function otherAppointments(
     const required = form.required || [JSON.parse(raw), envelope].some((event) =>
       event.data.object.answers?.some((a: { question_id: string }) => a.question_id === form.question));
     if (completed.kind !== "booking" ||
-        !contactKeys(conn, completed.booking, contacts, required ? "required" : "verified-absent")) return null;
+        !contactKeys(conn, completed.booking, envelope.data.object, contacts, required ? "required" : "verified-absent"))
+      return null;
   }
   const after = new Date().toISOString();
   let found = false;
   let cursor: string | undefined;
   for (let i = 0; i < 4; i++) {
     const result = page.parse(await request(ctx, conn, "/bookings", {
+      history: true,
       query: { start_after: after, status: "scheduled", sort: "start_at", limit: 200, cursor },
     }));
     if (result.data.length > 200) return null;
@@ -138,11 +159,13 @@ export async function otherAppointments(
       const b = parseCalvanaBooking(item);
       if (b.status !== "scheduled") return null;
       if (b.id === booking.id) {
-        if (found || JSON.stringify(booking) !== JSON.stringify(b)) return null;
+        if (found || (original === undefined
+          ? JSON.stringify(booking) !== JSON.stringify(b)
+          : !sameInvitation(item, original))) return null;
         found = true;
         continue;
       }
-      if (!contactKeys(conn, b, contacts)) return null;
+      if (!contactKeys(conn, b, item, contacts)) return null;
     }
     if (!result.has_more) return found ? { contacts: [...contacts], checked: forms.map((f) => f.version) } : null;
     if (!result.next_cursor || cursor === result.next_cursor) return null;
@@ -297,19 +320,45 @@ export async function verifiedCredit(ctx: QueryCtx, call: Doc<"meetings">, plan:
         : r.source.kind === "respark" && r.source.itemId === source.itemId)));
 }
 
+function originalTerms(proof: OriginalProof, { row: assignment, copies, hasPriorSetup }: Candidate) {
+  const [{ row, event }, ...later] = proof.events;
+  const p = row.proposal;
+  // A queued generic retry can replace a different hold with a person
+  // review. Without the original reason we cannot certify that handoff.
+  if (row.reviewedAt !== undefined || row.reviewedBy ||
+      (row.reason !== OUTSIDE_BOOKING_WINDOW && row.reason !== CHANGED_ROUTE)) return;
+  if (!p || p.requiresOwner || p.fromId || p.before !== undefined || p.status !== "scheduled" ||
+      p.after !== assignment.start || p.afterHost !== assignment.host ||
+      event.actor?.type !== "prospect" || event.booking.bookedById !== null ||
+      later.some(({ row }) => row.reviewedBy || row.reviewedAt !== undefined || row.proposal || row.identityKey))
+    return;
+  const missingCloser = !p.afterCloser || p.afterCloser === "No closer mapped";
+  const missingProgram = !p.program || p.program === "Unmapped program";
+  if ((!missingCloser && p.afterCloser !== assignment.closer) ||
+      (!missingProgram && p.program !== assignment.program)) return;
+  return {
+    revisions: proof.events.map(({ row }) => row.revision),
+    copies: copies.length,
+    currentAssignment: !hasPriorSetup || missingCloser || missingProgram,
+  };
+}
+
 // Only run after the individual comparison has resolved one person and found
 // no conflicting evidence. Run again with fresh provider data in the write.
-export async function reviewCopy(
+export async function reviewBooking(
   ctx: QueryCtx, s: Scope, b: CalvanaBooking, lead: Lead, handle: string,
-  capture: Doc<"leadGenSubmissions"> | undefined, others?: ScheduleCheck | null,
+  capture: Doc<"leadGenSubmissions"> | undefined, others?: ScheduleCheck | null, proof?: OriginalProof,
 ): Promise<Decision> {
   const { tenantId } = s.conn;
   const leadId = lead._id;
   const bookedAt = b.bookedAt;
   if (!bookedAt || !b.prospect || lead.tenantId !== tenantId || lead.status !== "active" ||
       lead.mergedIntoLeadId || lead._creationTime >= bookedAt) return { issue: checkIdentity };
-  const candidate = await assess(ctx, s, b, leadId);
+  const candidate = await assess(ctx, s, b, { leadId, proof });
   if (!candidate?.row.key) return { issue: candidate?.row.issue ?? checkHistory };
+  const original = proof && originalTerms(proof, candidate);
+  if (proof && !original)
+    return { issue: "Check the original review, who placed this booking and the saved assignment in the Inbox." };
   const aliases = await readLiveQueryRows(ctx.db.query("leadIdentifiers")
     .withIndex("by_leadId", (q) => q.eq("leadId", leadId)), 32);
   const handles = aliases.rows.filter((r) => r.type === "instagram" && r.value === handle);
@@ -336,6 +385,8 @@ export async function reviewCopy(
       (lead.lifecycleStageMovedBackAt && lead.lifecycleStageMovedBackAt >= bookedAt)) return { issue: checkHistory };
   const deal = deals[0]?.outcome === "open" ? deals[0] : undefined;
   const older = deals[deal ? 1 : 0];
+  // Original events can only confirm a single existing Slack qualification.
+  if (proof && (!deal || older)) return { issue: checkSlack };
   if (!deal && deals.length > 1) return { issue: checkHistory };
   const attemptAt = Math.min(bookedAt, deal?.createdAt ?? bookedAt, deal?.qualifiedBy?.submittedAt ?? bookedAt);
   const prior = older && await priorLoss(ctx, older, handle, attemptAt);
@@ -371,9 +422,10 @@ export async function reviewCopy(
     if (phone) keys.add("phone:" + phone);
   }
   for (const a of aliases.rows) keys.add(a.type + ":" + a.value);
+  const own = proof?.events[0].row._id;
   for (const key of keys) {
-    if (key.startsWith("email:") && await queued(ctx, tenantId, key.slice(6)) ||
-        key.startsWith("phone:") && await queued(ctx, tenantId, undefined, key.slice(6)))
+    if (key.startsWith("email:") && await queued(ctx, tenantId, key.slice(6), undefined, own) ||
+        key.startsWith("phone:") && await queued(ctx, tenantId, undefined, key.slice(6), own))
       return { issue: "Resolve the pending booking for this person first." };
   }
   const forms: FormCheck[] = [];
@@ -388,11 +440,12 @@ export async function reviewCopy(
   // the booking ID. The shared candidate key includes setup, actor and copies.
   const leadGen = deal ? [] : await newDealCredit(ctx, lead, bookedAt);
   const key = await sha256Hex(JSON.stringify([
-    "reviewed-copy", candidate.row.key, lead, aliases.rows, handle, capture, deal, slack, prospect, submission, prior, leadGen,
+    proof ? ["reviewed-original", proof.digest, original] : "reviewed-copy",
+    candidate.row.key, lead, aliases.rows, handle, capture, deal, slack, prospect, submission, prior, leadGen,
   ]));
   return {
-    candidate, forms, credit: { retained: slack?.credit ?? [], leadGen },
+    candidate, forms, proof, credit: { retained: slack?.credit ?? [], leadGen },
     consent: { key, target: deal ? "qualified" : "new", dealId: deal?._id, prior: prior?.summary,
-      reopens, leadGen: leadGen.map((r) => r.kind) },
+      reopens, leadGen: leadGen.map((r) => r.kind), original },
   };
 }
