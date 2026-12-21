@@ -24,6 +24,7 @@ export type OriginalProof = {
   tracking: Doc<"calvanaObjects">;
   rows: Receipt[];
   events: { row: Receipt; event: BookingEvent }[];
+  elapsed?: true;
   hasTracking: boolean;
   campaign?: { bookingId: string; prospectId: string; tags: NonNullable<ReturnType<typeof safeTags>> };
   digest: string;
@@ -211,6 +212,53 @@ function checkedChange(event: BookingEvent, before: Fields, after: Fields, previ
   }
 }
 
+const elapsedSequence = [
+  "booking.created", "booking.updated", "booking.host_joined", "booking.prospect_joined", "booking.outcome_recorded",
+] as const;
+const conducted = z.strictObject({
+  status: z.literal("conducted"), recorded_by: z.literal("system"),
+  recorded_at: z.iso.datetime({ offset: true }), cancel_reasons: z.tuple([]),
+});
+
+// Only this complete history can establish attendance for a past invitation.
+// The generic event parser intentionally omits some actor and outcome fields.
+function elapsedIssue(
+  event: BookingEvent, actor: unknown, fields: Fields, previous: unknown, before: Fields | undefined,
+) {
+  const b = event.booking;
+  const host = event.type === "booking.host_joined";
+  const result = event.type === "booking.outcome_recorded";
+  const reason = result ? "attendance" : event.type === "booking.updated" ? "conferencing" : null;
+  const expected = {
+    type: reason ? "system" : host ? "member" : "prospect", reason,
+    member_id: host ? b.host!.id : null, api_key_id: null, app: null,
+  };
+  if (canonical(actor) !== canonical(expected))
+    return "Calvana’s event history doesn’t confirm who booked, joined or recorded this call.";
+  if (fields.status !== "scheduled" || fields.free !== false || fields.booked_by !== null ||
+      fields.reschedule_count !== 0 || b.bookedAt! >= b.startAt! || event.timestamp < b.bookedAt! ||
+      b.updatedAt! < b.bookedAt! || b.updatedAt! > Date.now())
+    return "Check the original booking, timing and availability for this past call.";
+  if (!result && (fields.attendance !== "upcoming" || fields.outcome !== null))
+    return "Attendance changed before the final result. Compare the full history in Calvana.";
+  if (!before) return;
+  if (event.type === "booking.updated") return checkedChange(event, before, fields, previous);
+  const changed = difference(before, fields).filter((k) => k !== "updated_at");
+  if (!result) {
+    if (previous !== null) return "The join event includes an unexpected booking change.";
+    return changed.length ? describe(changed) : undefined;
+  }
+  const outcome = conducted.safeParse(fields.outcome).data;
+  if (!outcome || fields.attendance !== "conducted" || Date.parse(outcome.recorded_at) < b.endAt! ||
+      Date.parse(outcome.recorded_at) > b.updatedAt! || b.updatedAt! > event.timestamp)
+    return "Calvana didn’t confirm a completed call through its automatic attendance check.";
+  // The clock alone can change upcoming to unknown after the scheduled
+  // end, without an event or an updated_at change (Calvana webhooks).
+  if (!["upcoming", "unknown"].some((attendance) => canonical(previous) === canonical({ attendance, outcome: null })))
+    return "Calvana’s previous attendance or outcome doesn’t match this call.";
+  if (changed.some((key) => key !== "attendance" && key !== "outcome")) return describe(changed);
+}
+
 export function historyIssue(failure: Exclude<Log, string[]>) {
   switch (failure) {
     case "changed": return "Another event arrived during this check. Check the booking again.";
@@ -276,6 +324,7 @@ export async function compareHistory(
       tracking.cancellationReviewId || tracking.observed !== real.at(-1)?.revision) return hold(incomplete);
   const snapshots = new Set<string>();
   const events: OriginalProof["events"] = [];
+  const elapsed = real.length === elapsedSequence.length && real.every((r, i) => r.type === elapsedSequence[i]);
   let last: { fields: Fields; event: BookingEvent } | undefined;
   try {
     for (const [i, row] of real.entries()) {
@@ -308,6 +357,15 @@ export async function compareHistory(
             b.updatedAt < last.event.booking.updatedAt!) return hold(incomplete);
         if (event.type === "booking.cancelled")
           return hold("Calvana recorded a cancellation. Check the current invitation before taking any action.");
+      }
+      if (elapsed) {
+        if (b.endAt > Date.now()) return hold("This call hasn’t ended yet. Check it again after its scheduled end.");
+        if (last && event.revision !== last.event.revision + 1)
+          return hold("A revision is missing from the history of this past call.");
+        const issue = elapsedIssue(event, raw.actor, fields, previous, last?.fields);
+        if (issue) return hold(issue);
+        if (i) changes.push(["Video meeting ready", "Host joined", "Prospect joined", "Calvana recorded the call as conducted"][i - 1]);
+      } else if (last) {
         if (event.type === "booking.host_joined" || event.type === "booking.prospect_joined" || event.type === "booking.outcome_recorded")
           return hold("Calvana reported attendance or a result. Verify the call before recording any outcome in Magnus.");
         const issue = checkedChange(event, last.fields, fields, previous);
@@ -315,9 +373,9 @@ export async function compareHistory(
         changes.push(event.type === "booking.updated" ? "Video meeting ready" :
           event.type === "booking.confirmed" ? "Invitation confirmed" : "Confirmation withdrawn");
       }
-      if (b.status !== "scheduled" || b.attendance !== "upcoming" || fields.outcome !== null || b.free !== false)
+      if (!elapsed && (b.status !== "scheduled" || b.attendance !== "upcoming" || fields.outcome !== null || b.free !== false))
         return hold("Check the booking status, attendance and availability in Calvana.");
-      if (copies.length) snapshots.add(await snapshotHash(b));
+      if (copies.length && (!elapsed || i < 2)) snapshots.add(await snapshotHash(b));
       events.push({ row, event });
       last = { fields, event };
     }
@@ -325,8 +383,9 @@ export async function compareHistory(
     const changed = difference(last.fields, bookingFields(rawBooking));
     if (changed.length) return hold(describe(changed));
     const start = last.event.booking.startAt;
-    if (!start || start <= Date.now()) return hold("The scheduled time has passed. Check attendance in Calvana.");
+    if (!start || (!elapsed && start <= Date.now())) return hold("The scheduled time has passed. Check attendance in Calvana.");
     if (copies.some((r) => !optionalImport(r, Infinity) || !snapshots.has(r.snapshotHash!) ||
+        (elapsed && (r.receivedAt < last!.event.booking.bookedAt! || r.receivedAt >= start)) ||
         r.proposal?.after !== start))
       return hold("A schedule copy differs from the recorded events. Check the earlier time and host.");
     // Source fields are identical across the saved creation, every allowed
@@ -346,7 +405,7 @@ export async function compareHistory(
         message: "The saved events match Calvana’s event log and the current invitation." +
           recordedSource(last.fields, last.event.booking),
       },
-      proof: { tracking, rows, events, hasTracking, campaign, digest },
+      proof: { tracking, rows, events, hasTracking, campaign, digest, ...(elapsed ? { elapsed: true as const } : {}) },
     };
   } catch {
     return hold(incomplete);

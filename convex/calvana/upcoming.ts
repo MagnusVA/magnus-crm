@@ -193,7 +193,7 @@ export async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking,
   const { leadId: reviewedLead, proof } = reviewFor ?? {};
   const { tenantId } = conn;
   const { id, startAt, bookedAt, prospect } = b;
-  if (b.status !== "scheduled" || !startAt || startAt <= Date.now() ||
+  if (b.status !== "scheduled" || !startAt || (!proof?.elapsed && startAt <= Date.now()) ||
       (bookedAt !== undefined && bookedAt >= cutover)) return null;
   const obj = proof?.tracking ?? await objectState(ctx, tenantId, id);
   if (obj?.meetingId || await ctx.db.query("meetings").withIndex("by_tenantId_and_calvanaBookingId",
@@ -219,9 +219,16 @@ export async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking,
   };
   const review = (issue: string): Candidate => ({ row: { ...row, issue }, copies: [] });
   if (!bookedAt) return review("Check when this call was booked in Calvana. Its booking date is missing.");
-  if (!prospect || !b.endAt || b.endAt <= startAt || b.truncated || b.outcome ||
-      (b.attendance && b.attendance !== "upcoming") || isInternalUtm(safeTags(b)) || route?.purpose === "return")
+  if (!prospect || !b.endAt || b.endAt <= startAt || b.truncated ||
+      isInternalUtm(safeTags(b)) || route?.purpose === "return")
     return review("Check the call details and any original follow-up link individually.");
+  if (proof?.elapsed) {
+    if (!reviewedLead || programId !== null || b.endAt > Date.now() ||
+        b.attendance !== "conducted" || b.outcome?.status !== "conducted" || b.outcome.recordedBy !== "system")
+      return review("Only an ended Direct call with verified attendance can be reviewed here.");
+  } else if (b.outcome || (b.attendance && b.attendance !== "upcoming")) {
+    return review("Check the call details and any original follow-up link individually.");
+  }
   if (!calendar?.active || !program || (programId === null && calendar.hosts.length !== 1) ||
       !member?.active || !member.takesCalls || !member.pickable || !closer || !calendar.hosts.includes(member.id) ||
       (b.form && (!route || !conn.catalog.forms.find((f) => f.id === b.form?.id)?.calendars.includes(calendar.id))))

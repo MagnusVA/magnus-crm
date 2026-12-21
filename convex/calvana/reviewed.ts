@@ -1,6 +1,7 @@
 import { normalizeInstagramHandle } from "../../lib/lead-gen/instagram-handle";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { ActionCtx, QueryCtx } from "../_generated/server";
+import { fitsOutcomeQueue } from "../closer/dashboard";
 import { captureCredit, resparkCredit, type DealAttributionSource } from "../lib/attribution/dealAttributions";
 import { hasPayment, hasPendingWork } from "../lib/bookingSlots";
 import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
@@ -28,12 +29,12 @@ type Consent = {
   key: string; target: "new" | "qualified"; dealId?: Id<"opportunities">;
   prior?: { dealId: Id<"opportunities">; lostAt: number; canceledAt?: number; providerCanceledAt?: number };
   original?: { revisions: number[]; copies: number; currentAssignment: boolean; assignmentNotes?: string[];
-    tracked?: true; legacyRoute?: true };
+    tracked?: true; legacyRoute?: true; elapsed?: true };
   reopens: boolean; leadGen: LeadGen["kind"][];
 };
 type CreditPlan = { retained: Doc<"dealAttributions">[]; leadGen: LeadGen[]; closerMemberId?: Id<"teamMembers"> };
 type FormCheck = { version: string; eventId: string; body: string; question: string; required: boolean };
-export type ScheduleCheck = { contacts: string[]; checked: string[]; routeDigest?: string };
+export type ScheduleCheck = { contacts: string[]; checked: string[]; routeDigest?: string; elapsed?: true };
 type Decision = { issue: string; invitation?: LegacyInvitation; forms?: FormCheck[] } | {
   consent: Consent; candidate: Candidate; credit: CreditPlan; forms: FormCheck[]; proof?: OriginalProof;
 };
@@ -121,11 +122,58 @@ async function competingCreate(
   }
 }
 
+// Both start filters are exclusive, to the millisecond. Split at the
+// invitation's end so the first range also covers calls that have since
+// started. Exhaust the second range: an older, long call could overlap.
+async function elapsedAppointments(
+  ctx: ActionCtx, conn: Scope["conn"], booking: CalvanaBooking, original: unknown, contacts: Set<string>,
+) {
+  if (!booking.startAt || !booking.endAt || !booking.host || !original) return false;
+  const end = booking.endAt;
+  const seen = new Set<string>();
+  for (const past of [false, true]) {
+    const bounds = past
+      ? { start_before: new Date(end).toISOString(), sort: "-start_at" }
+      : { start_after: new Date(end - 1).toISOString(), sort: "start_at" };
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    for (let i = 0; i < 4; i++) {
+      const result = page.parse(await request(ctx, conn, "/bookings", {
+        history: true, query: { ...bounds, status: "scheduled", limit: 200, cursor },
+      }));
+      if (result.data.length > 200) return false;
+      for (const item of result.data) {
+        if (!isRecord(item) || ("workspace_id" in item && item.workspace_id !== conn.workspaceId)) return false;
+        const b = parseCalvanaBooking(item);
+        if (seen.has(b.id) || b.status !== "scheduled" || !b.startAt || !b.endAt || b.endAt <= b.startAt ||
+            (b.startAt < end) !== past) return false;
+        seen.add(b.id);
+        if (b.id === booking.id) {
+          if (!sameInvitation(item, original)) return false;
+          continue;
+        }
+        if (b.endAt <= booking.startAt) continue;
+        if (past && (!b.host || b.host.id === booking.host.id)) return false;
+        if (!contactKeys(conn, b, item, contacts)) return false;
+      }
+      if (!result.has_more) {
+        if (result.next_cursor !== null) return false;
+        break;
+      }
+      if (i === 3 || !result.next_cursor?.trim() || result.next_cursor.length > 20_000 ||
+          cursors.has(result.next_cursor)) return false;
+      cursor = result.next_cursor;
+      cursors.add(cursor);
+    }
+  }
+  return seen.has(booking.id);
+}
+
 // A different Calvana prospect can still have the same Instagram, phone or
 // email. Read a bounded schedule, keeping only comparison keys inside Convex.
 export async function otherAppointments(
   ctx: ActionCtx, conn: Scope["conn"], booking: CalvanaBooking, forms: FormCheck[],
-  original?: unknown,
+  original?: unknown, elapsed?: true,
 ): Promise<ScheduleCheck | null> {
   const contacts = new Set<string>();
   for (const form of forms) {
@@ -146,6 +194,10 @@ export async function otherAppointments(
     if (completed.kind !== "booking" ||
         !contactKeys(conn, completed.booking, envelope.data.object, contacts, required ? "required" : "verified-absent"))
       return null;
+  }
+  if (elapsed) {
+    if (!await elapsedAppointments(ctx, conn, booking, original, contacts)) return null;
+    return { contacts: [...contacts], checked: forms.map((f) => f.version), elapsed };
   }
   const after = new Date().toISOString();
   let found = false;
@@ -257,20 +309,25 @@ async function priorLoss(ctx: QueryCtx, deal: Deal, handle: string, before: numb
   return { deal, proof, call, fact, summary: { dealId: deal._id, lostAt, canceledAt: call?.canceledAt } };
 }
 
-async function slotIssue(ctx: QueryCtx, s: Scope, closerId: Id<"users">, start: number, end: number) {
+async function slotIssue(ctx: QueryCtx, s: Scope, closerId: Id<"users">, start: number, end: number, elapsed?: true) {
   const { tenantId } = s.conn;
   const busy = "Another call or a pending calendar change may overlap this slot. Check the closer’s schedule.";
   const incomplete = "Magnus couldn’t check the closer’s full schedule for overlap. Review it before importing.";
   // Past calls without a recorded result can still be scheduled. Keep a
   // byte limit and scan the full range since a long call can span days.
-  const calls = await readLiveQueryRows(ctx.db.query("meetings")
-    .withIndex("by_tenantId_and_assignedCloserId_and_status_and_scheduledAt", (q) =>
-      q.eq("tenantId", tenantId).eq("assignedCloserId", closerId).eq("status", "scheduled")
-        .lt("scheduledAt", end)), 1024, undefined, 2 * 1024 * 1024);
-  if (calls.capped || calls.rows.some((m) =>
-    !Number.isFinite(m.scheduledAt) || !Number.isFinite(m.durationMinutes) || m.durationMinutes <= 0))
-    return incomplete;
-  if (calls.rows.some((m) => m.scheduledAt + m.durationMinutes * 60_000 > start)) return busy;
+  const statuses = elapsed ? ["scheduled", "held", "no_show"] as const : ["scheduled"] as const;
+  const budget = createLiveReadState();
+  const perStatus = 2 * 1024 * 1024;
+  for (const status of statuses) {
+    const calls = await readLiveQueryRows(ctx.db.query("meetings")
+      .withIndex("by_tenantId_and_assignedCloserId_and_status_and_scheduledAt", (q) =>
+        q.eq("tenantId", tenantId).eq("assignedCloserId", closerId).eq("status", status)
+          .lt("scheduledAt", end)), 1024, budget, Math.min(budget.bytesRead + perStatus, 2 * perStatus));
+    if (calls.capped || calls.rows.some((m) =>
+      !Number.isFinite(m.scheduledAt) || !Number.isFinite(m.durationMinutes) || m.durationMinutes <= 0))
+      return incomplete;
+    if (calls.rows.some((m) => m.scheduledAt + m.durationMinutes * 60_000 > start)) return busy;
+  }
   for (const state of ["sending", "uncertain"] as const) {
     const commands = await readLiveQueryRows(ctx.db.query("bookingCommands")
       .withIndex("by_tenantId_and_state", (q) => q.eq("tenantId", tenantId).eq("state", state)), 100);
@@ -351,6 +408,7 @@ function originalTerms(proof: OriginalProof, {
     ...(assignmentNotes?.length ? { assignmentNotes } : {}),
     ...(exclusion ? { tracked: true as const } : {}),
     ...(routeDigest ? { legacyRoute: true as const } : {}),
+    ...(proof.elapsed ? { elapsed: true as const } : {}),
   };
 }
 
@@ -411,8 +469,10 @@ export async function reviewBooking(
     return { issue: "Check this person’s disposition in Magnus before importing." };
   const closerId = s.setup.hosts.find((h) => h.memberId === b.host?.id)?.userId;
   if (!closerId || !b.startAt || !b.endAt) return { issue: checkSchedule };
-  const clash = await slotIssue(ctx, s, closerId, b.startAt, b.endAt);
+  const clash = await slotIssue(ctx, s, closerId, b.startAt, b.endAt, proof?.elapsed);
   if (clash) return { issue: clash };
+  if (proof?.elapsed && !await fitsOutcomeQueue(ctx, tenantId, closerId, b.startAt))
+    return { issue: "This call would fall outside the assigned closer’s outcome queue. Review the earlier calls first." };
   if (deal && (deal.stage !== "qualified" || (deal.assignedCloserId && deal.assignedCloserId !== closerId) ||
       await ctx.db.query("meetings").withIndex("by_opportunityId", (q) => q.eq("opportunityId", deal._id)).first()))
     return { issue: checkHistory };
@@ -445,7 +505,7 @@ export async function reviewBooking(
   const forms: FormCheck[] = [];
   const waiting = await competingCreate(ctx, s.conn, b.id, keys, forms);
   if (waiting) return { issue: waiting };
-  if (others === null) return { issue: checkSchedule };
+  if (others === null || (others && others.elapsed !== proof?.elapsed)) return { issue: checkSchedule };
   if (others && others.routeDigest !== candidate.routeDigest) return { issue: routeIssue };
   if (others && forms.some((f) => !others.checked.includes(f.version))) return { issue: checkReceipts };
   if (others?.contacts.some((key) => keys.has(key)))

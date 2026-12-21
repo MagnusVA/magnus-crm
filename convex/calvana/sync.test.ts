@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { ConvexError } from "convex/values";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { businessDateForInstant, businessDayRange } from "../../lib/businessDay";
 import { bookingHarness, qualifiedLifecycle, testLeadGenTeam } from "../../tests/bookingHarness";
 import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
@@ -11,6 +12,7 @@ import { recordProviderChange } from "../lib/bookingProvider";
 import { patchMeetingLifecycle } from "../lib/meetingLifecycle";
 import { patchOpportunityLifecycle, transitionOpportunity } from "../lib/opportunityActivity";
 import { sha256Hex } from "../lib/secretBox";
+import { getTenantBusinessDay } from "../lib/tenantBusinessDay";
 import { bookedProgramPatch } from "../pipeline/bookedProgram";
 import { reconcileBookingFact, recordBookingFact } from "../pipeline/bookingFacts";
 import { recordInsertedBooking, syncLeadFromBooking } from "../pipeline/inviteeCreated";
@@ -3101,16 +3103,18 @@ function bookingHistoryEvent(
   type: CalvanaEventType,
   payload: { updated_at: string },
   previous: object | null,
-  reason: "conferencing" | null = null,
+  reason: "conferencing" | "attendance" | null = null,
 ) {
   return {
     ...event(revision, type, payload, previous),
     timestamp: payload.updated_at,
-    actor: { type: reason ? "system" : "prospect", reason, member_id: null, api_key_id: null, app: null },
+    actor: { type: reason ? "system" : "prospect", reason, member_id: null as string | null, api_key_id: null, app: null },
   };
 }
 
 type HistoryMappings = (setup: Mappings, h: Fixture) => Mappings | Promise<Mappings>;
+type HistoryDelivery = ReturnType<typeof bookingHistoryEvent>;
+type AmendElapsedHistory = (later: HistoryDelivery[]) => HistoryDelivery[];
 
 async function saveHistorySetup(h: Fixture, mappings: Mappings, expectedVersion: number) {
   const checkedAt = Date.now();
@@ -3120,11 +3124,12 @@ async function saveHistorySetup(h: Fixture, mappings: Mappings, expectedVersion:
 
 async function heldBookingHistory({
   fromLog = false, copy = false, guests = [] as string[], bookedAt = Date.parse(booking.booked_at),
-  reviewAt = now, variant = "standard", fields = {} as Record<string, unknown>, confirmationChanges = 0,
+  reviewAt = now, variant = "standard", fields = {} as Record<string, unknown>, confirmationChanges = 0, elapsed,
   history,
 }: {
   fromLog?: boolean; copy?: boolean; guests?: string[]; bookedAt?: number; reviewAt?: number;
   variant?: string; fields?: Record<string, unknown>; confirmationChanges?: number;
+  elapsed?: { amend?: AmendElapsedHistory; beforeSetup?: boolean };
   history?: {
     prior: HistoryMappings;
     current?: HistoryMappings;
@@ -3135,9 +3140,10 @@ async function heldBookingHistory({
 } = {}) {
   vi.setSystemTime(bookedAt - 3 * hour);
   const h = await fixture(true);
-  const remote = await reviewedBooking(h);
+  const remote = await reviewedBooking(h, elapsed?.beforeSetup);
   const original = {
     ...remote, booked_at: iso(bookedAt), created_at: iso(bookedAt), updated_at: iso(bookedAt),
+    ...(elapsed ? { start_at: iso(reviewAt - day), end_at: iso(reviewAt - day + hour) } : {}),
     calendar: { ...remote.calendar, name: "Sales", duration_minutes: 60 },
     host: { ...remote.host, name: "Closer", email: "calvana-host@example.com" },
     form: { ...remote.form, name: "Intake" },
@@ -3160,10 +3166,10 @@ async function heldBookingHistory({
   const ready = !original.conferencing ? original : {
     ...original, updated_at: iso(bookedAt + 60_000), conferencing: { ...original.conferencing, status: "ready" },
   };
-  const created = bookingHistoryEvent(4, "booking.created", original, null);
+  const created = bookingHistoryEvent(elapsed ? 16 : 4, "booking.created", original, null);
   if (variant === "api booking") Object.assign(created.actor, { type: "api_key", api_key_id: "key_booking" });
   const later = original.conferencing
-    ? [bookingHistoryEvent(7, "booking.updated", ready, { conferencing: original.conferencing }, "conferencing")]
+    ? [bookingHistoryEvent(elapsed ? 17 : 7, "booking.updated", ready, { conferencing: original.conferencing }, "conferencing")]
     : [];
   let terminal = ready;
   for (let i = 0; i < confirmationChanges; i++) {
@@ -3175,6 +3181,21 @@ async function heldBookingHistory({
     } };
     later.push(bookingHistoryEvent(9 + i * 2, confirmed ? "booking.confirmed" : "booking.unconfirmed",
       terminal, { confirmation: previous }));
+  }
+  const recordedAt = iso(Date.parse(original.end_at) + 60_000);
+  const currentBooking = elapsed ? {
+    ...terminal, updated_at: recordedAt, attendance: "conducted",
+    outcome: { status: "conducted", recorded_at: recordedAt, recorded_by: "system", cancel_reasons: [] },
+  } : terminal;
+  if (elapsed) {
+    const hostJoined = bookingHistoryEvent(18, "booking.host_joined", ready, null);
+    const prospectJoined = bookingHistoryEvent(19, "booking.prospect_joined", ready, null);
+    later.push(
+      { ...hostJoined, timestamp: original.start_at,
+        actor: { ...hostJoined.actor, type: "member", member_id: original.host.id } },
+      { ...prospectJoined, timestamp: iso(Date.parse(original.start_at) + 60_000) },
+      bookingHistoryEvent(20, "booking.outcome_recorded", currentBooking, { attendance: "upcoming", outcome: null }, "attendance"),
+    );
   }
 
   const currentSetup = history && (await h.connection())!.mappings!;
@@ -3217,12 +3238,22 @@ async function heldBookingHistory({
       await recordProviderChange(ctx, tenant!, h.adminId, "switch", { selected: "calvana" });
     });
   } finally {
-    vi.setSystemTime(history ? reviewAt - 2 * hour : reviewAt);
+    vi.setSystemTime(elapsed ? bookedAt + 2 * hour : history ? reviewAt - 2 * hour : reviewAt);
   }
   if (history?.processing && currentSetup) {
     vi.setSystemTime(reviewAt - 3 * hour);
     await saveHistorySetup(h, await history.processing(currentSetup, h), 2 + prefix);
     vi.setSystemTime(reviewAt - 2 * hour);
+  }
+  if (elapsed) {
+    // Each setup confirmation changes the binding without changing the slot or
+    // its owner. The three copies were seen before the event log caught up.
+    await observeBooking(h, ready);
+    for (const version of history ? [2, 3] : [1, 2]) {
+      vi.setSystemTime(Date.now() + hour);
+      await saveHistorySetup(h, (await h.connection())!.mappings!, version);
+      await observeBooking(h, ready);
+    }
   }
   if (copy) await observeBooking(h, terminal);
   if (fromLog) {
@@ -3250,11 +3281,19 @@ async function heldBookingHistory({
     const current = history.current ? await history.current(currentSetup, h) : currentSetup;
     await saveHistorySetup(h, history.direct ? {
       ...current, calendars: [{ calendarId: original.calendar.id, programId: null }],
-    } : current, (history.processing ? 3 : 2) + prefix);
+    } : current, (history.processing ? 3 : 2) + prefix + (elapsed ? 2 : 0));
     vi.setSystemTime(reviewAt);
   }
-  for (const delivery of later) await h.receive(delivery);
-  return { h, original, ready, terminal, created, later, qualified };
+  const deliveries = elapsed?.amend?.(later) ?? later;
+  if (elapsed?.beforeSetup) {
+    vi.setSystemTime(reviewAt);
+    await saveHistorySetup(h, (await h.connection())!.mappings!, 3);
+    stubCalvana((url) => url.pathname === "/v1/events" ? page(deliveries, "after-attendance") : page());
+    await h.pull();
+  } else {
+    for (const delivery of deliveries) await h.receive(delivery);
+  }
+  return { h, original, ready, terminal: currentBooking, created, later: deliveries, qualified };
 }
 
 function historyResponses(
@@ -3277,6 +3316,395 @@ function historyResponses(
 function stubHistoryCheck(terminal: { id: string }, created: object, later: object[]) {
   return stubCalvana(historyResponses(terminal, [created, ...later]));
 }
+
+async function elapsedDirectHistory(amend?: AmendElapsedHistory, setup: "direct" | "later" | "program" = "direct") {
+  const history = await heldBookingHistory({
+    fromLog: true, elapsed: { amend, beforeSetup: setup === "later" }, history: setup === "later" ? undefined : {
+      direct: setup === "direct",
+      prior: (mappings) => setup === "program" ? mappings :
+        { ...mappings, calendars: [{ calendarId: booking.calendar.id, programId: null }] },
+    },
+  });
+  const { h, original } = history;
+  const args = { id: original.id, reviewOriginals: true, reviewRouteGaps: true };
+  const elapsedArgs = { ...args, reviewElapsedOriginals: true };
+  return {
+    ...history,
+    lookup: () => h.admin.action(api.calvana.bookingCheck.lookup, elapsedArgs),
+    oldLookup: () => h.admin.action(api.calvana.bookingCheck.lookup, args),
+    apply: (key: string) => h.admin.action(api.calvana.bookingCheck.applyReviewed, { id: original.id, key }),
+  };
+}
+
+function elapsedHistoryResponses(
+  { terminal, created, later }: Awaited<ReturnType<typeof elapsedDirectHistory>>,
+  { tail = [] as object[], historical = [terminal] as object[], laterBookings = [] as object[] } = {},
+) {
+  const respond = historyResponses(terminal, [created, ...later], { tail, scheduled: historical });
+  return (url: URL) => {
+    if (url.pathname === "/v1/bookings") {
+      const before = url.searchParams.get("start_before");
+      if (before) expect(Date.parse(before)).toBe(Date.parse(terminal.end_at));
+      else {
+        expect(url.searchParams.get("status")).toBe("scheduled");
+        expect(url.searchParams.get("start_after")).toBe(iso(Date.parse(terminal.end_at) - 1));
+        return page(laterBookings);
+      }
+    }
+    return respond(url);
+  };
+}
+
+it("reviews an elapsed Direct call once and puts it in the assigned closer’s outcome queue", async () => {
+  const fixture = await elapsedDirectHistory();
+  const { h, original, created, later, qualified, lookup, oldLookup, apply } = fixture;
+  const daySetting = await h.t.run((ctx) => getTenantBusinessDay(ctx, h.tenantId));
+  const { end } = businessDayRange(businessDateForInstant(now, daySetting), daySetting);
+  const queue = () => h.closer.query(api.closer.dashboard.getMeetingsNeedingOutcome, { before: end });
+  const before = await recoveryState(h);
+  const history = [created, ...later];
+  const copies = before.receipts.filter(({ baseline }) => baseline);
+  expect(copies).toHaveLength(3);
+  expect(copies.every((row) => row.state === "held" && row.receivedAt < Date.parse(original.start_at))).toBe(true);
+  expect(before.receipts.find(({ eventId }) => eventId === created.id)).toMatchObject({ state: "held", fromLog: true });
+  expect(before.meetings).toEqual([]);
+  expect(before.deals).toMatchObject([{ _id: qualified.opportunityId, source: "slack_qualified", stage: "qualified" }]);
+  expect(await queue()).toEqual({ meetings: [], isPartial: false });
+  const fetch = stubCalvana(elapsedHistoryResponses(fixture));
+
+  const old = await oldLookup();
+  expect(old.history.eventCheck).toMatchObject({ verified: true });
+  expect(old.recovery).toBeUndefined();
+  const checked = await lookup();
+  expect(checked.recovery, checked.recoveryIssue).toMatchObject({
+    target: "qualified", dealId: qualified.opportunityId, key: expect.any(String),
+    original: { elapsed: true, revisions: [16, 17, 18, 19, 20], copies: 3 },
+  });
+  expect(await recoveryState(h)).toEqual(before);
+
+  fetch.mockClear();
+  const confirm = () => apply(checked.recovery!.key);
+  const attempts = await Promise.all([confirm(), confirm()]);
+  const imports = attempts.filter(({ imported }) => imported);
+  expect(imports, attempts.map(({ issue }) => issue).join(", ")).toMatchObject([{ imported: true, meetingId: expect.any(String) }]);
+  const [{ meetingId }] = imports;
+  const reads = fetch.mock.calls.map(([url]) => new URL(url));
+  expect(reads.filter((url) => url.pathname === `/v1/bookings/${original.id}`).length).toBeGreaterThanOrEqual(2);
+  expect(reads.some((url) => url.pathname === "/v1/events" && !url.searchParams.has("cursor"))).toBe(true);
+  expect(reads.some((url) => url.pathname === "/v1/events" && url.searchParams.has("cursor"))).toBe(true);
+  expect(reads.some((url) => url.pathname === "/v1/bookings" && url.searchParams.has("start_before"))).toBe(true);
+
+  const after = await recoveryState(h);
+  expect(after.meetings).toMatchObject([{
+    _id: meetingId, opportunityId: qualified.opportunityId, calvanaBookingId: original.id,
+    calvanaHostId: original.host.id, assignedCloserId: h.closerId, bookingProgramMappingStatus: "direct",
+    scheduledAt: Date.parse(original.start_at), durationMinutes: 60, status: "scheduled",
+    createdAt: Date.parse(original.booked_at), attributionResolution: "none",
+    calvanaEvidence: { attendance: "conducted", outcome: "conducted", outcomeRecordedBy: "system",
+      outcomeRecordedAt: Date.parse(original.end_at) + 60_000 },
+  }]);
+  const [meeting] = after.meetings;
+  for (const field of ["bookingProgramId", "callProgram", "soldProgramId", "utmParams", "heldMarkedAt", "noShowMarkedAt",
+    "canceledAt", "fathomLink", "notes"] as const) expect(meeting[field], field).toBeUndefined();
+  expect(after.deals).toMatchObject([{
+    _id: qualified.opportunityId, source: "slack_qualified", leadId: qualified.leadId, stage: "booked", outcome: "open",
+    assignedCloserId: h.closerId, firstMeetingId: meetingId, qualifiedBy: before.deals[0].qualifiedBy,
+  }]);
+  expect(before.credits).toMatchObject([{ role: "setter", source: { kind: "slack_qualification", slackUserId: "U1" } }]);
+  expect(after.credits).toEqual([...before.credits, expect.objectContaining({
+    role: "closer", meetingId, opportunityId: qualified.opportunityId, source: { kind: "booking_closer", userId: h.closerId },
+  })]);
+  expect(after.commands).toEqual(before.commands);
+  expect(after.outgoingJobs).toEqual(before.outgoingJobs);
+  expect(await h.t.run(async ({ db }) => ({
+    recording: await db.query("callRecordings").first(),
+    comment: await db.query("meetingComments").first(),
+    payment: await db.query("paymentRecords").first(),
+    task: await db.query("followUps").first(),
+    insights: await db.query("callInsightRuns").first(),
+    secondOpinion: await db.query("secondOpinions").first(),
+  }))).toEqual({ recording: null, comment: null, payment: null, task: null, insights: null, secondOpinion: null });
+  expect(after.objects).toMatchObject([{
+    subjectId: original.id, meetingId, leadId: qualified.leadId, observed: 20, applied: 20, lastType: "booking.outcome_recorded",
+  }]);
+  const creationRow = before.receipts.find(({ eventId }) => eventId === created.id)!;
+  expect(after.receipts).toHaveLength(8);
+  expect(after.receipts.filter(({ baseline }) => baseline)).toMatchObject(copies.map(({ _id }) => ({
+    _id, state: "ignored", coveredBy: creationRow._id,
+  })));
+  for (const delivery of history) {
+    const receipt = after.receipts.find(({ eventId }) => eventId === delivery.id);
+    expect(receipt).toMatchObject({ state: "applied", revision: delivery.revision, meetingId });
+    expect(receipt?.body).toBeUndefined();
+  }
+  expect(after.receipts.find(({ _id }) => _id === creationRow._id)).toMatchObject({
+    reviewedBy: h.adminId, reviewedAt: now, fromLog: true,
+  });
+  expect(await queue()).toMatchObject({ meetings: [{ meetingId, scheduledAt: Date.parse(original.start_at) }] });
+  await expect(lookup()).resolves.toMatchObject({
+    history: { held: 0, pending: 0, applied: 5, appliedRevision: 20 },
+    linked: { id: meetingId, sameSlot: true, needsOutcome: true },
+  });
+
+  await expect(confirm()).resolves.toMatchObject({ imported: false });
+  for (const delivery of history) await h.receive(delivery);
+  for (const row of after.receipts.filter(({ state }) => state === "applied")) await h.process(row._id);
+  expect(await recoveryState(h)).toEqual(after);
+
+  await h.t.run((ctx) => transitionOpportunity(ctx, qualified.opportunityId, { to: { stage: "follow_up" }, source: "closer" }));
+  expect(await queue()).toEqual({ meetings: [], isPartial: false });
+  expect((await lookup()).linked).not.toMatchObject({ needsOutcome: true });
+});
+
+it("verifies an elapsed Direct call from before setup with log-only attendance and the silent change to unknown", async () => {
+  const fixture = await elapsedDirectHistory((events) => events.map((e) => e.type === "booking.outcome_recorded"
+    ? { ...e, data: { ...e.data, previous: { attendance: "unknown", outcome: null } } } : e), "later");
+  const { h, lookup, apply } = fixture;
+  stubCalvana(elapsedHistoryResponses(fixture));
+  const checked = await lookup();
+  expect(checked.recovery, checked.recoveryIssue ?? checked.history.eventCheck?.message).toBeDefined();
+  expect(checked.recovery?.original).toMatchObject({ currentAssignment: true, elapsed: true, copies: 3 });
+  expect((await h.state()).receipts.filter((r) => !r.baseline).map((r) => r.fromLog)).toEqual(Array(5).fill(true));
+  expect((await apply(checked.recovery!.key)).imported).toBe(true);
+  expect((await lookup()).linked?.needsOutcome).toBe(true);
+});
+
+it.each([{ role: "tenant_admin" as const }, { isActive: false }])(
+  "doesn’t claim an elapsed Direct call is in the queue after its closer loses access with %o", async (change) => {
+    const fixture = await elapsedDirectHistory();
+    const { h, lookup, apply } = fixture;
+    stubCalvana(elapsedHistoryResponses(fixture));
+    expect((await apply((await lookup()).recovery!.key)).imported).toBe(true);
+    expect((await lookup()).linked?.needsOutcome).toBe(true);
+    await h.t.run(({ db }) => db.patch("users", h.closerId, change));
+    await expect(h.closer.query(api.closer.dashboard.getMeetingsNeedingOutcome, { before: now }))
+      .rejects.toThrow(/permissions|inactive/i);
+    expect((await lookup()).linked?.needsOutcome).toBeUndefined();
+  },
+);
+
+it("keeps a mapped program outside elapsed Direct review even with complete attendance", async () => {
+  const fixture = await elapsedDirectHistory(undefined, "program");
+  const before = await recoveryState(fixture.h);
+  stubCalvana(elapsedHistoryResponses(fixture));
+  const current = await fixture.lookup();
+  expect(current.history.eventCheck?.verified).toBe(true);
+  expect(current.recovery).toBeUndefined();
+  expect(current.recoveryIssue).toMatch(/Direct/);
+  expect(await recoveryState(fixture.h)).toEqual(before);
+});
+
+it("rolls back all five elapsed Direct events if the closer loses queue access during replay", async () => {
+  const fixture = await elapsedDirectHistory();
+  const { h, lookup, apply } = fixture;
+  stubCalvana(elapsedHistoryResponses(fixture));
+  const before = await recoveryState(h);
+  const checked = await lookup();
+  const writer = await import("./apply");
+  const replay = writer.applySlot;
+  const spy = vi.spyOn(writer, "applySlot").mockImplementation(async (...args) => {
+    const result = await replay(...args);
+    if (args[3].type === "booking.outcome_recorded")
+      await args[0].db.patch("users", h.closerId, { isActive: false });
+    return result;
+  });
+  try {
+    await expect(apply(checked.recovery!.key)).resolves.toMatchObject({ imported: false });
+    expect(spy).toHaveBeenCalledTimes(5);
+    expect(await recoveryState(h)).toEqual(before);
+    expect((await h.t.run(({ db }) => db.get("users", h.closerId)))?.isActive).toBe(true);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it.each(["absent target", "incomplete page", "contradictory cursor", "later page overlap", "adjacent call"] as const)(
+  "checks the whole historical schedule for elapsed Direct review with %s", async (scenario) => {
+    const fixture = await elapsedDirectHistory();
+    const { h, terminal, lookup } = fixture;
+    const before = await recoveryState(h);
+    const respond = elapsedHistoryResponses(fixture);
+    const start = Date.parse(terminal.start_at);
+    let pages = 0;
+    stubCalvana((url) => {
+      if (!url.searchParams.has("start_before")) return respond(url);
+      pages++;
+      if (scenario === "absent target") return page();
+      if (scenario === "incomplete page") return page([terminal], null, true);
+      if (scenario === "contradictory cursor") return page([terminal], "earlier", false);
+      if (!url.searchParams.has("cursor")) return page([terminal], "earlier", true);
+      return page([{ ...terminal, id: "bkg_past", start_at: iso(start - hour),
+        end_at: iso(start + (scenario === "adjacent call" ? 0 : 1)) }]);
+    });
+    const result = await lookup();
+    expect(!!result.recovery).toBe(scenario === "adjacent call");
+    expect(pages).toBe(scenario === "adjacent call" || scenario === "later page overlap" ? 2 : 1);
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+it.each(["host entry", "early outcome", "stale update", "update after event", "cancellation reason", "different contact"] as const)(
+  "withholds elapsed Direct approval even when the invitation and outcome event agree on %s", async (scenario) => {
+    const fixture = await elapsedDirectHistory((events) => events.map((e) => {
+      if (e.type !== "booking.outcome_recorded") return e;
+      const b = e.data.object as { start_at: string; outcome: object };
+      const outcome = {
+        ...b.outcome,
+        ...(scenario === "host entry" && { recorded_by: "host" }),
+        ...(scenario === "early outcome" && { recorded_at: b.start_at }),
+        ...(scenario === "cancellation reason" && { cancel_reasons: ["private reason"] }),
+      };
+      const object = {
+        ...b, outcome,
+        ...(scenario === "stale update" && { updated_at: events[0].timestamp }),
+        ...(scenario === "update after event" && { updated_at: iso(Date.parse(e.timestamp) + 1) }),
+        ...(scenario === "different contact" && { guest_emails: ["private@example.org"] }),
+      };
+      return { ...e, data: { ...e.data, object } };
+    }));
+    const { h, created, later, lookup } = fixture;
+    const before = await recoveryState(h);
+    stubCalvana(historyResponses(later.at(-1)!.data.object as { id: string }, [created, ...later]));
+    const checked = await lookup();
+    expect(checked.history.eventCheck?.verified).toBe(false);
+    expect(checked.recovery).toBeUndefined();
+    expect(JSON.stringify(checked)).not.toMatch(/private reason|private@example.org/);
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+it.each([
+  ["a missing prospect join", (events) => events.filter(({ type }) => type !== "booking.prospect_joined")],
+  ["a gap between retained revisions", (events) => events.map((delivery) => delivery.revision < 18
+    ? delivery : { ...delivery, revision: delivery.revision + 1 })],
+  ["a host join from the wrong member", (events) => events.map((delivery) => delivery.type !== "booking.host_joined"
+    ? delivery : { ...delivery, actor: { ...delivery.actor, member_id: "mem_other" } })],
+  ["an unexpected actor field", (events) => events.map((delivery) => delivery.type !== "booking.prospect_joined"
+    ? delivery : { ...delivery, actor: { ...delivery.actor, delegated: null } })],
+  ["non-null previous values on a join", (events) => events.map((delivery) => delivery.type !== "booking.host_joined"
+    ? delivery : { ...delivery, data: { ...delivery.data, previous: {} } })],
+  ["a different previous outcome", (events) => events.map((delivery) => delivery.type !== "booking.outcome_recorded"
+    ? delivery : { ...delivery, data: { ...delivery.data, previous: { attendance: "conducted", outcome: null } } })],
+] satisfies [string, AmendElapsedHistory][])("holds an elapsed Direct call with %s even when the log matches", async (_, amend) => {
+  const fixture = await elapsedDirectHistory(amend);
+  const { h, lookup } = fixture;
+  const before = await recoveryState(h);
+  stubCalvana(elapsedHistoryResponses(fixture));
+  const checked = await lookup();
+  expect(checked.history.eventCheck).toMatchObject({ verified: false });
+  expect(checked.recovery).toBeUndefined();
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it.each(["a changed copy", "a held CRM overlap", "a CRM no-show overlap", "a remote overlap", "a later identity match", "a duplicate schedule entry"] as const)(
+  "refuses elapsed Direct confirmation after %s is discovered", async (conflict) => {
+    const fixture = await elapsedDirectHistory();
+    const { h, original, terminal, lookup, apply } = fixture;
+    stubCalvana(elapsedHistoryResponses(fixture));
+    const checked = await lookup();
+    expect(checked.recovery, checked.recoveryIssue).toBeDefined();
+    const start = Date.parse(original.start_at);
+    if (conflict === "a changed copy") {
+      const copy = (await h.state()).receipts.find(({ baseline }) => baseline)!;
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", copy._id, { receivedAt: start + 60_000 }));
+    } else if (conflict === "a held CRM overlap" || conflict === "a CRM no-show overlap") {
+      const held = conflict === "a held CRM overlap";
+      const tenantId = h.tenantId;
+      const leadId = await seedPerson(h, "overlap@example.org");
+      await h.t.run(async ({ db }) => {
+        const opportunityId = await db.insert("opportunities", {
+          tenantId, leadId, source: "calendly", stage: "call_held", outcome: "open", createdAt: start - hour,
+          updatedAt: now, assignedCloserId: h.closerId,
+        });
+        await db.insert("meetings", {
+          tenantId, opportunityId, assignedCloserId: h.closerId, bookingProvider: "calendly",
+          scheduledAt: start - 30 * 60_000, durationMinutes: 60, createdAt: start - hour,
+          ...(held ? { status: "held", heldMarkedAt: now } : { status: "no_show", noShowMarkedAt: now }),
+        });
+      });
+    } else {
+      const laterMatch = conflict === "a later identity match";
+      const scheduledAt = laterMatch ? now + day : start - 30 * 60_000;
+      const answer = laterMatch ? "@PRIVATE_Profile" : "@unrelated_profile";
+      const competitor = {
+        ...terminal, id: "bkg_competing", submission_id: "sub_competing",
+        start_at: iso(scheduledAt), end_at: iso(scheduledAt + hour), attendance: "upcoming", outcome: null,
+        prospect: { ...terminal.prospect, id: "pro_competing", email: "competing@example.org", phone: "+12025551111" },
+        answers: [{ ...terminal.answers[0], text: answer, value: answer }],
+      };
+      stubCalvana(elapsedHistoryResponses(fixture, {
+        historical: conflict === "a duplicate schedule entry" ? [terminal, terminal] : laterMatch ? [terminal] : [competitor, terminal],
+        laterBookings: laterMatch ? [competitor] : [],
+      }));
+    }
+    const before = await recoveryState(h);
+    await expect(apply(checked.recovery!.key)).resolves.toMatchObject({ imported: false, issue: expect.any(String) });
+    expect((await lookup()).recovery).toBeUndefined();
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+it("rechecks admin access after an elapsed Direct schedule read fails", async () => {
+  const fixture = await elapsedDirectHistory();
+  const { h, lookup } = fixture;
+  const before = await recoveryState(h);
+  const respond = elapsedHistoryResponses(fixture);
+  stubCalvana(async (url) => {
+    if (!url.searchParams.has("start_before")) return respond(url);
+    await h.t.run(({ db }) => db.patch("users", h.adminId, { role: "closer" }));
+    return new Response(null, { status: 403 });
+  });
+  await expect(lookup()).rejects.toThrow(/permissions/i);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it.each(["a changed event tail", "a changed invitation", "revoked permissions"] as const)(
+  "refuses elapsed Direct confirmation after %s during the final provider read", async (conflict) => {
+    const fixture = await elapsedDirectHistory();
+    const { h, terminal, lookup, apply } = fixture;
+    stubCalvana(elapsedHistoryResponses(fixture));
+    const checked = await lookup();
+    expect(checked.recovery, checked.recoveryIssue).toBeDefined();
+    const before = await recoveryState(h);
+    if (conflict === "a changed event tail") {
+      const late = bookingHistoryEvent(21, "booking.outcome_recorded", { ...terminal, updated_at: iso(now) },
+        { attendance: terminal.attendance, outcome: terminal.outcome }, "attendance");
+      stubCalvana(elapsedHistoryResponses(fixture, { tail: [late] }));
+      await expect(apply(checked.recovery!.key)).resolves.toMatchObject({ imported: false, issue: expect.stringMatching(/event|again/i) });
+    } else if (conflict === "a changed invitation") {
+      let scanned = false;
+      const respond = elapsedHistoryResponses(fixture);
+      stubCalvana((url) => {
+        if (url.pathname === "/v1/bookings" && url.searchParams.has("start_before")) scanned = true;
+        if (scanned && url.pathname === "/v1/bookings/" + terminal.id)
+          return Response.json({ ...terminal, guest_emails: ["private-change@example.org"] });
+        return respond(url);
+      });
+      await expect(apply(checked.recovery!.key)).resolves.toMatchObject({ imported: false });
+      expect(scanned).toBe(true);
+    } else {
+      const atTail = deferred<void>();
+      const releaseTail = deferred<void>();
+      const respond = elapsedHistoryResponses(fixture);
+      stubCalvana(async (url) => {
+        if (url.pathname === "/v1/events" && url.searchParams.has("cursor")) {
+          atTail.resolve();
+          await releaseTail.promise;
+        }
+        return respond(url);
+      });
+      const applying = apply(checked.recovery!.key);
+      try {
+        expect(await Promise.race([atTail.promise, applying])).toBeUndefined();
+        await h.t.run(({ db }) => db.patch("users", h.adminId, { role: "closer" }));
+      } finally {
+        releaseTail.resolve();
+      }
+      await expect(applying).rejects.toThrow(/permissions/i);
+    }
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
 
 function reversedObjectKeys(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(reversedObjectKeys);

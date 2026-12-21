@@ -151,7 +151,10 @@ function Result({ id, zone, retry, busy, lock }: {
   const [error, setError] = useState("");
   useEffect(() => {
     let active = true;
-    void Promise.resolve().then(() => active ? lookup({ id, reviewOriginals: true, reviewRouteGaps: true, reviewLegacyCancellation: true, reviewTrackedOriginals: true }) : undefined).then((value) => {
+    void Promise.resolve().then(() => active ? lookup({
+      id, reviewOriginals: true, reviewRouteGaps: true, reviewLegacyCancellation: true,
+      reviewTrackedOriginals: true, reviewElapsedOriginals: true,
+    }) : undefined).then((value) => {
       if (active && value) setInfo(value);
     }, (e) => {
       if (active) setError(getErrorMessage(e, "Couldn’t check this booking. Check the Calvana connection and try again."));
@@ -313,6 +316,9 @@ function Evidence({ info, zone, retry, busy, lock }: {
             <dt>Program</dt><dd>{linked.program || "No program"}</dd>
             <dt>Deal</dt><dd>{[linked.stage, linked.outcome].map(words).filter(Boolean).join(" · ")}</dd>
             <dt>Credit</dt><dd>{linked.acquisition}</dd>
+            {linked.needsOutcome && (
+              <><dt>Result</dt><dd>Not recorded · in the assigned closer’s queue</dd></>
+            )}
             {linked.original && (
               <>
                 <dt>Original call</dt>
@@ -498,6 +504,11 @@ function ImportPlan({ info, plan, person, zone, busy, run }: {
             Confirming this import approves the closer and program shown above.
           </p>
         </div>
+      )}
+      {original?.elapsed && (
+        <p>
+          Calvana reports that both people joined and the call took place. Magnus will put it in the closer’s queue as Not recorded. The closer still needs to record the result.
+        </p>
       )}
       <p className="text-[13px] text-muted-foreground">
         {plan.target === "qualified" && "The deal keeps its setter credit. "}

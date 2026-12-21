@@ -1,9 +1,11 @@
+import { businessDateForInstant, businessDayRange } from "../../lib/businessDay";
 import { callProgramLabel } from "../../lib/meeting-program";
 import { v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
 import { query } from "../_generated/server";
 import { requireTenantUser } from "../requireTenantUser";
+import { getTenantBusinessDay } from "../lib/tenantBusinessDay";
 import { resolvePaymentType } from "../lib/paymentTypes";
 import {
   DEAL_POSITIONS,
@@ -262,6 +264,85 @@ export const getNextMeeting = query({
   },
 });
 
+async function readOutcomeQueue(ctx: QueryCtx, tenantId: Id<"tenants">, userId: Id<"users">, before: number) {
+  const candidates = await ctx.db
+    .query("meetings")
+    .withIndex("by_tenantId_and_assignedCloserId_and_status_and_scheduledAt", (q) =>
+      q
+        .eq("tenantId", tenantId)
+        .eq("assignedCloserId", userId)
+        .eq("status", "scheduled")
+        .lt("scheduledAt", before),
+    )
+    .order("desc")
+    .take(NEEDS_OUTCOME_CANDIDATES);
+
+  const meetings = [];
+  for (const meeting of candidates) {
+    if (meetings.length === NEEDS_OUTCOME_LIMIT) {
+      break;
+    }
+    const opportunity = await ctx.db.get("opportunities", meeting.opportunityId);
+    if (
+      !opportunity ||
+      opportunity.tenantId !== tenantId ||
+      opportunity.assignedCloserId !== userId ||
+      !canRecordMeetingOutcome(opportunity)
+    ) {
+      continue;
+    }
+    const program = callProgramLabel(meeting, opportunity.firstBookingProgramName);
+    const eventTypeConfig =
+      program || !opportunity.eventTypeConfigId
+        ? null
+        : await ctx.db.get("eventTypeConfigs", opportunity.eventTypeConfigId);
+    meetings.push({
+      meetingId: meeting._id,
+      scheduledAt: meeting.scheduledAt,
+      durationMinutes: meeting.durationMinutes,
+      leadName: meeting.leadName ?? "Unknown",
+      programName:
+        program ??
+        eventTypeConfig?.displayName ??
+        null,
+    });
+  }
+
+  return {
+    meetings,
+    oldestScanned: candidates.length === NEEDS_OUTCOME_CANDIDATES ? candidates.at(-1)!.scheduledAt : undefined,
+    isPartial:
+      meetings.length === NEEDS_OUTCOME_LIMIT ||
+      candidates.length === NEEDS_OUTCOME_CANDIDATES,
+  };
+}
+
+async function todayOutcomeQueue(ctx: QueryCtx, tenantId: Id<"tenants">, closerId: Id<"users">) {
+  const day = await getTenantBusinessDay(ctx, tenantId);
+  const { end } = businessDayRange(businessDateForInstant(Date.now(), day), day);
+  return readOutcomeQueue(ctx, tenantId, closerId, end);
+}
+
+// An older entry can be displaced. Both the scan and the displayed list
+// must have room ahead of this slot, including calls later today.
+export async function fitsOutcomeQueue(
+  ctx: QueryCtx, tenantId: Id<"tenants">, closerId: Id<"users">, scheduledAt: number,
+) {
+  const { meetings, oldestScanned } = await todayOutcomeQueue(ctx, tenantId, closerId);
+  return (oldestScanned === undefined || scheduledAt > oldestScanned) &&
+    (meetings.length < NEEDS_OUTCOME_LIMIT || scheduledAt > meetings.at(-1)!.scheduledAt);
+}
+
+export async function inOutcomeQueue(ctx: QueryCtx, meeting: Doc<"meetings">) {
+  // The indexed rows survive a change in role or account status. The
+  // assigned user still needs access to the closer's Today page.
+  const closer = await ctx.db.get("users", meeting.assignedCloserId);
+  if (closer?.tenantId !== meeting.tenantId || closer.role !== "closer" ||
+      !closer.isActive || closer.deletedAt || closer.invitationStatus === "pending") return false;
+  const { meetings } = await todayOutcomeQueue(ctx, meeting.tenantId, meeting.assignedCloserId);
+  return meetings.some((m) => m.meetingId === meeting._id);
+}
+
 /**
  * The closer's calls still owed an outcome, newest first: meetings still
  * `scheduled` that start before `before`, whose deal is still the closer's
@@ -294,55 +375,8 @@ export const getMeetingsNeedingOutcome = query({
   handler: async (ctx, { before }) => {
     const { userId, tenantId } = await requireTenantUser(ctx, ["closer"]);
 
-    const candidates = await ctx.db
-      .query("meetings")
-      .withIndex("by_tenantId_and_assignedCloserId_and_status_and_scheduledAt", (q) =>
-        q
-          .eq("tenantId", tenantId)
-          .eq("assignedCloserId", userId)
-          .eq("status", "scheduled")
-          .lt("scheduledAt", before),
-      )
-      .order("desc")
-      .take(NEEDS_OUTCOME_CANDIDATES);
-
-    const meetings = [];
-    for (const meeting of candidates) {
-      if (meetings.length === NEEDS_OUTCOME_LIMIT) {
-        break;
-      }
-      const opportunity = await ctx.db.get("opportunities", meeting.opportunityId);
-      if (
-        !opportunity ||
-        opportunity.tenantId !== tenantId ||
-        opportunity.assignedCloserId !== userId ||
-        !canRecordMeetingOutcome(opportunity)
-      ) {
-        continue;
-      }
-      const program = callProgramLabel(meeting, opportunity.firstBookingProgramName);
-      const eventTypeConfig =
-        program || !opportunity.eventTypeConfigId
-          ? null
-          : await ctx.db.get("eventTypeConfigs", opportunity.eventTypeConfigId);
-      meetings.push({
-        meetingId: meeting._id,
-        scheduledAt: meeting.scheduledAt,
-        durationMinutes: meeting.durationMinutes,
-        leadName: meeting.leadName ?? "Unknown",
-        programName:
-          program ??
-          eventTypeConfig?.displayName ??
-          null,
-      });
-    }
-
-    return {
-      meetings,
-      isPartial:
-        meetings.length === NEEDS_OUTCOME_LIMIT ||
-        candidates.length === NEEDS_OUTCOME_CANDIDATES,
-    };
+    const { meetings, isPartial } = await readOutcomeQueue(ctx, tenantId, userId, before);
+    return { meetings, isPartial };
   },
 });
 
