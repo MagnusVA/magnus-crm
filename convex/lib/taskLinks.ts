@@ -4,7 +4,8 @@ import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { returnForm } from "../calvana/links";
 import { calendlyDisconnected, checkNewBooking, selectedProvider } from "./bookingProvider";
 import { loadFollowedMeeting } from "./followedMeeting";
-import { bookingUrlKey } from "./closerLinks";
+import { bookingUrlKey, calendarHolderUri, isCalendlyHost } from "./closerLinks";
+import { calendlyConnected, getTenantCalendlyConnectionState } from "./tenantCalendlyConnection";
 import { isCalendlyBookable } from "./bookingSetup/coverage";
 import { personalCalendarMissing } from "./outcomeCores";
 
@@ -26,9 +27,32 @@ export async function calendlyReturnCheck(ctx: Reader, tenantId: Id<"tenants">) 
       if (key) known.set(key, known.get(key) || isCalendlyBookable(config));
     }
   }
-  return (url: string | undefined) => {
+  return (url: string | undefined, requiredHost?: string) => {
     const key = bookingUrlKey(url);
-    return key !== null && (known.get(key) ?? configs.length <= 500);
+    if (!key) return false;
+    if (!requiredHost) return known.get(key) ?? configs.length <= 500;
+    // An older personal page can still work after the closer changes their
+    // default. Require an unambiguous active owner for the saved address.
+    if (configs.length > 500) return false;
+    const matches = configs.filter((c) => isCalendlyBookable(c) &&
+      bookingUrlKey(c.calendlySchedulingUrl) === key);
+    return matches.length > 0 && matches.every((c) =>
+      c.notSalesCallAt === undefined && calendarHolderUri(c) === requiredHost);
+  };
+}
+
+// Preview and copy use the same check. Only Calendly's single-use URLs
+// lack a reusable event page to match against the synced host catalog.
+export async function calendlyFallbackCheck(ctx: Reader, tenantId: Id<"tenants">) {
+  const connected = calendlyConnected(await getTenantCalendlyConnectionState(ctx, tenantId));
+  const available = connected ? await calendlyReturnCheck(ctx, tenantId) : null;
+  return (saved: string | undefined, closer: Doc<"users">) => {
+    if (!available || !saved || !bookingUrlKey(saved)) return null;
+    const url = new URL(saved);
+    if (url.protocol !== "https:" || !isCalendlyHost(url.hostname)) return null;
+    if (url.pathname.startsWith("/d/") && !url.searchParams.has("utm_source"))
+      return available(saved) ? "single" : null;
+    return closer.calendlyUserUri && available(saved, closer.calendlyUserUri) ? "personal" : null;
   };
 }
 
@@ -39,6 +63,7 @@ export async function returnTarget(
   deal: Doc<"opportunities">,
   closerId: Id<"users">,
   admin = false,
+  pending?: Doc<"followUps">,
 ): Promise<Target> {
   const tenant = await ctx.db.get("tenants", deal.tenantId);
   if (!tenant) throw new ConvexError("Workspace unavailable.");
@@ -58,9 +83,16 @@ export async function returnTarget(
   const version = tenant.bookingProviderVersion ?? 0;
   if (provider === "calvana") {
     const form = await returnForm(ctx, deal, closerId);
-    if (!form)
-      throw new ConvexError("Set up a Calvana return form for this closer in Booking → Hosts & links.");
-    return { base: form.url, formId: form.formId, closerId, version };
+    if (form && (!pending?.calvanaFormId || pending.calvanaFormId === form.formId)) {
+      return { base: form.url, formId: form.formId, closerId, version };
+    }
+    // Only a validated pending task can reuse an existing Calendly destination.
+    // Copying a Calvana form records its ID but leaves the original URL intact.
+    if (pending?.schedulingLinkUrl) {
+      const fallback = await calendlyFallbackCheck(ctx, tenant._id);
+      if (fallback(pending.schedulingLinkUrl, closer)) return { base: pending.schedulingLinkUrl, closerId, version };
+    }
+    throw new ConvexError("Set up a Calvana return form for this closer in Booking → Hosts & links.");
   }
   if (!closer.personalEventTypeUri) {
     if (admin) throw new Error("Assigned closer has no personal event type URI configured");
@@ -153,12 +185,11 @@ export async function pendingLink(ctx: Reader, task: Doc<"followUps">) {
   if (missed && !task.sourceMeetingId) return null;
   let target: Target;
   try {
-    target = await returnTarget(ctx, deal, task.closerId);
+    target = await returnTarget(ctx, deal, task.closerId, false, task);
   } catch (error) {
     if (error instanceof ConvexError) return null;
     throw error;
   }
-  if (target.formId && task.calvanaFormId && task.calvanaFormId !== target.formId) return null;
   const link = buildTaskLink(
     target,
     deal._id,

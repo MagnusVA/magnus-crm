@@ -299,6 +299,15 @@ export async function getStoredTenantCalendlyConnection(
     .first();
 }
 
+export function calendlyConnected(grant: TenantCalendlyConnectionState | null) {
+  return !!(
+    grant?.refreshToken &&
+    grant.webhookSecret &&
+    grant.webhookUri &&
+    (!grant.connectionStatus || grant.connectionStatus === "connected")
+  );
+}
+
 export async function getTenantCalendlyConnectionState(
   ctx: DbReaderCtx,
   tenantId: Id<"tenants">,

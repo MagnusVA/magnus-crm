@@ -1,16 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { guardDealIn, guardHarness } from "../../tests/dealGuardFixtures";
-import { api } from "../_generated/api";
+import { bookingPayload } from "../../tests/bookingHarness";
+import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import type { Mappings } from "../calvana/schema";
 
 const NOW = Date.parse("2026-12-14T15:00:00Z");
+const otherHost = "https://api.calendly.com/users/other";
 const calendlyUrl = "https://calendly.com/closer/call";
 const returnUrl = "https://calvana.com/book/studio/return-blue";
 const returnFormId = "frm_return_blue";
 const unavailable = "The booking link changed or is no longer available.";
 const { preview, copy } = api.closer.taskLinks;
-const { select, pause } = api.calvana.settings;
+const { select, pause, previewSwitch } = api.calvana.settings;
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -25,10 +27,11 @@ afterEach(() => {
 async function fixture() {
   const h = await guardHarness();
   const { t, tenantId, programId, closerId, adminId } = h;
-  await t.run(async ({ db }) => {
+  const secondCloserId = await t.run(async ({ db }) => {
     const otherCloserId = await db.insert("users", {
       tenantId,
       workosUserId: "user_other_closer",
+      calendlyUserUri: otherHost,
       email: "other-closer@example.com",
       role: "closer",
       isActive: true,
@@ -136,10 +139,14 @@ async function fixture() {
       displayName: "Program",
       calendlyEventTypeUri: "https://api.calendly.com/event_types/program",
       bookingBaseUrl: calendlyUrl,
+      calendlySchedulingUrl: calendlyUrl,
+      calendlyOwnerUri: (await db.get("users", closerId))!.calendlyUserUri,
+      calendlySyncStatus: "active",
       bookingProgramId: programId,
       bookingProgramMappingStatus: "mapped",
       createdAt: NOW,
     });
+    return otherCloserId;
   });
 
   async function deal(status: "scheduled" | "no_show" | "payment_received", pending = false) {
@@ -160,9 +167,21 @@ async function fixture() {
     return { opportunityId, meetingId };
   }
 
+  async function removeReturnForm() {
+    const conn = await t.run(({ db }) => db.query("calvanaConnections").unique());
+    if (!conn?.mappings) throw new Error("Missing mapping fixture");
+    const mappings = conn.mappings;
+    await t.run(({ db }) => db.patch("calvanaConnections", conn._id, {
+      mappings: { ...mappings, forms: mappings.forms.filter((form) => form.formId !== returnFormId) },
+    }));
+    return () => t.run(({ db }) => db.patch("calvanaConnections", conn._id, { mappings }));
+  }
+
   return {
     ...h,
+    secondCloserId,
     deal,
+    removeReturnForm,
     switchToCalvana: () => h.admin.mutation(select, { provider: "calvana", expectedVersion: 0 }),
     otherCloser: t.withIdentity({ subject: "user_other_closer", org_id: "org_test" }),
     outsider: t.withIdentity({ subject: "user_outsider", org_id: "org_other" }),
@@ -170,6 +189,17 @@ async function fixture() {
 }
 
 type Harness = Awaited<ReturnType<typeof fixture>>;
+
+async function deliverBooking(h: Harness, payload: ReturnType<typeof bookingPayload>, tracking?: Record<string, string>) {
+  const created_at = new Date(NOW + 5000).toISOString();
+  const rawEventId = await h.t.mutation(internal.webhooks.calendlyMutations.persistRawEvent, {
+    tenantId: h.tenantId,
+    calendlyEventUri: payload.uri,
+    eventType: "invitee.created",
+    payload: JSON.stringify({ created_at, payload: { ...payload, created_at, tracking } }),
+  });
+  await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId: rawEventId! });
+}
 
 function expectCalvanaLink(
   value: string,
@@ -238,6 +268,9 @@ describe("pending booking links", () => {
     });
     const version = await h.switchToCalvana();
     await expect(h.closer.query(preview, { followUpId })).resolves.toMatchObject({ version });
+    await h.removeReturnForm();
+    await expect(h.closer.query(preview, { followUpId })).resolves.toBeNull();
+    await expect(h.closer.mutation(copy, { followUpId, version })).rejects.toThrow(unavailable);
   });
 
   it("refreshes a pending Calendly no-show link across provider changes and pause", async () => {
@@ -307,39 +340,201 @@ describe("pending booking links", () => {
     expect(await read()).toEqual(afterCopy);
   });
 
-  it("requires a matching return form on switch and hides the link if coverage later changes", async () => {
+  it("warns about a missing return form and keeps the original Calendly link after switching and resuming", async () => {
     const h = await fixture();
     const args = await h.deal("scheduled");
-    const { followUpId } = await h.closer.mutation(
+    const { followUpId, schedulingLinkUrl } = await h.closer.mutation(
       api.closer.followUpMutations.createSchedulingLinkFollowUp,
       args,
     );
-    const conn = await h.t.run(({ db }) => db.query("calvanaConnections").unique());
-    if (!conn?.mappings) throw new Error("Missing mapping fixture");
-    const configure = (mappings: Mappings) =>
-      h.t.run(({ db }) => db.patch("calvanaConnections", conn._id, { mappings }));
-    const incomplete = {
-      ...conn.mappings,
-      forms: conn.mappings.forms.filter((form) => form.formId !== returnFormId),
-    };
-    await configure(incomplete);
-    await expect(h.switchToCalvana()).rejects.toThrow("Set up a return link");
-    expect((await h.closer.query(preview, { followUpId }))?.url).toContain(calendlyUrl);
-    await configure(conn.mappings);
-    const version = await h.switchToCalvana();
-    await configure(incomplete);
+    const restore = await h.removeReturnForm();
+    const closerName = "Alex Rivera";
+    await h.t.run(({ db }) => db.patch("users", h.closerId, { fullName: closerName }));
+
+    const review = await h.admin.query(previewSwitch, { provider: "calvana" });
+    expect(review.blocking).toEqual([]);
+    expect(review.pending).toBe(0);
+    expect(review.warnings).toEqual(expect.arrayContaining([expect.stringContaining(closerName)]));
+
+    expect(review.warnings[0]).toContain("Use the saved Calendly link");
+    const pausedVersion = await h.admin.mutation(pause, { paused: true, expectedVersion: 0 });
+    const switchedVersion = await h.admin.mutation(select, {
+      provider: "calvana",
+      expectedVersion: pausedVersion,
+    });
     await expect(h.closer.query(preview, { followUpId })).resolves.toBeNull();
-    await expect(h.admin.mutation(copy, { followUpId, version })).rejects.toThrow(unavailable);
-    const detail = await h.closer.query(api.closer.reminderDetail.getReminderDetail, { followUpId });
-    expect(detail?.followUp).toMatchObject({ status: "pending" });
-    expect(detail?.followUp.schedulingLinkUrl).toBeUndefined();
+    await expect(h.admin.mutation(copy, { followUpId, version: switchedVersion })).rejects.toThrow(unavailable);
+
+    const version = await h.admin.mutation(pause, { paused: false, expectedVersion: switchedVersion });
+    await expect(h.closer.query(preview, { followUpId })).resolves.toEqual({ url: schedulingLinkUrl, version });
+    await expect(h.closer.mutation(copy, { followUpId, version: switchedVersion })).rejects.toThrow(unavailable);
+    await expect(h.otherCloser.query(preview, { followUpId })).resolves.toBeNull();
+    await expect(h.otherCloser.mutation(copy, { followUpId, version })).rejects.toThrow(unavailable);
+    await expect(h.closer.mutation(copy, { followUpId, version })).resolves.toBe(schedulingLinkUrl);
+    await expect(h.admin.mutation(copy, { followUpId, version })).resolves.toBe(schedulingLinkUrl);
+
     const other = await h.deal("scheduled");
     await expect(
       h.closer.mutation(api.closer.followUpMutations.createSchedulingLinkFollowUp, other),
     ).rejects.toThrow("Set up a Calvana return form");
     expect(await h.t.run(({ db }) => db.query("followUps").take(2))).toMatchObject([
-      { _id: followUpId, status: "pending" },
+      { _id: followUpId, status: "pending", schedulingLinkUrl },
     ]);
+
+    await restore();
+    const refreshed = await h.closer.query(preview, { followUpId });
+    if (!refreshed) throw new Error("Calvana return link unavailable");
+    expectCalvanaLink(refreshed.url, args.opportunityId, "follow_up", followUpId);
+  });
+
+  it("copies the saved Calendly no-show link after a copied Calvana form is removed", async () => {
+    const h = await fixture();
+    const args = await h.deal("no_show");
+    const { followUpId, schedulingLinkUrl } = await h.closer.mutation(
+      api.closer.noShowActions.createNoShowRescheduleLink,
+      args,
+    );
+    const version = await h.switchToCalvana();
+    const calvana = await h.closer.mutation(copy, { followUpId, version });
+    expectCalvanaLink(calvana, args.opportunityId, "noshow_resched", args.meetingId);
+
+    await h.removeReturnForm();
+    await expect(h.closer.query(preview, { followUpId })).resolves.toEqual({ url: schedulingLinkUrl, version });
+    await expect(h.closer.mutation(copy, { followUpId, version })).resolves.toBe(schedulingLinkUrl);
+    expect(await h.t.run(({ db }) => db.get("followUps", followUpId))).toMatchObject({
+      calvanaFormId: returnFormId,
+      schedulingLinkUrl,
+    });
+
+    const config = await h.t.run(({ db }) => db.query("eventTypeConfigs").unique());
+    if (!config) throw new Error("Missing Calendly event fixture");
+    await h.t.run(({ db }) => db.patch("eventTypeConfigs", config._id, { calendlySyncStatus: "inactive" }));
+    await expect(h.closer.query(preview, { followUpId })).resolves.toBeNull();
+    await expect(h.closer.mutation(copy, { followUpId, version })).rejects.toThrow(unavailable);
+  });
+
+  it("warns and refuses a current personal page synced to another host", async () => {
+    const h = await fixture();
+    const { followUpId } = await h.closer.mutation(
+      api.closer.followUpMutations.createSchedulingLinkFollowUp, await h.deal("scheduled"),
+    );
+    await h.removeReturnForm();
+    await h.t.run(async ({ db }) => {
+      const config = (await db.query("eventTypeConfigs").unique())!;
+      await db.patch("eventTypeConfigs", config._id, { calendlyOwnerUri: otherHost });
+    });
+    const review = await h.admin.query(previewSwitch, { provider: "calvana" });
+    expect(review.warnings[0]).toContain("No link available");
+    const version = await h.switchToCalvana();
+    await expect(h.closer.mutation(copy, { followUpId, version })).rejects.toThrow(unavailable);
+  });
+
+  it("keeps a previous personal calendar only while the catalog verifies the same sole closer", async () => {
+    const h = await fixture();
+    const { followUpId, schedulingLinkUrl } = await h.closer.mutation(
+      api.closer.followUpMutations.createSchedulingLinkFollowUp,
+      await h.deal("scheduled"),
+    );
+    const configId = await h.t.run(async ({ db }) => {
+      const config = (await db.query("eventTypeConfigs").unique())!;
+      const closer = (await db.get("users", h.closerId))!;
+      await db.patch("eventTypeConfigs", config._id, {
+        calendlyOwnerUri: closer.calendlyUserUri,
+        calendlySchedulingUrl: "https://calendly.com/closer/different",
+        calendlySyncStatus: "active",
+      });
+      await db.patch("users", h.closerId, { personalEventTypeUri: "https://calendly.com/closer/new" });
+      return config._id;
+    });
+    await h.removeReturnForm();
+    const review = await h.admin.query(previewSwitch, { provider: "calvana" });
+    expect(review.warnings[0]).toContain("No link available");
+    const version = await h.switchToCalvana();
+    await expect(h.closer.query(preview, { followUpId })).resolves.toBeNull();
+    await h.t.run(({ db }) => db.patch("eventTypeConfigs", configId, { calendlySchedulingUrl: calendlyUrl }));
+    await expect(h.closer.mutation(copy, { followUpId, version })).resolves.toBe(schedulingLinkUrl);
+    await h.t.run(({ db }) => db.patch("eventTypeConfigs", configId, { calendlyPoolingType: "round_robin" }));
+    await expect(h.closer.query(preview, { followUpId })).resolves.toBeNull();
+  });
+
+  it("accepts a delayed Calendly booking with another host when only a manual reminder is pending", async () => {
+    const h = await fixture();
+    const { opportunityId } = await guardDealIn(h, {
+      label: "manual reminder", status: "follow_up_scheduled", source: "calendly", task: "reminder",
+    });
+    const email = await h.t.run(async ({ db }) => {
+      const deal = (await db.get("opportunities", opportunityId))!;
+      const lead = (await db.get("leads", deal.leadId))!;
+      return lead.email;
+    });
+    const payload = bookingPayload("ordinary", email);
+    payload.scheduled_event.event_memberships[0].user = otherHost;
+    vi.setSystemTime(NOW + 10000);
+    await h.switchToCalvana();
+    await deliverBooking(h, payload);
+    expect((await h.t.run(({ db }) => db.get("opportunities", opportunityId)))?.assignedCloserId).toBe(h.secondCloserId);
+  });
+
+  it.each(["other", "missing", "original"].flatMap(host =>
+    ["calvana", "switchback", "original URL", "campaign only"].map(path => ({ host, path })),
+  ))("checks the host of a single-use return ($host, $path)", async ({ host, path }) => {
+    const h = await fixture();
+    const { opportunityId } = await h.deal("scheduled");
+    const deal = await h.t.run(({ db }) => db.get("opportunities", opportunityId));
+    if (!deal) throw new Error("Missing follow-up deal fixture");
+    const savedUrl = "https://calendly.com/d/fixture/single-use?hide_event_type_details=1";
+    const followUpId = await h.t.mutation(internal.closer.followUpMutations.createFollowUpRecord, {
+      tenantId: h.tenantId,
+      opportunityId,
+      leadId: deal.leadId,
+      closerId: h.closerId,
+      schedulingLinkUrl: savedUrl,
+      reason: "closer_initiated",
+    });
+    await expect(h.closer.query(preview, { followUpId })).resolves.toEqual({ url: savedUrl, version: 0 });
+
+    await h.removeReturnForm();
+    const version = await h.switchToCalvana();
+    const copied = await h.closer.mutation(copy, { followUpId, version });
+    const url = new URL(copied);
+    expect(url.origin + url.pathname).toBe("https://calendly.com/d/fixture/single-use");
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({
+      hide_event_type_details: "1",
+      utm_source: "ptdom",
+      utm_medium: "follow_up",
+      utm_campaign: opportunityId,
+      utm_content: followUpId,
+    });
+    await expect(h.closer.query(preview, { followUpId })).resolves.toEqual({ url: copied, version });
+    expect((await h.t.run(({ db }) => db.get("followUps", followUpId)))?.schedulingLinkUrl).toBe(savedUrl);
+
+    const lead = await h.t.run(({ db }) => db.get("leads", deal.leadId));
+    if (path !== "calvana") await h.admin.mutation(select, { provider: "calendly", expectedVersion: version });
+    const payload = bookingPayload("single-use", lead?.email);
+    if (host === "other") payload.scheduled_event.event_memberships[0].user = otherHost;
+    if (host === "missing") payload.scheduled_event.event_memberships = [];
+    if (path === "campaign only") url.searchParams.delete("utm_content");
+    await deliverBooking(h, payload, path === "original URL" ? undefined : Object.fromEntries(url.searchParams));
+    expect((await h.t.run(({ db }) => db.get("opportunities", opportunityId)))?.assignedCloserId).toBe(h.closerId);
+    expect((await h.t.run(({ db }) => db.get("followUps", followUpId)))?.status).toBe(host === "original" ? "booked" : "pending");
+    if (host !== "original") {
+      const { page } = await h.admin.query(api.pipeline.heldBookings.list, {
+        paginationOpts: { cursor: null, numItems: 25 }, status: "blocked",
+      });
+      expect(page).toMatchObject([{ reason: "booking_target_requires_review" }]);
+    }
+  });
+
+  it("does not substitute a Calendly link for a Calvana-origin task when its form is removed", async () => {
+    const h = await fixture();
+    const version = await h.switchToCalvana();
+    const { followUpId } = await h.closer.mutation(
+      api.closer.followUpMutations.createSchedulingLinkFollowUp,
+      await h.deal("scheduled"),
+    );
+    await h.removeReturnForm();
+    await expect(h.closer.query(preview, { followUpId })).resolves.toBeNull();
+    await expect(h.admin.mutation(copy, { followUpId, version })).rejects.toThrow(unavailable);
   });
 
   it.each(["synced", "manual"])(
@@ -355,6 +550,7 @@ describe("pending booking links", () => {
         const closer = (await db.get("users", h.closerId))!;
         const program = (await db.query("eventTypeConfigs").unique())!;
         await db.patch("eventTypeConfigs", program._id, {
+          calendlySchedulingUrl: "https://calendly.com/team/sales",
           bookingBaseUrl: "https://calendly.com/team/sales",
         });
         return db.insert("eventTypeConfigs", {

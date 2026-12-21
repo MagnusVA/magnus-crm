@@ -1654,7 +1654,7 @@ it("a cancellation during a host handoff cannot decide the deal for the original
   expect((await h.state()).receipts[2]).toMatchObject({ state: "applied", reviewedBy: h.adminId });
 });
 
-it("redeems the exact Calendly return and moves it without consuming a second no-show link", async () => {
+it.each(["calendly", "calvana"])("redeems the exact Calendly return with %s selected", async (provider) => {
   const h = await twoSlots();
   const args = { meetingId: h.a._id, opportunityId: h.deal._id };
   await h.closer.mutation(api.closer.noShowActions.markNoShow, { meetingId: h.a._id, reason: "no_response" });
@@ -1663,10 +1663,31 @@ it("redeems the exact Calendly return and moves it without consuming a second no
     await db.patch("users", h.firstId, { personalEventTypeUri: "https://calendly.com/closer/return" });
   });
   const { followUpId } = await h.closer.mutation(api.closer.noShowActions.createNoShowRescheduleLink, args);
-  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { checkedAt: Date.now() }));
-  await expect(
-    h.admin.mutation(api.calvana.settings.select, { provider: "calvana", expectedVersion: 0 }),
-  ).rejects.toThrow("return link");
+  if (provider === "calvana") {
+    await h.t.run(async ({ db }) => {
+      await db.patch("calvanaConnections", h.connectionId, { checkedAt: Date.now() });
+      await db.insert("eventTypeConfigs", {
+        tenantId: h.tenantId,
+        displayName: "Return",
+        calendlyEventTypeUri: "https://api.calendly.com/event_types/return",
+        calendlySchedulingUrl: "https://calendly.com/closer/return",
+        calendlyOwnerUri: (await db.get("users", h.firstId))!.calendlyUserUri,
+        calendlySyncStatus: "active",
+        createdAt: Date.now(),
+      });
+      await db.insert("tenantCalendlyConnections", {
+        tenantId: h.tenantId,
+        connectionStatus: "connected",
+        calendlyRefreshToken: "fixture-refresh",
+        calendlyWebhookSigningKey: "fixture-signing",
+        calendlyWebhookUri: "https://api.calendly.com/webhook_subscriptions/fixture",
+      });
+    });
+    const review = await h.admin.query(api.calvana.settings.previewSwitch, { provider });
+    expect(review.blocking).toEqual([]);
+    expect(review.warnings).toHaveLength(1);
+    await h.admin.mutation(api.calvana.settings.select, { provider, expectedVersion: 0, confirmation: review.confirmation });
+  }
   const link = await h.closer.query(api.closer.taskLinks.preview, { followUpId });
   const base = bookingPayload("return-sibling", booking.prospect.email);
   const at = iso(Date.now() + 5000);
@@ -1694,6 +1715,13 @@ it("redeems the exact Calendly return and moves it without consuming a second no
 
   vi.setSystemTime(h.b.scheduledAt);
   await h.closer.mutation(api.closer.noShowActions.markNoShow, { meetingId: h.b._id, reason: "no_response" });
+  if (provider === "calvana") {
+    await expect(h.closer.mutation(api.closer.noShowActions.createNoShowRescheduleLink, {
+      meetingId: h.b._id,
+      opportunityId: h.deal._id,
+    })).rejects.toThrow("Set up a Calvana return form");
+    return;
+  }
   const other = await h.closer.mutation(api.closer.noShowActions.createNoShowRescheduleLink, {
     meetingId: h.b._id,
     opportunityId: h.deal._id,
