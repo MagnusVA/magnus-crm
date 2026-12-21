@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { bookingHarness } from "../../tests/bookingHarness";
 import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
+import { patchMeetingLifecycle } from "../lib/meetingLifecycle";
 import { sha256Hex } from "../lib/secretBox";
 import { seal } from "./api";
 import type { CalvanaEventType } from "./events";
@@ -759,3 +760,131 @@ it.each(["scheduled", "cancelled"])(
     }
   },
 );
+
+it("keeps a signed hold visible behind more than fifty historical snapshots", async () => {
+  const h = await fixture();
+  const urgent = await h.t.run(async ({ db }) => {
+    const base = {
+      tenantId: h.tenantId, workspaceId, state: "held" as const, receivedAt: now,
+      occurredAt: now - 4 * day,
+    };
+    for (let i = 0; i < 60; i++) {
+      await db.insert("calvanaReceipts", {
+        ...base, eventId: "snapshot:" + i, subjectId: "bkg_" + i, type: "booking.snapshot",
+        revision: -1, baseline: true,
+        proposal: { requiresOwner: false, after: now - 3 * day, status: "scheduled" },
+      });
+    }
+    return db.insert("calvanaReceipts", {
+      ...base, eventId: "evt_urgent", subjectId: "bkg_now", type: "booking.created",
+      revision: 1, receivedAt: now + 1, body: "sealed",
+    });
+  });
+  const status = await h.admin.query(api.calvana.settings.status, {});
+  expect(status.held.map((row) => row.id)).toEqual([urgent]);
+  expect(status).toMatchObject({ historyCount: 50, moreHistory: true, attentionCount: 1 });
+});
+
+it("reveals scoped history evidence on demand without changing the CRM or exposing raw booking data", async () => {
+  const h = await fixture();
+  const remote = {
+    ...booking,
+    prospect: { ...booking.prospect, first_name: "Test", last_name: "Guest", phone: "+12025551000" },
+    start_at: iso(now - 3 * day), end_at: iso(now - 3 * day + hour),
+    attendance: "attended", url_params: { utm_source: "private-tracking" },
+  };
+  await observeBooking(h, remote);
+  const before = await h.state();
+  const id = before.receipts[0]._id;
+  const read = api.calvana.appointmentReview.details;
+  const fetch = stubCalvana((url) => {
+    expect(url.pathname).toBe("/v1/bookings/" + booking.id);
+    return Response.json(remote);
+  });
+  await expect(h.closer.action(read, { id })).rejects.toThrow("Insufficient permissions");
+  const status = await h.admin.query(api.calvana.settings.status, {});
+  const history = await h.admin.query(api.calvana.inboxQueue.list, {
+    group: "history", cutoff: status.cutoff, paginationOpts: { cursor: null, numItems: 10 },
+  });
+  expect(history.page[0]).toMatchObject({ canDismiss: true, proposal: { attendance: "attended" } });
+  expect(JSON.stringify(history)).not.toContain(booking.prospect.email);
+  expect(fetch).not.toHaveBeenCalled();
+  const result = await h.admin.action(read, { id });
+  expect(result).toMatchObject({
+    name: "Test Guest", email: booking.prospect.email, phone: remote.prospect.phone,
+    attendance: "attended", program: "Sales", matches: [], stale: null,
+  });
+  expect(JSON.stringify(result)).not.toContain("private-tracking");
+  expect(JSON.stringify(result)).not.toContain(apiKey);
+  expect(await h.state()).toEqual(before);
+  stubCalvana(() => Response.json({ ...remote, host: { id: "mem_other" } }));
+  expect((await h.admin.action(read, { id })).stale).toContain("changed in Calvana");
+  stubCalvana(() => Response.json({ ...remote, id: "bkg_another" }));
+  await expect(h.admin.action(read, { id })).rejects.toThrow("review changed");
+  await h.admin.mutation(api.calvana.inbox.dismissHistory, { ids: [id] });
+  await observeBooking(h, remote);
+  expect(await h.state()).toMatchObject({ meetings: [], deals: [], receipts: [{ state: "ignored" }] });
+});
+
+it("discards private details if the receipt changes during a Calvana read", async () => {
+  const h = await fixture();
+  await observeBooking(h, booking);
+  const id = (await h.state()).receipts[0]._id;
+  const started = deferred<void>();
+  const result = deferred<Response>();
+  stubCalvana(() => { started.resolve(); return result.promise; });
+  const reading = h.admin.action(api.calvana.appointmentReview.details, { id });
+  await started.promise;
+  await h.admin.mutation(api.calvana.inbox.review, { id, decision: "dismiss" });
+  result.resolve(Response.json(booking));
+  await expect(reading).rejects.toThrow("review changed");
+});
+
+it("reads the signed event locally and warns of a same-time Calendly call", async () => {
+  const h = await trackedBooking();
+  const [meeting] = (await h.state()).meetings;
+  await h.t.run(({ db }) => db.patch("meetings", meeting._id, {
+    bookingProvider: "calendly", calvanaBookingId: undefined, calvanaProspectId: undefined,
+  }));
+  const other = { ...booking, id: "bkg_second", prospect: { ...booking.prospect, id: "pro_second" } };
+  await h.receive(event(8, "booking.created", other));
+  const id = (await h.state()).receipts[1]._id;
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", id, { state: "held" }));
+  const fetch = stubCalvana(() => { throw new Error("Unexpected network request"); });
+  const result = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(result.matches).toMatchObject([{ calls: [{ id: meeting._id, provider: "calendly", sameTime: true, linked: false }] }]);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each(["move", "restore"])("shows the actual closer after a remap for a %s", async (operation) => {
+  const h = await trackedBooking();
+  const [original] = (await h.state()).meetings;
+  const restore = operation === "restore";
+  const remote = restore ? booking : movedBooking;
+  const mapped = await h.t.run(async (ctx) => {
+    const { db } = ctx;
+    const conn = await db.get("calvanaConnections", h.connectionId);
+    const userId = await db.insert("users", {
+      tenantId: h.tenantId, workosUserId: "remapped", role: "closer",
+      fullName: "New closer", email: "remapped@example.com", isActive: true,
+    });
+    if (restore) await patchMeetingLifecycle(ctx, original._id, { status: "canceled", canceledAt: now });
+    await db.patch("users", original.assignedCloserId!, { fullName: "Original closer" });
+    await db.patch("calvanaConnections", h.connectionId, {
+      mappings: { ...conn!.mappings!, hosts: [{ memberId: booking.host.id, userId }] },
+    });
+    return userId;
+  });
+  await observeBooking(h, remote);
+  const [, snapshot] = (await h.state()).receipts;
+  stubCalvana((url) => url.pathname === "/v1/events" ? page() : Response.json(remote));
+  await expect(h.admin.action(api.calvana.appointmentReview.details, { id: snapshot._id }))
+    .resolves.toMatchObject({ closer: restore ? "New closer" : "Original closer", meetingId: original._id, stale: null });
+  const owner = await makeOwner(h);
+  await owner.mutation(api.calvana.inbox.review, { id: snapshot._id, decision: "retry" });
+  await h.process(snapshot._id);
+  const after = await h.state();
+  expect(after.receipts[1].state, after.receipts[1].reason).toBe("applied");
+  expect(after.meetings.find((m) => m.status === "scheduled")?.assignedCloserId)
+    .toBe(restore ? mapped : original.assignedCloserId);
+});

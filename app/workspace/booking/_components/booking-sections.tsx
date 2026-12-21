@@ -1,12 +1,13 @@
 "use client";
 
-import { createContext, useContext, useEffect, useRef, type ComponentProps, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
 import { useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import type { BookingProvider } from "@/convex/calvana/schema";
 import { bookingView, calendlyHref, sectionHref, sectionLabel, SECTIONS, type BookingSection } from "@/lib/booking-setup/navigation";
+import { useNow } from "@/hooks/use-now";
 import { cn } from "@/lib/utils";
 
 type BookingView = {
@@ -33,10 +34,22 @@ export function CalendlyLink({ href, ...props }: ComponentProps<typeof Link>) {
   return <Link {...props} href={typeof href === "string" ? calendlyHref(href, preview) : href} />;
 }
 
-export function BookingSections({ section, problems = 0, inbox = 0, children }: {
+// Keep the previous subscription while the next minute loads. A clock
+// refresh must not unmount an open setup or appointment review.
+export function useBookingStatus() {
+  const minute = Math.floor(useNow() / 60_000);
+  const [previous, setPrevious] = useState(minute);
+  const current = useQuery(api.calvana.settings.status, { minute });
+  const pending = useQuery(api.calvana.settings.status, minute === previous ? "skip" : { minute: previous });
+  if (current && minute !== previous) setPrevious(minute);
+  return current ?? pending;
+}
+
+export function BookingSections({ section, problems = 0, inbox = 0, moreInbox = false, children }: {
   section: BookingSection;
   problems?: number;
   inbox?: number;
+  moreInbox?: boolean;
   children?: ReactNode;
 }) {
   const { provider, preview, needsAttention } = useBookingView();
@@ -73,7 +86,7 @@ export function BookingSections({ section, problems = 0, inbox = 0, children }: 
             {sectionLabel(key, provider)}
             {count > 0 && (
               <span className={cn("rounded bg-board-foreground/8 px-1.5 py-0.5 text-xs tabular-nums", key === "coverage" ? "text-board-danger" : "text-warning")}>
-                {count}
+                {key === "inbox" && moreInbox ? count + "+" : count}
               </span>
             )}
             {key === "providers" && needsAttention && (

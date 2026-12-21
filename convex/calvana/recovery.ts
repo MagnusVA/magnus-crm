@@ -1,7 +1,8 @@
+import { paginationOptsValidator } from "convex/server";
 import { ConvexError, v } from "convex/values";
 import { z } from "zod";
 import { internal } from "../_generated/api";
-import type { Doc } from "../_generated/dataModel";
+import type { Doc, Id } from "../_generated/dataModel";
 import {
   action,
   internalMutation,
@@ -11,6 +12,7 @@ import {
   type QueryCtx,
 } from "../_generated/server";
 import { getCalvana, requireBookingAdmin, selectedProvider } from "../lib/bookingProvider";
+import { LIVE_QUERY_BYTE_BUDGET } from "../lib/liveQueryBounds";
 import { requireIdentity } from "../requireIdentity";
 import { providerError, request } from "./api";
 import { CalvanaError } from "./client";
@@ -18,6 +20,7 @@ import { objectState } from "./inbox";
 import { formLinks } from "./links";
 
 const item = { id: v.id("calvanaObjects") };
+const PAGE_SIZE = 50;
 const unavailable = () => new ConvexError("This unfinished form is no longer available.");
 type Attempt = Doc<"calvanaObjects">;
 
@@ -28,6 +31,13 @@ async function access(ctx: QueryCtx, tenant: Doc<"tenants">) {
   if (!conn?.mappings) return null;
   const forms = (await formLinks(ctx, tenant._id)).filter((f) => f.purpose !== "return");
   return { conn, forms, version: tenant.bookingProviderVersion ?? 0 };
+}
+
+function attemptsByRecoveryTime(ctx: QueryCtx, tenantId: Id<"tenants">) {
+  return ctx.db
+    .query("calvanaObjects")
+    .withIndex("by_tenantId_and_recoveryAt", (q) => q.eq("tenantId", tenantId).gt("recoveryAt", 0))
+    .order("desc");
 }
 
 async function eligible(ctx: QueryCtx, row: Attempt, scope: NonNullable<Awaited<ReturnType<typeof access>>>) {
@@ -69,15 +79,27 @@ export const list = query({
     const { tenant } = await requireBookingAdmin(ctx);
     const scope = await access(ctx, tenant);
     if (!scope) return [];
-    const candidates = await ctx.db
-      .query("calvanaObjects")
-      .withIndex("by_tenantId_and_recoveryAt", (q) =>
-        q.eq("tenantId", scope.conn.tenantId).gt("recoveryAt", 0),
-      )
-      .order("desc")
-      .take(50);
+    const candidates = await attemptsByRecoveryTime(ctx, scope.conn.tenantId).take(PAGE_SIZE);
     const rows = await Promise.all(candidates.map((row) => eligible(ctx, row, scope)));
     return rows.filter((row) => row !== null);
+  },
+});
+
+export const page = query({
+  args: { paginationOpts: paginationOptsValidator },
+  handler: async (ctx, { paginationOpts }) => {
+    const { tenant } = await requireBookingAdmin(ctx);
+    const scope = await access(ctx, tenant);
+    if (!scope?.forms.length) return { page: [], isDone: true, continueCursor: "" };
+    const result = await attemptsByRecoveryTime(ctx, scope.conn.tenantId).paginate({
+      ...paginationOpts,
+      numItems: Math.min(paginationOpts.numItems, PAGE_SIZE),
+      maximumRowsRead: PAGE_SIZE * 2,
+      maximumBytesRead: LIVE_QUERY_BYTE_BUDGET,
+    });
+    // Keep the candidate cursor even when every row on this page is ineligible.
+    const rows = await Promise.all(result.page.map((row) => eligible(ctx, row, scope)));
+    return { ...result, page: rows.filter((row) => row !== null) };
   },
 });
 

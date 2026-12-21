@@ -441,7 +441,7 @@ function ConnectCard({
  * the workspace with Calvana selected, and the page then opens it.
  */
 function CalvanaPanel({ test, onTest }: { test: CalvanaTest; onTest: (test: NonNullable<CalvanaTest>) => void }) {
-  const status = useQuery(api.calvana.settings.status);
+  const status = useQuery(api.calvana.settings.status, {});
   const now = useNow();
 
   if (status === undefined) {

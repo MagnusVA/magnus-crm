@@ -19,6 +19,7 @@ import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaEvent } from "./eve
 import { verifyCalvanaSignature } from "./signature";
 import { z } from "zod";
 import { normalizeEmail, normalizePhone, isPlaceholderEmail } from "../lib/normalization";
+import { hasRelatedWork, historyAge, optionalImport, outstandingCreate } from "./inboxQueue";
 import { correlate } from "./commands";
 import { blockedReason } from "../pipeline/blocked";
 import { CHANGED_ROUTE, LATE_BOOKING, OUTSIDE_BOOKING_WINDOW } from "./bookings";
@@ -547,19 +548,41 @@ export const review = mutation({
     if (retry && row.proposal?.setupVersion !== setupVersion) {
       throw new ConvexError("The booking details changed. Open the appointment again before approving it.");
     }
+    if (!retry) return dismiss(ctx, row, userId);
     await ctx.db.patch("calvanaReceipts", id, {
-      state: retry ? "pending" : "ignored",
-      attempts: 0,
-      body: retry ? row.body : undefined,
-      reviewedBy: userId,
-      reviewedAt: Date.now(),
-      reason: retry ? undefined : row.reason,
+      state: "pending", attempts: 0, reviewedBy: userId, reviewedAt: Date.now(), reason: undefined,
     });
-    if (retry) await schedule(ctx, id);
-    else {
-      if (row.identityKey) await releaseNextHeldBooking(ctx, row, row.identityKey);
-      const next = await first(ctx, row, "pending");
-      if (next) await schedule(ctx, next._id);
+    await schedule(ctx, id);
+  },
+});
+
+async function dismiss(ctx: MutationCtx, row: Receipt, userId: Id<"users">) {
+  await ctx.db.patch("calvanaReceipts", row._id, {
+    state: "ignored", attempts: 0, body: undefined, reviewedBy: userId, reviewedAt: Date.now(),
+  });
+  if (row.identityKey) await releaseNextHeldBooking(ctx, row, row.identityKey);
+  const next = await first(ctx, row, "pending");
+  if (next) await schedule(ctx, next._id);
+}
+
+export const dismissHistory = mutation({
+  args: { ids: v.array(v.id("calvanaReceipts")) },
+  handler: async (ctx, { ids }) => {
+    const { tenant, userId } = await requireBookingAdmin(ctx);
+    if (!ids.length || ids.length > 20 || new Set(ids).size !== ids.length)
+      throw new ConvexError("Select between 1 and 20 different historical imports.");
+    const conn = await getCalvana(ctx, tenant._id);
+    if (!conn || tenant.status !== "active" || await outstandingCreate(ctx, tenant._id))
+      throw new ConvexError("Check the connection and resolve outstanding booking requests first.");
+    const cutoff = Date.now() - historyAge;
+    // All checks and writes share a transaction. Never partly dismiss a stale selection.
+    for (const id of ids) {
+      const row = await ctx.db.get("calvanaReceipts", id);
+      if (!row || row.tenantId !== tenant._id || row.workspaceId !== conn.workspaceId ||
+          !optionalImport(row, cutoff) || await hasRelatedWork(ctx, row))
+        throw new ConvexError("One or more appointments need another review. Nothing was dismissed.");
+      await dismiss(ctx, row, userId);
     }
+    return ids.length;
   },
 });

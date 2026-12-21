@@ -58,7 +58,7 @@ function upcoming(status: ProviderStatus, provider: Provider) {
 function navigationState(status: ProviderStatus, provider: Provider) {
   if (provider === "calvana") {
     if (status.calvana?.syncError) return { text: "Needs repair", color: "text-danger-ink" };
-    if (status.held.length || status.cancellations.length)
+    if (status.attentionCount || status.moreAttention)
       return { text: "Review needed", color: "text-warning-ink" };
     if (status.pending) return { text: "Testing" };
   }

@@ -189,6 +189,9 @@ export const calvanaTables = {
         beforeHost: v.optional(v.string()),
         after: v.optional(v.number()),
         afterHost: v.optional(v.string()),
+        calendar: v.optional(v.string()),
+        form: v.optional(v.string()),
+        attendance: v.optional(v.string()),
         afterCloser: v.optional(v.string()),
         program: v.optional(v.string()),
         setupVersion: v.optional(v.number()),
@@ -205,6 +208,11 @@ export const calvanaTables = {
     waitingFor: v.optional(v.id("bookingCommands")),
     identityKey: v.optional(v.string()),
   })
+    // Index the original proposal, including legacy snapshots. Its age changes
+    // without a write, so a stored history flag would go stale.
+    .index("by_inbox", [
+      "tenantId", "state", "waitingFor", "baseline", "proposal.requiresOwner", "reviewedAt", "proposal.after",
+    ])
     .index("by_waitingFor", ["waitingFor"])
     .index("by_tenantId_and_eventId", ["tenantId", "eventId"])
     .index("by_tenantId_and_subjectId_and_revision", ["tenantId", "subjectId", "revision"])
@@ -286,6 +294,7 @@ export const calvanaTables = {
     .index("by_tenantId_and_requestId", ["tenantId", "requestId"])
     .index("by_tenantId_and_lock_and_createdAt", ["tenantId", "lock", "createdAt"])
     .index("by_tenantId_and_providerBookingId", ["tenantId", "providerBookingId"])
+    .index("by_tenantId_and_provider_and_state_and_updatedAt", ["tenantId", "provider", "state", "updatedAt"])
     .index("by_tenantId_and_state", ["tenantId", "state"]),
 
   calvanaBudgets: defineTable({
