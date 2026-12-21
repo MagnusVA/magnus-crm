@@ -25,7 +25,7 @@ type LeadGen = Extract<DealAttributionSource, { kind: "capture" | "respark" }>;
 type Consent = {
   key: string; target: "new" | "qualified"; dealId?: Id<"opportunities">;
   prior?: { dealId: Id<"opportunities">; lostAt: number; canceledAt?: number };
-  original?: { revisions: number[]; copies: number; currentAssignment: boolean };
+  original?: { revisions: number[]; copies: number; currentAssignment: boolean; assignmentNotes?: string[] };
   reopens: boolean; leadGen: LeadGen["kind"][];
 };
 type CreditPlan = { retained: Doc<"dealAttributions">[]; leadGen: LeadGen[] };
@@ -320,7 +320,7 @@ export async function verifiedCredit(ctx: QueryCtx, call: Doc<"meetings">, plan:
         : r.source.kind === "respark" && r.source.itemId === source.itemId)));
 }
 
-function originalTerms(proof: OriginalProof, { row: assignment, copies, hasPriorSetup }: Candidate) {
+function originalTerms(proof: OriginalProof, { row: assignment, copies, hasPriorSetup, assignmentNotes }: Candidate) {
   const [{ row, event }, ...later] = proof.events;
   const p = row.proposal;
   // A queued generic retry can replace a different hold with a person
@@ -339,7 +339,8 @@ function originalTerms(proof: OriginalProof, { row: assignment, copies, hasPrior
   return {
     revisions: proof.events.map(({ row }) => row.revision),
     copies: copies.length,
-    currentAssignment: !hasPriorSetup || missingCloser || missingProgram,
+    currentAssignment: !hasPriorSetup || missingCloser || missingProgram || !!assignmentNotes?.length,
+    ...(assignmentNotes?.length ? { assignmentNotes } : {}),
   };
 }
 
@@ -440,7 +441,7 @@ export async function reviewBooking(
   // the booking ID. The shared candidate key includes setup, actor and copies.
   const leadGen = deal ? [] : await newDealCredit(ctx, lead, bookedAt);
   const key = await sha256Hex(JSON.stringify([
-    proof ? ["reviewed-original", proof.digest, original] : "reviewed-copy",
+    proof ? ["reviewed-original-v2", proof.digest, original] : "reviewed-copy",
     candidate.row.key, lead, aliases.rows, handle, capture, deal, slack, prospect, submission, prior, leadGen,
   ]));
   return {

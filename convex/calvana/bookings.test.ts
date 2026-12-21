@@ -6,6 +6,7 @@ import type { Doc, Id } from "../_generated/dataModel";
 import { sha256Hex } from "../lib/secretBox";
 import { seal } from "./api";
 import { parseCalvanaEvent } from "./events";
+import { approvedRoutes, reviewedOriginalRoute, routeStillMatches } from "./routeHistory";
 import { reconcileBookingFact, recordBookingFact } from "../pipeline/bookingFacts";
 
 const now = Date.parse("2026-12-14T15:00:00Z");
@@ -232,6 +233,159 @@ async function harness({ direct = false, singleHost = false } = {}) {
   }
   return { t, admin, closer, tenantId, ...seeded, receive, apply, state, saveMappings };
 }
+
+type Change = Omit<Doc<"bookingProviderChanges">, "_id" | "_creationTime">;
+
+async function originalAssignment(
+  edit: (history: Change[], current: Doc<"calvanaConnections">) => void,
+  setupVersion?: number,
+) {
+  const h = await harness();
+  return h.t.run(async (ctx) => {
+    const conn = (await ctx.db.get("calvanaConnections", h.connectionId))!;
+    const setup: Change = {
+      tenantId: h.tenantId, userId: h.adminId, version: 1, previous: "calendly", selected: "calendly",
+      paused: false, reason: "setup", changedAt: now - 8_000, mappings: conn.mappings,
+      routes: approvedRoutes(conn, conn.mappings!),
+    };
+    const history = [structuredClone(setup), { ...structuredClone(setup), changedAt: now - 500, version: 2 }];
+    edit(history, conn);
+    for (const entry of history) await ctx.db.insert("bookingProviderChanges", entry);
+    const version = history.at(-1)?.version ?? 0;
+    const route = { hostId: host.id, calendarId: "cal_blue", formId: "frm_strategy" };
+    const receipt = { receivedAt: now - 2_000, proposal: { setupVersion, requiresOwner: false } };
+    const reviewed = await reviewedOriginalRoute(ctx, conn, route, now - 5_000, receipt, version);
+    const strict = await routeStillMatches(ctx, conn, route, now - 5_000);
+    return { reviewed, strict };
+  });
+}
+
+it.each([
+  ["legacy routes", (row: Change) => { row.routes = undefined; }, /routing|calendar/i],
+  ["unassigned host", (row: Change) => { row.mappings!.hosts.shift(); }, /closer/i],
+  ["different host pool", (row: Change) => { row.routes!.calendars[0].hosts.pop(); }, /host/i],
+] as const)("requires a separate decision for an original with %s and keeps ordinary routing strict", async (_, edit, note) => {
+  const result = await originalAssignment(([setup]) => edit(setup));
+  expect(result.strict).toBe(false);
+  expect(result.reviewed).toMatchObject({ hasPriorSetup: true, assignmentNotes: expect.arrayContaining([expect.stringMatching(note)]) });
+});
+
+it.each([
+  ["missing setup details", (c: Change) => { c.mappings = undefined; }],
+  ["unknown form", (c: Change) => { c.mappings!.forms = []; }],
+  ["moved handle", (c: Change) => { c.mappings!.forms[0].handleQuestion = "qst_other"; }],
+  ["changed audience", (c: Change) => { c.mappings!.forms[0].shared = false; }],
+  ["different purpose", (c: Change) => { c.mappings!.forms[0].purpose = "return"; }],
+  ["excluded host", (c: Change) => { c.routes!.calendars[0].hosts.shift(); }],
+  ["missing host pool", (c: Change) => { c.routes!.calendars = []; }],
+  ["calendar removed from form", (c: Change) => { c.routes!.forms[0].calendars = []; }],
+  ["other workspace", (c: Change) => { c.routes!.workspaceId = "wsp_other"; }],
+  ["recorded Direct", (c: Change) => { c.mappings!.calendars[0].programId = null; }],
+  ["closer assigned elsewhere", (c: Change) => { c.mappings!.hosts = [{ ...c.mappings!.hosts[0], memberId: nextHost.id }]; }],
+  ["exact booking boundary", (c: Change) => { c.changedAt = now - 5_000; }],
+  ["overlapping invalidation", (c: Change) => { c.invalidatedAt = now - 5_000; }],
+] as const)("holds a verified original when the booking setup shows %s", async (_, edit) => {
+  expect((await originalAssignment(([setup]) => edit(setup))).reviewed).toEqual(expect.any(String));
+});
+
+it("holds an original when a later approval discovers drift covering the booking", async () => {
+  const result = await originalAssignment(([, latest]) => { latest.invalidatedAt = now - 5_100; });
+  expect(result.reviewed).toMatch(/changed|valid/i);
+});
+
+it("holds a missing unlink revision even across a pause, booking, fresh setup and delayed delivery", async () => {
+  const result = await originalAssignment((rows) => {
+    rows[1].version = 4;
+    rows[1].changedAt = now - 3_000;
+    rows.splice(1, 0, { ...rows[0], changedAt: now - 6_000, version: 3,
+      reason: "pause", paused: true, routes: undefined, mappings: undefined });
+  }, 4);
+  expect(result.reviewed).toMatch(/incomplete|missing/i);
+});
+
+it.each(["switch", "connection", "pause"] as const)("checks the setup that preceded a proposal at a %s version", async (reason) => {
+  const result = await originalAssignment((rows) => {
+    rows[1].version = 3;
+    rows.splice(1, 0, { ...rows[0], changedAt: now - 3_000, version: 2,
+      reason, selected: "calvana", routes: undefined, mappings: undefined });
+  }, 2);
+  expect(result.reviewed).toMatchObject({ hasPriorSetup: true, assignmentNotes: [] });
+});
+
+it("checks both proven intervals even when a fresh setup superseded a later unlink", async () => {
+  const result = await originalAssignment((rows) => {
+    rows[1].version = 4;
+    rows[1].changedAt = now - 3_000;
+    rows.splice(1, 0, { ...rows[0], changedAt: now - 4_000, version: 2, reason: "switch",
+      selected: "calvana", routes: undefined, mappings: undefined });
+  }, 4);
+  expect(result.reviewed).toMatchObject({ hasPriorSetup: true, assignmentNotes: [] });
+});
+
+it("doesn’t spend the history budget on changes after the original proposal", async () => {
+  const result = await originalAssignment((rows) => {
+    rows[1].changedAt = now - 3_000;
+    for (let i = 4; i < 35; i++) rows.push({ ...rows[1], version: i, changedAt: now - 500 + i });
+  }, 2);
+  expect(result.reviewed).toMatchObject({ hasPriorSetup: true, assignmentNotes: [] });
+});
+
+it("holds for a conflicting assignment during an unversioned review even if a later setup restored it", async () => {
+  const result = await originalAssignment((rows) => {
+    const changed = structuredClone(rows[1]);
+    changed.changedAt = now - 1_000;
+    changed.mappings!.calendars[0].programId = null;
+    rows[1].version = 3;
+    rows.splice(1, 0, changed);
+  });
+  expect(result.reviewed).toMatch(/program/i);
+});
+
+it("discloses a missing program at processing even when it was known at booking", async () => {
+  const result = await originalAssignment(([, later]) => {
+    later.changedAt = now - 3_000;
+    later.mappings!.calendars = [];
+    later.routes!.calendars = [];
+  }, 2);
+  expect(result.reviewed).toMatchObject({
+    assignmentNotes: expect.arrayContaining([expect.stringMatching(/review|processed/i)]),
+  });
+});
+
+it.each([0, 1, 3, -1, 1.5])("holds an impossible proposal version (%s) for an original", async (version) => {
+  const result = await originalAssignment(([, later]) => { later.changedAt = now - 3_000; }, version);
+  expect(result.reviewed).toEqual(expect.any(String));
+});
+
+it("accepts zero only before any recorded change, and does not infer prior approval", async () => {
+  const result = await originalAssignment((rows) => { rows.shift(); rows[0].version = 1; }, 0);
+  expect(result.reviewed).toMatchObject({ hasPriorSetup: false });
+});
+
+it.each([false, true])("checks a pre-setup proposal through a pause and reconnect (missing resume %s)", async (missing) => {
+  const result = await originalAssignment((rows) => {
+    const connection: Change = { ...rows[0], reason: "connection", routes: undefined, mappings: undefined };
+    rows.splice(0, rows.length, connection,
+      { ...connection, version: 2, changedAt: now - 4_000, reason: "pause", paused: true },
+      { ...connection, version: 3, changedAt: now - 3_000, reason: "pause" },
+      { ...connection, version: 4, changedAt: now - 2_500 });
+    if (missing) rows.splice(2, 1);
+  }, 4);
+  if (missing) expect(result.reviewed).toMatch(/incomplete/i);
+  else expect(result.reviewed).toMatchObject({ hasPriorSetup: false, assignmentNotes: [] });
+});
+
+it("checks possible unversioned destinations without treating a later host pool as booking-time evidence", async () => {
+  const result = await originalAssignment(([, later]) => { later.routes!.calendars[0].hosts.shift(); });
+  expect(result.reviewed).toMatchObject({ assignmentNotes: expect.arrayContaining([expect.stringMatching(/version/i)]) });
+});
+
+it("keeps originals held when the bounded setup history cannot reach the present", async () => {
+  const result = await originalAssignment((rows) => {
+    for (let i = 3; i <= 25; i++) rows.push({ ...rows[1], version: i, changedAt: now - 500 + i });
+  });
+  expect(result.reviewed).toMatch(/incomplete|too long/i);
+});
 
 async function expectRouteReview(
   h: Awaited<ReturnType<typeof harness>>,

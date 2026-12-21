@@ -151,7 +151,7 @@ function Result({ id, zone, retry, busy, lock }: {
   const [error, setError] = useState("");
   useEffect(() => {
     let active = true;
-    void Promise.resolve().then(() => active ? lookup({ id, reviewOriginals: true }) : undefined).then((value) => {
+    void Promise.resolve().then(() => active ? lookup({ id, reviewOriginals: true, reviewRouteGaps: true }) : undefined).then((value) => {
       if (active && value) setInfo(value);
     }, (e) => {
       if (active) setError(getErrorMessage(e, "Couldn’t check this booking. Check the Calvana connection and try again."));
@@ -411,6 +411,7 @@ function ImportPlan({ info, plan, person, zone, busy, run }: {
   const priorHref = prior && `/workspace/leads-customers/${person.id}?opportunityId=${prior.dealId}`;
   const leadGen = plan.target === "new" ? plan.leadGen ?? [] : [];
   const original = plan.original;
+  const notes = original?.assignmentNotes ?? [];
 
   useEffect(() => {
     if (review) prompt.current?.focus();
@@ -476,10 +477,18 @@ function ImportPlan({ info, plan, person, zone, busy, run }: {
           This booking returns {displayName} to Open. Magnus previously marked this person Unresponsive automatically.
         </p>
       )}
-      {original?.currentAssignment && (
-        <p className="font-medium">
-          Magnus couldn’t verify the full assignment at booking time. Confirming this import approves the closer and program shown above.
-        </p>
+      {original && (original.currentAssignment || notes.length > 0) && (
+        <div className="grid gap-1">
+          {notes.length > 0 && (
+            <ul className="grid list-disc gap-0.5 pl-5">
+              {notes.map((note, i) => <li key={i}>{note}</li>)}
+            </ul>
+          )}
+          <p className="font-medium">
+            {original.currentAssignment && !notes.length && "Magnus couldn’t verify the full assignment at booking time. "}
+            Confirming this import approves the closer and program shown above.
+          </p>
+        </div>
       )}
       <p className="text-[13px] text-muted-foreground">
         {plan.target === "qualified" && "The deal keeps its setter credit. "}
