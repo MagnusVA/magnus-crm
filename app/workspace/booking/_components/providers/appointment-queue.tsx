@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { useMutation, usePaginatedQuery } from "convex/react";
 import type { FunctionArgs } from "convex/server";
@@ -22,6 +22,7 @@ import type { ProviderStatus } from "./booking-provider-card";
 import type { InboxRow } from "./appointment-dialog";
 
 export const AppointmentDialog = dynamic(() => import("./appointment-dialog"));
+const BookingCheckDialog = dynamic(() => import("./booking-check-dialog"));
 const queue = api.calvana.inboxQueue;
 type Group = FunctionArgs<typeof queue.list>["group"];
 const limit = 20;
@@ -32,6 +33,7 @@ function useRows(group: Group, cutoff: number, history: boolean) {
 }
 
 function kind(row: InboxRow) {
+  if (row.checkOnly) return "Check booking history";
   if (row.waitingFor) return "Unmatched request";
   if (row.proposal?.requiresOwner) return "Owner review";
   if (row.related) return "Related activity";
@@ -43,6 +45,7 @@ function kind(row: InboxRow) {
 }
 
 function guidance(row: InboxRow) {
+  if (row.checkOnly) return "Compare this invitation with its other changes in Check booking.";
   if (row.related) return "New activity exists for this booking. Check for a linked call before importing.";
   if (row.waitingFor) return "This booking is waiting on a request that is no longer open. Check Calvana and contact support with the booking reference.";
   if (row.proposal?.requiresOwner && !row.mayReview) return "Ask the workspace owner to verify this change.";
@@ -78,6 +81,7 @@ export function AppointmentQueue({ status, history }: { status: ProviderStatus; 
   const [selected, setSelected] = useState<string[]>([]);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
   const [review, setReview] = useState<InboxRow | null>(null);
+  const checkTrigger = useRef<HTMLButtonElement | null>(null);
   const [busy, setBusy] = useState(false);
   const decide = useMutation(api.calvana.inbox.review);
   const dismiss = useMutation(api.calvana.inbox.dismissHistory);
@@ -184,7 +188,10 @@ export function AppointmentQueue({ status, history }: { status: ProviderStatus; 
                 <p className="mt-1 text-xs text-muted-foreground">{p?.status ? p.status + " · " : row.type.replace(/[._]/g, " ") + " · "}<span className="select-all font-mono text-[11px]">{row.subjectId}</span></p>
               </div>
               <div className="ml-auto flex flex-wrap gap-1.5">
-                {booking ? <Button size="sm" variant="outline" onClick={() => setReview(row)}>Review appointment</Button> :
+                {row.checkOnly ? <Button size="sm" variant="outline" onClick={(event) => {
+                  checkTrigger.current = event.currentTarget;
+                  setReview(row);
+                }}>Check booking</Button> : booking ? <Button size="sm" variant="outline" onClick={() => setReview(row)}>Review appointment</Button> :
                   !row.waitingFor && row.mayReview && <Button size="sm" variant="outline" disabled={busy} onClick={async () => {
                     setBusy(true);
                     try {
@@ -194,7 +201,7 @@ export function AppointmentQueue({ status, history }: { status: ProviderStatus; 
                       toast.error(getErrorMessage(error, "Couldn’t retry this update."));
                     } finally { setBusy(false); }
                   }}>Retry</Button>}
-                {!p?.requiresOwner && !row.waitingFor && <Button size="sm" variant="ghost" disabled={busy}
+                {!row.checkOnly && !p?.requiresOwner && !row.waitingFor && <Button size="sm" variant="ghost" disabled={busy}
                   onClick={() => setConfirm({ rows: [row], bulk: false })}>{history ? "Dismiss" : "Skip"}</Button>}
               </div>
             </li>
@@ -206,7 +213,9 @@ export function AppointmentQueue({ status, history }: { status: ProviderStatus; 
           {loadingMore && <Spinner />}<TranslatableText>Load more appointments</TranslatableText>
         </Button>
       </div>}
-      {review && <AppointmentDialog row={review} version={status.version} zone={zone} close={() => setReview(null)} />}
+      {review?.checkOnly
+        ? <BookingCheckDialog id={review.subjectId} receiptId={review.id} zone={zone} trigger={checkTrigger} close={() => setReview(null)} />
+        : review && <AppointmentDialog row={review} version={status.version} zone={zone} close={() => setReview(null)} />}
       <AlertDialog open={!!confirm} onOpenChange={(open) => { if (!open && !busy) setConfirm(null); }}>
         <AlertDialogContent>
           <AlertDialogHeader>

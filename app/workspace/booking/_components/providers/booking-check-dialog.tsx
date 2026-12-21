@@ -23,12 +23,18 @@ type Check = FunctionReturnType<typeof api.calvana.bookingCheck.lookup>;
 type Target = { id: string; run: number };
 type Plan = NonNullable<Check["recovery"]>;
 type Person = NonNullable<Check["person"]>;
-// What one confirmed import attempt returned. Once set, the comparison it was
-// based on is no longer shown; only a fresh check can offer another import.
+type Cancellation = NonNullable<Check["cancellation"]>;
+type CanceledBeforeImport = NonNullable<Check["history"]["canceledBeforeImport"]>;
+// What one confirmed import or cancellation review returned. Once set, the
+// comparison it was based on is no longer shown; only a fresh check can offer
+// another attempt.
 type Outcome =
   | { kind: "imported"; meetingId?: Id<"meetings"> }
   | { kind: "declined"; issue: string }
-  | { kind: "unconfirmed"; detail: string };
+  | { kind: "unconfirmed"; detail: string }
+  | { kind: "reviewed" }
+  | { kind: "reviewDeclined"; issue?: string }
+  | { kind: "reviewUnconfirmed"; detail: string };
 
 const schema = z.object({
   id: z.string().trim()
@@ -50,11 +56,12 @@ const receiptType = (type: string) => type === "booking.snapshot" ? "Schedule co
 
 // Mounted while open. The ID, the answer and any request still in flight
 // belong to this instance and are discarded when it closes.
-export default function BookingCheckDialog({ zone, close, id, trigger }: {
+export default function BookingCheckDialog({ zone, close, id, receiptId, trigger }: {
   zone: string;
   close: () => void;
   // A booking ID from a list row. Without one, the dialog asks for an exact ID.
   id?: string;
+  receiptId?: Id<"calvanaReceipts">;
   trigger: React.RefObject<HTMLElement | null>;
 }) {
   const [target, setTarget] = useState<Target | null>(id ? { id, run: 0 } : null);
@@ -81,7 +88,7 @@ export default function BookingCheckDialog({ zone, close, id, trigger }: {
         <DialogHeader className="pr-5">
           <DialogTitle>{id ? "Compare with Calvana" : "Check a Calvana booking"}</DialogTitle>
           <DialogDescription>
-            Compare the invitation with Magnus. Nothing changes until you confirm an import. Times in {zone}.
+            Compare the invitation with Magnus. Nothing changes until you confirm. Times in {zone}.
           </DialogDescription>
         </DialogHeader>
 
@@ -90,7 +97,7 @@ export default function BookingCheckDialog({ zone, close, id, trigger }: {
             <p className="text-[13px] text-muted-foreground">Booking ID · <span className="font-mono text-foreground">{id}</span></p>
           ) : <IdForm check={check} clear={() => { if (!busy) setTarget(null); }} zone={zone} busy={busy} />}
           {target && (
-            <Result key={`${target.id}:${target.run}`} id={target.id} zone={zone}
+            <Result key={`${target.id}:${target.run}`} id={target.id} zone={zone} receiptId={receiptId}
               retry={() => check(target.id)} busy={busy} lock={setBusy} />
           )}
         </div>
@@ -143,7 +150,8 @@ function IdForm({ check, clear, zone, busy }: {
   );
 }
 
-function Result({ id, zone, retry, busy, lock }: {
+function Result({ id, zone, receiptId, retry, busy, lock }: {
+  receiptId?: Id<"calvanaReceipts">;
   id: string; zone: string; retry: () => void; busy: boolean; lock: (busy: boolean) => void;
 }) {
   const lookup = useAction(api.calvana.bookingCheck.lookup);
@@ -153,14 +161,14 @@ function Result({ id, zone, retry, busy, lock }: {
     let active = true;
     void Promise.resolve().then(() => active ? lookup({
       id, reviewOriginals: true, reviewRouteGaps: true, reviewLegacyCancellation: true,
-      reviewTrackedOriginals: true, reviewElapsedOriginals: true,
+      reviewTrackedOriginals: true, reviewElapsedOriginals: true, reviewCancellations: true, reviewReceiptId: receiptId,
     }) : undefined).then((value) => {
       if (active && value) setInfo(value);
     }, (e) => {
       if (active) setError(getErrorMessage(e, "Couldn’t check this booking. Check the Calvana connection and try again."));
     });
     return () => { active = false; };
-  }, [id, lookup]);
+  }, [id, lookup, receiptId]);
 
   if (error) return (
     <div role="alert" className="grid justify-items-start gap-2">
@@ -175,10 +183,15 @@ function Result({ id, zone, retry, busy, lock }: {
 function Evidence({ info, zone, retry, busy, lock }: {
   info: Check; zone: string; retry: () => void; busy: boolean; lock: (busy: boolean) => void;
 }) {
-  const { current: now, person, linked, recovery, history } = info;
+  const { current: now, person, linked, history, cancellation } = info;
+  const canceled = history.canceledBeforeImport;
+  // A booking canceled before import never offers an import or import prompts.
+  const canceledFirst = Boolean(cancellation || canceled);
+  const recovery = canceledFirst ? undefined : info.recovery;
   const apply = useAction(api.calvana.bookingCheck.applyReviewed);
+  const acknowledge = useAction(api.calvana.bookingCheck.acknowledgeCancellation);
   const [outcome, setOutcome] = useState<Outcome>();
-  // One attempt per comparison. A second import needs a fresh check and key.
+  // One attempt per comparison. A second import or review needs a fresh check and key.
   const sent = useRef(false);
 
   const run = async (key: string) => {
@@ -192,6 +205,23 @@ function Evidence({ info, zone, retry, busy, lock }: {
         : { kind: "declined", issue: result.issue || "Magnus didn’t import this booking." });
     } catch (error) {
       setOutcome({ kind: "unconfirmed", detail: error instanceof ConvexError ? getErrorMessage(error, "") : "" });
+    } finally {
+      lock(false);
+    }
+  };
+
+  // Marks the cancellation reviewed. It never imports the booking.
+  const markReviewed = async (key: string) => {
+    if (sent.current) return;
+    sent.current = true;
+    lock(true);
+    try {
+      const result = await acknowledge({ id: info.id, key });
+      setOutcome(result.reviewed
+        ? { kind: "reviewed" }
+        : { kind: "reviewDeclined", issue: result.issue });
+    } catch (error) {
+      setOutcome({ kind: "reviewUnconfirmed", detail: error instanceof ConvexError ? getErrorMessage(error, "") : "" });
     } finally {
       lock(false);
     }
@@ -254,9 +284,9 @@ function Evidence({ info, zone, retry, busy, lock }: {
             )}
             {history.eventCheck.verified && (
               <p className="text-muted-foreground">
-                Calvana can omit events from its log. {recovery?.original
-                  ? "The call stays on hold until you confirm the import below."
-                  : "This check leaves the call on hold."}
+                Calvana can omit events from its log.{canceledFirst ? "" : recovery?.original
+                  ? " The call stays on hold until you confirm the import below."
+                  : " This check leaves the call on hold."}
               </p>
             )}
           </div>
@@ -332,6 +362,8 @@ function Evidence({ info, zone, retry, busy, lock }: {
               </>
             )}
           </dl>
+        ) : canceledFirst ? (
+          <p className="text-muted-foreground">No linked call in Magnus.</p>
         ) : (
           <p>Magnus couldn’t verify a linked call. Check the person’s deals and other calls before importing.</p>
         )}
@@ -382,11 +414,15 @@ function Evidence({ info, zone, retry, busy, lock }: {
             </ul>
           </>
         ) : (
-          <p>Magnus couldn’t identify one person with confidence. Check the contact details and existing deals before importing.</p>
+          <p>Magnus couldn’t identify one person with confidence.{canceledFirst ? "" : " Check the contact details and existing deals before importing."}</p>
         )}
       </section>
 
-      {recovery && person ? (
+      {canceled && <CanceledReadback canceled={canceled} zone={zone} />}
+
+      {cancellation ? (
+        <CancellationReview info={info} cancellation={cancellation} zone={zone} busy={busy} run={markReviewed} />
+      ) : canceledFirst ? null : recovery && person ? (
         <ImportPlan info={info} plan={recovery} person={person} zone={zone} busy={busy} run={run} />
       ) : info.recoveryIssue ? (
         <section className="grid gap-1.5 border-t pt-3" aria-labelledby="booking-check-import">
@@ -544,17 +580,105 @@ function ImportPlan({ info, plan, person, zone, busy, run }: {
   );
 }
 
-// Replaces the comparison after an import attempt, because the comparison
+// A verified cancellation that arrived before Magnus imported the booking.
+// Reviewing it clears related Inbox items; it never creates a meeting.
+function CancellationReview({ info, cancellation, zone, busy, run }: {
+  info: Check; cancellation: Cancellation; zone: string; busy: boolean; run: (key: string) => void;
+}) {
+  const [review, setReview] = useState(false);
+  const reviewButton = useRef<HTMLButtonElement>(null);
+  const prompt = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (review) prompt.current?.focus();
+  }, [review]);
+
+  return (
+    <section className="grid gap-2 border-t pt-3" aria-labelledby="booking-check-cancellation">
+      <h3 id="booking-check-cancellation" className={LABEL}>Canceled before import</h3>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 [&>dt]:text-muted-foreground">
+        <dt>Canceled</dt><dd>{when(cancellation.canceledAt, zone)}</dd>
+      </dl>
+      <p>
+        Mark this cancellation as reviewed. Magnus will clear the related items from the Inbox. The deal stays Qualified and keeps its credit. No meeting will be created.
+      </p>
+      {review ? (
+        <div ref={prompt} tabIndex={-1} role="group" aria-labelledby="booking-check-cancel-confirm"
+          className="grid gap-2 rounded-lg border p-3 outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          <p id="booking-check-cancel-confirm" className="font-medium">
+            Mark the cancellation of booking <span className="font-mono">{info.id}</span> as reviewed?
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" disabled={busy} onClick={() => run(cancellation.key)}>
+              {busy && <Spinner />}
+              <TranslatableText>{busy ? "Saving review…" : "Confirm cancellation review"}</TranslatableText>
+            </Button>
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => {
+              setReview(false);
+              requestAnimationFrame(() => reviewButton.current?.focus());
+            }}>
+              Back
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <Button ref={reviewButton} size="sm" variant="outline" className="justify-self-start"
+          onClick={() => setReview(true)}>
+          Review cancellation
+        </Button>
+      )}
+    </section>
+  );
+}
+
+// A cancellation already reviewed in Magnus, read back from its record.
+function CanceledReadback({ canceled, zone }: { canceled: CanceledBeforeImport; zone: string }) {
+  return (
+    <section className="grid gap-1.5 border-t pt-3" aria-labelledby="booking-check-canceled">
+      <h3 id="booking-check-canceled" className={LABEL}>Canceled before import</h3>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 [&>dt]:text-muted-foreground">
+        <dt>Canceled</dt><dd>{when(canceled.canceledAt, zone)}</dd>
+        <dt>Reviewed</dt><dd>{when(canceled.reviewedAt, zone)} · {revision(canceled.revision)}</dd>
+      </dl>
+      {canceled.needsReview && <p className="text-warning-ink">Another change needs review.</p>}
+      {canceled.previousMatches !== undefined && <p>
+        {canceled.previousMatches
+          ? "The prior details on this restore match the reviewed cancellation. The restore stays on hold."
+          : "Magnus couldn’t verify this change against the reviewed cancellation. It stays on hold."}
+      </p>}
+    </section>
+  );
+}
+
+// Replaces the comparison after an import attempt or cancellation review, because the comparison
 // describes Magnus before the write.
 function Attempt({ outcome, id, name, retry }: {
   outcome: Outcome; id: string; name?: string; retry: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => { box.current?.focus(); }, []);
+  const done = outcome.kind === "imported" || outcome.kind === "reviewed";
   return (
-    <div ref={box} tabIndex={-1} role={outcome.kind === "imported" ? "status" : "alert"}
+    <div ref={box} tabIndex={-1} role={done ? "status" : "alert"}
       className="grid justify-items-start gap-2 outline-none">
-      {outcome.kind === "imported" ? (
+      {outcome.kind === "reviewed" ? (
+        <>
+          <p className="font-medium">Cancellation reviewed</p>
+          <p>No meeting was created. The deal and its credit stayed unchanged.</p>
+        </>
+      ) : outcome.kind === "reviewDeclined" ? (
+        <>
+          <p className="font-medium">Magnus didn’t mark this cancellation as reviewed.</p>
+          {outcome.issue && <p>{outcome.issue}</p>}
+          <p className="text-muted-foreground">Check the booking again before retrying.</p>
+        </>
+      ) : outcome.kind === "reviewUnconfirmed" ? (
+        <>
+          <p className="font-medium">Magnus couldn’t confirm whether the cancellation review was saved.</p>
+          <p>Check the booking again before retrying.</p>
+          {outcome.detail && <p className="text-muted-foreground">{outcome.detail}</p>}
+        </>
+      ) : outcome.kind === "imported" ? (
         <>
           <p className="font-medium">Imported booking <span className="font-mono">{id}</span>{name ? ` for ${name}` : ""}.</p>
           {outcome.meetingId ? (

@@ -4,7 +4,7 @@ import { bookingHarness, bookingPayload, testLeadGenTeam } from "../../tests/boo
 import { api, internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
 import { sha256Hex } from "../lib/secretBox";
-import { seal } from "./api";
+import { open, seal } from "./api";
 import { parseCalvanaEvent } from "./events";
 import { objectState } from "./inbox";
 import { approvedRoutes, reviewedOriginalRoute, routeStillMatches } from "./routeHistory";
@@ -605,7 +605,7 @@ it.each(["unproven route", "changed host", "newer event", "queued Calendly booki
   },
 );
 
-async function preActivationOriginal(atSwitch = false) {
+async function preActivationOriginal(atSwitch = false, { processOriginal = true } = {}) {
   const h = await harness();
   const existing = bookingPayload("before-first-calvana-activation", booking.prospect.email);
   await h.t.run(async ({ db }) => {
@@ -649,6 +649,7 @@ async function preActivationOriginal(atSwitch = false) {
     ...booking,
     ...(atSwitch && { booked_at: iso(startedAt), updated_at: iso(startedAt) }),
     prospect: { ...booking.prospect, phone: "+12025550123" },
+    reschedule_count: 0,
   };
   const updatedBooking = {
     ...booking,
@@ -658,21 +659,244 @@ async function preActivationOriginal(atSwitch = false) {
   };
   // The snapshot existed before the signed event created any local booking history.
   const snapshotId = (await observe(updatedBooking))!;
-  const { _id } = (await h.receive(delivery("booking.created", 1, originalBooking), { signed: true }))!;
-  await h.t.action(internal.calvana.inbox.process, { id: _id });
+  const raw = delivery("booking.created", 1, originalBooking);
+  const { _id } = (await h.receive(raw, { signed: true }))!;
+  if (processOriginal) await h.t.action(internal.calvana.inbox.process, { id: _id });
   const original = (await h.t.run(({ db }) => db.get("calvanaReceipts", _id)))!;
   const update = (await h.receive(delivery("booking.updated", 2, updatedBooking, originalBooking)))!;
   const snapshot = (await h.t.run(({ db }) => db.get("calvanaReceipts", snapshotId)))!;
-  expect(original).toMatchObject({
-    state: "held", body: expect.any(String),
-    proposal: { setupVersion, requiresOwner: false, after: Date.parse(booking.start_at) },
-  });
-  expect(original.identityKey).toBeUndefined();
+  expect(original).toMatchObject({ state: processOriginal ? "held" : "pending", body: expect.any(String) });
+  if (processOriginal) {
+    expect(original).toMatchObject({
+      proposal: { setupVersion, requiresOwner: false, after: Date.parse(booking.start_at) },
+    });
+    expect(original.identityKey).toBeUndefined();
+  }
   expect(original.meetingId).toBeUndefined();
   expect(update.state).toBe("pending");
   expect(snapshot).toMatchObject({ state: "held", proposal: { requiresOwner: false } });
-  return { ...h, select, observe, startedAt, setupVersion, original, update, snapshot };
+  return { ...h, select, observe, startedAt, setupVersion, original, update, snapshot, raw };
 }
+
+async function replayLog(h: Awaited<ReturnType<typeof preActivationOriginal>>, ...deliveries: string[]) {
+  const key = await seal({ tenantId: h.tenantId, workspaceId }, "key", "calvana_fixture_key");
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { key }));
+  vi.stubGlobal("fetch", (input: string, init: RequestInit) => {
+    expect(init.method).toBe("GET");
+    const { pathname } = new URL(input);
+    expect(["/v1/events", "/v1/bookings"]).toContain(pathname);
+    return Response.json({
+      data: pathname === "/v1/events" ? deliveries.map((raw) => JSON.parse(raw)) : [],
+      next_cursor: pathname === "/v1/events" ? "after-replay" : null,
+      has_more: false,
+    });
+  });
+  await h.t.action(internal.calvana.sync.pull, { tenantId: h.tenantId });
+  const conn = await h.t.run(({ db }) => db.get("calvanaConnections", h.connectionId));
+  expect(conn?.syncCursor).toBe("after-replay");
+}
+
+function originalEnvelope(raw: string) {
+  return JSON.parse(raw) as { id: string; data: { object: typeof booking & { reschedule_count?: number } } };
+}
+
+it.each(["same event ID", "different event ID", "reparented event ID"] as const)(
+  "quarantines a divergent %s while the pre-activation original is still held",
+  async (scenario) => {
+    const h = await preActivationOriginal();
+    const readObject = (id: string) => h.t.run((ctx) => objectState(ctx, h.tenantId, id));
+    const cursor = await readObject(booking.id);
+    expect(cursor).toMatchObject({ applied: -1, observed: h.update.revision });
+    expect(cursor?.meetingId).toBeUndefined();
+    const { receipts: originalReceipts, ...originalCrm } = await h.state();
+    await h.receive(h.raw, { signed: true });
+    expect(await h.state()).toEqual({ ...originalCrm, receipts: originalReceipts });
+
+    const message = originalEnvelope(h.raw);
+    if (scenario === "different event ID") {
+      message.id = "evt_other_delivery";
+      message.data.object.reschedule_count = 1;
+    } else {
+      message.data.object.host = nextHost;
+      if (scenario === "reparented event ID") message.data.object.id = "bkg_unrelated_claim";
+    }
+    const raw = JSON.stringify(message);
+    await h.receive(raw, { signed: true });
+    const { receipts, ...crm } = await h.state();
+    expect(crm).toEqual(originalCrm);
+    const conflicts = receipts.filter((row) => row.type === "booking.conflict");
+    expect(conflicts).toMatchObject([{
+      state: "held", subjectId: booking.id, revision: -2,
+      protectedDelivery: { providerId: message.id, revision: h.original.revision }, body: expect.any(String),
+    }]);
+    const [conflict] = conflicts;
+    expect(receipts.filter((row) => row._id !== conflict._id)).toEqual(originalReceipts);
+    if (scenario === "different event ID") expect(conflict.eventId).toBe(message.id);
+    else expect(conflict.eventId).not.toBe(message.id);
+    expect(await open({ tenantId: h.tenantId, workspaceId }, `event:${message.id}`, conflict.body!)).toBe(raw);
+    expect(await readObject(booking.id)).toEqual(cursor);
+    expect(await readObject("bkg_unrelated_claim")).toBeNull();
+
+    await replayLog(h, h.raw, raw);
+    await h.receive(raw, { signed: true });
+    for (const row of [h.original, conflict]) {
+      for (const decision of ["retry", "dismiss"] as const) {
+        await expect(h.admin.mutation(api.calvana.inbox.review, {
+          id: row._id, decision, setupVersion: row.proposal?.setupVersion,
+        })).rejects.toThrow();
+      }
+    }
+    await h.t.action(internal.calvana.inbox.process, { id: conflict._id });
+    expect(await h.state()).toEqual({ ...crm, receipts });
+    expect(await readObject(booking.id)).toEqual(cursor);
+    expect(await readObject("bkg_unrelated_claim")).toBeNull();
+  },
+);
+
+it("covers an equivalent alternate ID and quarantines its later divergent delivery before approval", async () => {
+  const h = await preActivationOriginal();
+  const message = originalEnvelope(h.raw);
+  const providerId = "evt_alternate";
+  const alias = {
+    ...message,
+    id: providerId,
+    data: {
+      ...message.data,
+      object: { ...message.data.object, links: { join_url: "https://calvana.example/fixture/join" } },
+    },
+  };
+  const covered = await h.receive(JSON.stringify(alias), { signed: true });
+  expect(covered).toMatchObject({
+    eventId: providerId, state: "ignored", coveredBy: h.original._id, subjectId: booking.id,
+  });
+  expect(covered?.body).toBeUndefined();
+
+  const raw = JSON.stringify({ ...alias, data: { ...alias.data, object: { ...alias.data.object, host: nextHost } } });
+  await h.receive(raw, { signed: true });
+  const { receipts } = await h.state();
+  expect(receipts.find((row) => row.eventId === h.original.eventId)).toEqual(h.original);
+  expect(receipts.find((row) => row.eventId === providerId)).toEqual(covered);
+  const conflicts = receipts.filter((row) => row.type === "booking.conflict");
+  expect(conflicts).toMatchObject([{
+    state: "held", subjectId: booking.id, revision: -2,
+    protectedDelivery: { providerId, revision: h.original.revision }, body: expect.any(String),
+  }]);
+  expect(conflicts[0].eventId).not.toBe(providerId);
+  expect(await open({ tenantId: h.tenantId, workspaceId }, `event:${providerId}`, conflicts[0].body!)).toBe(raw);
+});
+
+it("covers a pre-activation original’s repeated conflict at a previously unseen revision", async () => {
+  const h = await preActivationOriginal();
+  const event = originalEnvelope(delivery("booking.updated", h.update.revision + 1));
+  event.id = h.original.eventId;
+  await h.receive(JSON.stringify(event), { signed: true });
+  const before = await h.t.run((ctx) => objectState(ctx, h.tenantId, booking.id));
+  const conflict = (await h.state()).receipts.find((row) => row.type === "booking.conflict")!;
+  expect(conflict).toMatchObject({ state: "held", revision: -2, subjectId: booking.id, body: expect.any(String) });
+  event.id = "evt_fresh_conflict_replay";
+  const repeat = await h.receive(JSON.stringify(event), { signed: true });
+  expect(repeat).toMatchObject({ state: "ignored", coveredBy: conflict._id, protectedDelivery: { kind: "alias" } });
+  expect(await h.t.run((ctx) => objectState(ctx, h.tenantId, booking.id))).toEqual(before);
+  expect((await h.state()).receipts.filter((r) => r.type === "booking.conflict")).toEqual([conflict]);
+});
+
+it("quarantines a changed delivery while the pre-activation original is queued for its first processing", async () => {
+  const h = await preActivationOriginal(false, { processOriginal: false });
+  const message = originalEnvelope(h.raw);
+  message.data.object.host = nextHost;
+  await h.receive(JSON.stringify(message), { signed: true });
+  const { receipts } = await h.state();
+  expect(receipts.find((row) => row.eventId === h.original.eventId)).toEqual(h.original);
+  expect(receipts.filter((row) => row.type === "booking.conflict")).toMatchObject([{
+    state: "held", subjectId: booking.id, revision: -2,
+    protectedDelivery: { providerId: h.original.eventId, revision: h.original.revision },
+  }]);
+  await h.t.action(internal.calvana.inbox.process, { id: h.original._id });
+  const held = await h.t.run(({ db }) => db.get("calvanaReceipts", h.original._id));
+  expect(held).toMatchObject({ state: "held", body: h.original.body });
+  expect(held?.proposal).toBeUndefined();
+  expect(held?.reason).toContain("invitation changed");
+});
+
+it("does not quarantine a reused ordinary event ID under an unrelated pre-activation original", async () => {
+  const h = await preActivationOriginal();
+  const other = originalEnvelope(h.raw);
+  other.id = "evt_ordinary_unrelated";
+  other.data.object.id = "bkg_ordinary_unrelated";
+  await h.receive(JSON.stringify(other), { signed: true });
+  const message = originalEnvelope(h.raw);
+  message.id = other.id;
+  // The canonical receipt is no longer a pending pre-activation original.
+  const ordinary = (await h.state()).receipts.find(({ eventId }) => eventId === other.id)!;
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", ordinary._id, { state: "ignored", body: undefined }));
+  const before = await h.state();
+  await h.receive(JSON.stringify(message), { signed: true });
+  expect(await h.state()).toEqual(before);
+});
+
+it("holds an unknown booking event at the original revision only for a valid raw booking subject", async () => {
+  const h = await preActivationOriginal();
+  const readObject = (id: string) => h.t.run((ctx) => objectState(ctx, h.tenantId, id));
+  const cursor = await readObject(booking.id);
+  const providerId = "evt_unknown_booking";
+  const envelope = {
+    ...originalEnvelope(h.raw),
+    type: "booking.foo",
+  };
+  for (const [id, subject] of [
+    ["evt_unknown_wrong_kind", { ...booking, object: "prospect" }],
+    ["evt_unknown_wrong_prefix", { ...booking, id: "pro_wrong_prefix" }],
+  ] as const) {
+    await h.receive(JSON.stringify({ ...envelope, id, data: { ...envelope.data, object: subject } }), { signed: true });
+  }
+  const raw = JSON.stringify({ ...envelope, id: providerId });
+  await h.receive(raw, { signed: true });
+  const { receipts } = await h.state();
+  const conflicts = receipts.filter((row) => row.type === "booking.conflict");
+  expect(conflicts).toMatchObject([{
+    eventId: providerId, state: "held", subjectId: booking.id, revision: -2,
+    protectedDelivery: { providerId, revision: h.original.revision }, body: expect.any(String),
+  }]);
+  await h.t.action(internal.calvana.inbox.process, { id: conflicts[0]._id });
+  expect((await h.state()).receipts).toEqual(receipts);
+  expect(await open({ tenantId: h.tenantId, workspaceId }, `event:${providerId}`, conflicts[0].body!)).toBe(raw);
+  expect(await readObject(booking.id)).toEqual(cursor);
+  expect(await readObject("pro_wrong_prefix")).toBeNull();
+});
+
+it("preserves event log provenance for an identical pending pre-activation original", async () => {
+  const h = await preActivationOriginal(false, { processOriginal: false });
+  expect(h.original.fromLog).toBe(false);
+  const same = await h.receive(h.raw);
+  expect(same).toEqual({ ...h.original, fromLog: true });
+});
+
+it.each(["retry", "dismiss"] as const)("keeps ordinary held updates available to %s after a workspace change", async (decision) => {
+  const h = await harness();
+  const row = (await h.receive(delivery("booking.updated", 2)))!;
+  await h.t.run(async ({ db }) => {
+    await db.patch("calvanaReceipts", row._id, { state: "held" });
+    await db.patch("calvanaConnections", h.connectionId, { workspaceId: "wsp_other" });
+  });
+  await h.admin.mutation(api.calvana.inbox.review, { id: row._id, decision });
+  const saved = await h.t.run(({ db }) => db.get("calvanaReceipts", row._id));
+  expect(saved?.state).toBe(decision === "retry" ? "pending" : "ignored");
+});
+
+it("keeps ordinary event ID deduplication for a live booking", async () => {
+  const h = await harness();
+  const raw = delivery("booking.created", 1);
+  const row = (await h.receive(raw, { signed: true }))!;
+  await h.t.action(internal.calvana.inbox.process, { id: row._id });
+  const before = await h.state();
+  expect(before.receipts).toMatchObject([{ _id: row._id, state: "applied" }]);
+  expect(before.meetings).toHaveLength(1);
+  await h.receive(raw, { signed: true });
+  const changed = originalEnvelope(raw);
+  changed.data.object.host = nextHost;
+  await h.receive(JSON.stringify(changed), { signed: true });
+  expect(await h.state()).toEqual(before);
+});
 
 it("protects an existing person when the booking is stamped exactly at the first switch", async () => {
   const h = await preActivationOriginal(true);

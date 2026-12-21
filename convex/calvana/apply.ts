@@ -450,6 +450,7 @@ export const event = internalMutation({
       row.workspaceId !== e.workspaceId ||
       row.revision !== e.revision ||
       row.subjectId !== (e.subjectId ?? e.id) ||
+      row.protectedDelivery ||
       row.state !== "pending"
     ) {
       throw new Error("Invalid event receipt");
@@ -461,6 +462,7 @@ export const event = internalMutation({
       conn.workspaceId !== row.workspaceId ||
       conn.generation !== generation ||
       !object ||
+      object.canceledBeforeImport ||
       object.applied >= e.revision
     )
       throw new Error("Obsolete delivery");

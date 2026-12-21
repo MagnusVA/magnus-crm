@@ -21,6 +21,7 @@ import { z } from "zod";
 import { normalizeEmail, normalizePhone, isPlaceholderEmail } from "../lib/normalization";
 import { hasRelatedWork, historyAge, optionalImport, outstandingCreate, reviewPerson } from "./inboxQueue";
 import { correlate } from "./commands";
+import { checkCancellation, checkChange, protectDelivery, reviewGuard } from "./cancellation";
 import { blockedReason } from "../pipeline/blocked";
 import { inspectBookingIdentity } from "../leads/identityResolution";
 import { bookingInputs, CHANGED_ROUTE, LATE_BOOKING, OUTSIDE_BOOKING_WINDOW } from "./bookings";
@@ -202,13 +203,24 @@ export const receive = internalMutation({
       .query("calvanaReceipts")
       .withIndex("by_tenantId_and_eventId", (q) => q.eq("tenantId", tenantId).eq("eventId", eventId))
       .unique();
+    // A new event type normally has no subject. Only a well-formed booking
+    // object can associate it with an already protected invitation.
+    let bookingId = subjectId;
+    if (entry.type.startsWith("booking.") && subjectId === eventId) {
+      const raw = JSON.parse(await open(conn, "event:" + eventId, entry.body));
+      const b = raw?.data?.object;
+      if (b?.object === "booking" && typeof b.id === "string" && /^bkg_[A-Za-z0-9_-]{1,128}$/.test(b.id))
+        bookingId = b.id;
+    }
+    const current = await objectState(ctx, tenantId, duplicate?.subjectId ?? bookingId);
+    if (await protectDelivery(ctx, conn, entry, duplicate, current)) return;
     if (duplicate) {
       if (entry.fromLog && !duplicate.fromLog && duplicate.state === "pending") {
         await ctx.db.patch("calvanaReceipts", duplicate._id, { fromLog: true });
       }
       return;
     }
-    const obj = await objectState(ctx, tenantId, subjectId);
+    const obj = bookingId === subjectId ? current : await objectState(ctx, tenantId, subjectId);
     const old = !!obj && revision <= obj.applied;
     if (!obj) {
       await ctx.db.insert("calvanaObjects", {
@@ -235,7 +247,7 @@ export const pending = internalQuery({
   args: receiptArg,
   handler: async (ctx, { id }) => {
     const row = await ctx.db.get("calvanaReceipts", id);
-    if (!row || (!row.body && !row.baseline) || row.state !== "pending") return null;
+    if (!row || row.protectedDelivery || (!row.body && !row.baseline) || row.state !== "pending") return null;
     const tenant = await ctx.db.get("tenants", row.tenantId);
     const conn = await getCalvana(ctx, row.tenantId);
     const baselineAt =
@@ -274,7 +286,8 @@ async function predecessors(ctx: ActionCtx, conn: Doc<"calvanaConnections">, row
 export const missingBooking = internalQuery({
   args: { tenantId: v.id("tenants"), bookingId: v.string() },
   handler: async (ctx, { tenantId, bookingId }) => {
-    if ((await objectState(ctx, tenantId, bookingId))?.meetingId) return false;
+    const obj = await objectState(ctx, tenantId, bookingId);
+    if (obj?.meetingId || obj?.canceledBeforeImport) return false;
     const first = await ctx.db
       .query("calvanaReceipts")
       .withIndex("by_tenantId_and_subjectId_and_revision", (q) =>
@@ -498,6 +511,13 @@ export const commit = internalMutation({
     )
       throw new Error("Stale worker");
     if ((await first(ctx, row, "pending"))?._id !== id) return;
+    const guard = (row.reviewedBy || row.type === "booking.created")
+      ? await reviewGuard(ctx, conn, object) : undefined;
+    if (row.protectedDelivery || object.canceledBeforeImport || guard === checkChange || (row.reviewedBy && guard)) {
+      await ctx.db.patch("calvanaReceipts", id, { state: "held", reason: checkChange, identityKey: undefined });
+      if (row.identityKey) await releaseNextHeldBooking(ctx, row, row.identityKey);
+      return;
+    }
     if (row.revision <= object.applied) {
       await ctx.db.patch("calvanaReceipts", id, { state: "ignored", body: undefined });
     } else {
@@ -532,12 +552,15 @@ export const commit = internalMutation({
         await ctx.db.patch("calvanaReceipts", id, { state: "held", reason: reviewPerson });
         return;
       }
-      const match = event.kind === "booking" ? await correlate(ctx, row, event) : undefined;
+      // An earlier creation may already have a cancellation queued. Preserve
+      // the historical proposal without correlating a staff request or alerting.
+      const canceled = guard === checkCancellation;
+      const match = !canceled && event.kind === "booking" ? await correlate(ctx, row, event) : undefined;
       if (match?.waiting) return;
       // Competing echoes of the same staff create must all reach correlation,
       // so an operator can attach the verified response without a queue cycle.
       if (
-        !match?.command &&
+        !canceled && !match?.command &&
         row.identityKey &&
         row.type === "booking.created" &&
         (await earlierBookingWaiting(ctx, row, row.identityKey))
@@ -548,6 +571,7 @@ export const commit = internalMutation({
       // A subtransaction rolls back all CRM side effects if a later lifecycle
       // guard holds the booking. The parent still records the reason.
       try {
+        if (canceled) throw new ConvexError("Hold: " + OUTSIDE_BOOKING_WINDOW);
         const applied: {
           meetingId?: Id<"meetings">;
           leadId?: Id<"leads">;
@@ -591,7 +615,7 @@ export const commit = internalMutation({
           });
           // The proposal and the single opt-in alert commit together. A
           // webhook retry, replay or unsuccessful review cannot notify twice.
-          if (!row.proposal) await ctx.scheduler.runAfter(0, internal.slack.heldBookingNotify.post, { receiptId: id });
+          if (!canceled && !row.proposal) await ctx.scheduler.runAfter(0, internal.slack.heldBookingNotify.post, { receiptId: id });
         }
         await ctx.db.patch("calvanaReceipts", id, {
           state: "held",
@@ -636,12 +660,18 @@ export const review = mutation({
       if (decision === "dismiss") throw new ConvexError("Reconcile this invitation before releasing it.");
     }
     if (row.waitingFor) throw new ConvexError("Resolve the pending request first.");
+    if (row.protectedDelivery) throw new ConvexError(checkChange);
     const retry = decision === "retry";
     if (retry && row.baseline && row.reason === reviewPerson) throw new ConvexError(reviewPerson);
-    if (row.baseline || (row.type === "booking.created" && row.proposal)) {
+    const original = row.baseline || (row.type === "booking.created" && row.proposal);
+    if (original || row.subjectId.startsWith("bkg_")) {
       const conn = await getCalvana(ctx, tenant._id);
-      if (!conn || conn.workspaceId !== row.workspaceId) throw new ConvexError("Check the booking connection.");
-      if (await originalNeedsReview(ctx, conn, row, { dismiss: !retry })) throw new ConvexError(reviewPerson);
+      const guard = await reviewGuard(ctx, conn, await objectState(ctx, tenant._id, row.subjectId));
+      if (guard) throw new ConvexError(guard);
+      if (original) {
+        if (!conn || conn.workspaceId !== row.workspaceId) throw new ConvexError("Check the booking connection.");
+        if (await originalNeedsReview(ctx, conn, row, { dismiss: !retry })) throw new ConvexError(reviewPerson);
+      }
     }
     if (retry && row.proposal?.setupVersion !== setupVersion) {
       throw new ConvexError("The booking details changed. Open the appointment again before approving it.");
