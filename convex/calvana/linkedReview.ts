@@ -15,6 +15,7 @@ import { bookingFields, canonical, deliveryDigest, predatesImport } from "./canc
 import { parseCalvanaEvent, type CalvanaBooking, type CalvanaEvent } from "./events";
 import { recordApplied } from "./inbox";
 import { savedSlot, transitionIssue, type LinkedLog, type LinkedState } from "./linkedHistory";
+import { reviewedMoves, verifyReplacement, sameMovedDeal, type Replacement } from "./linkedMoves";
 import { retireMatchingCopy, sameSlot, snapshotHash } from "./sync";
 import type { scope } from "./upcoming";
 
@@ -25,6 +26,7 @@ type Audit = NonNullable<Doc<"calvanaObjects">["linkedReview"]>;
 type Effect = Audit["effect"];
 export type LinkedPlan = {
   key: string; anchor: number; through: number; effect: Effect; at: number; decisions: string[];
+  moves?: { from: number; to: number; hostChanged: boolean }[];
 };
 export const changedReview = "The call, booking history or setup changed. Check the booking again.";
 const checkCopy = "Verify the original import, its approved schedule copy and the held changes.";
@@ -71,6 +73,7 @@ function disposition(type: RealEvent["type"]) {
     case "booking.updated": return "Video setup already in the approved copy.";
     case "booking.confirmed": return "Confirmation already in the approved copy.";
     case "booking.cancelled": return "Apply the cancellation and close the deal as lost.";
+    case "booking.rescheduled": return "Move the call and keep the previous slot in its history.";
     case "booking.host_joined": return "Record the host’s join as provider evidence.";
     case "booking.prospect_joined": return "Record the prospect’s join as provider evidence.";
     case "booking.outcome_recorded": return "Keep Calvana attendance separate from the closer’s result.";
@@ -183,11 +186,26 @@ async function reviewedChain(s: Scope, state: LinkedState, b: CalvanaBooking, ra
   const suffix = steps.slice(prefix.length);
   const sequence = suffix.map((step) => step.row.type).join(",");
   const effect = sequence === "booking.cancelled" ? "cancel" :
+    sequence === "booking.rescheduled" ||
+      sequence === "booking.rescheduled,booking.host_joined,booking.rescheduled" ? "move" :
     sequence === "booking.host_joined,booking.prospect_joined,booking.outcome_recorded" ? "attendance" : undefined;
   if (!effect || !prior || canonical(prior.fields) !== canonical(bookingFields(raw))) return checkChain;
   const extra = copies.filter((r) => r.state === "held");
   const retired = extra[0];
   if (extra.length > 1 || retired?._id !== obj.driftReceiptId) return checkCopy;
+  if (effect === "move") {
+    // Keep the three reviewed histories distinct. A valid time delta on
+    // its own cannot approve a different actor or an unrelated proposal.
+    const actor = suffix[0].event.actor;
+    const unconfirmed = prefix.length === 1 && !original.bookedById && original.confirmation?.confirmed === false;
+    const memberMove = unconfirmed && suffix.length === 1 && retired && actor?.type === "member" &&
+      actor.memberId !== m.calvanaHostId;
+    const hostMoves = unconfirmed && suffix.length === 3 && !retired && actor?.memberId === m.calvanaHostId;
+    const prospectMove = prefix.length === 2 && original.bookedById && original.bookedById !== m.calvanaHostId &&
+      suffix.length === 1 && !retired && actor?.type === "prospect" && b.host?.id !== m.calvanaHostId;
+    if (!memberMove && !hostMoves && !prospectMove)
+      return "Review the move history, who changed the call and any separate schedule proposal.";
+  }
   if (retired) {
     if (!retired.proposal?.requiresOwner || retired.proposal.fromId !== m._id ||
         retired.proposal.before !== m.scheduledAt || retired.reviewedBy || retired.reviewedAt || retired.meetingId ||
@@ -195,12 +213,12 @@ async function reviewedChain(s: Scope, state: LinkedState, b: CalvanaBooking, ra
         retired.snapshotHash !== events.at(-1)!.snapshot || !matchesProposal(s, retired, b)) return checkCopy;
     decisions.push("The separate owner review copy will be retired only after the call matches Calvana.");
   }
-  const at = effect === "cancel" ? prior.event.timestamp : b.outcome?.recordedAt;
+  const at = effect === "attendance" ? b.outcome?.recordedAt : prior.event.timestamp;
   if (!at) return checkChain;
   return { copy, retired, steps, anchor, through: obj.observed, effect, terminal, decisions, at };
 }
 
-async function records(ctx: QueryCtx, state: LinkedState) {
+async function records(ctx: QueryCtx, state: LinkedState, replacements: Replacement[] = []) {
   const { meeting: m, deal } = state;
   const room = createLiveReadState(ctx);
   const credit = await readLiveQueryRows(ctx.db.query("dealAttributions")
@@ -209,13 +227,21 @@ async function records(ctx: QueryCtx, state: LinkedState) {
   const answers = await readLiveQueryRows(ctx.db.query("meetingFormResponses")
     .withIndex("by_meetingId", (q) => q.eq("meetingId", m._id)), 50, room);
   if (credit.capped || answers.capped) return;
-  const closers = credit.rows.filter((r) => r.role === "closer");
+  const original = credit.rows.filter((r) => !replacements.some((m) => m.id === r.meetingId));
+  for (const { id, move } of replacements) {
+    const rows = credit.rows.filter((r) => r.meetingId === id);
+    const [row] = rows;
+    if (rows.length !== 1 || row.role !== "closer" || row.source.kind !== "booking_closer" ||
+        row.source.userId !== move.closerId || row.teamMemberId !== move.teamMemberId ||
+        row.attributedAt !== move.at || row.meetingScheduledAt !== move.to) return;
+  }
+  const closers = original.filter((r) => r.role === "closer");
   if (closers.length !== 1 || closers[0].meetingId !== m._id || closers[0].source.kind !== "booking_closer" ||
       closers[0].source.userId !== m.assignedCloserId || credit.rows.some((r) => r.role !== "closer" &&
         (r.meetingId || (r.role !== "setter" && r.role !== "lead_gen"))) ||
       answers.rows.some((r) => r.tenantId !== deal.tenantId || r.leadId !== deal.leadId || r.opportunityId !== deal._id))
     return;
-  return { credit: credit.rows, answers: answers.rows };
+  return { credit: original, answers: answers.rows };
 }
 
 async function commandGuard(ctx: QueryCtx, state: LinkedState) {
@@ -238,14 +264,17 @@ function profile(lead: Doc<"leads">) {
   return [lead._id, lead.tenantId, lead.fullName, lead.email, lead.phone, lead.customFields, lead.customFieldLabels];
 }
 
-async function verifyLocal(ctx: QueryCtx, s: Scope, state: LinkedState, b: CalvanaBooking, effect: Effect) {
+async function verifyLocal(ctx: QueryCtx, s: Scope, state: LinkedState, b: CalvanaBooking, chain: Chain) {
+  const { effect } = chain;
   const { meeting: m, deal, lead } = state;
   const { tenantId, workspaceId } = s.conn;
   const byBooking = await ctx.db.query("meetings").withIndex("by_tenantId_and_calvanaBookingId", (q) =>
     q.eq("tenantId", tenantId).eq("calvanaBookingId", b.id)).take(2);
   const calls = await ctx.db.query("meetings").withIndex("by_opportunityId_and_scheduledAt", (q) =>
     q.eq("opportunityId", deal._id)).take(2);
-  if (byBooking.length !== 1 || calls.length !== 1 || deal.firstMeetingId !== m._id ||
+  if (calls.length !== 1)
+    return "This deal has another call. Review the appointments together before changing the deal.";
+  if (byBooking.length !== 1 || deal.firstMeetingId !== m._id ||
       m.status !== "scheduled" || m.heldMarkedAt || m.canceledAt || m.noShowMarkedAt ||
       m.reassignedFromCloserId || m.callProgram || m.soldProgramId || m.calvanaCancellationLoss ||
       deal.stage !== "booked" || deal.outcome !== "open" || deal.assignedCloserId !== m.assignedCloserId ||
@@ -255,11 +284,12 @@ async function verifyLocal(ctx: QueryCtx, s: Scope, state: LinkedState, b: Calva
     settled: await hasPayment(ctx, deal._id), siblings: await hasOtherScheduledCall(ctx, m),
     tasks: await hasPendingWork(ctx, deal._id),
   };
-  if (effect === "cancel") {
-    if (!await cancellationClosesDeal(ctx, m, deal, blockers))
+  if (effect === "cancel" || effect === "move") {
+    if (effect === "move" && (blockers.settled || blockers.siblings || blockers.tasks)) return checkDeal;
+    if (effect === "cancel" && !await cancellationClosesDeal(ctx, m, deal, blockers))
       return "The cancellation needs a separate deal decision. Check payments, other calls and tasks.";
     if (m.fathomLink || await ctx.db.query("callRecordings").withIndex("by_meetingId", (q) =>
-      q.eq("meetingId", m._id)).first()) return "Check the recording attached to this canceled call.";
+      q.eq("meetingId", m._id)).first()) return "Check the recording attached to this call before changing it.";
   } else if (blockers.settled || blockers.siblings || blockers.tasks || !await inOutcomeQueue(ctx, m)) {
     return "Verify this call is still waiting for a result in the assigned closer’s queue.";
   }
@@ -287,16 +317,27 @@ async function verifyLocal(ctx: QueryCtx, s: Scope, state: LinkedState, b: Calva
       (prospect.leadId && prospect.leadId !== lead._id))) return checkRecords;
   const saved = await records(ctx, state);
   if (!saved) return checkRecords;
+  const moves = effect === "move" ? await reviewedMoves(ctx, s, state,
+    chain.steps.filter(({ row }) => row.revision > chain.anchor).map(({ event }) => event)) : [];
+  if (typeof moves === "string") return moves;
   try {
     const { identity, answers, submission } = await bookingInputs(ctx, s.conn, b, route);
-    if (submission && (submission.deleted || submission.workspaceId !== workspaceId ||
-        (submission.leadId && submission.leadId !== lead._id))) return checkRecords;
+    if (submission && (submission.workspaceId !== workspaceId ||
+        (submission.leadId && submission.leadId !== lead._id) ||
+        (effect === "move" && submission.observed !== submission.applied))) return checkRecords;
+    // A completed deletion deliberately clears the contact and booking
+    // references. Bind via the original meeting's submission ID and its
+    // applied deletion. Never restore answers from an older event.
+    if (submission && submission.deleted && (effect !== "move" || saved.answers.length ||
+        submission.subjectId !== m.calvanaSubmissionId || submission.lastType !== "submission.deleted" ||
+        submission.applied < 0 || submission.leadId || submission.bookingId || submission.formId ||
+        submission.prospectId || submission.routedCalendarId)) return checkRecords;
     const { match, conflicts, potentialDuplicateLeadId, withholdPhone } = await inspectBookingIdentity(ctx, identity);
     if (match?.lead._id !== lead._id || conflicts?.length || potentialDuplicateLeadId || withholdPhone) return checkRecords;
     const stored = saved.answers.map((a) => canonical([a.questionLabelSnapshot, a.answerText])).sort();
     const expected = answers.map((a) => canonical([a.label.trim(), a.value.trim()])).sort();
     if (canonical(stored) !== canonical(expected)) return checkRecords;
-    return { saved, stamp: await digest([lead, submission, prospect, commands, saved, host, calendar, program,
+    return { saved, moves, stamp: await digest([lead, submission, prospect, commands, saved, host, calendar, program,
       closer._id, closer.role, route, identity, match.via]) };
   } catch (error) {
     if (error instanceof ConvexError) return checkRecords;
@@ -311,15 +352,17 @@ export async function linkedPlan(
   const chain = await reviewedChain(s, state, b, raw, log);
   if (typeof chain === "string") return chain;
   if (!await hasRoom(ctx)) return checkLimit;
-  const local = await verifyLocal(ctx, s, state, b, chain.effect);
+  const local = await verifyLocal(ctx, s, state, b, chain);
   if (typeof local === "string") return local;
   const reviewer = await ctx.db.get("users", s.actor.userId);
   if (!reviewer || !await hasRoom(ctx)) return checkLimit;
   const { anchor, through, effect, at, decisions } = chain;
-  const key = await digest(["linked-events-v1", s.actor, reviewer.role, s.version, s.cutover,
+  const key = await digest([effect === "move" ? ["linked-moves-v1", local.moves] : "linked-events-v1",
+    s.actor, reviewer.role, s.version, s.cutover,
     log, local.stamp, anchor, through, effect, at, decisions, Date.now() < state.meeting.scheduledAt]);
   const plan: LinkedPlan = { key, anchor, through, effect, at, decisions };
-  return { plan, chain, state, saved: local.saved };
+  if (effect === "move") plan.moves = local.moves.map(({ from, to, hostChanged }) => ({ from, to, hostChanged }));
+  return { plan, chain, state, saved: local.saved, moves: local.moves };
 }
 
 function abort(): never {
@@ -340,6 +383,7 @@ export async function applyLinked(
     terminal: chain.terminal, copy: chain.copy._id, retired: chain.retired?._id, events: [],
   };
   const rows = state.rows.filter(realEvent);
+  const replacements: Replacement[] = [];
   for (const [i, row] of rows.entries()) {
     const covered = row.revision <= anchor;
     const step = chain.steps[i - 1];
@@ -352,10 +396,26 @@ export async function applyLinked(
       }
     } else {
       const cursor = await ctx.db.get("calvanaObjects", obj._id);
-      if (!cursor || cursor.applied !== row.revision - 1 || cursor.meetingId !== meeting._id ||
+      if (!cursor || cursor.applied !== row.revision - 1 || cursor.meetingId !== audit.final ||
           cursor.observed !== through || cursor.linkedConflict || step.event.timestamp <= state.baselineAt) abort();
-      const result = await applySlot(ctx, s.conn, cursor, row, step.event);
-      if (result.ignored || result.deleted || result.meetingId !== meeting._id || result.leadId !== lead._id) abort();
+      const move = approved.moves.find((leg) => leg.revision === row.revision);
+      if (!!move !== (step.event.type === "booking.rescheduled")) abort();
+      const result = await applySlot(ctx, s.conn, cursor, row, step.event, undefined, false,
+        move ? { storedAnswers: saved.answers } : undefined);
+      if (result.ignored || result.deleted || !result.meetingId || result.leadId !== lead._id) abort();
+      if (move) {
+        const replacement = { id: result.meetingId, move };
+        if (!await verifyReplacement(ctx, meeting, audit.final, replacement, step.event,
+          row.receivedAt, saved.answers)) abort();
+        replacements.push(replacement);
+        audit.final = result.meetingId;
+      } else if (result.meetingId !== audit.final) abort();
+      if (effect === "move" && step.event.type === "booking.host_joined") {
+        const intermediate = await ctx.db.get("meetings", audit.final);
+        if (!intermediate || intermediate.status !== "scheduled" || !sameSlot(intermediate, step.event.booking) ||
+            canonical(intermediate.calvanaEvidence) !== canonical(evidence(step.event.booking, row.receivedAt).calvanaEvidence))
+          abort();
+      }
       await recordApplied(ctx, cursor, row, result);
     }
     audit.events.push({ receipt: row._id, prior: row.state, action: covered ? "covered" : "applied" });
@@ -366,17 +426,19 @@ export async function applyLinked(
     });
   }
   const cursor = await ctx.db.get("calvanaObjects", obj._id);
-  const m = await ctx.db.get("meetings", meeting._id);
+  const m = await ctx.db.get("meetings", audit.final);
   const updated = await ctx.db.get("opportunities", deal._id);
   const person = await ctx.db.get("leads", lead._id);
   if (!cursor || !m || !updated || !person || !await hasRoom(ctx) ||
       cursor.applied !== through || cursor.observed !== through || cursor.meetingId !== m._id ||
       cursor.baselineAt !== state.baselineAt || cursor.cancellationReviewId || cursor.linkedConflict ||
       cursor.driftReceiptId !== chain.retired?._id || cursor.lastEventAt !== chain.steps.at(-1)!.event.timestamp ||
-      !sameSlot(m, b) || m.opportunityId !== deal._id || m.assignedCloserId !== meeting.assignedCloserId ||
+      !sameSlot(m, b) || m.opportunityId !== deal._id ||
+      m.assignedCloserId !== (replacements.at(-1)?.move.closerId ?? meeting.assignedCloserId) ||
       m.utmParams || m.attributionResolution !== meeting.attributionResolution ||
       updated.leadId !== lead._id || updated.assignedCloserId !== deal.assignedCloserId ||
-      canonical(profile(person)) !== canonical(profile(lead)) || canonical(saved) !== canonical(await records(ctx, state)))
+      canonical(profile(person)) !== canonical(profile(lead)) ||
+      canonical(saved) !== canonical(await records(ctx, state, replacements)))
     abort();
   const expected = evidence(b, chain.steps.at(-1)!.row.receivedAt);
   if (m.calvanaFree !== expected.calvanaFree || m.calvanaConfirmed !== expected.calvanaConfirmed ||
@@ -385,6 +447,11 @@ export async function applyLinked(
     if (m.status !== "canceled" || m.canceledAt !== plan.at || !m.calvanaCancellationLoss ||
         updated.stage !== "closed" || updated.outcome !== "lost" || updated.lostAt !== plan.at ||
         systemLossReasonOf(updated) !== "canceled") abort();
+  } else if (effect === "move") {
+    if (!replacements.length || replacements.length !== approved.moves.length || m.status !== "scheduled" ||
+        !sameMovedDeal(state, updated, replacements) || person.disposition !== lead.disposition ||
+        person.lifecycleStage !== lead.lifecycleStage ||
+        canonical(person.lifecycleStageEnteredAt) !== canonical(lead.lifecycleStageEnteredAt)) abort();
   } else if (m.status !== "scheduled" || canonical(updated) !== canonical(deal) || !await inOutcomeQueue(ctx, m)) abort();
   for (const status of ["pending", "held"] as const) {
     if (await ctx.db.query("calvanaReceipts").withIndex("by_tenantId_and_subjectId_and_state_and_revision", (q) =>

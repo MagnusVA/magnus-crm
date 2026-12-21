@@ -521,10 +521,13 @@ export const verify = internalQuery({
   args: { ...comparison, others: v.optional(schedule), log: v.optional(historyLog),
     linkedLog: v.optional(linkedLog),
     reviewLinkedChanges: v.optional(v.boolean()),
+    reviewLinkedMoves: v.optional(v.boolean()),
     reviewReceiptId: v.optional(v.id("calvanaReceipts")),
     legacy: v.optional(v.union(v.literal("inspect"), legacyProof)) },
   handler: async (ctx, args) => {
     const { s, b, details, forms, needsLog, invitation } = await readCase(ctx, args);
+    if (!args.reviewLinkedMoves && details.history.reconciled?.effect === "move")
+      details.history.reconciled = undefined;
     if (args.linkedLog) {
       if (!details.linked || details.recovery || details.cancellation || needsLog) throw changed();
       const state = await linkedState(ctx, s.conn, b.id);
@@ -532,6 +535,8 @@ export const verify = internalQuery({
       if (args.reviewLinkedChanges && args.linkedLog.events) {
         const result = await linkedPlan(ctx, s, state, JSON.parse(args.raw), b, args.linkedLog);
         if (typeof result === "string") details.reconciliationIssue = result;
+        else if (result.plan.effect === "move" && !args.reviewLinkedMoves)
+          details.reconciliationIssue = "Refresh Magnus to review the new time and host.";
         else {
           details.reconciliation = result.plan;
           details.history.eventCheck.message = "The invitation matches the latest event. Review the changes below before applying them.";
@@ -577,10 +582,11 @@ export const lookup = action({
     reviewLegacyCancellation: v.optional(v.boolean()), reviewTrackedOriginals: v.optional(v.boolean()),
     reviewElapsedOriginals: v.optional(v.boolean()), reviewCancellations: v.optional(v.boolean()),
     reviewLinkedHistory: v.optional(v.boolean()), reviewLinkedChanges: v.optional(v.boolean()),
+    reviewLinkedMoves: v.optional(v.boolean()),
     reviewReceiptId: v.optional(v.id("calvanaReceipts")) },
   handler: async (ctx, { id: idText, reviewOriginals, reviewRouteGaps, reviewLegacyCancellation,
     reviewTrackedOriginals, reviewElapsedOriginals, reviewCancellations, reviewLinkedHistory,
-    reviewLinkedChanges, reviewReceiptId }): Promise<Comparison> => {
+    reviewLinkedChanges, reviewLinkedMoves, reviewReceiptId }): Promise<Comparison> => {
     await requireIdentity(ctx);
     const id = idText.trim();
     if (!/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id)) throw new ConvexError("Enter a Calvana booking ID.");
@@ -598,7 +604,7 @@ export const lookup = action({
       throw providerError(error);
     });
     const item = await currentBooking();
-    const input = { ...actor, id, version, approvedAt: conn.approvedAt, raw: JSON.stringify(item), reviewReceiptId };
+    const input = { ...actor, id, version, approvedAt: conn.approvedAt, raw: JSON.stringify(item), reviewReceiptId, reviewLinkedMoves };
     if (stamp && new TextEncoder().encode(input.raw).length > 768 * 1024) {
       await recheckAccess(ctx, { actor, conn, version });
       throw new ConvexError(historyIssue("large"));
@@ -962,10 +968,11 @@ async function localReview(ctx: QueryCtx, id: string, { tenant, userId }: Awaite
 // Losing the action response or the provider connection must not require
 // repeating a change just to find out whether its transaction committed.
 export const linkedResult = query({
-  args: { id: v.string() },
-  handler: async (ctx, { id }) => {
+  args: { id: v.string(), reviewLinkedMoves: v.optional(v.boolean()) },
+  handler: async (ctx, { id, reviewLinkedMoves }) => {
     const admin = await requireBookingAdmin(ctx);
     const local = await localReview(ctx, id, admin);
+    if (!reviewLinkedMoves && local?.audit.effect === "move") return null;
     return local ? await linkedReadback(local.obj) ?? null : null;
   },
 });

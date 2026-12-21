@@ -321,6 +321,10 @@ export type ReviewedTarget = OriginalTarget | {
   original?: false; leadId: Id<"leads">; dealId?: Id<"opportunities">;
 };
 
+// Only the verified linked-history transaction supplies this evidence.
+// A time change is not a new submission, including after answer deletion.
+export type ReviewedMove = { storedAnswers: Doc<"meetingFormResponses">[] };
+
 export async function book(
   ctx: MutationCtx,
   conn: Connection,
@@ -329,8 +333,12 @@ export async function book(
   move?: Meeting,
   staffCreate?: Doc<"bookingCommands">,
   importUpcoming = false,
-  target?: ReviewedTarget,
+  review?: ReviewedTarget | ReviewedMove,
 ) {
+  const stored = review && "storedAnswers" in review ? review.storedAnswers : undefined;
+  const target = review && "leadId" in review ? review : undefined;
+  if (stored && (!move || move.utmParams || receipt.baseline || receipt.type !== "booking.rescheduled"))
+    hold("Check the original slot and its credit before moving the call.");
   const { tenantId } = conn;
   const { calendar, host, prospect, startAt, endAt } = b;
   if (
@@ -352,7 +360,7 @@ export async function book(
   }
   const tenant = await ctx.db.get("tenants", tenantId);
   if (!tenant || tenant.status !== "active") hold("Workspace unavailable.");
-  const tags = move?.utmParams ?? (staffCreate || receipt.baseline || target ? undefined : safeTags(b));
+  const tags = move?.utmParams ?? (staffCreate || receipt.baseline || target || stored ? undefined : safeTags(b));
   if ((receipt.baseline || target) && isInternalUtm(safeTags(b)))
     hold("Verify this return against its original booking task.");
   if (!move && !receipt.baseline) {
@@ -625,12 +633,20 @@ export async function book(
     lead,
     leadIdentifiers: move || target ? {} : leadIdentifiers,
     socialHandle: move || target ? undefined : socialHandle,
-    bookingQuestionsAndAnswers: answers.map((q) => ({ question: q.label, answer: q.value })),
-    preserveLeadFields: !!target,
+    bookingQuestionsAndAnswers: stored ? [] : answers.map((q) => ({ question: q.label, answer: q.value })),
+    preserveLeadFields: !!target || !!stored,
     createdOpportunityId,
     slackJoinEventOpportunityId,
     receivedAt: receipt.receivedAt,
     now,
   });
+  if (stored) {
+    if (submission && submission.deleted && stored.length) hold("Check the deleted form submission.");
+    for (const { _id, _creationTime, ...answer } of stored) {
+      if (answer.tenantId !== tenantId || answer.leadId !== lead._id || answer.opportunityId !== deal._id)
+        hold("Check the original meeting’s form responses.");
+      await ctx.db.insert("meetingFormResponses", { ...answer, meetingId });
+    }
+  }
   return { meetingId, leadId: lead._id };
 }

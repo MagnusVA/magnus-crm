@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useAction, useConvex, useQuery } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
@@ -59,12 +59,21 @@ const revision = (value: number | undefined) =>
   value === undefined ? "unknown" : value < 0 ? "no event" : `revision ${value}`;
 const receiptType = (type: string) => type === "booking.snapshot" ? "Schedule copy" : type;
 const SAME = "Contact details, deal owner and credit stay the same. Nothing will be sent to Calvana.";
+const MOVE_SAME = "Each replacement records its phone closer. Existing credit and contact details stay the same. No DM credit will be added. Nothing will be sent to Calvana.";
+const HANDOFF = "The new host takes the call in Calvana. The deal owner stays the same. The call stays in admin review in Magnus until an authorized handoff.";
 const effectPlan = (effect: Reconciliation["effect"]) => effect === "cancel"
   ? "Magnus will mark this call canceled, close the deal as lost and update the person’s activity history."
-  : "Magnus will save Calvana’s attendance evidence. The closer still needs to record the result.";
+  : effect === "move"
+    ? "Magnus will mark each earlier slot as moved and add the replacement on the same deal. The deal stays open."
+    : "Magnus will save Calvana’s attendance evidence. The closer still needs to record the result.";
 const effectDone = (effect: Reconciled["effect"]) => effect === "cancel"
   ? "Call canceled · deal closed as lost"
-  : "Calvana attendance saved · no CRM result added";
+  : effect === "move"
+    ? "Call moved · deal stayed open"
+    : "Calvana attendance saved · no CRM result added";
+// One move is the call time; two are labeled in order.
+const moveLabel = (index: number, count: number) =>
+  count === 1 ? "Call time" : ["First move", "Second move"][index] ?? `Move ${index + 1}`;
 
 // Mounted while open. The ID, the answer and any request still in flight
 // belong to this instance and are discarded when it closes.
@@ -176,7 +185,7 @@ function Result({ id, zone, receiptId, retry, busy, lock }: {
     let active = true;
     void Promise.resolve().then(() => active ? lookup({
       id, reviewOriginals: true, reviewRouteGaps: true, reviewLegacyCancellation: true,
-      reviewTrackedOriginals: true, reviewElapsedOriginals: true, reviewCancellations: true, reviewLinkedHistory: true, reviewLinkedChanges: true, reviewReceiptId: receiptId,
+      reviewTrackedOriginals: true, reviewElapsedOriginals: true, reviewCancellations: true, reviewLinkedHistory: true, reviewLinkedChanges: true, reviewLinkedMoves: true, reviewReceiptId: receiptId,
     }) : undefined).then((value) => {
       if (active && value) setInfo(value);
     }, (e) => {
@@ -187,7 +196,7 @@ function Result({ id, zone, receiptId, retry, busy, lock }: {
   useEffect(() => {
     if (!error) return;
     let active = true;
-    convex.query(api.calvana.bookingCheck.linkedResult, { id }).then((value) => {
+    convex.query(api.calvana.bookingCheck.linkedResult, { id, reviewLinkedMoves: true }).then((value) => {
       if (active) setSaved(value ?? null);
     }, () => undefined);
     return () => { active = false; };
@@ -694,6 +703,7 @@ function LinkedChanges({ info, plan, zone, busy, run }: {
   const [review, setReview] = useState(false);
   const reviewButton = useRef<HTMLButtonElement>(null);
   const prompt = useRef<HTMLDivElement>(null);
+  const moves = plan.moves ?? [];
 
   useEffect(() => {
     if (review) prompt.current?.focus();
@@ -704,7 +714,13 @@ function LinkedChanges({ info, plan, zone, busy, run }: {
       <h3 id="booking-check-changes" className={LABEL}>Changes to this call</h3>
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 [&>dt]:text-muted-foreground">
         <dt>Revisions</dt><dd>{revision(plan.anchor)} → {revision(plan.through)}</dd>
-        <dt>{plan.effect === "cancel" ? "Canceled" : "Attendance reported"}</dt><dd>{when(plan.at, zone)}</dd>
+        {plan.effect === "move" ? moves.map((move, i) => (
+          <Fragment key={i}>
+            <dt>{moveLabel(i, moves.length)}</dt><dd>{when(move.from, zone)} → {when(move.to, zone)}</dd>
+          </Fragment>
+        )) : (
+          <><dt>{plan.effect === "cancel" ? "Canceled" : "Attendance reported"}</dt><dd>{when(plan.at, zone)}</dd></>
+        )}
       </dl>
       {plan.decisions.length > 0 && (
         <ul className="grid list-disc gap-0.5 pl-5 text-[13px]">
@@ -712,7 +728,8 @@ function LinkedChanges({ info, plan, zone, busy, run }: {
         </ul>
       )}
       <p id="booking-check-changes-effect" className="font-medium">{effectPlan(plan.effect)}</p>
-      <p className="text-[13px] text-muted-foreground">{SAME}</p>
+      {plan.effect === "move" && moves.some((move) => move.hostChanged) && <p>{HANDOFF}</p>}
+      <p className="text-[13px] text-muted-foreground">{plan.effect === "move" ? MOVE_SAME : SAME}</p>
       {review ? (
         <div ref={prompt} tabIndex={-1} role="group" aria-labelledby="booking-check-changes-confirm booking-check-changes-effect"
           className="grid gap-2 rounded-lg border p-3 outline-none focus-visible:ring-2 focus-visible:ring-ring">
