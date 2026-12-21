@@ -229,7 +229,7 @@ export async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking,
   // conflicting earlier assignment cannot be overwritten by a batch.
   const destination = { calendarId: calendar.id, hostId: member.id, formId: b.form?.id };
   const assignment = proof && reviewedLead
-    ? await reviewedOriginalRoute(ctx, conn, destination, bookedAt, proof.events[0].row, version)
+    ? await reviewedOriginalRoute(ctx, conn, destination, bookedAt, proof.events[0].row, version, proof)
     : undefined;
   if (typeof assignment === "string") return review(assignment);
   const hasPriorSetup = assignment?.hasPriorSetup ?? !!await setupAt(ctx, conn, bookedAt);

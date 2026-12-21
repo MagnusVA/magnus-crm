@@ -22,6 +22,7 @@ export type OriginalProof = {
   tracking: Doc<"calvanaObjects">;
   rows: Receipt[];
   events: { row: Receipt; event: BookingEvent }[];
+  hasTracking: boolean;
   digest: string;
 };
 
@@ -288,10 +289,15 @@ export async function compareHistory(
     if (copies.some((r) => !optionalImport(r, Infinity) || !snapshots.has(r.snapshotHash!) ||
         r.proposal?.after !== start))
       return hold("A schedule copy differs from the recorded events. Check the earlier time and host.");
+    // Source fields are identical across the saved creation, every allowed
+    // update and the live invitation. The display parser drops some URL keys.
+    const { setter, booked_by, channel, url_params } = last.fields;
+    const hasTracking = setter !== null || booked_by !== null || channel !== null ||
+      !isRecord(url_params) || Object.keys(url_params).length > 0;
     const digest = await sha256Hex(canonical([tracking, rows.map((r) => ({ ...r, body: undefined })), log]));
     return {
       check: { verified: true, changes, message: "The saved events match Calvana’s event log and the current invitation." },
-      proof: { tracking, rows, events, digest },
+      proof: { tracking, rows, events, hasTracking, digest },
     };
   } catch {
     return hold(incomplete);

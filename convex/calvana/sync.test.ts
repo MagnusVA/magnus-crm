@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import { ConvexError } from "convex/values";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { bookingHarness } from "../../tests/bookingHarness";
+import { bookingHarness, testLeadGenTeam } from "../../tests/bookingHarness";
 import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import { resolveLeadIdentity } from "../leads/identityResolution";
@@ -2796,6 +2796,7 @@ async function heldBookingHistory({
     ...original, updated_at: iso(bookedAt + 60_000), conferencing: { ...original.conferencing, status: "ready" },
   };
   const created = bookingHistoryEvent(4, "booking.created", original, null);
+  if (variant === "api booking") Object.assign(created.actor, { type: "api_key", api_key_id: "key_booking" });
   const later = original.conferencing
     ? [bookingHistoryEvent(7, "booking.updated", ready, { conferencing: original.conferencing }, "conferencing")]
     : [];
@@ -3062,12 +3063,16 @@ it.each([
   { description: "an observed creation followed by four signed changes", variant: "standard", confirmationChanges: 3, copy: false, fromLog: true },
   { description: "an undated legacy assignment on a fixed calendar", confirmationChanges: 1, legacy: "fixed" },
   { description: "an undated legacy assignment on a now-Direct calendar", confirmationChanges: 1, legacy: "direct" },
+  { description: "a signed booking with different team settings and a missing closer", audience: "fixed" },
+  { description: "a signed booking with different team settings and a now-Direct calendar", audience: "direct" },
 ])("imports $description into the exact qualified deal once", async (scenario) => {
-  const direct = scenario.legacy === "direct";
+  const direct = scenario.legacy === "direct" || scenario.audience === "direct";
+  const needsNotes = !!(scenario.legacy || scenario.audience);
   const program = direct ? "Direct · unassigned" : "Sales";
   const { h, original, terminal, created, later, qualified } = await heldBookingHistory({
-    ...scenario, history: scenario.legacy ? legacyOriginalSetup(direct) : undefined,
-    fields: { url_params: { utm_source: "team-a", utm_campaign: "historical campaign" } },
+    ...scenario, history: scenario.audience ? audienceChangeSetup({ direct, missingCloser: true })
+      : scenario.legacy ? legacyOriginalSetup(direct) : undefined,
+    fields: scenario.audience ? {} : { url_params: { utm_source: "team-a", utm_campaign: "historical campaign" } },
   });
   const history = [created, ...later];
   const latest = history.at(-1)!;
@@ -3079,6 +3084,7 @@ it.each([
     source: expect.objectContaining({ kind: "slack_qualification", slackUserId: "U1" }),
   }));
   const originalRow = before.receipts.find(({ eventId }) => eventId === created.id)!;
+  const connection = await h.connection();
   const lookup = () => h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id, reviewOriginals: true });
   if (scenario.legacy) {
     expect(originalRow).toMatchObject({ fromLog: false, state: "held", proposal: {
@@ -3086,12 +3092,14 @@ it.each([
     } });
     expect(originalRow.proposal).not.toHaveProperty("afterCloser");
     expect(originalRow.proposal).not.toHaveProperty("setupVersion");
+  }
+  if (needsNotes) {
     const oldClient = await lookup();
     expect(oldClient.history.eventCheck?.verified).toBe(true);
     expect(oldClient.recovery).toBeUndefined();
     expect(oldClient.recoveryIssue).toMatch(/reload/i);
   }
-  const checked = scenario.legacy ? await lookupOriginalRoute(h, original.id) : await lookup();
+  const checked = needsNotes ? await lookupOriginalRoute(h, original.id) : await lookup();
   expect(checked, checked.recoveryIssue || checked.warnings.join(", ")).toMatchObject({
     current: { closer: "closer@example.com", program },
     person: { id: qualified.leadId, via: "Instagram" },
@@ -3099,14 +3107,20 @@ it.each([
       original: { revisions: history.map(({ revision }) => revision), copies: Number(!!scenario.copy),
         currentAssignment: expect.any(Boolean) } },
   });
-  if (scenario.legacy) expect(checked.recovery?.original).toMatchObject({
+  if (needsNotes) expect(checked.recovery?.original).toMatchObject({
     currentAssignment: true, assignmentNotes: expect.arrayContaining([expect.any(String)]),
   });
+  if (scenario.audience) {
+    const notes = checked.recovery!.original!.assignmentNotes!.join(" ");
+    expect(notes).toMatch(/sharing.*team.*no recorded tracking/i);
+    expect(notes).toMatch(/didn’t record a closer/i);
+    if (direct) expect(notes).toMatch(/didn’t record a program/i);
+  }
   expect(await recoveryState(h)).toEqual(before);
 
   const approval = { id: original.id, key: checked.recovery!.key };
   const apply = () => h.admin.action(api.calvana.bookingCheck.applyReviewed, approval);
-  const attempts = scenario.copy || scenario.legacy ? await Promise.all([apply(), apply()]) : [await apply()];
+  const attempts = scenario.copy || needsNotes ? await Promise.all([apply(), apply()]) : [await apply()];
   const imports = attempts.filter(({ imported }) => imported);
   expect(imports, attempts.map(({ issue }) => issue).join(", ")).toMatchObject([
     { imported: true, meetingId: expect.any(String) },
@@ -3122,6 +3136,8 @@ it.each([
   }]);
   expect(after.meetings[0].bookingProgramId).toBe(direct ? undefined : h.programId);
   expect(after.meetings[0].utmParams).toBeUndefined();
+  expect(after.meetings[0].attributionResolution).toBe("none");
+  expect(await h.connection()).toEqual(connection);
   expect(after.deals).toMatchObject([{
     _id: qualified.opportunityId, leadId: qualified.leadId, source: "slack_qualified",
     stage: "booked", outcome: "open", assignedCloserId: h.closerId, firstMeetingId: applied.meetingId,
@@ -3370,6 +3386,48 @@ function lookupOriginalRoute(h: Fixture, id: string) {
   return h.admin.action(api.calvana.bookingCheck.lookup, comparison);
 }
 
+function audienceChangeSetup({ direct = false, missingCloser = false, legacy = false, mixed = false } = {}) {
+  const prior: HistoryMappings = async (setup, h) => {
+    const teamId = await h.t.run((ctx) => testLeadGenTeam(ctx, h.tenantId));
+    return {
+      ...setup,
+      hosts: missingCloser ? [] : setup.hosts,
+      calendars: direct ? [] : setup.calendars,
+      forms: setup.forms.map((f) => ({ ...f, shared: false, teamIds: [teamId],
+        purpose: mixed ? "personal" : f.purpose })),
+    };
+  };
+  return { direct, legacy, prior };
+}
+
+it.each([
+  { description: "a campaign parameter", fields: { url_params: { utm_source: "team-a" } } },
+  { description: "a parameter ignored by the booking parser", fields: { url_params: { campaign_ref: "private-code" } } },
+  { description: "an explicit setter", fields: {
+    setter: { id: "mem_private_setter", name: "Private Setter", email: "private-setter@example.com" },
+  } },
+  { description: "an explicit channel", fields: { channel: "private-channel" } },
+  { description: "a creation observed only in the log", fromLog: true },
+  { description: "an API booking with no booking member", variant: "api booking" },
+  { description: "missing saved route edges", legacy: true },
+  { description: "a different form purpose", mixed: true },
+])("holds an audience change with $description", async ({ fields, fromLog, legacy, mixed, variant }) => {
+  const { h, original, terminal, created, later } = await heldBookingHistory({
+    fields, fromLog, variant, history: audienceChangeSetup({ legacy, mixed }),
+  });
+  const fetch = stubHistoryCheck(terminal, created, later);
+  const before = await recoveryState(h);
+  const checked = await lookupOriginalRoute(h, original.id);
+  expect(checked.history.eventCheck?.verified).toBe(true);
+  expect(checked.recovery).toBeUndefined();
+  expect(checked.recoveryIssue).toMatch(variant ? /who placed/i : mixed ? /purpose/i :
+    legacy ? /record|route|calendar/i : /tracking|source|signed|sharing|team/i);
+  if (mixed) expect(checked.recoveryIssue).toMatch(/sharing.*team/i);
+  expect(JSON.stringify(checked)).not.toMatch(/private-(code|channel)|mem_private_setter|private-setter@example\.com/i);
+  expect(fetch.mock.calls.some(([url]) => new URL(url).pathname === "/v1/bookings")).toBe(false);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
 it.each(["same closer label", "different member for the closer", "fixed program replaced with Direct"] as const)(
   "holds an otherwise verified original with %s in its booking setup", async (conflict) => {
     const direct = conflict === "fixed program replaced with Direct";
@@ -3415,8 +3473,11 @@ it.each(["same closer label", "different member for the closer", "fixed program 
   },
 );
 
-it.each(["restored edges", "host excluded"] as const)("rechecks %s in the booking setup after the confirmation read", async (change) => {
-  const { h, original, terminal, created, later } = await heldBookingHistory({ history: legacyOriginalSetup() });
+it.each(["restored edges", "host excluded", "same-note team edit"] as const)("rechecks %s in the booking setup after the confirmation read", async (change) => {
+  const teamEdit = change === "same-note team edit";
+  const { h, original, terminal, created, later } = await heldBookingHistory({
+    history: teamEdit ? audienceChangeSetup() : legacyOriginalSetup(),
+  });
   stubHistoryCheck(terminal, created, later);
   const approved = await lookupOriginalRoute(h, original.id);
   expect(approved.recovery, approved.recoveryIssue).toMatchObject({ key: expect.any(String) });
@@ -3437,10 +3498,19 @@ it.each(["restored edges", "host excluded"] as const)("rechecks %s in the bookin
   const applying = h.admin.action(api.calvana.bookingCheck.applyReviewed, approval);
   try {
     expect(await Promise.race([readingTail.promise, applying])).toBeUndefined();
-    await h.t.run(async ({ db }) => {
+    await h.t.run(async (ctx) => {
+      const { db } = ctx;
       const setups = await db.query("bookingProviderChanges").withIndex("by_tenantId_and_reason_and_version", (q) =>
         q.eq("tenantId", h.tenantId).eq("reason", "setup")).take(2);
       const [prior, current] = setups;
+      if (teamEdit) {
+        const otherTeam = await testLeadGenTeam(ctx, h.tenantId, "team-b");
+        const mappings = prior.mappings!;
+        await db.patch("bookingProviderChanges", prior._id, {
+          mappings: { ...mappings, forms: mappings.forms.map((f) => ({ ...f, teamIds: [otherTeam] })) },
+        });
+        return;
+      }
       expect(prior.routes).toBeUndefined();
       const routes = current.routes!;
       await db.patch("bookingProviderChanges", prior._id, { routes: change === "restored edges" ? routes : {
@@ -3456,9 +3526,10 @@ it.each(["restored edges", "host excluded"] as const)("rechecks %s in the bookin
   expect(await h.t.run(({ db }) => db.get("tenants", h.tenantId))).toEqual(tenant);
   const fresh = await lookupOriginalRoute(h, original.id);
   expect(fresh.history.eventCheck?.verified).toBe(true);
-  if (change === "restored edges") {
+  if (change === "restored edges" || teamEdit) {
     expect(fresh.recovery, fresh.recoveryIssue).toMatchObject({ key: expect.any(String) });
     expect(fresh.recovery!.key).not.toBe(approval.key);
+    if (teamEdit) expect(fresh.recovery!.original!.assignmentNotes).toEqual(approved.recovery!.original!.assignmentNotes);
   } else {
     expect(fresh.recovery).toBeUndefined();
     expect(fresh.recoveryIssue).toMatch(/host|route/i);

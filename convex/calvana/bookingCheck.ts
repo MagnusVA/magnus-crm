@@ -562,7 +562,8 @@ export const commitReviewed = internalMutation({
     const closer = s.setup.hosts.find((h) => h.memberId === b.host?.id)?.userId;
     const program = s.setup.calendars.find((c) => c.calendarId === b.calendar?.id)?.programId;
     if (!call || !deal || !sameSlot(call, b) || call.assignedCloserId !== closer || call.createdAt !== b.bookedAt ||
-        call.utmParams || (call.bookingProgramId ?? null) !== program ||
+        call.utmParams || (approval.proof && call.attributionResolution !== "none") ||
+        (call.bookingProgramId ?? null) !== program ||
         call.bookingProgramMappingStatus !== (program === null ? "direct" : "mapped") ||
         deal.tenantId !== args.tenantId || deal.leadId !== person.id || deal.assignedCloserId !== closer ||
         deal.stage !== "booked" || deal.outcome !== "open" || deal.firstMeetingId !== meetingId ||
