@@ -3120,15 +3120,15 @@ async function saveHistorySetup(h: Fixture, mappings: Mappings, expectedVersion:
 
 async function heldBookingHistory({
   fromLog = false, copy = false, guests = [] as string[], bookedAt = Date.parse(booking.booked_at),
-  variant = "standard", fields = {} as Record<string, unknown>, confirmationChanges = 0,
+  reviewAt = now, variant = "standard", fields = {} as Record<string, unknown>, confirmationChanges = 0,
   history,
 }: {
-  fromLog?: boolean; copy?: boolean; guests?: string[]; bookedAt?: number;
+  fromLog?: boolean; copy?: boolean; guests?: string[]; bookedAt?: number; reviewAt?: number;
   variant?: string; fields?: Record<string, unknown>; confirmationChanges?: number;
   history?: {
     prior: HistoryMappings;
     processing?: HistoryMappings;
-    legacy?: boolean; direct?: boolean;
+    legacy?: boolean; direct?: boolean; keepProposalVersion?: boolean; modernPrefix?: boolean;
   };
 } = {}) {
   vi.setSystemTime(bookedAt - 3 * hour);
@@ -3176,7 +3176,13 @@ async function heldBookingHistory({
   }
 
   const currentSetup = history && (await h.connection())!.mappings!;
+  const prefix = Number(!!history?.modernPrefix);
   if (history && currentSetup) {
+    if (history.modernPrefix) {
+      vi.setSystemTime(bookedAt - 2.5 * hour);
+      await h.t.run(({ db }) => db.patch("tenants", h.tenantId, { bookingProvider: "calendly" }));
+      await saveHistorySetup(h, currentSetup, 0);
+    }
     vi.setSystemTime(bookedAt - 2 * hour);
     const prior = await history.prior(currentSetup, h);
     await h.t.run(async (ctx) => {
@@ -3189,7 +3195,7 @@ async function heldBookingHistory({
         await recordProviderChange(ctx, (await ctx.db.get("tenants", h.tenantId))!, h.adminId, "setup", { mappings: prior });
       }
     });
-    if (!history.legacy) await saveHistorySetup(h, prior, 0);
+    if (!history.legacy) await saveHistorySetup(h, prior, prefix);
   }
   const qualified = await qualifyAroundBooking(h, { ...remote, booked_at: original.booked_at }, -hour);
   // Insert the qualification before the switch so the handle's database creation time predates the booking.
@@ -3201,12 +3207,12 @@ async function heldBookingHistory({
       await recordProviderChange(ctx, tenant!, h.adminId, "switch", { selected: "calvana" });
     });
   } finally {
-    vi.setSystemTime(history ? now - 2 * hour : now);
+    vi.setSystemTime(history ? reviewAt - 2 * hour : reviewAt);
   }
   if (history?.processing && currentSetup) {
-    vi.setSystemTime(now - 3 * hour);
-    await saveHistorySetup(h, await history.processing(currentSetup, h), 2);
-    vi.setSystemTime(now - 2 * hour);
+    vi.setSystemTime(reviewAt - 3 * hour);
+    await saveHistorySetup(h, await history.processing(currentSetup, h), 2 + prefix);
+    vi.setSystemTime(reviewAt - 2 * hour);
   }
   if (copy) await observeBooking(h, terminal);
   if (fromLog) {
@@ -3223,17 +3229,18 @@ async function heldBookingHistory({
   await h.process(receipt._id);
   if (history && currentSetup) {
     if (history.legacy) await h.t.run(async ({ db }) => {
-      // Keep the signed delivery and original hold, with the fields available to the old worker.
+      // Keep the signed delivery and original hold. An older proposal may omit its setup version.
       const held = (await db.get("calvanaReceipts", receipt._id))!;
       await db.patch("calvanaReceipts", receipt._id, {
-        proposal: { ...held.proposal!, afterCloser: undefined, setupVersion: undefined },
+        proposal: { ...held.proposal!, afterCloser: undefined,
+          setupVersion: history.keepProposalVersion ? held.proposal!.setupVersion : undefined },
       });
     });
-    vi.setSystemTime(now - 5 * 60_000);
+    vi.setSystemTime(reviewAt - 5 * 60_000);
     await saveHistorySetup(h, history.direct ? {
       ...currentSetup, calendars: [{ calendarId: original.calendar.id, programId: null }],
-    } : currentSetup, history.processing ? 3 : 2);
-    vi.setSystemTime(now);
+    } : currentSetup, (history.processing ? 3 : 2) + prefix);
+    vi.setSystemTime(reviewAt);
   }
   for (const delivery of later) await h.receive(delivery);
   return { h, original, ready, terminal, created, later, qualified };
@@ -3872,20 +3879,42 @@ type CampaignRegistryChange = (ctx: MutationCtx, registry: CampaignRegistry, h: 
 
 async function heldCampaignBookingHistory({
   originalAllows = false, currentAllows = false, missingOriginalCloser = false, missingOriginalCalendar = false,
-  fields = {}, changeRegistry,
+  legacy = false, direct = missingOriginalCalendar, keepProposalVersion, modernPrefix, processing,
+  fromLog, bookedAt, reviewAt, fields = {}, changeRegistry,
 }: {
   originalAllows?: boolean;
   currentAllows?: boolean;
   missingOriginalCloser?: boolean;
   missingOriginalCalendar?: boolean;
+  legacy?: boolean;
+  direct?: boolean;
+  keepProposalVersion?: boolean;
+  modernPrefix?: boolean;
+  processing?: HistoryMappings;
+  fromLog?: boolean;
+  bookedAt?: number;
+  reviewAt?: number;
   fields?: Record<string, unknown>;
   changeRegistry?: CampaignRegistryChange;
 } = {}) {
   const seeded: { registry?: CampaignRegistry } = {};
   const history = await heldBookingHistory({
-    fields: { ...reviewedCampaignSource, ...fields },
-    history: { direct: missingOriginalCalendar, prior: async (setup, h) => {
+    fromLog, bookedAt, reviewAt,
+    fields: { ...reviewedCampaignSource, ...(legacy ? { submission_id: "sub_sync" } : {}), ...fields },
+    history: { legacy, direct, keepProposalVersion, modernPrefix, processing, prior: async (setup, h) => {
       const teamIds = await h.t.run(async (ctx) => {
+        if (legacy) {
+          const conn = (await ctx.db.get("calvanaConnections", h.connectionId))!;
+          await ctx.db.patch("calvanaConnections", h.connectionId, {
+            catalog: {
+              ...conn.catalog,
+              calendars: conn.catalog.calendars.map((calendar) => ({ ...calendar, health: "operational" })),
+              forms: conn.catalog.forms.map((form) => ({
+                ...form, questions: form.questions.map((question) => ({ ...question, contact: "none" })),
+              })),
+            },
+          });
+        }
         const registry = await seedCampaignRegistry(ctx, h, currentAllows);
         seeded.registry = registry;
         const otherTeam = await testLeadGenTeam(ctx, h.tenantId);
@@ -3909,6 +3938,471 @@ async function heldCampaignBookingHistory({
   const apply = (key: string) => h.admin.action(api.calvana.bookingCheck.applyReviewed, { id: original.id, key });
   return { ...history, registry: seeded.registry, lookup, apply };
 }
+
+type CampaignHistory = Awaited<ReturnType<typeof heldCampaignBookingHistory>>;
+
+async function legacyCampaignResponses({ h, original, terminal, created, later }: CampaignHistory) {
+  const { catalog } = (await h.connection())!;
+  const [form] = catalog.forms;
+  const [calendar] = catalog.calendars;
+  const details = {
+    submission: {
+      id: original.submission_id, object: "submission", status: "booked",
+      booking_id: original.id, form: original.form, prospect: original.prospect, routed_calendar: original.calendar,
+      setter: original.setter, channel: original.channel, url_params: original.url_params,
+      answers: original.answers, qualified: null, score_percent: null, resume_url: null, user_agent: null,
+      page_url: "https://example.com/private-submission-page",
+      created_at: original.created_at, completed_at: original.booked_at, updated_at: original.updated_at,
+    },
+    form: {
+      id: form.id, object: "form", kind: "routing", name: form.name, live: form.live,
+      created_at: form.updatedAt, updated_at: form.updatedAt,
+      calendar_ids: form.calendars, booking_link: "https://calvana.com/book/fixture/private-form-link",
+      questions: form.questions.map(({ contact, ...question }) => ({
+        ...question, contact_field: contact, prefill_key: "instagram",
+      })),
+    },
+    calendar: {
+      id: calendar.id, object: "calendar", name: calendar.name, description: "",
+      active: calendar.active, duration_minutes: calendar.duration, created_at: form.updatedAt,
+      buffer_before_minutes: 0, buffer_after_minutes: 0, minimum_notice_minutes: 0,
+      booking_window_days: 30, host_assignment: "round_robin",
+      form_id: form.id, health: { state: calendar.health, reason: "" },
+      hosts: catalog.members.filter(({ id }) => calendar.hosts.includes(id))
+        .map(({ id, name, email }) => ({ member: { id, name, email }, cap: 1 })),
+    },
+  };
+  const paths = {
+    submission: `/v1/submissions/${details.submission.id}`,
+    form: `/v1/forms/${details.form.id}`,
+    calendar: `/v1/calendars/${details.calendar.id}`,
+  };
+  const history = historyResponses(terminal, [created, ...later]);
+  const respond = (url: URL) => {
+    for (const kind of ["submission", "form", "calendar"] as const) {
+      if (url.pathname === paths[kind]) {
+        expect(url.search).toBe("");
+        return Response.json(details[kind]);
+      }
+    }
+    return history(url);
+  };
+  return { details, paths, respond };
+}
+
+function expectLegacyRouteOrder(fetch: ReturnType<typeof stubCalvana>, paths: Awaited<ReturnType<typeof legacyCampaignResponses>>["paths"], id: string) {
+  const calls = fetch.mock.calls.map(([url]) => new URL(url));
+  const lastSchedule = calls.findLastIndex(({ pathname }) => pathname === "/v1/bookings");
+  const lastLog = calls.findLastIndex((url) => url.pathname === "/v1/events" && !url.searchParams.has("cursor"));
+  const finalBooking = calls.findLastIndex(({ pathname }) => pathname === `/v1/bookings/${id}`);
+  expect(lastSchedule).toBeGreaterThanOrEqual(0);
+  expect(finalBooking).toBeGreaterThan(lastSchedule);
+  expect(calls.filter(({ pathname }) => Object.values(paths).includes(pathname)).map(({ pathname }) => pathname).sort())
+    .toEqual(Object.values(paths).sort());
+  for (const path of Object.values(paths)) {
+    const read = calls.findIndex(({ pathname }) => pathname === path);
+    expect(read).toBeGreaterThan(Math.max(lastSchedule, lastLog));
+    expect(read).toBeLessThan(finalBooking);
+  }
+  expect(calls.at(-1)).toMatchObject({ pathname: "/v1/events" });
+  expect(calls.at(-1)?.searchParams.get("cursor")).toBe("history-end");
+}
+
+function expectPrivateLegacyRoute(value: unknown) {
+  const output = JSON.stringify(value);
+  expect(output).not.toMatch(/sub_sync|frm_private_reattachment|cal_private_redirect|pro_private_redirect|private-submission-page|private-form-link|private-team-source|private-dm-medium|private-campaign|private-edited-utm|mem_campaign_setter|reviewedSourceDigest/);
+}
+
+it.each([
+  { assignment: "a fixed program", direct: false, keepProposalVersion: false, program: "Sales", note: /record.*closer/i },
+  { assignment: "explicit single-host Direct", direct: true, keepProposalVersion: true, program: "Direct · unassigned", note: /record.*program/i },
+])("imports a signed legacy campaign into $assignment", async ({ direct, keepProposalVersion, program, note }) => {
+  const campaign = await heldCampaignBookingHistory({
+    legacy: true, direct, keepProposalVersion, missingOriginalCloser: !direct, missingOriginalCalendar: direct,
+  });
+  const { h, original, qualified, registry, lookup, apply, created } = campaign;
+  const { respond, paths } = await legacyCampaignResponses(campaign);
+  const before = await recoveryState(h);
+  const connection = await h.connection();
+  const originalRow = before.receipts.find(({ eventId }) => eventId === created.id)!;
+  expect(originalRow).toMatchObject({ fromLog: false, state: "held" });
+  expect(originalRow.proposal?.setupVersion).toBe(keepProposalVersion ? 2 : undefined);
+  const olderClient = stubCalvana(respond);
+  const previous = await lookupOriginalRoute(h, original.id);
+  expect(previous.history.eventCheck?.verified).toBe(true);
+  expect(previous.recovery).toBeUndefined();
+  expect(previous.recoveryIssue).toMatch(/reload/i);
+  expect(olderClient.mock.calls.some(([url]) => Object.values(paths).includes(new URL(url).pathname))).toBe(false);
+  const preview = stubCalvana(respond);
+  const checked = await lookup();
+  expect(checked.history.eventCheck?.verified).toBe(true);
+  expect(checked.recovery, checked.recoveryIssue).toMatchObject({
+    target: "qualified", dealId: qualified.opportunityId, key: expect.any(String),
+    original: { currentAssignment: true },
+  });
+  const notes = checked.recovery!.original!.assignmentNotes!.join(" ");
+  expect(notes).toMatch(/signed booking/i);
+  expect(notes).toMatch(/no DM credit/i);
+  expect(notes).toMatch(note);
+  expectPrivateLegacyRoute(checked);
+  expectLegacyRouteOrder(preview, paths, original.id);
+  expect(await recoveryState(h)).toEqual(before);
+
+  const confirmation = stubCalvana(respond);
+  const applied = await apply(checked.recovery!.key);
+  expect(applied, applied.issue).toMatchObject({ imported: true, meetingId: expect.any(String) });
+  expectLegacyRouteOrder(confirmation, paths, original.id);
+  const after = await recoveryState(h);
+  expect(after.meetings).toMatchObject([{
+    _id: applied.meetingId, opportunityId: qualified.opportunityId, calvanaBookingId: original.id,
+    assignedCloserId: h.closerId, bookingProgramMappingStatus: direct ? "direct" : "mapped",
+    scheduledAt: Date.parse(original.start_at), attributionResolution: "none",
+  }]);
+  expect(after.meetings[0].bookingProgramId).toBe(direct ? undefined : h.programId);
+  expect(after.meetings[0].utmParams).toBeUndefined();
+  expect(before.credits).toContainEqual(expect.objectContaining({
+    role: "setter", opportunityId: qualified.opportunityId,
+    source: expect.objectContaining({ kind: "slack_qualification", slackUserId: "U1" }),
+  }));
+  expect(after.credits).toEqual([...before.credits, expect.objectContaining({
+    opportunityId: qualified.opportunityId, meetingId: applied.meetingId, role: "closer",
+    teamMemberId: registry.teamMemberId, source: { kind: "booking_closer", userId: h.closerId },
+  })]);
+  expect(after.outgoingJobs).toEqual(before.outgoingJobs);
+  expect(after.commands).toEqual(before.commands);
+  expect(await h.connection()).toEqual(connection);
+  const linked = await lookup();
+  expect(linked.linked).toMatchObject({ id: applied.meetingId, sameSlot: true, program, acquisition: "No DM credit on this call" });
+  expectPrivateLegacyRoute(linked);
+  const report = await h.admin.query(api.operations.phoneSales.listPhoneSalesMeetings, {
+    paginationOpts: { cursor: null, numItems: 1 },
+  });
+  expect(report.page).toMatchObject([{
+    meetingId: applied.meetingId, attributionResolution: "none",
+    attributionTeamName: null, dmCloserName: null, slackUserId: "U1",
+  }]);
+  expectPrivateLegacyRoute(report);
+  await expect(apply(checked.recovery!.key)).resolves.toMatchObject({ imported: false });
+  expect(await recoveryState(h)).toEqual(after);
+});
+
+const legacyRouteCeiling = Date.parse("2026-12-21T04:02:00Z");
+
+it.each([
+  { description: "an unmapped calendar that now has a fixed program", setup: { missingOriginalCalendar: true, direct: false },
+    issue: /program|Direct/i },
+  { description: "a modern setup within the earlier prefix", setup: { modernPrefix: true }, issue: /setup|route/i },
+  { description: "a booking at the legacy ceiling", setup: { bookedAt: legacyRouteCeiling, reviewAt: legacyRouteCeiling + 5 * hour },
+    issue: /setup|route|calendar/i },
+  { description: "a creation seen only in the event log", setup: { fromLog: true }, issue: /signed/i },
+])("does not use a legacy campaign route with $description", async ({ setup, issue }) => {
+  const campaign = await heldCampaignBookingHistory({ legacy: true, missingOriginalCloser: true, ...setup });
+  const { h, lookup } = campaign;
+  const { respond, paths } = await legacyCampaignResponses(campaign);
+  const fetch = stubCalvana(respond);
+  const before = await recoveryState(h);
+  const checked = await lookup();
+  expect(checked.history.eventCheck?.verified).toBe(true);
+  expect(checked.recovery).toBeUndefined();
+  expect(checked.recoveryIssue).toMatch(issue);
+  expect(fetch.mock.calls.some(([url]) => Object.values(paths).includes(new URL(url).pathname))).toBe(false);
+  expectPrivateLegacyRoute(checked);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it.each([
+  { description: "a partial pool without a proposal version", keepProposalVersion: false, omitRoutes: false },
+  { description: "a partial pool with a proposal version", keepProposalVersion: true, omitRoutes: false },
+  { description: "an absent route snapshot after the legacy ceiling", keepProposalVersion: true, omitRoutes: true },
+])("holds a contradictory modern processing setup with $description", async ({ keepProposalVersion, omitRoutes }) => {
+  const campaign = await heldCampaignBookingHistory({
+    legacy: true, keepProposalVersion, missingOriginalCloser: true, processing: (setup) => setup,
+    ...(omitRoutes ? { bookedAt: legacyRouteCeiling - hour, reviewAt: legacyRouteCeiling + 4 * hour } : {}),
+  });
+  const { h, created, lookup } = campaign;
+  await h.t.run(async ({ db }) => {
+    const processing = await db.query("bookingProviderChanges")
+      .withIndex("by_tenantId_and_reason_and_version", (q) => q.eq("tenantId", h.tenantId).eq("reason", "setup").eq("version", 3))
+      .unique();
+    expect(processing?.routes?.calendars).toHaveLength(1);
+    if (omitRoutes) expect(processing?._creationTime).toBeGreaterThan(legacyRouteCeiling);
+    await db.patch("bookingProviderChanges", processing!._id, {
+      routes: omitRoutes ? undefined : { ...processing!.routes!, calendars: [] },
+    });
+  });
+  const before = await recoveryState(h);
+  expect(before.receipts.find(({ eventId }) => eventId === created.id)?.proposal?.setupVersion).toBe(keepProposalVersion ? 3 : undefined);
+  const { respond, paths } = await legacyCampaignResponses(campaign);
+  const fetch = stubCalvana(respond);
+  const checked = await lookup();
+  expect(checked.history.eventCheck?.verified).toBe(true);
+  expect(checked.recovery).toBeUndefined();
+  expect(checked.recoveryIssue).toMatch(/setup|host|calendar/i);
+  expect(fetch.mock.calls.some(([url]) => Object.values(paths).includes(new URL(url).pathname))).toBe(false);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it("accepts a known legacy proposal with an unrelated intervening setup and a fresh current approval", async () => {
+  const campaign = await heldCampaignBookingHistory({
+    legacy: true, keepProposalVersion: true, missingOriginalCloser: true,
+  });
+  const { h, lookup } = campaign;
+  const { mappings } = (await h.connection())!;
+  await h.t.run(async ({ db }) => {
+    const intervening = await db.query("bookingProviderChanges")
+      .withIndex("by_tenantId_and_reason_and_version", (q) => q.eq("tenantId", h.tenantId).eq("reason", "setup").eq("version", 3))
+      .unique();
+    await db.patch("bookingProviderChanges", intervening!._id, {
+      routes: { ...intervening!.routes!, calendars: [] },
+    });
+  });
+  vi.setSystemTime(now - 60_000);
+  await saveHistorySetup(h, mappings!, 3);
+  vi.setSystemTime(now);
+  const { respond } = await legacyCampaignResponses(campaign);
+  stubCalvana(respond);
+  const before = await recoveryState(h);
+  const checked = await lookup();
+  expect(checked.recovery, checked.recoveryIssue).toMatchObject({ key: expect.any(String) });
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it("holds a legacy campaign when the current approved form edge repeats another destination", async () => {
+  const campaign = await heldCampaignBookingHistory({ legacy: true, missingOriginalCloser: true });
+  const { h, lookup, original } = campaign;
+  const { catalog, mappings } = (await h.connection())!;
+  const spareIds = ["cal_spare_first", "cal_spare_second"];
+  const [calendar] = catalog.calendars;
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+    catalog: {
+      ...catalog,
+      calendars: [...catalog.calendars, ...spareIds.map((id) => ({ ...calendar, id }))],
+      forms: catalog.forms.map((f) => ({ ...f, calendars: [...f.calendars, ...spareIds] })),
+    },
+  }));
+  vi.setSystemTime(now + 60_000);
+  await saveHistorySetup(h, {
+    ...mappings!, calendars: [...mappings!.calendars, ...spareIds.map((calendarId) => ({ calendarId, programId: h.programId }))],
+  }, 3);
+  await h.t.run(async ({ db }) => {
+    const latest = await db.query("bookingProviderChanges")
+      .withIndex("by_tenantId_and_reason_and_version", (q) => q.eq("tenantId", h.tenantId).eq("reason", "setup").eq("version", 4))
+      .unique();
+    const [form] = latest!.routes!.forms;
+    expect(form.calendars).toEqual([original.calendar.id, ...spareIds]);
+    await db.patch("bookingProviderChanges", latest!._id, {
+      routes: { ...latest!.routes!, forms: [{ ...form, calendars: [original.calendar.id, spareIds[0], spareIds[0]] }] },
+    });
+  });
+  const before = await recoveryState(h);
+  const { respond, paths } = await legacyCampaignResponses(campaign);
+  const fetch = stubCalvana(respond);
+  const checked = await lookup();
+  expect(checked.history.eventCheck?.verified).toBe(true);
+  expect(checked.recovery).toBeUndefined();
+  expect(checked.recoveryIssue).toMatch(/form|route/i);
+  expect(fetch.mock.calls.some(([url]) => Object.values(paths).includes(new URL(url).pathname))).toBe(false);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it("holds a campaign when the legacy setup was inserted after booking with a backdated timestamp", async () => {
+  const campaign = await heldCampaignBookingHistory({ legacy: true, missingOriginalCloser: true });
+  const { h, lookup, original } = campaign;
+  await h.t.run(async ({ db }) => {
+    const prior = await db.query("bookingProviderChanges")
+      .withIndex("by_tenantId_and_reason_and_version", (q) => q.eq("tenantId", h.tenantId).eq("reason", "setup").eq("version", 1))
+      .unique();
+    const { _id, _creationTime, ...saved } = prior!;
+    expect(_creationTime).toBeLessThan(Date.parse(original.booked_at));
+    await db.delete("bookingProviderChanges", _id);
+    const id = await db.insert("bookingProviderChanges", saved);
+    expect((await db.get("bookingProviderChanges", id))?._creationTime).toBeGreaterThan(Date.parse(original.booked_at));
+  });
+  const before = await recoveryState(h);
+  const { respond, paths } = await legacyCampaignResponses(campaign);
+  const fetch = stubCalvana(respond);
+  const checked = await lookup();
+  expect(checked.history.eventCheck?.verified).toBe(true);
+  expect(checked.recovery).toBeUndefined();
+  expect(checked.recoveryIssue).toMatch(/setup|route|calendar/i);
+  expect(fetch.mock.calls.some(([url]) => Object.values(paths).includes(new URL(url).pathname))).toBe(false);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it.each([
+  ["only the original audience", /only.*original.*DM credit/i, true, false],
+  ["only the current audience", /only.*current.*DM credit/i, false, true],
+  ["both audiences", /both.*DM credit/i, true, true],
+] as const)("holds a legacy campaign that might receive credit under %s", async (_audience, issue, originalAllows, currentAllows) => {
+  const campaign = await heldCampaignBookingHistory({
+    legacy: true, missingOriginalCloser: true, originalAllows, currentAllows,
+  });
+  const { h, lookup } = campaign;
+  const { respond, paths } = await legacyCampaignResponses(campaign);
+  const fetch = stubCalvana(respond);
+  const before = await recoveryState(h);
+  const checked = await lookup();
+  expect(checked.history.eventCheck?.verified).toBe(true);
+  expect(checked.recovery).toBeUndefined();
+  expect(checked.recoveryIssue).toMatch(issue);
+  expect(fetch.mock.calls.some(([url]) => Object.values(paths).includes(new URL(url).pathname))).toBe(false);
+  expectPrivateLegacyRoute(checked);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it.each([
+  { description: "a different routed calendar", kind: "submission", patch: { routed_calendar: { id: "cal_private_redirect" } } },
+  { description: "a different prospect", kind: "submission", patch: { prospect: { id: "pro_private_redirect" } } },
+  { description: "different campaign parameters", kind: "submission", patch: {
+    url_params: { ...reviewedCampaignParams, utm_campaign: "private-edited-utm" },
+  } },
+  { description: "a standalone form", kind: "form", patch: { kind: "standalone" } },
+  { description: "a changed form version", kind: "form", patch: { updated_at: iso(now) } },
+  { description: "missing calendar health", kind: "calendar", patch: { health: null } },
+  { description: "degraded calendar health", kind: "calendar", patch: { health: { state: "degraded", reason: "private health diagnostic" } } },
+  { description: "an oversized form response", kind: "form", patch: { name: "x".repeat(1024 * 1024) } },
+] as const)("withholds legacy consent for $description during lookup and apply", async ({ kind, patch }) => {
+  const campaign = await heldCampaignBookingHistory({ legacy: true, missingOriginalCloser: true });
+  const { h, lookup, apply } = campaign;
+  const { details, respond, paths } = await legacyCampaignResponses(campaign);
+  const before = await recoveryState(h);
+  const blockedResponse = (url: URL) => url.pathname === paths[kind]
+    ? Response.json({ ...details[kind], ...patch }) : respond(url);
+  stubCalvana(blockedResponse);
+  const blocked = await lookup();
+  expect(blocked.history.eventCheck?.verified).toBe(true);
+  expect(blocked.recovery).toBeUndefined();
+  expect(blocked.recoveryIssue).toMatch(new RegExp(kind, "i"));
+  expectPrivateLegacyRoute(blocked);
+  expect(JSON.stringify(blocked)).not.toContain("private health diagnostic");
+  expect(await recoveryState(h)).toEqual(before);
+
+  stubCalvana(respond);
+  const approved = await lookup();
+  expect(approved.recovery, approved.recoveryIssue).toMatchObject({ key: expect.any(String) });
+  stubCalvana(blockedResponse);
+  const result = await apply(approved.recovery!.key);
+  expect(result).toMatchObject({ imported: false, issue: expect.stringMatching(new RegExp(kind, "i")) });
+  expectPrivateLegacyRoute(result);
+  expect(JSON.stringify(result)).not.toContain("private health diagnostic");
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it.each(["lookup", "confirmation"] as const)("rechecks the admin if a submission read fails during legacy %s", async (step) => {
+  const campaign = await heldCampaignBookingHistory({ legacy: true, missingOriginalCloser: true });
+  const { h, lookup, apply } = campaign;
+  const { respond, paths, details } = await legacyCampaignResponses(campaign);
+  stubCalvana(respond);
+  const key = step === "confirmation" ? (await lookup()).recovery!.key : undefined;
+  const before = await recoveryState(h);
+  const started = deferred<void>();
+  const response = deferred<Response>();
+  stubCalvana((url) => {
+    if (url.pathname !== paths.submission) return respond(url);
+    started.resolve();
+    return response.promise;
+  });
+  const checking = key ? apply(key) : lookup();
+  try {
+    expect(await Promise.race([started.promise, checking])).toBeUndefined();
+    await h.t.run(({ db }) => db.patch("users", h.adminId, { isActive: false }));
+  } finally {
+    response.resolve(key ? Response.json({ ...details.submission, booking_id: "bkg_other" })
+      : Response.json({ code: "insufficient_scope" }, { status: 403 }));
+  }
+  await expect(checking).rejects.toThrow(/inactive|permissions/i);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it("checks whether the legacy calendar was reattached after the final schedule page in lookup and apply", async () => {
+  const campaign = await heldCampaignBookingHistory({ legacy: true, missingOriginalCloser: true });
+  const { h, lookup, apply, terminal } = campaign;
+  const { details, respond, paths } = await legacyCampaignResponses(campaign);
+  stubCalvana(respond);
+  const approved = await lookup();
+  expect(approved.recovery, approved.recoveryIssue).toMatchObject({ key: expect.any(String) });
+  const before = await recoveryState(h);
+
+  const reattachDuringScan = () => {
+    let finalPage = false;
+    return stubCalvana((url) => {
+      if (url.pathname === "/v1/bookings") {
+        expect(url.searchParams.get("status")).toBe("scheduled");
+        if (!url.searchParams.has("cursor")) return page([terminal], "next-schedule", true);
+        expect(url.searchParams.get("cursor")).toBe("next-schedule");
+        finalPage = true;
+        return page();
+      }
+      if (url.pathname === paths.calendar)
+        return Response.json({ ...details.calendar, form_id: finalPage ? "frm_private_reattachment" : details.calendar.form_id });
+      return respond(url);
+    });
+  };
+  const expectAfterLastPage = (fetch: ReturnType<typeof stubCalvana>) => {
+    const urls = fetch.mock.calls.map(([url]) => new URL(url));
+    const cursor = urls.findIndex((url) => url.pathname === "/v1/bookings" && url.searchParams.get("cursor") === "next-schedule");
+    expect(cursor).toBeGreaterThan(0);
+    for (const path of Object.values(paths)) expect(urls.findIndex(({ pathname }) => pathname === path)).toBeGreaterThan(cursor);
+  };
+  const preview = reattachDuringScan();
+  const blocked = await lookup();
+  expect(blocked.recovery).toBeUndefined();
+  expect(blocked.recoveryIssue).toMatch(/calendar/i);
+  expectPrivateLegacyRoute(blocked);
+  expectAfterLastPage(preview);
+  const confirmation = reattachDuringScan();
+  const result = await apply(approved.recovery!.key);
+  expect(result).toMatchObject({ imported: false, issue: expect.stringMatching(/calendar/i) });
+  expectPrivateLegacyRoute(result);
+  expectAfterLastPage(confirmation);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it("requires fresh legacy consent when the campaign registry changes during submission read", async () => {
+  const campaign = await heldCampaignBookingHistory({ legacy: true, missingOriginalCloser: true });
+  const { h, lookup, apply, registry } = campaign;
+  const { respond, paths } = await legacyCampaignResponses(campaign);
+  stubCalvana(respond);
+  const approved = await lookup();
+  expect(approved.recovery, approved.recoveryIssue).toMatchObject({ key: expect.any(String) });
+  const before = await recoveryState(h);
+  const readingSubmission = deferred<void>();
+  const releaseSubmission = deferred<void>();
+  stubCalvana(async (url) => {
+    if (url.pathname === paths.submission) {
+      readingSubmission.resolve();
+      await releaseSubmission.promise;
+    }
+    return respond(url);
+  });
+  const applying = apply(approved.recovery!.key);
+  try {
+    expect(await Promise.race([readingSubmission.promise, applying])).toBeUndefined();
+    await h.t.run(async ({ db }) => {
+      const teamMemberId = await db.insert("teamMembers", {
+        tenantId: h.tenantId, displayName: "Relinked Campaign DM", createdAt: now, updatedAt: now,
+      });
+      await db.patch("dmClosers", registry.mediumId, { teamMemberId });
+    });
+  } finally {
+    releaseSubmission.resolve();
+  }
+  await expect(applying).resolves.toMatchObject({ imported: false, issue: expect.stringMatching(/changed|again/i) });
+  expect(await recoveryState(h)).toEqual(before);
+  stubCalvana(respond);
+  const fresh = await lookup();
+  expect(fresh.recovery, fresh.recoveryIssue).toMatchObject({ key: expect.any(String) });
+  expect(fresh.recovery!.key).not.toBe(approved.recovery!.key);
+  expect(fresh.recovery!.original!.assignmentNotes).toEqual(approved.recovery!.original!.assignmentNotes);
+  const results = await Promise.all([apply(fresh.recovery!.key), apply(fresh.recovery!.key)]);
+  expect(results.filter(({ imported }) => imported)).toMatchObject([{ meetingId: expect.any(String) }]);
+  const after = await recoveryState(h);
+  expect(after.meetings).toHaveLength(1);
+  expect(after.credits).toEqual([...before.credits, expect.objectContaining({
+    role: "closer", teamMemberId: registry.teamMemberId, meetingId: after.meetings[0]._id,
+  })]);
+  expect(after.outgoingJobs).toEqual(before.outgoingJobs);
+});
 
 it("holds a reviewed campaign when the original form led to a calendar with no saved host list", async () => {
   const { h, lookup } = await heldCampaignBookingHistory({ missingOriginalCalendar: true });

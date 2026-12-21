@@ -89,6 +89,7 @@ type RequestOptions = {
   query?: URLSearchParams | Record<string, string | number | boolean | undefined>;
   body?: unknown;
   idempotencyKey?: string;
+  maxResponseBytes?: number;
   onRateLimit?: (limit: RateLimit) => void | Promise<void>;
 };
 
@@ -137,17 +138,42 @@ async function observeRateLimit(headers: Headers, observe: RequestOptions["onRat
   }
 }
 
+async function readBoundedJson(response: Response, remainingBytes: number): Promise<unknown> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("Missing Calvana response body");
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let json = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return JSON.parse(json + decoder.decode());
+      remainingBytes -= value.byteLength;
+      if (remainingBytes < 0) throw new Error("Calvana response exceeded its byte limit");
+      json += decoder.decode(value, { stream: true });
+    }
+  } catch (error) {
+    // A stalled or failed cancellation must not block handling the response.
+    void reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 /** Sends exactly one request to a v1 path, e.g. /bookings or /workspace. */
 export async function calvanaRequest(
   key: string,
   path: string,
   options: RequestOptions = {},
 ): Promise<unknown> {
-  const { method = "GET", body, idempotencyKey, onRateLimit } = options;
+  const { method = "GET", body, idempotencyKey, maxResponseBytes, onRateLimit } = options;
   const url = requestUrl(path, options.query);
   if (!key) throw new CalvanaError(0, "missing_credentials");
   if (!/^[!-~]+$/.test(key)) throw new CalvanaError(0, "invalid_credentials");
   if (body !== undefined && method === "GET") throw new CalvanaError(0, "invalid_request");
+  if (maxResponseBytes !== undefined && (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 0)) {
+    throw new CalvanaError(0, "invalid_request");
+  }
 
   const headers = new Headers({
     Accept: "application/json, application/problem+json",
@@ -180,18 +206,25 @@ export async function calvanaRequest(
   }
 
   let payload: unknown = null;
+  let successBodyError: CalvanaError | undefined;
   if (response.status !== 204) {
     try {
-      payload = await response.json();
+      payload = maxResponseBytes === undefined
+        ? await response.json()
+        : await readBoundedJson(response, maxResponseBytes);
     } catch {
       if (response.ok) {
-        if (signal?.aborted) throw new CalvanaError(0, "request_timeout");
-        throw new CalvanaError(response.status, "invalid_response");
+        successBodyError = signal?.aborted
+          ? new CalvanaError(0, "request_timeout")
+          : new CalvanaError(response.status, "invalid_response");
       }
     }
   }
 
-  await observeRateLimit(response.headers, onRateLimit);
+  if (!successBodyError || maxResponseBytes !== undefined) {
+    await observeRateLimit(response.headers, onRateLimit);
+  }
+  if (successBodyError) throw successBodyError;
   if (response.ok) return payload;
 
   const code = payload && typeof payload === "object" && "code" in payload ? payload.code : undefined;

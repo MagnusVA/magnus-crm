@@ -40,6 +40,7 @@ type Candidate = {
   row: Row; copies: Receipt[]; signed?: { receipt: Receipt; raw: string };
   hasPriorSetup?: boolean; assignmentNotes?: string[];
   exclusion?: { closerMemberId: Id<"teamMembers">; sourceDigest: string };
+  routeDigest?: string;
 };
 
 export const connection = {
@@ -270,7 +271,7 @@ export async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking,
     ...(assignment ? [assignment, route, calendar.hosts] : []),
   ]));
   return { row, copies, signed, hasPriorSetup, assignmentNotes: assignment?.assignmentNotes,
-    exclusion: assignment?.exclusion };
+    exclusion: assignment?.exclusion, routeDigest: assignment?.legacy?.digest };
 }
 
 const read = { ...connection, raw: v.string() };
