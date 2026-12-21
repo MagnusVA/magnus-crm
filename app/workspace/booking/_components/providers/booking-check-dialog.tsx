@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { useAction, useQuery } from "convex/react";
+import { useAction, useConvex, useQuery } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
 import { ConvexError } from "convex/values";
 import { Controller, useForm } from "react-hook-form";
@@ -25,6 +25,8 @@ type Plan = NonNullable<Check["recovery"]>;
 type Person = NonNullable<Check["person"]>;
 type Cancellation = NonNullable<Check["cancellation"]>;
 type CanceledBeforeImport = NonNullable<Check["history"]["canceledBeforeImport"]>;
+type Reconciliation = NonNullable<Check["reconciliation"]>;
+type Reconciled = NonNullable<Check["history"]["reconciled"]>;
 // What one confirmed import or cancellation review returned. Once set, the
 // comparison it was based on is no longer shown; only a fresh check can offer
 // another attempt.
@@ -34,7 +36,10 @@ type Outcome =
   | { kind: "unconfirmed"; detail: string }
   | { kind: "reviewed" }
   | { kind: "reviewDeclined"; issue?: string }
-  | { kind: "reviewUnconfirmed"; detail: string };
+  | { kind: "reviewUnconfirmed"; detail: string }
+  | { kind: "reconciled" }
+  | { kind: "reconcileDeclined"; issue?: string }
+  | { kind: "reconcileUnconfirmed"; detail: string };
 
 const schema = z.object({
   id: z.string().trim()
@@ -53,6 +58,13 @@ const words = (value: string | undefined) => value?.replaceAll("_", " ");
 const revision = (value: number | undefined) =>
   value === undefined ? "unknown" : value < 0 ? "no event" : `revision ${value}`;
 const receiptType = (type: string) => type === "booking.snapshot" ? "Schedule copy" : type;
+const SAME = "Contact details, deal owner and credit stay the same. Nothing will be sent to Calvana.";
+const effectPlan = (effect: Reconciliation["effect"]) => effect === "cancel"
+  ? "Magnus will mark this call canceled, close the deal as lost and update the person’s activity history."
+  : "Magnus will save Calvana’s attendance evidence. The closer still needs to record the result.";
+const effectDone = (effect: Reconciled["effect"]) => effect === "cancel"
+  ? "Call canceled · deal closed as lost"
+  : "Calvana attendance saved · no CRM result added";
 
 // Mounted while open. The ID, the answer and any request still in flight
 // belong to this instance and are discarded when it closes.
@@ -155,13 +167,16 @@ function Result({ id, zone, receiptId, retry, busy, lock }: {
   id: string; zone: string; retry: () => void; busy: boolean; lock: (busy: boolean) => void;
 }) {
   const lookup = useAction(api.calvana.bookingCheck.lookup);
+  const convex = useConvex();
   const [info, setInfo] = useState<Check>();
   const [error, setError] = useState("");
+  // Changes already applied to the linked call, read from Magnus when Calvana can't be reached.
+  const [saved, setSaved] = useState<Reconciled | null>(null);
   useEffect(() => {
     let active = true;
     void Promise.resolve().then(() => active ? lookup({
       id, reviewOriginals: true, reviewRouteGaps: true, reviewLegacyCancellation: true,
-      reviewTrackedOriginals: true, reviewElapsedOriginals: true, reviewCancellations: true, reviewLinkedHistory: true, reviewReceiptId: receiptId,
+      reviewTrackedOriginals: true, reviewElapsedOriginals: true, reviewCancellations: true, reviewLinkedHistory: true, reviewLinkedChanges: true, reviewReceiptId: receiptId,
     }) : undefined).then((value) => {
       if (active && value) setInfo(value);
     }, (e) => {
@@ -169,12 +184,23 @@ function Result({ id, zone, receiptId, retry, busy, lock }: {
     });
     return () => { active = false; };
   }, [id, lookup, receiptId]);
+  useEffect(() => {
+    if (!error) return;
+    let active = true;
+    convex.query(api.calvana.bookingCheck.linkedResult, { id }).then((value) => {
+      if (active) setSaved(value ?? null);
+    }, () => undefined);
+    return () => { active = false; };
+  }, [convex, error, id]);
 
   if (error) return (
-    <div role="alert" className="grid justify-items-start gap-2">
-      <p>{error}</p>
-      <Button variant="outline" size="sm" onClick={retry}>Try again</Button>
-    </div>
+    <>
+      <div role="alert" className="grid justify-items-start gap-2">
+        <p>{error}</p>
+        <Button variant="outline" size="sm" onClick={retry}>Try again</Button>
+      </div>
+      {saved && <ReconciledReadback reconciled={saved} zone={zone} />}
+    </>
   );
   if (!info) return <p role="status" className="flex items-center gap-2"><Spinner /> Checking Calvana and Magnus…</p>;
   return <Evidence info={info} zone={zone} retry={retry} busy={busy} lock={lock} />;
@@ -190,6 +216,9 @@ function Evidence({ info, zone, retry, busy, lock }: {
   const recovery = canceledFirst ? undefined : info.recovery;
   const apply = useAction(api.calvana.bookingCheck.applyReviewed);
   const acknowledge = useAction(api.calvana.bookingCheck.acknowledgeCancellation);
+  const reconcile = useAction(api.calvana.bookingCheck.reconcileLinked);
+  // Only a linked call can take the reviewed Calvana changes.
+  const reconciliation = linked ? info.reconciliation : undefined;
   const [outcome, setOutcome] = useState<Outcome>();
   // One attempt per comparison. A second import or review needs a fresh check and key.
   const sent = useRef(false);
@@ -222,6 +251,23 @@ function Evidence({ info, zone, retry, busy, lock }: {
         : { kind: "reviewDeclined", issue: result.issue });
     } catch (error) {
       setOutcome({ kind: "reviewUnconfirmed", detail: error instanceof ConvexError ? getErrorMessage(error, "") : "" });
+    } finally {
+      lock(false);
+    }
+  };
+
+  // Applies the reviewed Calvana changes to the linked call. It never imports.
+  const applyChanges = async (key: string) => {
+    if (sent.current) return;
+    sent.current = true;
+    lock(true);
+    try {
+      const result = await reconcile({ id: info.id, key });
+      setOutcome(result.applied
+        ? { kind: "reconciled" }
+        : { kind: "reconcileDeclined", issue: result.issue });
+    } catch (error) {
+      setOutcome({ kind: "reconcileUnconfirmed", detail: error instanceof ConvexError ? getErrorMessage(error, "") : "" });
     } finally {
       lock(false);
     }
@@ -419,6 +465,16 @@ function Evidence({ info, zone, retry, busy, lock }: {
       </section>
 
       {canceled && <CanceledReadback canceled={canceled} zone={zone} />}
+      {history.reconciled && <ReconciledReadback reconciled={history.reconciled} zone={zone} />}
+
+      {reconciliation ? (
+        <LinkedChanges info={info} plan={reconciliation} zone={zone} busy={busy} run={applyChanges} />
+      ) : linked && info.reconciliationIssue ? (
+        <section className="grid gap-1.5 border-t pt-3" aria-labelledby="booking-check-changes">
+          <h3 id="booking-check-changes" className={LABEL}>Changes to this call</h3>
+          <p className="text-warning-ink">{info.reconciliationIssue}</p>
+        </section>
+      ) : null}
 
       {cancellation ? (
         <CancellationReview info={info} cancellation={cancellation} zone={zone} busy={busy} run={markReviewed} />
@@ -631,6 +687,76 @@ function CancellationReview({ info, cancellation, zone, busy, run }: {
   );
 }
 
+// Verified Calvana changes for a linked call, then a second step to confirm them.
+function LinkedChanges({ info, plan, zone, busy, run }: {
+  info: Check; plan: Reconciliation; zone: string; busy: boolean; run: (key: string) => void;
+}) {
+  const [review, setReview] = useState(false);
+  const reviewButton = useRef<HTMLButtonElement>(null);
+  const prompt = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (review) prompt.current?.focus();
+  }, [review]);
+
+  return (
+    <section className="grid gap-2 border-t pt-3" aria-labelledby="booking-check-changes">
+      <h3 id="booking-check-changes" className={LABEL}>Changes to this call</h3>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 [&>dt]:text-muted-foreground">
+        <dt>Revisions</dt><dd>{revision(plan.anchor)} → {revision(plan.through)}</dd>
+        <dt>{plan.effect === "cancel" ? "Canceled" : "Attendance reported"}</dt><dd>{when(plan.at, zone)}</dd>
+      </dl>
+      {plan.decisions.length > 0 && (
+        <ul className="grid list-disc gap-0.5 pl-5 text-[13px]">
+          {plan.decisions.map((decision, i) => <li key={i}>{decision}</li>)}
+        </ul>
+      )}
+      <p id="booking-check-changes-effect" className="font-medium">{effectPlan(plan.effect)}</p>
+      <p className="text-[13px] text-muted-foreground">{SAME}</p>
+      {review ? (
+        <div ref={prompt} tabIndex={-1} role="group" aria-labelledby="booking-check-changes-confirm booking-check-changes-effect"
+          className="grid gap-2 rounded-lg border p-3 outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          <p id="booking-check-changes-confirm" className="font-medium">
+            Booking <span className="font-mono">{info.id}</span> · {revision(plan.through)}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" disabled={busy} onClick={() => run(plan.key)}>
+              {busy && <Spinner />}
+              <TranslatableText>Confirm changes</TranslatableText>
+            </Button>
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => {
+              setReview(false);
+              requestAnimationFrame(() => reviewButton.current?.focus());
+            }}>
+              Back
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <Button ref={reviewButton} size="sm" variant="outline" className="justify-self-start"
+          disabled={busy} onClick={() => setReview(true)}>
+          Review changes
+        </Button>
+      )}
+    </section>
+  );
+}
+
+// Calvana changes already applied to the linked call, read back from Magnus.
+function ReconciledReadback({ reconciled, zone }: { reconciled: Reconciled; zone: string }) {
+  return (
+    <section className="grid gap-1.5 border-t pt-3" aria-labelledby="booking-check-reconciled">
+      <h3 id="booking-check-reconciled" className={LABEL}>Changes applied</h3>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 [&>dt]:text-muted-foreground">
+        <dt>Through</dt><dd>{revision(reconciled.through)}</dd>
+        <dt>Reviewed</dt><dd>{when(reconciled.reviewedAt, zone)}</dd>
+        <dt>Effect</dt><dd>{effectDone(reconciled.effect)}</dd>
+      </dl>
+      {reconciled.changed && <p className="text-warning-ink">The invitation changed again. Check the latest details.</p>}
+    </section>
+  );
+}
+
 // A cancellation already reviewed in Magnus, read back from its record.
 function CanceledReadback({ canceled, zone }: { canceled: CanceledBeforeImport; zone: string }) {
   return (
@@ -657,11 +783,28 @@ function Attempt({ outcome, id, name, retry }: {
 }) {
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => { box.current?.focus(); }, []);
-  const done = outcome.kind === "imported" || outcome.kind === "reviewed";
+  const done = outcome.kind === "imported" || outcome.kind === "reviewed" || outcome.kind === "reconciled";
   return (
     <div ref={box} tabIndex={-1} role={done ? "status" : "alert"}
       className="grid justify-items-start gap-2 outline-none">
-      {outcome.kind === "reviewed" ? (
+      {outcome.kind === "reconciled" ? (
+        <>
+          <p className="font-medium">Changes applied</p>
+          <p>Check the booking again to verify the call and deal.</p>
+        </>
+      ) : outcome.kind === "reconcileDeclined" ? (
+        <>
+          <p className="font-medium">Magnus didn’t apply these changes.</p>
+          {outcome.issue && <p>{outcome.issue}</p>}
+          <p className="text-muted-foreground">Check the booking again to verify the call and deal.</p>
+        </>
+      ) : outcome.kind === "reconcileUnconfirmed" ? (
+        <>
+          <p className="font-medium">Magnus couldn’t confirm whether the changes were applied.</p>
+          <p>Check the booking again to verify the call and deal.</p>
+          {outcome.detail && <p className="text-muted-foreground">{outcome.detail}</p>}
+        </>
+      ) : outcome.kind === "reviewed" ? (
         <>
           <p className="font-medium">Cancellation reviewed</p>
           <p>No meeting was created. The deal and its credit stayed unchanged.</p>

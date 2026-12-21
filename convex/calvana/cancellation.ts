@@ -16,6 +16,7 @@ type Delivery = Pick<WithoutSystemFields<Receipt>, "tenantId" | "workspaceId" | 
 
 export const checkCancellation = "Check this cancellation and the original booking together in Check booking.";
 export const checkChange = "This invitation changed. Check the booking and its history before taking any action.";
+export const predatesImport = "This change predates a reviewed import. Reconcile the history before applying it.";
 
 // Compare the original JSON, including the full answers, guest addresses and
 // attribution. The booking parser deliberately retains only a subset of these.
@@ -107,12 +108,36 @@ async function earlierCreation(ctx: QueryCtx, conn: Connection, obj: Tracking) {
     (first.state === "held" || first.state === "pending") && await outsideInitialWindow(ctx, conn, first.occurredAt);
 }
 
+// A pre-import update on an imported original must be compared with the
+// actual copy. Neither Skip nor an older queued adoption can establish that.
+export async function linkedHold(ctx: QueryCtx, obj: Tracking) {
+  if (!obj.meetingId || obj.baselineAt === undefined || obj.linkedReview || obj.reviewedThrough !== undefined)
+    return false;
+  const row = await ctx.db.query("calvanaReceipts")
+    .withIndex("by_tenantId_and_subjectId_and_state_and_revision", (q) =>
+      q.eq("tenantId", obj.tenantId).eq("subjectId", obj.subjectId).eq("state", "held").gte("revision", 0)).first();
+  return row?.workspaceId === obj.workspaceId && row.type === "booking.updated" &&
+    row.reason === predatesImport && row.occurredAt <= obj.baselineAt;
+}
+
+// Quarantine can stop a queued worker before it reaches adoption. Return
+// its proposal to review in the transaction that blocks the worker.
+export async function holdQueuedCopy(ctx: MutationCtx, obj: Tracking) {
+  if (!obj.driftReceiptId) return;
+  const copy = await ctx.db.get("calvanaReceipts", obj.driftReceiptId);
+  if (copy?.baseline && copy.proposal?.requiresOwner && copy.state === "pending" &&
+      copy.tenantId === obj.tenantId && copy.workspaceId === obj.workspaceId && copy.subjectId === obj.subjectId)
+    await ctx.db.patch("calvanaReceipts", copy._id, {
+      state: "held", reason: checkChange, reviewedBy: undefined, reviewedAt: undefined,
+    });
+}
+
 // Existing receipts predate these guards. An unresolved cancellation or
 // conflicting delivery must still prevent an old tab or a queued retry from
 // discarding evidence or creating a call.
 export async function reviewGuard(ctx: QueryCtx, conn: Connection | null, obj: Tracking | null) {
   if (!obj || !obj.subjectId.startsWith("bkg_")) return;
-  if (obj.canceledBeforeImport) return checkChange;
+  if (obj.canceledBeforeImport || obj.linkedConflict || await linkedHold(ctx, obj)) return checkChange;
   if (obj.applied !== -1 || obj.meetingId) return;
   if (await receiptOfType(ctx, obj, "booking.conflict")) return checkChange;
   if (conn && await receiptOfType(ctx, obj, "booking.cancelled") && await earlierCreation(ctx, conn, obj))
@@ -144,10 +169,19 @@ export async function protectDelivery(
   ctx: MutationCtx, conn: Connection, entry: Delivery, duplicate: Receipt | null,
   obj: Tracking | null,
 ) {
-  if (!obj || obj.workspaceId !== conn.workspaceId ||
-      (!obj.canceledBeforeImport && !await earlierCreation(ctx, conn, obj))) return false;
+  if (!obj || obj.workspaceId !== conn.workspaceId) return false;
   const { eventId: providerId, revision, tenantId, workspaceId, occurredAt, fromLog } = entry;
   const { subjectId } = obj;
+  const linked = !!obj.linkedReview || !!obj.linkedConflict || await linkedHold(ctx, obj);
+  if (!linked && !obj.canceledBeforeImport && !await earlierCreation(ctx, conn, obj)) return false;
+  // A reviewed prefix never covers a new revision. Leave the live path
+  // alone unless this ID was reused or the booking is already quarantined.
+  const laterRepeat = obj.linkedReview && duplicate && !duplicate.protectedDelivery && !duplicate.body &&
+    (duplicate.state === "applied" || duplicate.state === "ignored") &&
+    duplicate.subjectId === subjectId && duplicate.revision === revision && duplicate.type === entry.type;
+  if (linked && !obj.linkedConflict && (!duplicate || laterRepeat) &&
+      revision > (obj.linkedReview?.through ?? obj.observed) &&
+      entry.subjectId === subjectId && entry.type !== "booking.created") return false;
   const raw = JSON.parse(await open(conn, "event:" + providerId, entry.body));
   let digest: string;
   try {
@@ -162,6 +196,17 @@ export async function protectDelivery(
   const base = { tenantId, workspaceId, subjectId, occurredAt, receivedAt: Date.now(), fromLog };
   const exact = same && same.workspaceId === workspaceId && same.subjectId === subjectId &&
     await savedDigest(conn, same) === digest;
+  // An imported creation can have lost its body before these protections
+  // existed. Keep the first replay fingerprint to verify against the log.
+  if (linked && !obj.linkedReview && !obj.linkedConflict && duplicate && !duplicate.body &&
+      !duplicate.protectedDelivery && duplicate.subjectId === entry.subjectId &&
+      duplicate.type === "booking.created" && duplicate.type === entry.type &&
+      duplicate.occurredAt === occurredAt && duplicate.revision === revision &&
+      duplicate.state === "ignored" && (!duplicate.replayedDigest || duplicate.replayedDigest === digest)) {
+    if (!duplicate.replayedDigest)
+      await ctx.db.patch("calvanaReceipts", duplicate._id, { replayedDigest: digest });
+    return true;
+  }
   // A conflicting payload lives outside the worker's revision range. A new
   // delivery ID can repeat that payload as well as the canonical event.
   const quarantined = !exact
@@ -183,16 +228,22 @@ export async function protectDelivery(
   // Preserve ordinary ordering while the original is held. A verified
   // disposition, by contrast, never authorizes another delivery to apply.
   const unknown = entry.subjectId === providerId;
-  if (!same && !unknown && !obj.canceledBeforeImport) return false;
-  const conflict = !!same || unknown || entry.type === "booking.created" ||
+  if (!same && !unknown && !obj.canceledBeforeImport && !obj.linkedConflict &&
+      (!linked || (revision > obj.applied && entry.type !== "booking.created"))) return false;
+  const conflict = !!same || unknown || entry.type === "booking.created" || (linked && revision <= obj.applied) ||
     revision <= (obj.canceledBeforeImport?.revision ?? -1);
-  const eventId = duplicate ? "conflict:" + await sha256Hex(canonical([providerId, digest])) : providerId;
+  const conflictKey = linked ? [subjectId, providerId, digest] : [providerId, digest];
+  const eventId = duplicate ? "conflict:" + await sha256Hex(canonical(conflictKey)) : providerId;
   if (duplicate && await receiptById(ctx, entry, eventId)) return true;
-  await ctx.db.insert("calvanaReceipts", {
+  const held = await ctx.db.insert("calvanaReceipts", {
     ...base, eventId, body: entry.body, state: "held", reason: checkChange,
     type: conflict ? "booking.conflict" : entry.type, revision: conflict ? -2 : revision,
     protectedDelivery: { kind: conflict ? "conflict" : "change", providerId, revision, digest },
   });
+  if (linked && conflict && !obj.linkedConflict) {
+    await holdQueuedCopy(ctx, obj);
+    await ctx.db.patch("calvanaObjects", obj._id, { linkedConflict: held });
+  }
   if (!conflict && revision > obj.observed) await ctx.db.patch("calvanaObjects", obj._id, { observed: revision });
   return true;
 }

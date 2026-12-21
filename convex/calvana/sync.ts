@@ -23,7 +23,7 @@ import { originalImport, reviewPerson } from "./inboxQueue";
 import { inspectBookingIdentity } from "../leads/identityResolution";
 import { outsideInitialWindow } from "./routeHistory";
 import { ingest, objectState } from "./inbox";
-import { observeAfterCancellation, reviewOnly } from "./cancellation";
+import { checkChange, linkedHold, observeAfterCancellation, reviewOnly } from "./cancellation";
 
 const minute = 60_000;
 const day = 1440 * minute;
@@ -244,7 +244,9 @@ export async function repairContext(
     .order("desc")
     .take(51);
   const blocked =
-    await reviewOnly(ctx, conn, obj) ||
+    // Observing a later difference is still useful while the original
+    // update is held. Only adoption would discard that evidence.
+    (obj?.meetingId ? !!obj.linkedConflict || !!obj.canceledBeforeImport : await reviewOnly(ctx, conn, obj)) ||
     !!pending ||
     held.length > 25 ||
     held.some((e) => e.waitingFor || e.type === "booking.created") ||
@@ -276,6 +278,19 @@ export async function repairContext(
   return { meeting, deal, held, blocked, binding };
 }
 
+export async function retireMatchingCopy(ctx: MutationCtx, obj: Doc<"calvanaObjects">, at: number) {
+  if (obj.driftReceiptId) {
+    const drift = await ctx.db.get("calvanaReceipts", obj.driftReceiptId);
+    if (drift?.tenantId === obj.tenantId && drift.state === "held") {
+      await ctx.db.patch("calvanaReceipts", drift._id, {
+        state: "ignored",
+        reason: "Verified against the current invitation.",
+      });
+    }
+  }
+  await ctx.db.patch("calvanaObjects", obj._id, { checkedAt: at, driftReceiptId: undefined });
+}
+
 export const observe = internalMutation({
   args: { ...worker, raw: v.string(), at: v.number() },
   handler: async (ctx, args) => {
@@ -288,6 +303,7 @@ export const observe = internalMutation({
       return;
     const b = parseCalvanaBooking(JSON.parse(args.raw));
     const obj = await objectState(ctx, args.tenantId, b.id);
+    if (obj?.linkedConflict || (obj?.linkedReview && args.at <= obj.linkedReview.reviewedAt)) return;
     if (obj?.canceledBeforeImport) {
       if (args.at >= obj.canceledBeforeImport.reviewedAt || (b.updatedAt ?? 0) > obj.canceledBeforeImport.canceledAt)
         await observeAfterCancellation(ctx, conn, obj, args.raw);
@@ -317,16 +333,7 @@ export const observe = internalMutation({
         ) {
           await ctx.db.patch("meetings", m._id, evidence(b, args.at));
         }
-        if (obj.driftReceiptId) {
-          const drift = await ctx.db.get("calvanaReceipts", obj.driftReceiptId);
-          if (drift?.tenantId === conn.tenantId && drift.state === "held") {
-            await ctx.db.patch("calvanaReceipts", drift._id, {
-              state: "ignored",
-              reason: "Verified against the current invitation.",
-            });
-          }
-        }
-        await ctx.db.patch("calvanaObjects", obj._id, { checkedAt: args.at, driftReceiptId: undefined });
+        await retireMatchingCopy(ctx, obj, args.at);
         return;
       }
     } else if (
@@ -423,6 +430,13 @@ export async function adoptSnapshot(ctx: MutationCtx, args: ObjectType<typeof ad
     (user.role !== "tenant_master" && user.role !== "tenant_admin")
   )
     hold("Check booking import permissions.");
+  const state = await objectState(ctx, conn.tenantId, b.id);
+  if (state?.linkedConflict || (state && await linkedHold(ctx, state))) {
+    await ctx.db.patch("calvanaReceipts", row._id, {
+      state: "held", reason: checkChange, reviewedBy: undefined, reviewedAt: undefined,
+    });
+    return;
+  }
   if (row.snapshotHash !== (await snapshotHash(b))) {
     await ctx.db.patch("calvanaReceipts", row._id, {
       state: "held",
@@ -430,7 +444,6 @@ export async function adoptSnapshot(ctx: MutationCtx, args: ObjectType<typeof ad
     });
     return;
   }
-  const state = await objectState(ctx, conn.tenantId, b.id);
   if (target && state) hold("The reviewed booking changed.");
   const { meeting, held, blocked, binding } = await repairContext(ctx, conn, b, state);
   if (state && meeting && sameSlot(meeting, b) && state.applied === state.observed) {
