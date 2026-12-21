@@ -96,7 +96,11 @@ function IdForm({ check, clear, zone }: { check: (id: string) => void; clear: ()
         )} />
         <Button type="submit" variant="outline">Check</Button>
       </form>
-      {latest && (
+      {latest?.incomplete ? (
+        <p role="status" className="text-[13px] text-muted-foreground">
+          Magnus couldn’t check all recent bookings. Enter the exact Calvana booking ID above.
+        </p>
+      ) : latest && (
         <div className="flex flex-wrap items-center gap-x-2 text-[13px] text-muted-foreground">
           <Button type="button" variant="link" size="sm" className="h-auto px-0"
             onClick={() => {

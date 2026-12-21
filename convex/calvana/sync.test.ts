@@ -1713,6 +1713,25 @@ it("suggests a linked live creation for booking comparison ahead of newer update
   expect(await h.admin.query(latest, {})).toBeNull();
 });
 
+it("distinguishes an incomplete latest-booking search from an exhaustive miss", async () => {
+  const h = await trackedBooking();
+  const [live] = (await h.state()).receipts;
+  const latest = () => h.admin.query(api.calvana.bookingCheck.latest, {});
+  const reviewed = (i: number) => ({
+    tenantId: h.tenantId, workspaceId, subjectId: "bkg_reviewed_" + i, eventId: "evt_reviewed_" + i,
+    type: "booking.created", revision: 1, state: "applied" as const, receivedAt: now + i, occurredAt: now,
+    reviewedBy: h.adminId, reviewedAt: now + i,
+  });
+  await h.t.run(async ({ db }) => {
+    for (let i = 1; i < 64; i++) await db.insert("calvanaReceipts", reviewed(i));
+  });
+  expect(await latest()).toEqual({ id: booking.id, receivedAt: live.receivedAt });
+  await h.t.run(({ db }) => db.insert("calvanaReceipts", reviewed(64)));
+  expect(await latest()).toEqual({ incomplete: true });
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", live._id, { state: "ignored" }));
+  expect(await latest()).toBeNull();
+});
+
 it("reads the current linked meeting directly past the bounded history of replaced calls", async () => {
   const h = await trackedBooking();
   const before = await h.state();

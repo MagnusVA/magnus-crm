@@ -39,7 +39,7 @@ export const latest = query({
     const active = await activeSetup(ctx, tenant);
     if (!active) return null;
     const { conn } = active;
-    const { rows } = await readLiveQueryRows(ctx.db.query("calvanaReceipts")
+    const { rows, capped } = await readLiveQueryRows(ctx.db.query("calvanaReceipts")
       .withIndex("by_tenantId_and_state_and_type_and_receivedAt", (q) =>
         q.eq("tenantId", tenant._id).eq("state", "applied").eq("type", "booking.created")
           .gte("receivedAt", conn.connectedAt))
@@ -59,7 +59,7 @@ export const latest = query({
         return { id: row.subjectId, receivedAt: row.receivedAt };
       }
     }
-    return null;
+    return capped ? { incomplete: true as const } : null;
   },
 });
 
