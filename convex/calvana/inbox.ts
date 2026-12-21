@@ -22,7 +22,9 @@ import { normalizeEmail, normalizePhone, isPlaceholderEmail } from "../lib/norma
 import { hasRelatedWork, historyAge, optionalImport, outstandingCreate, reviewPerson } from "./inboxQueue";
 import { correlate } from "./commands";
 import { blockedReason } from "../pipeline/blocked";
-import { CHANGED_ROUTE, LATE_BOOKING, OUTSIDE_BOOKING_WINDOW } from "./bookings";
+import { inspectBookingIdentity } from "../leads/identityResolution";
+import { bookingInputs, CHANGED_ROUTE, LATE_BOOKING, OUTSIDE_BOOKING_WINDOW } from "./bookings";
+import { outsideInitialWindow } from "./routeHistory";
 import {
   earlierBookingWaiting,
   releaseNextHeldBooking,
@@ -32,6 +34,7 @@ import {
 type Scope = Pick<Doc<"calvanaConnections">, "tenantId" | "workspaceId" | "generation">;
 const receiptArg = { id: v.id("calvanaReceipts") };
 type Receipt = Doc<"calvanaReceipts">;
+type Connection = Doc<"calvanaConnections">;
 const maxSize = 320 * 1024;
 
 export async function ingest(ctx: ActionCtx, scope: Scope, raw: string, fromLog: boolean): Promise<void> {
@@ -107,6 +110,68 @@ export function objectState(ctx: Pick<QueryCtx, "db">, tenantId: Id<"tenants">, 
     .query("calvanaObjects")
     .withIndex("by_tenantId_and_subjectId", (q) => q.eq("tenantId", tenantId).eq("subjectId", subjectId))
     .unique();
+}
+
+/** A retained create can be inspected only inside its original workspace. */
+export async function retainedCreation(conn: Connection, row: Receipt) {
+  if (row.tenantId !== conn.tenantId || row.workspaceId !== conn.workspaceId || !row.body ||
+      row.baseline || row.type !== "booking.created") return;
+  try {
+    const raw = await open(conn, "event:" + row.eventId, row.body);
+    const event = parseCalvanaEvent(JSON.parse(raw));
+    if (event.kind === "booking" && !event.test && event.type === row.type && event.id === row.eventId &&
+        event.workspaceId === row.workspaceId && event.subjectId === row.subjectId && event.revision === row.revision)
+      return { raw, booking: event.booking };
+  } catch {
+    // Missing or unreadable evidence must never be interpreted as a new person.
+  }
+}
+
+// A generic historical approval only covers the displayed route. It does
+// not authorize attaching a pre-activation booking to an existing person.
+async function existingPerson(ctx: QueryCtx, conn: Connection, b: ReturnType<typeof parseCalvanaBooking>) {
+  if (!b.bookedAt || !await outsideInitialWindow(ctx, conn, b.bookedAt)) return false;
+  try {
+    const route = conn.mappings?.forms.find((f) => f.formId === b.form?.id);
+    const { identity } = await bookingInputs(ctx, conn, b, route);
+    const result = await inspectBookingIdentity(ctx, identity);
+    return !!(result.match || result.conflicts?.length || result.withholdPhone || result.potentialDuplicateLeadId);
+  } catch (error) {
+    if (blockedReason(error) || (error instanceof ConvexError && String(error.data).startsWith("Hold: ")))
+      return true;
+    throw error;
+  }
+}
+
+export async function originalNeedsReview(
+  ctx: QueryCtx, conn: Connection, row: Receipt,
+  { completed, dismiss }: { completed?: ReturnType<typeof parseCalvanaBooking>; dismiss?: boolean } = {},
+) {
+  if (row.waitingFor || row.proposal?.requiresOwner || row.meetingId) return false;
+  if (row.baseline) {
+    // A copy cannot be used to sidestep the original (including a queued
+    // retry from another tab). Bulk dismissal already checks hasRelatedWork.
+    const obj = await objectState(ctx, row.tenantId, row.subjectId);
+    if (!obj || obj.meetingId || obj.applied !== -1) return false;
+    for (const state of ["held", "pending"] as const) {
+      const firstEvent = await first(ctx, row, state);
+      if (firstEvent?.type === "booking.created") return true;
+    }
+    return false;
+  }
+  if (row.type !== "booking.created" || !row.proposal) return false;
+  if (row.reason === reviewPerson) return true;
+  const original = await retainedCreation(conn, row);
+  if (!original || await existingPerson(ctx, conn, original.booking)) return true;
+  // completeAnswers can replace an intact handle when a different answer
+  // was shortened. Both the original and the data about to be written matter.
+  const b = original.booking;
+  if (!b.truncated) return false;
+  // Skip has no fresh submission and permanently discards the retained body.
+  if (dismiss && b.bookedAt && b.submissionId &&
+      conn.mappings?.forms.some((f) => f.formId === b.form?.id && f.handleQuestion))
+    return outsideInitialWindow(ctx, conn, b.bookedAt);
+  return !!completed && await existingPerson(ctx, conn, completed);
 }
 
 async function schedule(ctx: MutationCtx, id: Id<"calvanaReceipts">, delay = 0) {
@@ -265,10 +330,12 @@ const fullAnswers = z.object({
   form: z.object({ id: z.string() }),
   answers: z.array(answerLabel),
 });
-async function completeAnswers(ctx: ActionCtx, conn: Doc<"calvanaConnections">, raw: string) {
+export async function completeAnswers(
+  ctx: ActionCtx, conn: Doc<"calvanaConnections">, raw: string, checkOmitted = false,
+) {
   const envelope = JSON.parse(raw);
   const event = parseCalvanaEvent(envelope);
-  if (event.kind !== "booking" || !event.booking.truncated || !event.booking.submissionId) return raw;
+  if (event.kind !== "booking" || !event.booking.submissionId || (!event.booking.truncated && !checkOmitted)) return raw;
   const b = event.booking;
   const sub = fullAnswers.parse(await request(ctx, conn, "/submissions/" + b.submissionId));
   if (
@@ -278,7 +345,8 @@ async function completeAnswers(ctx: ActionCtx, conn: Doc<"calvanaConnections">, 
     sub.form.id !== b.form?.id
   )
     throw new Error("Mismatched submission");
-  const captured = z.array(answerLabel).parse(envelope.data.object.answers);
+  const answers = envelope.data.object.answers;
+  const captured = z.array(answerLabel).parse(checkOmitted && answers === undefined ? [] : answers);
   const labels = new Map(captured.map((a) => [a.question_id, a.question_text]));
   envelope.data.object.answers = sub.answers.map((answer) => ({
     ...answer,
@@ -369,7 +437,7 @@ export const failed = internalMutation({
   },
 });
 
-async function first(ctx: MutationCtx, row: Receipt, state: "held" | "pending") {
+async function first(ctx: QueryCtx, row: Receipt, state: "held" | "pending") {
   return ctx.db
     .query("calvanaReceipts")
     .withIndex("by_tenantId_and_subjectId_and_state_and_revision", (q) =>
@@ -426,6 +494,14 @@ export const commit = internalMutation({
           state: "held",
           reason: "The current invitation differs from this change after a reviewed import.",
         });
+        return;
+      }
+      // A review queued before a deploy or provider switch needs the same
+      // guard. Keep the original proposal and body intact for comparison.
+      if (!importUpcoming && row.reviewedBy && row.proposal && event.kind === "booking" &&
+          event.type === "booking.created" && !object.meetingId &&
+          await originalNeedsReview(ctx, conn, row, { completed: event.booking })) {
+        await ctx.db.patch("calvanaReceipts", id, { state: "held", reason: reviewPerson });
         return;
       }
       const match = event.kind === "booking" ? await correlate(ctx, row, event) : undefined;
@@ -548,6 +624,11 @@ export const review = mutation({
     if (row.waitingFor) throw new ConvexError("Resolve the pending request first.");
     const retry = decision === "retry";
     if (retry && row.baseline && row.reason === reviewPerson) throw new ConvexError(reviewPerson);
+    if (row.baseline || (row.type === "booking.created" && row.proposal)) {
+      const conn = await getCalvana(ctx, tenant._id);
+      if (!conn || conn.workspaceId !== row.workspaceId) throw new ConvexError("Check the booking connection.");
+      if (await originalNeedsReview(ctx, conn, row, { dismiss: !retry })) throw new ConvexError(reviewPerson);
+    }
     if (retry && row.proposal?.setupVersion !== setupVersion) {
       throw new ConvexError("The booking details changed. Open the appointment again before approving it.");
     }

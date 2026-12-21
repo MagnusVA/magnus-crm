@@ -131,12 +131,12 @@ export default function AppointmentDialog({ row, zone, version, close, match }: 
           ) : <p role="status" className="flex items-center gap-2"><Spinner /> Checking appointment and CRM matches…</p>}
           {match ? (
             <p>Confirm that the person, time, calendar and host match the request. Magnus will process this invitation once. No new invitation will be sent.</p>
-          ) : outdated ? (
-            <p className="text-warning-ink">Booking setup changed. Refresh the proposal, then open it again to confirm the closer and program. Refreshing won’t import anything.</p>
           ) : info?.reviewPerson ? (
-            <p>There’s a possible match in Magnus. Compare the person and deal before importing this appointment.</p>
+            <p>Compare the booking history, person and deal before importing this appointment.</p>
           ) : info?.stale ? (
-            <p className="text-warning-ink">{info.stale} Resolve any pending updates, then use Check booking history for a range that includes this call. Review the latest entry.</p>
+            <p className="text-warning-ink">{info.stale}</p>
+          ) : outdated && info ? (
+            <p className="text-warning-ink">Booking setup changed. Refresh the proposal, then open it again to confirm the closer and program. Refreshing won’t import anything.</p>
           ) : (
             <div className="rounded-lg bg-muted/60 p-3">
               <h3 className="font-semibold">What changes in Magnus</h3>
@@ -156,7 +156,7 @@ export default function AppointmentDialog({ row, zone, version, close, match }: 
             {busy && <Spinner />}<TranslatableText>Confirm match</TranslatableText>
           </Button> : info?.reviewPerson && row.mayReview && !row.waitingFor ?
             <Button ref={compareButton} onClick={() => setCompare(true)}>Compare person and deal</Button> :
-            row.mayReview && !row.waitingFor && <Button onClick={apply} disabled={busy || (!outdated && (!info || !!info.stale))}>
+            row.mayReview && !row.waitingFor && !info?.stale && <Button onClick={apply} disabled={busy || !info}>
             {busy && <Spinner />}<TranslatableText>{label}</TranslatableText>
           </Button>}
         </DialogFooter>

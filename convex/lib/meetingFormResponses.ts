@@ -83,6 +83,7 @@ export async function writeMeetingFormResponses(
     meetingId: Id<"meetings">;
     opportunityId: Id<"opportunities">;
     questionsAndAnswers: MeetingQuestionAnswer[];
+    preserveLeadFields?: boolean;
     tenantId: Id<"tenants">;
   },
 ): Promise<MeetingFormResponseWriteResult> {
@@ -210,18 +211,22 @@ export async function writeMeetingFormResponses(
   const lead = await ctx.db.get("leads", args.leadId);
   if (!lead || lead.tenantId !== args.tenantId)
     throw new Error("Form response lead mismatch");
-  const customFields = { ...lead.customFields };
-  for (const [key, label] of Object.entries(labels)) {
-    // Replace the old label-as-key representation when this question is seen
-    // again, without dropping unrelated historical answers.
-    if (!(key in customFields) && label in customFields)
-      customFields[key] = customFields[label];
-    if (!(label in labels)) delete customFields[label];
+  // An individually reviewed import can save answers on the meeting without
+  // adding labels or rekeying previous answers on the existing person.
+  if (!args.preserveLeadFields) {
+    const customFields = { ...lead.customFields };
+    for (const [key, label] of Object.entries(labels)) {
+      // Replace the old label-as-key representation when this question is seen
+      // again, without dropping unrelated historical answers.
+      if (!(key in customFields) && label in customFields)
+        customFields[key] = customFields[label];
+      if (!(label in labels)) delete customFields[label];
+    }
+    await ctx.db.patch("leads", lead._id, {
+      customFields,
+      customFieldLabels: { ...lead.customFieldLabels, ...labels },
+    });
   }
-  await ctx.db.patch("leads", lead._id, {
-    customFields,
-    customFieldLabels: { ...lead.customFieldLabels, ...labels },
-  });
   if (args.eventTypeConfigId) {
     const config = await ctx.db.get("eventTypeConfigs", args.eventTypeConfigId);
     if (!config || config.tenantId !== args.tenantId)

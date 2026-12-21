@@ -20,7 +20,7 @@ import { discardSetup } from "./connections";
 import { parseCalvanaBooking, type CalvanaBooking } from "./events";
 import { originalImport, reviewPerson } from "./inboxQueue";
 import { inspectBookingIdentity } from "../leads/identityResolution";
-import { firstCalvanaActivation } from "./routeHistory";
+import { outsideInitialWindow } from "./routeHistory";
 import { ingest, objectState } from "./inbox";
 
 const minute = 60_000;
@@ -469,7 +469,7 @@ export async function adoptSnapshot(ctx: MutationCtx, args: ObjectType<typeof ad
     // cannot turn slot approval into consent to update an existing person.
     if (!state && !target && !args.importUpcoming &&
         b.startAt && b.startAt > (row.reviewedAt ?? now) && b.bookedAt &&
-        b.bookedAt < await firstCalvanaActivation(ctx, conn)) {
+        await outsideInitialWindow(ctx, conn, b.bookedAt)) {
       const route = conn.mappings?.forms.find((f) => f.formId === b.form?.id);
       const { identity } = await bookingInputs(ctx, conn, b, route);
       if ((await inspectBookingIdentity(ctx, identity)).match) {

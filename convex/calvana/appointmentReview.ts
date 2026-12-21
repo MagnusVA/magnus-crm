@@ -10,9 +10,9 @@ import { requireIdentity } from "../requireIdentity";
 import { open, providerError, request } from "./api";
 import { submissionMismatch } from "./bookings";
 import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking } from "./events";
-import { objectState } from "./inbox";
+import { objectState, originalNeedsReview } from "./inbox";
 import { reviewPerson as personReviewReason } from "./inboxQueue";
-import { firstCalvanaActivation } from "./routeHistory";
+import { outsideInitialWindow } from "./routeHistory";
 import { repairContext, snapshotHash } from "./sync";
 
 const item = { id: v.id("calvanaReceipts") };
@@ -142,10 +142,12 @@ async function context(ctx: QueryCtx, args: ObjectType<typeof check>) {
   const instagram = submission && (submission.deleted || submissionMismatch(submission, args))
     ? undefined : args.instagram;
   const people = await crmMatches(ctx, conn.tenantId, { ...args, instagram, id: args.bookingId });
-  const needsPerson = !!(row.baseline && !obj && (row.reason === personReviewReason ||
+  const needsPerson = await originalNeedsReview(ctx, conn, row) || !!(row.baseline && !obj && (row.reason === personReviewReason ||
     (args.start && args.start > Date.now() && people.matches.length &&
-      row.occurredAt < await firstCalvanaActivation(ctx, conn))));
+      await outsideInitialWindow(ctx, conn, row.occurredAt))));
   if (needsPerson && !active) stale = "This person needs individual review while Calvana is active.";
+  else if (stale && !needsPerson)
+    stale += " Resolve any pending updates, then use Check booking history for a range that includes this call. Review the latest entry.";
   return {
     ...people, reviewPerson: active && needsPerson,
     instagram,

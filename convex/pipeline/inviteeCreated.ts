@@ -164,6 +164,7 @@ async function syncMeetingFormResponsesForBooking(
 		meetingId: Id<"meetings">;
 		opportunityId: Id<"opportunities">;
 		questionsAndAnswers: ReturnType<typeof extractQuestionsAndAnswers>;
+		preserveLeadFields?: boolean;
 		tenantId: Id<"tenants">;
 	},
 ): Promise<void> {
@@ -1936,6 +1937,7 @@ export async function recordInsertedBooking(
 		socialHandle?: { rawValue: string; platform: SocialPlatformType };
 		meetingEventTypeConfigId?: Id<"eventTypeConfigs">;
 		bookingQuestionsAndAnswers: ReturnType<typeof extractQuestionsAndAnswers>;
+		preserveLeadFields?: boolean;
 		createdOpportunityId?: Id<"opportunities">;
 		slackJoinEventOpportunityId?: Id<"opportunities">;
 		receivedAt: number;
@@ -1966,6 +1968,7 @@ export async function recordInsertedBooking(
 		leadId: lead._id,
 		eventTypeConfigId: meetingEventTypeConfigId,
 		questionsAndAnswers: bookingQuestionsAndAnswers,
+		preserveLeadFields: args.preserveLeadFields,
 		capturedAt: receivedAt,
 	});
 	await emitDomainEvent(ctx, {

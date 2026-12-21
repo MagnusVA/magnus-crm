@@ -4,9 +4,15 @@ import { bookingHarness } from "../../tests/bookingHarness";
 import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import { resolveLeadIdentity } from "../leads/identityResolution";
+import { resolveAttributionForTenant, resolutionPatch } from "../lib/attribution/resolveAttribution";
 import { recordProviderChange } from "../lib/bookingProvider";
 import { patchMeetingLifecycle } from "../lib/meetingLifecycle";
+import { patchOpportunityLifecycle, transitionOpportunity } from "../lib/opportunityActivity";
 import { sha256Hex } from "../lib/secretBox";
+import { bookedProgramPatch } from "../pipeline/bookedProgram";
+import { reconcileBookingFact, recordBookingFact } from "../pipeline/bookingFacts";
+import { recordInsertedBooking, syncLeadFromBooking } from "../pipeline/inviteeCreated";
+import { expireStaleSlackOpportunity } from "../slack/staleExpiry";
 import { seal } from "./api";
 import type { CalvanaEventType } from "./events";
 
@@ -1596,9 +1602,9 @@ it("withholds reviewed recovery when the earlier Instagram capture is voided", a
   expect(await recoveryState(h)).toEqual(before);
 });
 
-async function recoveryFixture() {
+async function recoveryFixture(lookback = 3 * hour) {
   // Convex orders creation times monotonically even when the test clock moves back.
-  vi.setSystemTime(Date.parse(preConnectionBooking.booked_at) - 3 * hour);
+  vi.setSystemTime(Date.parse(preConnectionBooking.booked_at) - lookback);
   try {
     return await fixture(true);
   } finally {
@@ -1645,19 +1651,23 @@ async function captureBeforeBooking(h: Fixture, remote: ReviewedBooking) {
   }
 }
 
-async function qualifyAroundBooking(h: Fixture, remote: ReviewedBooking, offset: number) {
+async function qualifyAroundBooking(h: Fixture, remote: ReviewedBooking, offset: number, slackUserId = "U1") {
   const submittedAt = Date.parse(remote.booked_at) + offset;
   vi.setSystemTime(submittedAt);
   try {
-    const installationId = await h.t.run(({ db }) => db.insert("slackInstallations", {
-      tenantId: h.tenantId, teamId: "T1", teamName: "Test", isEnterpriseInstall: false, appId: "A1",
-      botUserId: "B1", botAccessToken: "xoxb", scopes: [], notifyChannelId: "C1",
-      notifyChannelName: "qualified", installedByWorkosUserId: "user_admin",
-      installedAt: submittedAt - day, tokenExpiresAt: 0, refreshToken: "r", status: "active",
-    }));
+    const installationId = await h.t.run(async ({ db }) => {
+      const installed = await db.query("slackInstallations").withIndex("by_tenantId", (q) =>
+        q.eq("tenantId", h.tenantId)).unique();
+      return installed?._id ?? await db.insert("slackInstallations", {
+        tenantId: h.tenantId, teamId: "T1", teamName: "Test", isEnterpriseInstall: false, appId: "A1",
+        botUserId: "B1", botAccessToken: "xoxb", scopes: [], notifyChannelId: "C1",
+        notifyChannelName: "qualified", installedByWorkosUserId: "user_admin",
+        installedAt: submittedAt - day, tokenExpiresAt: 0, refreshToken: "r", status: "active",
+      });
+    });
     const qualified = await h.t.mutation(internal.slack.createQualifiedLead.create, {
       tenantId: h.tenantId, installationId, fullName: "CRM Guest", handle: "@Private_Profile",
-      country: "Honduras", leadType: "pt", qualifiedBy: { slackUserId: "U1", slackTeamId: "T1", submittedAt },
+      country: "Honduras", leadType: "pt", qualifiedBy: { slackUserId, slackTeamId: "T1", submittedAt },
     });
     if (qualified.kind !== "created") throw new Error("Expected a new qualified deal");
     return qualified;
@@ -1679,6 +1689,439 @@ async function recoveryState(h: Fixture) {
     })),
   };
 }
+
+const oldIntake = {
+  customFields: { Instagram: "@Private_Profile", city: "Tegucigalpa" },
+  customFieldLabels: { city: "City" },
+};
+
+async function previousSlackLoss(canceled = false) {
+  const h = await recoveryFixture(34 * day);
+  const remote = await reviewedBooking(h);
+  const bookedAt = Date.parse(remote.booked_at);
+  const { leadId, opportunityId: dealId } = await qualifyAroundBooking(h, remote, -33 * day);
+  const prior: { dealId: Id<"opportunities">; lostAt: number; canceledAt?: number } = {
+    dealId, lostAt: bookedAt - 2 * hour,
+  };
+  if (canceled) {
+    prior.canceledAt = prior.lostAt = bookedAt - 31 * day;
+    const createdAt = bookedAt - 32 * day;
+    const scheduledAt = bookedAt - 30 * day;
+    const eventUri = "https://api.calendly.com/scheduled_events/prior";
+    const inviteeUri = eventUri + "/invitees/guest";
+    vi.setSystemTime(createdAt);
+    await h.t.run(async (ctx) => {
+      const { db } = ctx;
+      const { tenantId } = h;
+      const closerId = await db.insert("users", {
+        tenantId, workosUserId: "prior_closer", email: "prior-closer@example.com",
+        role: "closer", isActive: true,
+      });
+      const { email, phone } = remote.prospect;
+      const lead = await syncLeadFromBooking(ctx, (await db.get("leads", leadId))!, {
+        inviteeEmail: email, inviteePhone: phone, inviteeName: undefined, latestCustomFields: oldIntake.customFields,
+        now: createdAt,
+      });
+      await db.patch("leads", leadId, { customFieldLabels: oldIntake.customFieldLabels });
+      const opportunity = await transitionOpportunity(ctx, dealId, {
+        to: { stage: "booked" }, source: "pipeline", occurredAt: createdAt,
+        fields: { assignedCloserId: closerId, calendlyEventUri: eventUri },
+      });
+      const program = bookedProgramPatch(undefined);
+      const utmParams = { utm_source: "team-a" };
+      const attribution = await resolveAttributionForTenant(ctx, { tenantId, utmParams });
+      const meetingId = await db.insert("meetings", {
+        tenantId, opportunityId: dealId, assignedCloserId: closerId,
+        bookingProvider: "calendly", calendlyEventUri: eventUri, calendlyInviteeUri: inviteeUri,
+        status: "scheduled", callClassification: "new", scheduledAt, durationMinutes: 60, createdAt,
+        ...program, ...resolutionPatch(attribution), utmParams,
+      });
+      await recordInsertedBooking(ctx, {
+        provider: "calendly", tenantId, meetingId, scheduledAt, lead, leadIdentifiers: { email, phone },
+        opportunityForFirstBooking: opportunity, slackJoinEventOpportunityId: dealId, meetingBookingProgram: program,
+        utmParams, resolvedAttribution: attribution, bookingQuestionsAndAnswers: [], receivedAt: createdAt, now: createdAt,
+      });
+    });
+    vi.setSystemTime(prior.lostAt);
+    await h.t.run(async (ctx) => {
+      await recordBookingFact(ctx, {
+        tenantId: h.tenantId, eventUri, inviteeUri, eventType: "invitee.canceled", occurredAt: prior.lostAt, payload: {},
+      });
+      await reconcileBookingFact(ctx, h.tenantId, eventUri, inviteeUri);
+    });
+  } else {
+    vi.setSystemTime(prior.lostAt);
+    expect(await h.t.run((ctx) => expireStaleSlackOpportunity(ctx, dealId, prior.lostAt))).toBe(true);
+  }
+  vi.setSystemTime(now);
+  return { h, remote, bookedAt, leadId, prior };
+}
+
+it.each(["expired Slack", "newer qualification", "canceled Calendly"] as const)(
+  "recovers the exact reviewed target while preserving the prior %s history", async (history) => {
+    const canceled = history === "canceled Calendly";
+    const { h, remote, bookedAt, leadId, prior } = await previousSlackLoss(canceled);
+    const current = history === "newer qualification" ? await qualifyAroundBooking(h, remote, -hour, "U2") : undefined;
+    if (current) expect(current.leadId).toBe(leadId);
+    await observeBooking(h, remote);
+    stubReviewedBooking(() => remote);
+    const before = await recoveryState(h);
+    const oldDeal = before.deals.find(({ _id }) => _id === prior.dealId)!;
+    expect(oldDeal).toMatchObject({ stage: "closed", outcome: "lost", lostAt: prior.lostAt });
+    expect(oldDeal._creationTime).toBeLessThan(prior.lostAt);
+    if (current) {
+      const qualification = before.deals.find(({ _id }) => _id === current.opportunityId)!;
+      expect(qualification._creationTime).toBeGreaterThan(prior.lostAt);
+      expect(qualification._creationTime).toBeLessThan(bookedAt);
+      expect(before.credits).toContainEqual(expect.objectContaining({
+        role: "setter", opportunityId: qualification._id, source: expect.objectContaining({ slackUserId: "U2" }),
+      }));
+    }
+    expect(before.credits).toContainEqual(expect.objectContaining({
+      role: "setter", opportunityId: prior.dealId, source: expect.objectContaining({ slackUserId: "U1" }),
+    }));
+    if (canceled) {
+      expect(before.leads[0]).toMatchObject(oldIntake);
+      expect(before.meetings).toMatchObject([{
+        _id: oldDeal.firstMeetingId, opportunityId: prior.dealId, status: "canceled", canceledAt: prior.canceledAt,
+      }]);
+      expect(before.credits).toContainEqual(expect.objectContaining({
+        opportunityId: prior.dealId, meetingId: oldDeal.firstMeetingId, role: "closer",
+        source: { kind: "booking_closer", userId: oldDeal.assignedCloserId },
+      }));
+      expect(before.credits).toContainEqual(expect.objectContaining({
+        opportunityId: prior.dealId, meetingId: oldDeal.firstMeetingId, role: "dm_team", source: { kind: "booking_utm" },
+      }));
+    }
+    const reopens = history === "expired Slack";
+    expect(before.leads[0].disposition).toBe(reopens ? "unresponsive" : "open");
+    const checked = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+    expect(checked, checked.recoveryIssue || checked.warnings.join(", ")).toMatchObject({
+      person: { id: leadId },
+      recovery: {
+        key: expect.any(String), target: current ? "qualified" : "new", prior, leadGen: [],
+        ...(current && { dealId: current.opportunityId }),
+        ...(reopens && { reopens: true }),
+      },
+    });
+    if (!current) expect(checked.recovery?.dealId).toBeUndefined();
+    if (!reopens) expect(checked.recovery).not.toMatchObject({ reopens: true });
+    expect(await recoveryState(h)).toEqual(before);
+
+    const approval = { id: remote.id, key: checked.recovery!.key };
+    const applied = await h.admin.action(api.calvana.bookingCheck.applyReviewed, approval);
+    expect(applied, applied.issue).toMatchObject({ imported: true, meetingId: expect.any(String) });
+    const after = await recoveryState(h);
+    const target = after.deals.find(({ _id }) => _id !== prior.dealId)!;
+    expect(after.deals).toHaveLength(2);
+    expect(target).toMatchObject({
+      stage: "booked", outcome: "open", source: current ? "slack_qualified" : "calvana",
+      leadId, assignedCloserId: h.closerId, firstMeetingId: applied.meetingId,
+    });
+    if (current) expect(target._id).toBe(current.opportunityId);
+    expect(after.deals.find(({ _id }) => _id === prior.dealId)).toEqual(oldDeal);
+    expect(after.meetings).toEqual([...before.meetings, expect.objectContaining({
+      _id: applied.meetingId, opportunityId: target._id, assignedCloserId: h.closerId,
+      calvanaBookingId: remote.id, bookingProgramId: h.programId, scheduledAt: Date.parse(remote.start_at),
+      status: "scheduled", createdAt: bookedAt,
+    })]);
+    expect(after.meetings.find(({ _id }) => _id === applied.meetingId)?.utmParams).toBeUndefined();
+    expect(after.credits).toEqual([...before.credits, expect.objectContaining({
+      role: "closer", opportunityId: target._id, meetingId: applied.meetingId,
+      source: { kind: "booking_closer", userId: h.closerId },
+    })]);
+    expect(after.receipts).toMatchObject([{
+      _id: before.receipts[0]._id, state: "applied", reviewedBy: h.adminId, meetingId: applied.meetingId,
+    }]);
+    expect(after.leads).toHaveLength(1);
+    expect(after.leads[0]).toMatchObject({ _id: leadId, disposition: "open", lifecycleStage: "booked" });
+    if (reopens) expect(after.leads[0]).toMatchObject({ dispositionSource: "system", dispositionSetAt: bookedAt });
+    for (const field of ["email", "phone", "fullName", "customFields", "customFieldLabels"] as const)
+      expect(after.leads[0][field]).toEqual(before.leads[0][field]);
+    expect(after.identifiers).toEqual(before.identifiers);
+    expect(after.responses).toMatchObject([{
+      meetingId: applied.meetingId, leadId, questionLabelSnapshot: "Instagram", answerText: remote.answers[0].value,
+    }]);
+    expect(after.outgoingJobs).toEqual(before.outgoingJobs);
+    await expect(h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id })).resolves.toMatchObject({
+      history: { applied: 1, held: 0 },
+      linked: { id: applied.meetingId, sameSlot: true, program: "Sales", acquisition: "No DM credit on this call" },
+    });
+    await expect(h.admin.action(api.calvana.bookingCheck.applyReviewed, approval)).resolves.toMatchObject({ imported: false });
+    expect(await recoveryState(h)).toEqual(after);
+  },
+);
+
+it.each(["notes", "reschedule"] as const)("rejects prior loss consent after a change to %s", async (change) => {
+  const { h, remote, prior } = await previousSlackLoss(true);
+  await observeBooking(h, remote);
+  stubReviewedBooking(() => remote);
+  const checked = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+  expect(checked, checked.recoveryIssue).toMatchObject({ recovery: { target: "new", prior, key: expect.any(String) } });
+
+  if (change === "notes") {
+    await h.t.run((ctx) => patchOpportunityLifecycle(ctx, prior.dealId, { notes: "Worked after this booking" }));
+  } else {
+    await h.t.run(async ({ db }) => {
+      const fact = (await db.query("calendlyBookingFacts").unique())!;
+      await db.patch("calendlyBookingFacts", fact._id, { rescheduled: true });
+    });
+  }
+  const before = await recoveryState(h);
+  const fresh = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+  expect(fresh.recovery).toBeUndefined();
+  expect(fresh.recoveryIssue).toEqual(expect.any(String));
+  await expect(h.admin.action(api.calvana.bookingCheck.applyReviewed, { id: remote.id, key: checked.recovery!.key }))
+    .resolves.toMatchObject({ imported: false, issue: expect.any(String) });
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it.each(["unresponsive", "not_a_fit"] as const)(
+  "withholds reviewed recovery with an administrator's %s disposition", async (disposition) => {
+    const { h, remote, bookedAt, leadId } = await previousSlackLoss();
+    await observeBooking(h, remote);
+    stubReviewedBooking(() => remote);
+    const original = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+    expect(original, original.recoveryIssue).toMatchObject({ recovery: { target: "new", reopens: true } });
+
+    vi.setSystemTime(bookedAt - hour);
+    await h.admin.mutation(api.leads.lifecycleAdmin.setDisposition, { leadId, disposition, reason: "Reviewed by staff" });
+    vi.setSystemTime(now);
+    const before = await recoveryState(h);
+    expect(before.leads[0]).toMatchObject({ disposition, dispositionSource: "admin", dispositionSetAt: bookedAt - hour });
+    const checked = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+    expect(checked.person?.id).toBe(leadId);
+    expect(checked.recovery).toBeUndefined();
+    expect(checked.recoveryIssue).toEqual(expect.any(String));
+    await expect(h.admin.action(api.calvana.bookingCheck.applyReviewed, { id: remote.id, key: original.recovery!.key }))
+      .resolves.toMatchObject({ imported: false, issue: expect.any(String) });
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+it.each(["adjacent", "long overlap"] as const)("rechecks the closer's %s call during confirmation", async (kind) => {
+  const h = await recoveryFixture();
+  const remote = await reviewedBooking(h);
+  await captureBeforeBooking(h, remote);
+  await observeBooking(h, remote);
+  stubReviewedBooking(() => remote);
+  const checked = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+  expect(checked.recovery?.target).toBe("new");
+
+  const leadId = await seedPerson(h, "someone-else@example.org");
+  const start = Date.parse(remote.start_at);
+  await h.t.run(async ({ db }) => {
+    const opportunityId = await db.insert("opportunities", {
+      tenantId: h.tenantId, leadId, source: "calendly", stage: "booked", outcome: "open", createdAt: now, updatedAt: now,
+    });
+    await db.insert("meetings", {
+      tenantId: h.tenantId, opportunityId, assignedCloserId: h.closerId, status: "scheduled", bookingProvider: "calendly",
+      scheduledAt: start - (kind === "adjacent" ? hour : 25 * hour),
+      durationMinutes: kind === "adjacent" ? 60 : 26 * 60, createdAt: now,
+    });
+  });
+  const before = await recoveryState(h);
+  const applied = await h.admin.action(api.calvana.bookingCheck.applyReviewed, { id: remote.id, key: checked.recovery!.key });
+  if (kind === "adjacent") {
+    expect(applied, applied.issue).toMatchObject({ imported: true });
+    expect((await h.state()).meetings).toEqual([...before.meetings, expect.objectContaining({
+      _id: applied.meetingId, scheduledAt: start, calvanaBookingId: remote.id,
+    })]);
+  } else {
+    expect(applied).toMatchObject({ imported: false, issue: expect.stringMatching(/overlap/i) });
+    expect(await recoveryState(h)).toEqual(before);
+  }
+});
+
+it.each([
+  { scenario: "matching Instagram", instagram: "matching", truncatedIntake: false, issue: /shares this person/i },
+  { scenario: "matching Instagram and truncated intake", instagram: "matching", truncatedIntake: true,
+    issue: /shares this person/i },
+  { scenario: "different contacts and truncated intake", instagram: "different", truncatedIntake: true },
+  { scenario: "an intact handle without a submission reference", instagram: "noref", truncatedIntake: true },
+  { scenario: "an unrelated unmapped form", instagram: "unmapped", truncatedIntake: true },
+  { scenario: "a match only in the completed submission", instagram: "completed", truncatedIntake: true,
+    issue: /shares this person/i },
+  { scenario: "an omitted answer without a truncation marker", instagram: "omitted", truncatedIntake: false,
+    issue: /shares this person/i },
+  { scenario: "a genuinely unanswered optional question", instagram: "optional", truncatedIntake: false },
+  { scenario: "an unanswered optional handle and truncated intake", instagram: "optional", truncatedIntake: true },
+  { scenario: "an optional handle absent from 51 full answers", instagram: "optional", truncatedIntake: true,
+    long: true },
+  { scenario: "a matching handle beyond the 50-answer limit", instagram: "omitted", truncatedIntake: true,
+    long: true, issue: /schedule.*form details/i },
+  { scenario: "an omitted matching handle and truncated intake", instagram: "omitted", truncatedIntake: true,
+    issue: /shares this person/i },
+  { scenario: "a changed submission after review", instagram: "changed", truncatedIntake: true },
+  { scenario: "an unavailable submission", instagram: "removed", truncatedIntake: true,
+    issue: /schedule.*form details/i },
+  { scenario: "truncated Instagram verified as unrelated", instagram: "truncated", truncatedIntake: false },
+  { scenario: "truncated Instagram verified as the same person", instagram: "truncatedMatch", truncatedIntake: false,
+    issue: /shares this person/i },
+  { scenario: "truncated Instagram still missing from the full answers", instagram: "truncatedMissing", truncatedIntake: false,
+    issue: /schedule.*form details/i },
+  { scenario: "no answers array on the event", instagram: "noAnswers", truncatedIntake: false,
+    issue: /shares this person/i },
+])("rechecks a historical create with $scenario after its queue key is cleared", async ({
+  instagram, truncatedIntake, issue, long,
+}) => {
+  const h = await recoveryFixture();
+  const remote = await reviewedBooking(h);
+  await captureBeforeBooking(h, remote);
+  await observeBooking(h, remote);
+  stubReviewedBooking(() => remote);
+  const checked = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+  expect(checked.recovery?.target).toBe("new");
+
+  const createdAt = iso(Date.parse(remote.booked_at) - hour);
+  const instagramAnswer = {
+    ...remote.answers[0],
+    value: instagram === "matching" ? remote.answers[0].value : "@Another_Profile",
+    truncated: instagram.startsWith("truncated"),
+  };
+  const intakeAnswer = {
+    question_id: "qst_goals", question_text: "Goals", type: "long_text", value: "A partial answer", truncated: true,
+  };
+  const competing = {
+    ...remote, id: "bkg_older_hold", booked_at: createdAt, updated_at: createdAt,
+    form: instagram === "unmapped" ? { id: "frm_other" } : remote.form,
+    ...(instagram !== "noref" && { submission_id: "sub_older" }),
+    start_at: iso(now - day), end_at: iso(now - day + hour), attendance: "conducted",
+    prospect: { id: "pro_older_hold", email: "another@example.com", phone: "+12025551001" },
+    answers: instagram === "noAnswers" ? undefined : [
+      ...(["omitted", "optional"].includes(instagram) ? [] : [instagramAnswer]),
+      ...(truncatedIntake ? [intakeAnswer] : []),
+    ],
+  };
+  let fullHandle = ["completed", "omitted", "noAnswers", "truncatedMatch"].includes(instagram)
+    ? remote.answers[0].value : instagramAnswer.value;
+  let removed = false;
+  const reads = stubCalvana((url) => {
+    if (removed && url.pathname === "/v1/submissions/sub_older")
+      return Response.json({ error: { code: "not_found" } }, { status: 404 });
+    if (url.pathname === "/v1/submissions/sub_older") return Response.json({
+      object: "submission", id: competing.submission_id, booking_id: competing.id,
+      form: competing.form, prospect: competing.prospect,
+      answers: [
+        ...Array.from({ length: long ? 51 : 1 }, (_, i) => ({
+          ...intakeAnswer, question_id: "qst_goals_" + i, value: "Complete answer", truncated: false,
+        })),
+        ...(["optional", "truncatedMissing"].includes(instagram) ? [] :
+          [{ ...instagramAnswer, value: fullHandle, truncated: false }]),
+      ],
+    });
+    if (url.pathname === "/v1/bookings/" + remote.id) return Response.json(remote);
+    expect(url.pathname).toBe("/v1/bookings");
+    return page([remote]);
+  });
+  await h.receive({ ...event(4, "booking.created", competing), timestamp: createdAt });
+  const original = (await h.state()).receipts.find(({ subjectId }) => subjectId === competing.id)!;
+  expect(original.identityKey).toEqual(expect.any(String));
+  await h.process(original._id);
+  removed = instagram === "removed";
+  const before = await recoveryState(h);
+  const held = before.receipts.find(({ _id }) => _id === original._id)!;
+  const heldObject = before.objects.find(({ subjectId }) => subjectId === competing.id);
+  expect(held).toMatchObject({ state: "held", type: "booking.created", body: expect.any(String) });
+  expect(held.identityKey).toBeUndefined();
+  expect(heldObject).toMatchObject({ observed: original.revision, applied: -1 });
+  const fresh = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+  expect(await recoveryState(h)).toEqual(before);
+  for (const privateValue of [held.body!, "sub_older", competing.prospect.email, "@Another_Profile"])
+    expect(JSON.stringify(fresh)).not.toContain(privateValue);
+  const approval = { id: remote.id, key: checked.recovery!.key };
+  if (instagram === "changed") {
+    expect(fresh.recovery?.key).toBe(approval.key);
+    fullHandle = remote.answers[0].value;
+    await expect(h.admin.action(api.calvana.bookingCheck.applyReviewed, approval))
+      .resolves.toMatchObject({ imported: false, issue: expect.stringMatching(/shares this person/i) });
+    expect(await recoveryState(h)).toEqual(before);
+  } else if (issue) {
+    expect(fresh.recovery).toBeUndefined();
+    expect(fresh.recoveryIssue).toMatch(issue);
+    await expect(h.admin.action(api.calvana.bookingCheck.applyReviewed, approval))
+      .resolves.toMatchObject({ imported: false, issue: expect.stringMatching(issue) });
+    expect(await recoveryState(h)).toEqual(before);
+  } else {
+    expect(fresh.recovery, fresh.recoveryIssue).toMatchObject({ target: "new", key: approval.key });
+    await expect(h.admin.action(api.calvana.bookingCheck.applyReviewed, approval))
+      .resolves.toMatchObject({ imported: true });
+    const after = await recoveryState(h);
+    expect(after.meetings).toMatchObject([{ calvanaBookingId: remote.id }]);
+    expect(after.receipts.find(({ _id }) => _id === held._id)).toEqual(held);
+    expect(after.objects.find(({ subjectId }) => subjectId === competing.id)).toEqual(heldObject);
+  }
+  if (instagram === "different" || instagram === "changed")
+    expect(reads.mock.calls.filter(([url]) => url.endsWith("/submissions/sub_older"))).toHaveLength(3);
+  if (instagram === "optional" || instagram === "omitted")
+    expect(reads.mock.calls.filter(([url]) => url.endsWith("/submissions/sub_older"))).toHaveLength(truncatedIntake ? 3 : 2);
+});
+
+it.each(["new", "changed"])("refuses a %s form receipt during the schedule read", async (kind) => {
+  const h = await recoveryFixture();
+  const remote = await reviewedBooking(h);
+  await captureBeforeBooking(h, remote);
+  await observeBooking(h, remote);
+  stubReviewedBooking(() => remote);
+  const checked = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+  const started = deferred<void>();
+  const listing = deferred<Response>();
+  const competing = {
+    ...remote, id: "bkg_pending_form", submission_id: "sub_pending_form",
+    prospect: { id: "pro_pending", email: "another@example.com", phone: "+12025551001" },
+    answers: [{ ...remote.answers[0], value: "@Another_Profile" },
+      { ...remote.answers[0], question_id: "qst_goals", truncated: true }],
+  };
+  const receive = () => h.receive(event(4, "booking.created", competing));
+  if (kind === "changed") await receive();
+  stubCalvana((url) => {
+    if (url.pathname === "/v1/bookings/" + remote.id) return Response.json(remote);
+    if (url.pathname === "/v1/submissions/sub_pending_form") return Response.json({
+      object: "submission", id: competing.submission_id, booking_id: competing.id,
+      form: competing.form, prospect: competing.prospect, answers: [competing.answers[0]],
+    });
+    expect(url.pathname).toBe("/v1/bookings");
+    started.resolve();
+    return listing.promise;
+  });
+  const applying = h.admin.action(api.calvana.bookingCheck.applyReviewed, { id: remote.id, key: checked.recovery!.key });
+  let before: Awaited<ReturnType<typeof recoveryState>>;
+  try {
+    expect(await Promise.race([started.promise, applying])).toBeUndefined();
+    if (kind === "new") await receive();
+    else {
+      const pending = (await h.state()).receipts.find((row) => row.subjectId === competing.id)!;
+      await h.process(pending._id);
+      expect((await h.state()).receipts.find((row) => row._id === pending._id)?.state).toBe("held");
+    }
+    before = await recoveryState(h);
+  } finally {
+    listing.resolve(page([remote]));
+  }
+  await expect(applying).resolves.toMatchObject({ imported: false, issue: expect.stringMatching(/waiting Calvana/i) });
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it("does not promise capture credit when the earliest touch was a respark", async () => {
+  const h = await recoveryFixture();
+  const remote = await reviewedBooking(h, true);
+  const { leadId } = await captureBeforeBooking(h, remote);
+  if (!leadId) throw new Error("Missing person for respark");
+  // This older timeline touch has no capture metadata or qualifying batch item.
+  await h.t.run(({ db }) => db.insert("domainEvents", {
+    tenantId: h.tenantId, leadId, entityType: "lead", entityId: leadId,
+    eventType: "lead.resparked", source: "pipeline", occurredAt: Date.parse(remote.booked_at) - 3 * hour,
+  }));
+  await observeBooking(h, remote);
+  stubReviewedBooking(() => remote);
+  const check = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+  expect(check.recovery).toMatchObject({ target: "new", leadGen: [] });
+  const result = await h.admin.action(api.calvana.bookingCheck.applyReviewed, {
+    id: remote.id, key: check.recovery!.key,
+  });
+  expect(result.imported).toBe(true);
+  expect((await recoveryState(h)).credits.map((row) => row.role)).toEqual(["closer"]);
+});
 
 it("recovers an untracked Direct snapshot on the already captured person without adding contacts", async () => {
   const h = await recoveryFixture();
@@ -1859,6 +2302,30 @@ it("invalidates reviewed consent when a second outstanding deal appears during c
   expect(rechecked.recoveryIssue).toEqual(expect.any(String));
   expect(await recoveryState(h)).toEqual(before);
 });
+
+it.each(["matching", "unrelated", "missing"] as const)(
+  "checks a later schedule page with a %s handle when the answer limit is reached", async (kind) => {
+    const h = await recoveryFixture();
+    const remote = await reviewedBooking(h);
+    await captureBeforeBooking(h, remote);
+    await observeBooking(h, remote);
+    const intake = { ...remote.answers[0], question_id: "qst_goals", question_text: "Goals", value: "Goals" };
+    const other = {
+      ...remote, id: "bkg_other_page", start_at: movedBooking.start_at, end_at: movedBooking.end_at,
+      prospect: { ...remote.prospect, id: "pro_other", email: "another@example.com", phone: "+12025551001" },
+      answers: Array.from({ length: 51 }, (_, i) => i === (kind === "missing" ? 50 : 0)
+        ? { ...remote.answers[0], value: kind === "unrelated" ? "@different_person" : remote.answers[0].value }
+        : { ...intake, question_id: "qst_goal_" + i }),
+    };
+    stubReviewedBooking(() => remote, other);
+    const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+    if (kind === "unrelated") expect(result.recovery?.target).toBe("new");
+    else {
+      expect(result.recovery).toBeUndefined();
+      expect(result.recoveryIssue).toMatch(kind === "matching" ? /shares this person/i : /full Calvana schedule/i);
+    }
+  },
+);
 
 it("detects a competing booking with the same handle and a different prospect on a later page", async () => {
   const h = await recoveryFixture();
