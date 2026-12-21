@@ -239,6 +239,21 @@ function Evidence({ info, zone, retry, busy, lock }: {
               ? "No events applied" : `Latest applied ${revision(history.appliedRevision)}`}
           </p>
         )}
+        {history.eventCheck && (
+          <div className={`grid gap-1 rounded-lg p-3 text-[13px] leading-5 ${history.eventCheck.verified
+            ? "bg-muted/60" : "border border-warning-ink/30 text-warning-ink"}`}>
+            <p className="font-medium">Booking history</p>
+            <p>{history.eventCheck.message}</p>
+            {history.eventCheck.changes.length > 0 && (
+              <ul className="list-disc pl-4">
+                {history.eventCheck.changes.map((change, i) => <li key={i}>{change}</li>)}
+              </ul>
+            )}
+            {history.eventCheck.verified && (
+              <p className="text-muted-foreground">Calvana can omit events from its log. This check leaves the call on hold.</p>
+            )}
+          </div>
+        )}
         {history.truncated && (
           <p className="text-[13px] text-warning-ink">Magnus couldn’t verify all the receipts for this booking. This history is incomplete.</p>
         )}

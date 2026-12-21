@@ -1870,7 +1870,7 @@ it.each(["notes", "reschedule"] as const)("rejects prior loss consent after a ch
   const before = await recoveryState(h);
   const fresh = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
   expect(fresh.recovery).toBeUndefined();
-  expect(fresh.recoveryIssue).toEqual(expect.any(String));
+  expect(fresh.recoveryIssue).toMatch(change === "notes" ? /date/i : /rescheduled/i);
   await expect(h.admin.action(api.calvana.bookingCheck.applyReviewed, { id: remote.id, key: checked.recovery!.key }))
     .resolves.toMatchObject({ imported: false, issue: expect.any(String) });
   expect(await recoveryState(h)).toEqual(before);
@@ -2543,6 +2543,312 @@ it("shows actionable hold reasons without exposing an unknown worker error", asy
   const next = await read();
   expect(next.history.held).toBe(1);
   expect(JSON.stringify(next)).not.toContain("private worker message");
+});
+
+function bookingHistoryEvent(
+  revision: number,
+  type: CalvanaEventType,
+  payload: { updated_at: string },
+  previous: object | null,
+  reason: "conferencing" | null = null,
+) {
+  return {
+    ...event(revision, type, payload, previous),
+    timestamp: payload.updated_at,
+    actor: { type: reason ? "system" : "prospect", reason, member_id: null, api_key_id: null, app: null },
+  };
+}
+
+async function heldBookingHistory({
+  fromLog = false, copy = false, confirm = false, guests = [] as string[], bookedAt = Date.parse(booking.booked_at),
+  variant = "standard",
+} = {}) {
+  vi.setSystemTime(bookedAt - 3 * hour);
+  const h = await fixture(true);
+  vi.setSystemTime(bookedAt + hour);
+  try {
+    await h.t.run(async (ctx) => {
+      await ctx.db.patch("tenants", h.tenantId, { bookingProvider: "calendly" });
+      const tenant = await ctx.db.get("tenants", h.tenantId);
+      await recordProviderChange(ctx, tenant!, h.adminId, "switch", { selected: "calvana" });
+    });
+  } finally {
+    vi.setSystemTime(now);
+  }
+  const remote = await reviewedBooking(h);
+  const original = {
+    ...remote, booked_at: iso(bookedAt), created_at: iso(bookedAt), updated_at: iso(bookedAt),
+    calendar: { ...remote.calendar, name: "Sales", duration_minutes: 60 },
+    host: { ...remote.host, name: "Closer", email: "calvana-host@example.com" },
+    form: { ...remote.form, name: "Intake" },
+    attendance: "upcoming", timezone: "UTC", outcome: null, free: false, guest_emails: guests,
+    confirmation: variant === "missing confirmation" ? undefined : { confirmed: false, confirmed_at: null, source: null },
+    conferencing: variant === "missing conferencing" ? undefined :
+      variant === "no video" ? null : { provider: "zoom", status: "pending" },
+    reschedule_count: 0, setter: null, booked_by: null, links: null, channel: null, submission_id: "sub_history_fixture",
+    url_params: {}, answers: [
+      ...remote.answers.map((answer) => ({ ...answer, text: answer.value, truncated: false })),
+      ...(!variant.includes("blank") ? [] : [{ question_id: variant === "duplicate blank" ? "qst_handle" : "qst_optional",
+        question_text: variant === "blank label" ? " " : "Anything else?",
+        type: variant === "unsupported blank" ? "new_type" : "text",
+        value: null, text: "", truncated: variant === "shortened blank" }]),
+    ],
+  };
+  const ready = !original.conferencing ? original : {
+    ...original, updated_at: iso(bookedAt + 60_000), conferencing: { ...original.conferencing, status: "ready" },
+  };
+  const confirmedAt = iso(bookedAt + 120_000);
+  const terminal = confirm ? {
+    ...ready, updated_at: confirmedAt,
+    confirmation: { confirmed: true, confirmed_at: confirmedAt, source: "portal" },
+  } : ready;
+  const created = bookingHistoryEvent(4, "booking.created", original, null);
+  const later = original.conferencing
+    ? [bookingHistoryEvent(7, "booking.updated", ready, { conferencing: original.conferencing }, "conferencing")]
+    : [];
+  if (confirm) later.push(bookingHistoryEvent(9, "booking.confirmed", terminal, { confirmation: ready.confirmation }));
+
+  const qualified = await qualifyAroundBooking(h, { ...remote, booked_at: original.booked_at }, -hour);
+  if (copy) await observeBooking(h, terminal);
+  if (fromLog) {
+    stubCalvana((url) => url.pathname === "/v1/events" ? page([created], "sync-tail") : page());
+    await h.pull();
+  } else {
+    await h.receive(created);
+  }
+  const receipt = (await h.state()).receipts.find((row) => row.eventId === created.id)!;
+  if (variant === "shortened blank") stubCalvana(() => Response.json({
+    object: "submission", id: original.submission_id, booking_id: original.id, form: original.form,
+    prospect: original.prospect, answers: original.answers.map((a) => ({ ...a, truncated: false })),
+  }));
+  await h.process(receipt._id);
+  for (const delivery of later) await h.receive(delivery);
+  return { h, original, ready, terminal, created, later, qualified };
+}
+
+function reversedObjectKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(reversedObjectKeys);
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).reverse().map(([key, item]) => [key, reversedObjectKeys(item)]));
+}
+
+it.each([
+  ["missing confirmation", false], ["missing conferencing", false], ["no video", true],
+  ["blank", true], ["shortened blank", false], ["duplicate blank", false],
+  ["blank label", false], ["unsupported blank", false],
+] as const)("verifies required original metadata and optional answers for %s", async (variant, verified) => {
+  const { h, original, terminal, created, later } = await heldBookingHistory({
+    variant, confirm: variant === "no video" || variant === "missing conferencing",
+  });
+  stubCalvana((url) => url.pathname === "/v1/events"
+    ? page(url.searchParams.has("cursor") ? [] : [created, ...later], "history-end")
+    : Response.json(terminal));
+  const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id });
+  expect(result.history.eventCheck?.verified).toBe(verified);
+  expect(result.recovery).toBeUndefined();
+});
+
+it.each([
+  { origin: "signed", copy: true, confirm: false, fromLog: false, delivery: "Signed webhook" },
+  { origin: "log-observed", copy: false, confirm: true, fromLog: true, delivery: "Seen in event log" },
+])("checks $origin preactivation booking history without importing it", async ({ copy, confirm, fromLog, delivery }) => {
+  const { h, original, terminal, created, later, qualified } = await heldBookingHistory({ copy, confirm, fromLog });
+  const before = await recoveryState(h);
+  const connection = await h.connection();
+  expect(before.receipts.find((row) => row.eventId === created.id)).toMatchObject({ state: "held", fromLog });
+  expect(later.map((entry) => before.receipts.find((row) => row.eventId === entry.id)?.state))
+    .toEqual(later.map(() => "pending"));
+  expect(before.meetings).toEqual([]);
+  const fetch = stubCalvana((url) => {
+    if (url.pathname === `/v1/bookings/${original.id}`) return Response.json(reversedObjectKeys(terminal));
+    if (url.searchParams.get("cursor") === "history-tail") return page([], "history-tail");
+    return url.searchParams.has("cursor")
+      ? page(later.map(reversedObjectKeys), "history-tail")
+      : page([reversedObjectKeys(created)], "history+/two=", true);
+  });
+  const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id });
+  expect(result).toMatchObject({
+    current: { email: original.prospect.email, phone: original.prospect.phone },
+    person: { id: qualified.leadId },
+    history: {
+      held: copy ? 2 : 1, pending: later.length, applied: 0, observedRevision: confirm ? 9 : 7, appliedRevision: -1,
+      eventCheck: { verified: true, message: expect.any(String), changes: expect.any(Array) },
+      receipts: expect.arrayContaining([{ type: "booking.created", revision: 4, state: "held", delivery,
+        id: before.receipts.find((row) => row.eventId === created.id)!._id }]),
+    },
+  });
+  expect(result.history.eventCheck?.changes).toEqual([
+    expect.stringMatching(/video|conferencing/i),
+    ...(confirm ? [expect.stringMatching(/confirmed/i)] : []),
+  ]);
+  expect(result.recovery).toBeUndefined();
+  expect(result.linked).toBeUndefined();
+  const reads = fetch.mock.calls.map(([url]) => new URL(url));
+  expect(reads.filter((url) => url.pathname === "/v1/events").map(({ searchParams }) => Object.fromEntries(searchParams)))
+    .toEqual([{ object_id: original.id, limit: "6" }, { object_id: original.id, limit: "6", cursor: "history+/two=" },
+      { object_id: original.id, limit: "6", cursor: "history-tail" }]);
+  expect(reads.every((url) => url.pathname === "/v1/events" ||
+    (url.pathname === `/v1/bookings/${original.id}` && url.search === ""))).toBe(true);
+  const privateHistory = JSON.stringify(result.history);
+  for (const value of [original.prospect.email, original.prospect.phone, original.answers[0].value, original.host.email])
+    expect(privateHistory).not.toContain(value);
+  const output = JSON.stringify(result);
+  expect(result.history.eventCheck).not.toHaveProperty("links");
+  for (const value of [original.prospect.id, original.submission_id, original.answers[0].question_id, created.id, ...later.map((row) => row.id),
+    ...before.receipts.flatMap((row) => row.body ? [row.body] : []), "history+/two=", apiKey])
+    expect(output).not.toContain(value);
+  expect(await recoveryState(h)).toEqual(before);
+  expect(await h.connection()).toEqual(connection);
+});
+
+it.each([
+  "missing event", "extra event", "replaced event ID", "different raw email", "different raw answer",
+  "changed live slot", "contact changed during log read", "missing next cursor", "repeated cursor", "unrecognized confirmation change",
+  "cancellation", "added guest", "join during final booking read", "missing tail cursor", "blank tail cursor",
+  "whitespace tail cursor", "whitespace next cursor",
+  "replaced guest at the same count", 404, 429,
+] as const)("keeps preactivation booking history read-only after %s", async (scenario) => {
+  const { h, original, ready, terminal, created, later } = await heldBookingHistory({
+    confirm: scenario === "changed live slot",
+    guests: scenario === "replaced guest at the same count" ? ["original-guest-history@example.org"] : [],
+  });
+  const guest = "guest-history@example.org";
+  const unexpected = "unmatched-intake-answer";
+  let log = [created, ...later];
+  let live = terminal;
+  const tail = scenario === "missing next cursor" ? null : scenario === "whitespace next cursor" ? " " : "history-tail";
+  const more = scenario === "missing next cursor" || scenario === "repeated cursor";
+
+  switch (scenario) {
+    case "missing event": log = [created]; break;
+    case "extra event": log = [...log, { ...later[0], id: "evt_extra", revision: 8 }]; break;
+    case "replaced event ID": log = [created, { ...later[0], id: "evt_replaced" }]; break;
+    case "different raw email": log[0] = { ...created, data: { ...created.data,
+      object: { ...original, prospect: { ...original.prospect, email: original.prospect.email.toUpperCase() } } } }; break;
+    case "different raw answer": log[0] = { ...created, data: { ...created.data,
+      object: { ...original, answers: [{ ...original.answers[0], value: unexpected }] } } }; break;
+    case "changed live slot": live = { ...terminal, start_at: movedBooking.start_at, end_at: movedBooking.end_at }; break;
+    case "unrecognized confirmation change": {
+      const confirmedAt = iso(Date.parse(ready.updated_at) + 60_000);
+      const confirmation = { confirmed: true, confirmed_at: confirmedAt, source: "link", reassigned: true };
+      live = { ...ready, updated_at: confirmedAt, confirmation };
+      const change = bookingHistoryEvent(9, "booking.confirmed", live, { confirmation: ready.confirmation });
+      await h.receive(change);
+      log = [...log, change];
+      break;
+    }
+    case "cancellation":
+    case "added guest":
+    case "replaced guest at the same count": {
+      const canceled = scenario === "cancellation";
+      live = { ...ready, updated_at: iso(Date.parse(ready.updated_at) + 60_000),
+        status: canceled ? "cancelled" : ready.status, guest_emails: canceled ? [] : [guest] };
+      const change = bookingHistoryEvent(9, canceled ? "booking.cancelled" : "booking.updated", live,
+        canceled ? { status: ready.status } : { guest_emails: ready.guest_emails });
+      await h.receive(change);
+      log = [...log, change];
+      break;
+    }
+  }
+  const before = await recoveryState(h);
+  const changedEmail = "changed-during-log@example.org";
+  let bookingReads = 0;
+  const fetch = stubCalvana((url) => {
+    if (url.pathname === `/v1/bookings/${original.id}`) {
+      bookingReads++;
+      return Response.json(scenario === "contact changed during log read" && bookingReads === 2
+        ? { ...live, prospect: { ...live.prospect, email: changedEmail } } : live);
+    }
+    if (typeof scenario === "number") return Response.json({}, { status: scenario });
+    if (bookingReads === 2 && scenario === "missing tail cursor") return page([], null);
+    if (bookingReads === 2 && scenario === "blank tail cursor") return page([], "");
+    if (bookingReads === 2 && scenario === "whitespace tail cursor") return page([], " ");
+    if (scenario === "join during final booking read" && bookingReads === 2 && url.searchParams.get("cursor") === tail)
+      return page([bookingHistoryEvent(10, "booking.host_joined", live, null)], "history-after-join");
+    return page(url.searchParams.has("cursor") ? [] : log, tail, more);
+  });
+  const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id });
+  expect(result.history.eventCheck).toMatchObject({ verified: false, message: expect.any(String) });
+  expect(result.recovery).toBeUndefined();
+  const reads = fetch.mock.calls.map(([url]) => new URL(url)).filter((url) => url.pathname === "/v1/events");
+  if (typeof scenario === "number" || scenario === "repeated cursor" || scenario === "missing next cursor")
+    expect(reads.length).toBeGreaterThan(0);
+  if (scenario === "repeated cursor") expect(reads.map((url) => url.searchParams.get("cursor"))).toEqual([null, tail]);
+  if (scenario === "contact changed during log read") {
+    expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      `/v1/bookings/${original.id}`, "/v1/events", `/v1/bookings/${original.id}`, "/v1/events",
+    ]);
+    expect(result.current.email).toBe(changedEmail);
+    expect(JSON.stringify(result.history)).not.toContain(changedEmail);
+  }
+  expect(JSON.stringify(result)).not.toContain(unexpected);
+  expect(JSON.stringify(result)).not.toContain(guest);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it("withholds preactivation history after booking setup changes while reading the log", async () => {
+  const { h, original, terminal, created, later } = await heldBookingHistory();
+  const before = await recoveryState(h);
+  const started = deferred<void>();
+  const response = deferred<Response>();
+  stubCalvana((url) => {
+    if (url.pathname === `/v1/bookings/${original.id}`) return Response.json(terminal);
+    expect(url.pathname).toBe("/v1/events");
+    started.resolve();
+    return response.promise;
+  });
+  const checking = h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id });
+  try {
+    expect(await Promise.race([started.promise, checking])).toBeUndefined();
+    await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { approvedAt: now - hour }));
+  } finally {
+    response.resolve(page([created, ...later], "history-tail"));
+  }
+  await expect(checking).rejects.toThrow(/changed|setup/i);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it("reports preactivation history beyond provider retention without requesting the log", async () => {
+  const { h, original, terminal } = await heldBookingHistory({ bookedAt: now - 31 * day });
+  const before = await recoveryState(h);
+  const fetch = stubCalvana((url) => {
+    expect(url.pathname).toBe(`/v1/bookings/${original.id}`);
+    return Response.json(terminal);
+  });
+  const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id });
+  expect(result.history.eventCheck).toMatchObject({ verified: false, message: expect.any(String) });
+  expect(result.recovery).toBeUndefined();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it("does not read historical events for a live linked booking with a pending update", async () => {
+  const h = await trackedBooking();
+  await h.receive(event(7, "booking.updated"));
+  const before = await recoveryState(h);
+  const fetch = stubCalvana((url) => {
+    expect(url.pathname).toBe(`/v1/bookings/${booking.id}`);
+    return Response.json(booking);
+  });
+  const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: booking.id });
+  expect(result.history).toMatchObject({ applied: 1, pending: 1, appliedRevision: 4, observedRevision: 7 });
+  expect(result.history.eventCheck).toBeUndefined();
+  expect(result.linked?.id).toBe(before.meetings[0]._id);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it("keeps the ordinary receipt budget on a live call with large pending updates", async () => {
+  const h = await trackedBooking();
+  const large = { ...booking, note: "x".repeat(205 * 1024) };
+  await h.receive(event(7, "booking.updated", large));
+  await h.receive(event(8, "booking.updated", large));
+  const fetch = stubCalvana(() => Response.json(booking));
+  const result = await h.admin.action(api.calvana.bookingCheck.lookup, { id: booking.id });
+  expect(result.history.truncated).toBe(true);
+  expect(result.history.eventCheck).toBeUndefined();
+  expect(result.recovery).toBeUndefined();
+  expect(fetch).toHaveBeenCalledTimes(1);
 });
 
 it("shows a previous meeting for a returning prospect without treating it as an identity match", async () => {

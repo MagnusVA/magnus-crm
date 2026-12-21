@@ -162,12 +162,12 @@ const eventTypePattern = /^[a-z][a-z0-9_-]{0,31}\.[a-z][a-z0-9_-]{0,63}$/;
 const tokenPattern = /^[a-z][a-z0-9_-]{0,63}$/;
 const idSuffixPattern = /^[A-Za-z0-9_-]{1,128}$/;
 const maxBookingAnswers = 50;
-const maxAnswerLabelLength = 256;
+export const maxAnswerLabelLength = 256;
 // The submission API returns answers up to Calvana's 3,000-character limit.
 const maxAnswerLength = 3_000;
 const maxAnswerCodeUnits = 2 * maxAnswerLength;
 const selectionAnswerTypes = ["dropdown", "multiple_choice", "multi_select"] as const;
-const answerTypes = [
+export const answerTypes = [
   "text",
   "long_text",
   "email",
