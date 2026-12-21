@@ -6,9 +6,10 @@ import { isRecord } from "../lib/payloadExtraction";
 import { sha256Hex } from "../lib/secretBox";
 import { open, request } from "./api";
 import {
-  checkedChange, completeBookingFields, difference, fingerprint, historyIssue, retention, validCursor, type EventCheck,
+  attendanceIssue, bookingFieldIssue, canceled, checkedChange, difference, fingerprint, historyIssue, retention,
+  validCursor, type EventCheck,
 } from "./bookingHistory";
-import { bookingFields, canonical } from "./cancellation";
+import { bookingFields, canonical, deliveryDigest } from "./cancellation";
 import { CalvanaError, CalvanaResponseTooLarge } from "./client";
 import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking, type CalvanaEvent } from "./events";
 import { objectState } from "./inbox";
@@ -52,17 +53,20 @@ export async function linkedState(ctx: QueryCtx, conn: Connection, id: string) {
     original.opportunityId === deal._id && original.bookingProvider === "calvana" ? original : null;
   // Receipt state can change while both cursor revisions stay the same.
   const receipts = await Promise.all(rows.map(async ({ body, ...r }) => [r, body && await sha256Hex(body)]));
-  const stamp = await digest([conn._id, conn.generation, conn.approvedAt, conn.mappings, obj, receipts,
+  // A refresh can change the membership used to identify an event actor
+  // without invalidating the approved host mappings.
+  const stamp = await digest([conn._id, conn.generation, conn.approvedAt, conn.mappings, conn.catalog.members, obj, receipts,
     capped, meeting, validOriginal, deal, lead._id]);
-  return { rows, obj, meeting, original: validOriginal, stamp, capped, baselineAt: obj.baselineAt };
+  return { rows, obj, meeting, original: validOriginal, stamp, capped, baselineAt: obj.baselineAt, lead, deal };
 }
+export type LinkedState = NonNullable<Awaited<ReturnType<typeof linkedState>>>;
 
 // Compare the stored slot separately from the copy projection. Neither
 // includes all the event fields, and a join can leave both unchanged.
 function slot(b: CalvanaBooking) {
   return digest([b.startAt, b.endAt, b.host?.id, b.calendar?.id, b.prospect?.id, b.form?.id, b.submissionId ?? null]);
 }
-function savedSlot(m: Doc<"meetings">) {
+export function savedSlot(m: Doc<"meetings">) {
   return digest([m.scheduledAt, m.scheduledAt + m.durationMinutes * 60_000, m.calvanaHostId,
     m.calvanaCalendarId, m.calvanaProspectId, m.calvanaFormId, m.calvanaSubmissionId ?? null]);
 }
@@ -70,12 +74,13 @@ function savedSlot(m: Doc<"meetings">) {
 const fact = v.object({
   id: v.string(), type: v.string(), revision: v.number(), at: v.number(), occurredAt: v.number(),
   hash: v.string(), snapshot: v.string(), slot: v.string(), description: v.string(),
+  review: v.optional(v.object({ delivery: v.string(), issue: v.optional(v.string()) })),
 });
 type Fact = Infer<typeof fact>;
 export const linkedLog = v.object({
-  stamp: v.string(), events: v.optional(v.array(fact)), endpoint: v.string(),
+  stamp: v.string(), events: v.optional(v.array(fact)), endpoint: v.string(), terminal: v.optional(v.string()),
 });
-type LinkedLog = Infer<typeof linkedLog>;
+export type LinkedLog = Infer<typeof linkedLog>;
 
 const fieldGroups: [string, string[]][] = [
   ["time", ["start_at", "end_at"]], ["host", ["host"]], ["move count", ["reschedule_count"]],
@@ -136,6 +141,64 @@ function actorName(actor: unknown, b: CalvanaBooking) {
 }
 
 type Entry = { event: BookingEvent; fields: Fields; complete: boolean };
+
+// Approval depends on the actual envelope, never the diagnostic text. The
+// first receipt has usually lost its body. Check its transition to the first
+// retained event here, while the complete provider creation is available.
+export function transitionIssue(
+  event: BookingEvent, actor: unknown, fields: Fields, previous: unknown, prior?: Entry,
+) {
+  const { booking: b, type, timestamp } = event;
+  const before = prior?.fields;
+  const who = actorName(actor, b);
+  const member = (who === "other member" || who === "booked host") && !!event.actor?.memberId;
+  if (timestamp > Date.now() || timestamp < Date.now() - retention ||
+      !b.bookedAt || !b.updatedAt || !b.startAt || b.bookedAt >= b.startAt ||
+      b.updatedAt < b.bookedAt || b.updatedAt > timestamp ||
+      (prior && (timestamp < prior.event.timestamp || b.updatedAt < prior.event.booking.updatedAt! ||
+        event.revision !== prior.event.revision + 1)))
+    return "Check event order, update times and the 30-day history.";
+  if (type === "booking.cancelled") {
+    const result = canceled.safeParse(fields.outcome).data;
+    if (!before || !member || !result || result.recorded_by !== "host" ||
+        fields.status !== "cancelled" || fields.attendance !== "cancelled" ||
+        fields.free !== true || fields.conferencing !== null)
+      return "Verify who canceled the call, its availability and the canceled invitation.";
+    if (timestamp >= b.startAt || Date.parse(result.recorded_at) < prior!.event.booking.updatedAt! ||
+        Date.parse(result.recorded_at) > b.updatedAt)
+      return "Calvana did not verify this cancellation before the scheduled start.";
+    if (canonical(previous) !== canonical({ status: "scheduled", attendance: "upcoming", outcome: null }) ||
+        difference(before, fields).some((k) =>
+          !["updated_at", "attendance", "status", "outcome", "free", "conferencing"].includes(k)))
+      return "The cancellation differs from the preceding invitation.";
+    return;
+  }
+  if (fields.status !== "scheduled" || fields.free !== false ||
+      (type !== "booking.outcome_recorded" && (fields.attendance !== "upcoming" || fields.outcome !== null)))
+    return "Check the status and attendance before this change.";
+  if (type === "booking.created") {
+    if (prior || previous !== null || fields.reschedule_count !== 0 ||
+        !(who === "prospect" && fields.booked_by === null || member && event.actor?.memberId === b.bookedById))
+      return "Check who booked the original invitation and its starting state.";
+    return;
+  }
+  if (!before) return "The first booking event is missing.";
+  if (type === "booking.updated" && who === "video service")
+    return checkedChange(event, before, fields, previous);
+  if (type === "booking.confirmed" && who === "prospect") {
+    const at = b.confirmation?.confirmedAt;
+    if (!at || at < prior!.event.booking.updatedAt! || at > b.updatedAt)
+      return "Check the invitation confirmation time.";
+    return checkedChange(event, before, fields, previous);
+  }
+  if ((type === "booking.host_joined" && who === "booked host") ||
+      (type === "booking.prospect_joined" && who === "prospect") ||
+      (type === "booking.outcome_recorded" && who === "attendance service"))
+    return attendanceIssue(event, fields, previous, before);
+  if (type === "booking.rescheduled" || type === "booking.brought_forward" || type === "booking.host_changed")
+    return "Review the move and host history before changing the CRM slot.";
+  return "Check the event type and who made this change in Calvana.";
+}
 function describeChange({ event, fields, complete }: Entry, actor: unknown, previous: unknown, prior?: Entry) {
   const who = actorName(actor, event.booking);
   const labels = [eventNames[event.type], who];
@@ -168,6 +231,7 @@ function describeChange({ event, fields, complete }: Entry, actor: unknown, prev
 // allowlisted descriptions travel back to the authorized comparison query.
 export async function readLinkedHistory(
   ctx: ActionCtx, conn: Connection, id: string, stamp: string, currentBooking: () => Promise<unknown>,
+  review = false,
 ): Promise<{ log: LinkedLog; raw?: string }> {
   const events: Fact[] = [];
   const fail = (message: string) => ({ log: { stamp, endpoint: message } });
@@ -193,12 +257,20 @@ export async function readLinkedHistory(
         const { fields, hash, previous } = await fingerprint(item);
         const b = event.booking;
         const question = conn.mappings?.forms.find((f) => f.formId === b.form?.id)?.handleQuestion;
-        const entry = { event, fields, complete: completeBookingFields(fields, b, question) };
+        const issue = bookingFieldIssue(fields, b, question);
+        const memberId = event.actor?.memberId;
+        const missingMember = memberId && !conn.catalog.members.some((m) => m.id === memberId);
+        const entry = { event, fields, complete: !issue };
         const description = describeChange(entry, item.actor, previous, prior);
         events.push({
           id: event.id, type: event.type, revision: event.revision, hash, at: event.timestamp,
           occurredAt: event.type === "booking.created" ? b.bookedAt ?? event.timestamp : event.timestamp,
           snapshot: await snapshotHash(b), slot: await slot(b), description,
+          ...(review ? { review: {
+            delivery: await deliveryDigest(item),
+            issue: issue ?? (missingMember ? "Verify this member in the connected workspace." :
+              transitionIssue(event, item.actor, fields, previous, prior)),
+          } } : {}),
         });
         prior = entry;
       }
@@ -219,7 +291,8 @@ export async function readLinkedHistory(
       const endpoint = !delta ? "Calvana returned no events for this booking." : delta.length
         ? "The current invitation differs from the last event in " + groups(delta) + "."
         : "The current invitation matches the last event.";
-      const log = { stamp, events, endpoint };
+      const log = { stamp, events, endpoint,
+        ...(review && delta?.length === 0 ? { terminal: await digest(prior!.fields) } : {}) };
       if (bytes(JSON.stringify(log)) > 64 * 1024) return large();
       return { log, raw };
     }
@@ -251,9 +324,8 @@ function placement(row: Receipt, fact: Fact, baselineAt: number) {
 }
 
 export async function compareLinkedHistory(
-  ctx: QueryCtx, conn: Connection, b: CalvanaBooking, log: LinkedLog,
+  conn: Connection, b: CalvanaBooking, log: LinkedLog, state: LinkedState | undefined,
 ): Promise<EventCheck> {
-  const state = await linkedState(ctx, conn, b.id);
   const changes: string[] = [];
   const result = (message: string) => ({ verified: false, changes, message });
   if (!state || state.stamp !== log.stamp)

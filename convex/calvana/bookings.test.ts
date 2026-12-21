@@ -3,8 +3,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { bookingHarness, bookingPayload, testLeadGenTeam } from "../../tests/bookingHarness";
 import { api, internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
+import { currentSlot } from "../lib/bookingSlots";
 import { sha256Hex } from "../lib/secretBox";
 import { open, seal } from "./api";
+import { bookingFields, canonical, deliveryDigest } from "./cancellation";
 import { parseCalvanaEvent } from "./events";
 import { objectState } from "./inbox";
 import { approvedRoutes, reviewedOriginalRoute, routeStillMatches } from "./routeHistory";
@@ -699,6 +701,217 @@ async function replayLog(h: Awaited<ReturnType<typeof preActivationOriginal>>, .
 function originalEnvelope(raw: string) {
   return JSON.parse(raw) as { id: string; data: { object: typeof booking & { reschedule_count?: number } } };
 }
+
+async function linkedReviewReplayFixture() {
+  const h = await harness();
+  const readObject = (id = booking.id) => h.t.run((ctx) => objectState(ctx, h.tenantId, id));
+  const baselineAt = now + 1_500;
+  vi.setSystemTime(baselineAt);
+  const copy = (await h.t.mutation(internal.calvana.sync.observe, {
+    tenantId: h.tenantId, generation: 1, at: baselineAt, raw: JSON.stringify(booking),
+  }))!;
+  await h.admin.mutation(api.calvana.inbox.review, { id: copy, decision: "retry" });
+  await h.t.mutation(internal.calvana.sync.adopt, { id: copy, generation: 1, raw: JSON.stringify(booking) });
+  const cursor = (await readObject())!;
+  const meetingId = cursor.meetingId!;
+  expect(cursor).toMatchObject({ baselineAt, applied: -1, meetingId: expect.any(String) });
+  expect(await h.t.run(({ db }) => db.get("calvanaReceipts", copy))).toMatchObject({
+    baseline: true, state: "applied", meetingId,
+  });
+
+  vi.setSystemTime(now + 100_000);
+  const original = delivery("booking.created", 1);
+  const terminal = {
+    ...booking, status: "cancelled", attendance: "cancelled", free: true, updated_at: iso(now + 1_900),
+    outcome: { status: "cancelled", recorded_at: iso(now + 1_800) },
+  };
+  const cancellation = delivery("booking.cancelled", 2, terminal, { status: "scheduled", attendance: "upcoming" });
+  const reviewed: { row: Doc<"calvanaReceipts">; digest: string }[] = [];
+  for (const raw of [original, cancellation]) {
+    const row = (await h.receive(raw, { signed: true }))!;
+    await h.t.mutation(internal.calvana.inbox.commit, { id: row._id, raw, generation: 1, verifiedBaselineAt: baselineAt });
+    reviewed.push({ row, digest: await deliveryDigest(JSON.parse(raw)) });
+  }
+  expect((await h.state()).deals).toMatchObject([{ stage: "closed", outcome: "lost", lostReason: "canceled" }]);
+  const [creation, canceled] = reviewed.map(({ row }) => row);
+  const terminalDigest = await sha256Hex(canonical(bookingFields(terminal)));
+  // The import and lifecycle writers ran above. Seed only the audit fields
+  // and delivery digests that a successful linked review would retain.
+  await h.t.run(async ({ db }) => {
+    await db.patch("calvanaObjects", cursor._id, {
+      linkedReview: {
+        reviewedBy: h.adminId, reviewedAt: Date.now(), key: "fixture_review_key", anchor: 1, through: 2,
+        effect: "cancel", original: meetingId, final: meetingId, terminal: terminalDigest, copy,
+        events: [
+          { receipt: creation._id, prior: "ignored", action: "covered" },
+          { receipt: canceled._id, prior: "held", action: "applied" },
+        ],
+      },
+    });
+    for (const { row, digest } of reviewed) {
+      await db.patch("calvanaReceipts", row._id, {
+        protectedDelivery: { kind: "reviewed", providerId: row.eventId, revision: row.revision, digest },
+      });
+    }
+  });
+  const restored = { ...booking, updated_at: iso(now + 3_000) };
+  const restore = delivery("booking.restored", 3, restored, { status: terminal.status, attendance: terminal.attendance });
+  return { ...h, readObject, baselineAt, original, cancellation, canceled, restored, restore, meetingId };
+}
+
+it("keeps a signed linked review replay and its new ID alias inert before a later legitimate change", async () => {
+  const h = await linkedReviewReplayFixture();
+  const cursor = (await h.readObject())!;
+  expect(currentSlot(cursor)).toBe(true);
+  const before = await h.state();
+  expect(before.receipts.find((row) => row._id === h.canceled._id)?.body).toBeUndefined();
+  await h.receive(h.cancellation, { signed: true });
+  expect(await h.state()).toEqual(before);
+
+  const event = originalEnvelope(h.cancellation);
+  const raw = JSON.stringify({ ...event, id: "evt_linked_alias", data: { ...event.data, object: {
+    ...event.data.object, links: { join_url: "https://calvana.example/fixture/join" },
+  } } });
+  const alias = (await h.receive(raw, { signed: true }))!;
+  expect(alias).toMatchObject({
+    state: "ignored", coveredBy: h.canceled._id, protectedDelivery: { kind: "alias", revision: 2 },
+  });
+  expect(alias.body).toBeUndefined();
+  await h.receive(raw, { signed: true });
+  expect(await h.state()).toEqual({ ...before, receipts: [...before.receipts, alias] });
+  expect(await h.readObject()).toEqual(cursor);
+
+  const key = await seal({ tenantId: h.tenantId, workspaceId }, "key", "calvana_fixture_key");
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { key }));
+  vi.stubGlobal("fetch", (input: string, init: RequestInit) => {
+    expect(init.method).toBe("GET");
+    expect(new URL(input).pathname).toBe("/v1/bookings/" + booking.id);
+    return Response.json(h.restored);
+  });
+  const later = (await h.receive(h.restore))!;
+  expect(later.state).toBe("pending");
+  await h.t.action(internal.calvana.inbox.process, { id: later._id });
+  const state = await h.state();
+  expect(state.receipts.find((row) => row._id === later._id)).toMatchObject({ state: "applied", meetingId: h.meetingId });
+  expect(state.meetings).toMatchObject([{ _id: h.meetingId, status: "scheduled" }]);
+  expect(state.deals).toMatchObject([{ stage: "booked", outcome: "open" }]);
+  const next = (await h.readObject())!;
+  expect(next).toMatchObject({ applied: 3, observed: 3, linkedReview: cursor.linkedReview });
+  expect(currentSlot(next)).toBe(true);
+  // A normal later restore has its usual body retention and replay policy.
+  await h.receive(h.restore);
+  expect(await h.readObject()).toEqual(next);
+  expect(await h.state()).toEqual(state);
+});
+
+it("compares a later linked review replay while its ordinary receipt still has a body", async () => {
+  const h = await linkedReviewReplayFixture();
+  const pending = (await h.receive(h.restore, { signed: true }))!;
+  expect(pending.state).toBe("pending");
+  await h.receive(h.restore, { signed: true });
+  const before = await h.state();
+  const changed = originalEnvelope(h.restore);
+  changed.data.object.reschedule_count = 2;
+  const raw = JSON.stringify(changed);
+  await h.receive(raw, { signed: true });
+  const conflict = (await h.readObject())!.linkedConflict;
+  expect(conflict).toBeDefined();
+  const after = await h.state();
+  expect(after.receipts.find((r) => r._id === conflict)).toMatchObject({
+    type: "booking.conflict", state: "held", protectedDelivery: { providerId: pending.eventId, revision: 3 },
+  });
+  expect(after.receipts.find((r) => r._id === pending._id)).toEqual(pending);
+  expect(after.meetings).toEqual(before.meetings);
+  await h.receive(raw, { signed: true });
+  expect(await h.state()).toEqual(after);
+});
+
+it("quarantines a contradictory prior revision and deduplicates its linked review replay aliases", async () => {
+  const h = await linkedReviewReplayFixture();
+  const { receipts: originalReceipts, ...crm } = await h.state();
+  const cursor = (await h.readObject())!;
+  expect(currentSlot(cursor)).toBe(true);
+  const event = originalEnvelope(h.original);
+  event.id = "evt_linked_contradiction";
+  event.data.object.reschedule_count = 1;
+  const raw = JSON.stringify(event);
+  const conflict = (await h.receive(raw, { signed: true }))!;
+  expect(conflict).toMatchObject({
+    type: "booking.conflict", state: "held", subjectId: booking.id, revision: -2,
+    protectedDelivery: { kind: "conflict", providerId: event.id, revision: 1 },
+  });
+  expect(await open({ tenantId: h.tenantId, workspaceId }, `event:${event.id}`, conflict.body!)).toBe(raw);
+  const heldCursor = (await h.readObject())!;
+  expect(heldCursor).toEqual({ ...cursor, linkedConflict: conflict._id });
+  expect(currentSlot(heldCursor)).toBe(false);
+
+  await h.receive(raw, { signed: true });
+  const repeated = JSON.stringify({ ...event, id: "evt_linked_conflict_alias" });
+  const alias = (await h.receive(repeated, { signed: true }))!;
+  expect(alias).toMatchObject({ state: "ignored", coveredBy: conflict._id, protectedDelivery: { kind: "alias" } });
+  expect(alias.body).toBeUndefined();
+  await h.receive(repeated, { signed: true });
+  expect(await h.state()).toEqual({ ...crm, receipts: [...originalReceipts, conflict, alias] });
+  expect(await h.readObject()).toEqual(heldCursor);
+});
+
+it.each(["from", "to"] as const)("quarantines a linked review replay reparented %s the reviewed booking", async (direction) => {
+  const h = await linkedReviewReplayFixture();
+  const other = { ...booking, id: "bkg_unrelated", submission_id: "sub_unrelated", prospect: {
+    id: "pro_unrelated", email: "other@example.com", first_name: "Other",
+  } };
+  const ordinary = (await h.apply(delivery("booking.created", 10, other)))!;
+  expect(ordinary).toMatchObject({ state: "applied", subjectId: other.id });
+  const before = await h.state();
+  const unrelated = await h.readObject(other.id);
+  const event = originalEnvelope(h.original);
+  if (direction === "from") event.data.object = other;
+  else event.id = ordinary.eventId;
+  await h.receive(JSON.stringify(event), { signed: true });
+  const { receipts, ...crm } = await h.state();
+  const { receipts: previous, ...beforeCrm } = before;
+  expect(crm).toEqual(beforeCrm);
+  const conflicts = receipts.filter((row) => row.type === "booking.conflict");
+  expect(conflicts).toMatchObject([{
+    subjectId: booking.id, state: "held", body: expect.any(String), protectedDelivery: { providerId: event.id, revision: 1 },
+  }]);
+  expect(await h.readObject()).toMatchObject({ linkedConflict: conflicts[0]._id });
+  expect(await h.readObject(other.id)).toEqual(unrelated);
+  expect(receipts.filter((row) => row._id !== conflicts[0]._id)).toEqual(previous);
+});
+
+it("blocks a stale failed worker and legacy actions after a linked review replay is quarantined", async () => {
+  const h = await linkedReviewReplayFixture();
+  const later = (await h.receive(h.restore, { signed: true }))!;
+  const args = { id: later._id };
+  const connection = { connectionId: h.connectionId, generation: 1 };
+  for (let i = 0; i < 3; i++) await h.t.mutation(internal.calvana.inbox.failed, { ...args, connection });
+  expect(await h.t.query(internal.calvana.inbox.pending, args)).toMatchObject({
+    row: { _id: later._id, state: "pending", attempts: 3, body: expect.any(String) },
+  });
+  const ordinary = (await h.receive(delivery("booking.updated", 4)))!;
+  for (let i = 0; i < 4; i++) await h.t.mutation(internal.calvana.inbox.failed, { id: ordinary._id, connection });
+  const event = originalEnvelope(h.original);
+  event.data.object.host = nextHost;
+  await h.receive(JSON.stringify(event), { signed: true });
+  const cursor = (await h.readObject())!;
+  expect(cursor.linkedConflict).toEqual(expect.any(String));
+  const before = await h.state();
+  expect(before.receipts.find((row) => row._id === ordinary._id)).toMatchObject({ state: "held", body: expect.any(String) });
+
+  // This worker read the pending row before the conflicting webhook arrived.
+  await h.t.mutation(internal.calvana.inbox.failed, { ...args, connection });
+  expect(await h.state()).toEqual(before);
+  expect(await h.t.query(internal.calvana.inbox.pending, args)).toBeNull();
+  await h.t.mutation(internal.calvana.inbox.commit, {
+    ...args, raw: h.restore, generation: 1, verifiedBaselineAt: h.baselineAt,
+  });
+  for (const decision of ["retry", "dismiss"] as const) {
+    await expect(h.admin.mutation(api.calvana.inbox.review, { id: ordinary._id, decision })).rejects.toThrow();
+  }
+  expect(await h.state()).toEqual(before);
+  expect(await h.readObject()).toEqual(cursor);
+});
 
 it.each(["same event ID", "different event ID", "reparented event ID"] as const)(
   "quarantines a divergent %s while the pre-activation original is still held",

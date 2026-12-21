@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import { internal } from "../_generated/api";
-import { internalMutation, type MutationCtx } from "../_generated/server";
+import { internalMutation, type MutationCtx, type QueryCtx } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import { getCalvana, issuedWhileSelected } from "../lib/bookingProvider";
 import { heldWhileBooked, hasOtherScheduledCall, hasPayment, hasPendingWork } from "../lib/bookingSlots";
@@ -16,6 +16,7 @@ import { contact, parseCalvanaEvent, type CalvanaEvent } from "./events";
 import { resolveExistingLeadIdentity } from "../leads/identityResolution";
 import { assertContactMatches } from "./contacts";
 import { objectState } from "./inbox";
+import { predatesImport } from "./cancellation";
 
 type BookingEvent = Pick<
   Extract<CalvanaEvent, { kind: "booking" }>,
@@ -73,6 +74,16 @@ function checkSlot(m: Doc<"meetings">, event: BookingEvent) {
   }
 }
 
+// The review preview and normal event application must agree on whether
+// the cancellation itself closes the deal or leaves an owner decision.
+export async function cancellationClosesDeal(
+  ctx: QueryCtx, m: Doc<"meetings">, deal: Doc<"opportunities">,
+  blockers: { settled: boolean; siblings: boolean; tasks: boolean },
+) {
+  return !blockers.settled && !!m.assignedCloserId && m.assignedCloserId === deal.assignedCloserId &&
+    !blockers.siblings && !blockers.tasks && positionOf(deal) === "booked" && !(await heldWhileBooked(ctx, m));
+}
+
 export async function applySlot(
   ctx: MutationCtx,
   conn: Doc<"calvanaConnections">,
@@ -91,7 +102,7 @@ export async function applySlot(
     at <= object.baselineAt &&
     type !== "booking.created"
   ) {
-    hold("This change predates a reviewed import. Reconcile the history before applying it.");
+    hold(predatesImport);
   }
   if (!object.meetingId) {
     if (type !== "booking.created") hold("The original booking is missing. Sync its history first.");
@@ -161,15 +172,7 @@ export async function applySlot(
     }
   }
   if (move || cancel) {
-    const lost =
-      cancel &&
-      !settled &&
-      !!m.assignedCloserId &&
-      m.assignedCloserId === deal.assignedCloserId &&
-      !siblings &&
-      !tasks &&
-      positionOf(deal) === "booked" &&
-      !(await heldWhileBooked(ctx, m));
+    const lost = cancel && await cancellationClosesDeal(ctx, m, deal, { settled, siblings, tasks });
     await patchMeetingLifecycle(ctx, m._id, {
       status: "canceled",
       canceledAt: at,
@@ -462,6 +465,7 @@ export const event = internalMutation({
       conn.workspaceId !== row.workspaceId ||
       conn.generation !== generation ||
       !object ||
+      object.linkedConflict ||
       object.canceledBeforeImport ||
       object.applied >= e.revision
     )

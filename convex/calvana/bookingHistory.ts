@@ -165,10 +165,28 @@ function completeAnswers(raw: unknown, booking: BookingEvent["booking"], handleQ
   });
 }
 
+export function bookingFieldIssue(fields: Fields, b: BookingEvent["booking"], handleQuestion?: string) {
+  if (!b.bookedAt || !b.startAt || !b.endAt || !b.updatedAt || b.endAt <= b.startAt)
+    return "Check the booking, update and appointment times.";
+  if (!b.calendar || !b.host || !b.prospect) return "Check the calendar, host and prospect identifiers.";
+  const parsed = metadata.safeParse(fields);
+  if (!parsed.success) {
+    switch (parsed.error.issues[0]?.path[0]) {
+      case "prospect": return "The prospect contact fields are incomplete.";
+      case "host": case "calendar": return "Check the host and calendar details.";
+      case "confirmation": case "conferencing": return "Check the confirmation and video meeting details.";
+      case "timezone": case "created_at": return "Check the time zone and invitation creation time.";
+      case "guest_emails": return "Check the booking’s guest list.";
+      case "reschedule_count": return "Check the number of previous moves.";
+      default: return "Check the original form and its submission reference.";
+    }
+  }
+  if (!source.safeParse(fields).success) return "Check the booking source, creator and campaign details.";
+  if (!completeAnswers(fields.answers, b, handleQuestion)) return "Verify the original form answers and Instagram handle.";
+}
+
 export function completeBookingFields(fields: Fields, b: BookingEvent["booking"], handleQuestion?: string) {
-  return !!(b.bookedAt && b.startAt && b.endAt && b.updatedAt && b.endAt > b.startAt &&
-    b.calendar && b.host && b.prospect && metadata.safeParse(fields).success && source.safeParse(fields).success &&
-    completeAnswers(fields.answers, b, handleQuestion));
+  return !bookingFieldIssue(fields, b, handleQuestion);
 }
 
 export function difference(a: Fields, b: Fields) {
@@ -213,7 +231,7 @@ const elapsedSequence = [
   "booking.created", "booking.updated", "booking.host_joined", "booking.prospect_joined", "booking.outcome_recorded",
 ] as const;
 const canceledSequence = ["booking.created", "booking.updated", "booking.cancelled"];
-const canceled = z.strictObject({
+export const canceled = z.strictObject({
   status: z.literal("cancelled"), recorded_by: z.enum(["prospect", "host"]),
   recorded_at: z.iso.datetime({ offset: true }), cancel_reasons: z.array(z.string()),
 });
@@ -274,6 +292,13 @@ function elapsedIssue(
     return "Attendance changed before the final result. Compare the full history in Calvana.";
   if (!before) return;
   if (event.type === "booking.updated") return checkedChange(event, before, fields, previous);
+  return attendanceIssue(event, fields, previous, before);
+}
+
+// Called after checking the actor, event order and invitation identity.
+export function attendanceIssue(event: BookingEvent, fields: Fields, previous: unknown, before: Fields) {
+  const b = event.booking;
+  const result = event.type === "booking.outcome_recorded";
   const changed = difference(before, fields).filter((k) => k !== "updated_at");
   if (!result) {
     if (previous !== null) return "The join event includes an unexpected booking change.";

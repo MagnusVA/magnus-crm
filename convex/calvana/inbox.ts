@@ -21,7 +21,9 @@ import { z } from "zod";
 import { normalizeEmail, normalizePhone, isPlaceholderEmail } from "../lib/normalization";
 import { hasRelatedWork, historyAge, optionalImport, outstandingCreate, reviewPerson } from "./inboxQueue";
 import { correlate } from "./commands";
-import { checkCancellation, checkChange, protectDelivery, reviewGuard } from "./cancellation";
+import {
+  checkCancellation, checkChange, holdQueuedCopy, linkedHold, predatesImport, protectDelivery, reviewGuard,
+} from "./cancellation";
 import { blockedReason } from "../pipeline/blocked";
 import { inspectBookingIdentity } from "../leads/identityResolution";
 import { bookingInputs, CHANGED_ROUTE, LATE_BOOKING, OUTSIDE_BOOKING_WINDOW } from "./bookings";
@@ -214,7 +216,12 @@ export const receive = internalMutation({
         bookingId = b.id;
     }
     const current = await objectState(ctx, tenantId, duplicate?.subjectId ?? bookingId);
-    if (await protectDelivery(ctx, conn, entry, duplicate, current)) return;
+    const protectedOriginal = await protectDelivery(ctx, conn, entry, duplicate, current);
+    if (duplicate && duplicate.subjectId !== bookingId && bookingId.startsWith("bkg_")) {
+      const incoming = await objectState(ctx, tenantId, bookingId);
+      if (incoming?.meetingId && await protectDelivery(ctx, conn, entry, duplicate, incoming)) return;
+    }
+    if (protectedOriginal) return;
     if (duplicate) {
       if (entry.fromLog && !duplicate.fromLog && duplicate.state === "pending") {
         await ctx.db.patch("calvanaReceipts", duplicate._id, { fromLog: true });
@@ -257,13 +264,14 @@ export const pending = internalQuery({
     if (tenant?.status !== "active" || !conn || conn.workspaceId !== row.workspaceId) return null;
     if (afterDiscovery && (conn._id !== afterDiscovery.connectionId ||
         conn.generation !== afterDiscovery.generation)) return null;
-    const object = row.type.startsWith("booking.") && !row.baseline
+    const object = row.type.startsWith("booking.")
       ? await objectState(ctx, row.tenantId, row.subjectId) : null;
     const baselineAt = object?.baselineAt;
+    if (object?.linkedConflict) return null;
     // A signed change can reveal previously missing revisions. Do that
     // discovery first, then avoid rereading the invitation while commit
     // would wait behind an earlier event. Commit still checks the order.
-    if (object && baselineAt !== undefined && row.occurredAt > baselineAt &&
+    if (!row.baseline && object && baselineAt !== undefined && row.occurredAt > baselineAt &&
         (row.fromLog || afterDiscovery) && row.type !== "booking.created" &&
         !row.reviewedBy && !object.canceledBeforeImport && row.revision > object.applied &&
         ((await first(ctx, row, "pending"))?._id !== id || await earlierHold(ctx, row))) return null;
@@ -453,6 +461,8 @@ export const failed = internalMutation({
   handler: async (ctx, { id, connection }) => {
     const row = await ctx.db.get("calvanaReceipts", id);
     if (row?.state !== "pending") return;
+    if (row.subjectId.startsWith("bkg_") &&
+        (await objectState(ctx, row.tenantId, row.subjectId))?.linkedConflict) return;
     // A reconnect can invalidate a predecessor read mid-page. A stale
     // worker must not spend the replacement connection's retry allowance.
     if (connection) {
@@ -539,7 +549,7 @@ export const commit = internalMutation({
       !object
     )
       throw new Error("Stale worker");
-    if ((await first(ctx, row, "pending"))?._id !== id) return;
+    if (object.linkedConflict || (await first(ctx, row, "pending"))?._id !== id) return;
     const guard = (row.reviewedBy || row.type === "booking.created")
       ? await reviewGuard(ctx, conn, object) : undefined;
     if (row.protectedDelivery || object.canceledBeforeImport || guard === checkChange || (row.reviewedBy && guard)) {
@@ -650,6 +660,8 @@ export const commit = internalMutation({
           reason,
           ...(historical ? { identityKey: undefined } : {}),
         });
+        if (reason === predatesImport && object.driftReceiptId && await linkedHold(ctx, object))
+          await holdQueuedCopy(ctx, object);
         if (historical && row.identityKey) await releaseNextHeldBooking(ctx, row, row.identityKey);
         return;
       }

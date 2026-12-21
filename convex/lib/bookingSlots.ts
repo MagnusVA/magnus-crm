@@ -9,7 +9,8 @@ type Reader = Pick<QueryCtx, "db">;
  * already received events, but must never advance the signed revision. */
 export function currentSlot(state: Doc<"calvanaObjects">) {
   return (
-    !state.driftReceiptId && (state.applied === state.observed || state.reviewedThrough === state.observed)
+    !state.linkedConflict && !state.driftReceiptId &&
+    (state.applied === state.observed || state.reviewedThrough === state.observed)
   );
 }
 

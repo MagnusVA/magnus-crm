@@ -182,6 +182,7 @@ export const calvanaTables = {
     snapshotHash: v.optional(v.string()),
     bindingHash: v.optional(v.string()),
     coveredBy: v.optional(v.id("calvanaReceipts")),
+    replayedDigest: v.optional(v.string()),
     // Keep the delivery identity separate from the local key of a conflict.
     // Only reviewed events and equivalent redeliveries can discard the body.
     protectedDelivery: v.optional(v.object({
@@ -266,6 +267,27 @@ export const calvanaTables = {
     baselineAt: v.optional(v.number()),
     driftReceiptId: v.optional(v.id("calvanaReceipts")),
     reviewedThrough: v.optional(v.number()),
+    // A reviewed event chain on an existing meeting. The schedule copy
+    // remains the original import. No private provider fields are copied.
+    linkedReview: v.optional(v.object({
+      reviewedBy: v.id("users"),
+      reviewedAt: v.number(),
+      key: v.string(),
+      anchor: v.number(),
+      through: v.number(),
+      effect: v.union(v.literal("cancel"), v.literal("attendance")),
+      original: v.id("meetings"),
+      final: v.id("meetings"),
+      terminal: v.string(),
+      copy: v.id("calvanaReceipts"),
+      retired: v.optional(v.id("calvanaReceipts")),
+      events: v.array(v.object({
+        receipt: v.id("calvanaReceipts"),
+        prior: deliveryState,
+        action: v.union(v.literal("covered"), v.literal("applied")),
+      })),
+    })),
+    linkedConflict: v.optional(v.id("calvanaReceipts")),
     // Reviewed history for an invitation that never became a CRM meeting.
     // The receipt IDs bind the original events, independently of later aliases.
     canceledBeforeImport: v.optional(v.object({

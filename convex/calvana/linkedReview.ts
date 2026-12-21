@@ -1,0 +1,400 @@
+import { ConvexError } from "convex/values";
+import type { Doc } from "../_generated/dataModel";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
+import { inOutcomeQueue } from "../closer/dashboard";
+import { inspectBookingIdentity } from "../leads/identityResolution";
+import { currentSlot, hasOtherScheduledCall, hasPayment, hasPendingWork } from "../lib/bookingSlots";
+import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
+import { sha256Hex } from "../lib/secretBox";
+import { systemLossReasonOf } from "../opportunities/stages";
+import { open } from "./api";
+import { applySlot, cancellationClosesDeal } from "./apply";
+import { bookingFieldIssue, fingerprint, retention } from "./bookingHistory";
+import { bookingInputs, evidence } from "./bookings";
+import { bookingFields, canonical, deliveryDigest, predatesImport } from "./cancellation";
+import { parseCalvanaEvent, type CalvanaBooking, type CalvanaEvent } from "./events";
+import { recordApplied } from "./inbox";
+import { savedSlot, transitionIssue, type LinkedLog, type LinkedState } from "./linkedHistory";
+import { retireMatchingCopy, sameSlot, snapshotHash } from "./sync";
+import type { scope } from "./upcoming";
+
+type Scope = Awaited<ReturnType<typeof scope>>;
+type Receipt = Doc<"calvanaReceipts">;
+type RealEvent = Extract<CalvanaEvent, { kind: "booking" }>;
+type Audit = NonNullable<Doc<"calvanaObjects">["linkedReview"]>;
+type Effect = Audit["effect"];
+export type LinkedPlan = {
+  key: string; anchor: number; through: number; effect: Effect; at: number; decisions: string[];
+};
+export const changedReview = "The call, booking history or setup changed. Check the booking again.";
+const checkCopy = "Verify the original import, its approved schedule copy and the held changes.";
+const checkChain = "The retained receipts and Calvana history do not establish one complete sequence.";
+const checkDeal = "Check the meeting, open deal, closer, payments and pending work before applying changes.";
+const checkRecords = "Verify the original person, form answers and credit on this call.";
+const checkLimit = "This call has too much history to verify in one check.";
+const failed = "Processing failed. Check the connection and retry.";
+const digest = (value: unknown) => sha256Hex(canonical(value));
+
+export async function linkedReadback(obj: Doc<"calvanaObjects"> | null, current?: unknown) {
+  const audit = obj?.linkedReview;
+  if (!audit) return;
+  const { anchor, through, effect, reviewedAt } = audit;
+  return {
+    anchor, through, effect, reviewedAt,
+    changed: !currentSlot(obj) || obj.applied !== through || obj.meetingId !== audit.final ||
+      (current !== undefined && await digest(bookingFields(current)) !== audit.terminal),
+  };
+}
+
+// Approval and completion both need enough room for the lifecycle hooks,
+// queue read, postconditions and the audit. Reject before committing a subset.
+async function hasRoom(ctx: QueryCtx) {
+  const m = await ctx.meta.getTransactionMetrics();
+  return m.bytesRead.remaining >= 4 * 1024 * 1024 && m.documentsRead.remaining >= 1000 &&
+    m.databaseQueries.remaining >= 350 && m.bytesWritten.remaining >= 1024 * 1024 &&
+    m.documentsWritten.remaining >= 100 && m.functionsScheduled.remaining >= 10;
+}
+
+function matchesProposal(s: Scope, row: Receipt, b: CalvanaBooking) {
+  const p = row.proposal;
+  const { catalog } = s.conn;
+  return row.baseline && row.type === "booking.snapshot" && row.revision === -1 &&
+    !!row.bindingHash && !row.coveredBy && !row.waitingFor && !!p &&
+    p.after === b.startAt && p.status === b.status && p.attendance === b.attendance &&
+    p.afterHost === catalog.members.find((member) => member.id === b.host?.id)?.name &&
+    p.calendar === catalog.calendars.find((calendar) => calendar.id === b.calendar?.id)?.name &&
+    p.form === catalog.forms.find((form) => form.id === b.form?.id)?.name;
+}
+
+function disposition(type: RealEvent["type"]) {
+  switch (type) {
+    case "booking.updated": return "Video setup already in the approved copy.";
+    case "booking.confirmed": return "Confirmation already in the approved copy.";
+    case "booking.cancelled": return "Apply the cancellation and close the deal as lost.";
+    case "booking.host_joined": return "Record the host’s join as provider evidence.";
+    case "booking.prospect_joined": return "Record the prospect’s join as provider evidence.";
+    case "booking.outcome_recorded": return "Keep Calvana attendance separate from the closer’s result.";
+    default: return "Check the event history.";
+  }
+}
+
+type Step = { row: Receipt; event: RealEvent; delivery: string };
+const realEvent = (r: Receipt) => !r.baseline && r.protectedDelivery?.kind !== "alias";
+type Chain = {
+  copy: Receipt; retired?: Receipt; steps: Step[]; anchor: number; through: number;
+  effect: Effect; terminal: string; decisions: string[]; at: number;
+};
+
+async function reviewedChain(s: Scope, state: LinkedState, b: CalvanaBooking, raw: unknown, log: LinkedLog)
+  : Promise<Chain | string> {
+  const { obj, meeting: m, rows, baselineAt } = state;
+  const { events, terminal } = log;
+  if (state.stamp !== log.stamp) return changedReview;
+  if (state.capped) return checkLimit;
+  if (!events || !terminal || terminal !== await digest(bookingFields(raw))) return checkChain;
+  if (obj.linkedConflict || obj.canceledBeforeImport || obj.linkedReview || obj.reviewedThrough !== undefined ||
+      obj.deleted || obj.cancellationReviewId || obj.reviewedSourceDigest || obj.campaignReview ||
+      obj.lastType !== "booking.created" || obj.leadId !== state.lead._id ||
+      obj.prospectId !== m.calvanaProspectId || obj.formId !== m.calvanaFormId ||
+      state.original?._id !== m._id || m.rescheduledFromMeetingId || baselineAt >= m.scheduledAt) return checkCopy;
+  const copies = rows.filter((r) => r.baseline);
+  const real = rows.filter(realEvent);
+  const applied = copies.filter((r) => r.state === "applied");
+  const [copy] = applied;
+  if (applied.length !== 1 || !copy.reviewedAt || !copy.reviewedBy || copy.proposal?.requiresOwner !== false ||
+      copy.proposal.fromId || copy.meetingId !== m._id || copy.receivedAt > copy.reviewedAt ||
+      copy.reviewedAt > baselineAt || rows.some((r) => r.waitingFor ||
+        (r.protectedDelivery && r.protectedDelivery.kind !== "alias")) ||
+      copies.some((r) => r.state === "pending" || (r.coveredBy && !copies.some((c) => c._id === r.coveredBy))))
+    return checkCopy;
+  if (events.length !== real.length || events.length < 3 || events.length > 12 ||
+      obj.applied !== events[0].revision || obj.observed !== events.at(-1)!.revision ||
+      obj.lastEventAt !== events[0].occurredAt || new Set(events.map((e) => e.id)).size !== events.length)
+    return checkChain;
+  // The stamp includes every delivery. An alias has no action of its own
+  // and must point directly to the exact event verified below.
+  for (const alias of rows) {
+    const proof = alias.protectedDelivery;
+    if (proof?.kind !== "alias") continue;
+    const index = real.findIndex((r) => r._id === alias.coveredBy);
+    const source = real[index];
+    if (!source || alias.baseline || alias.type !== "booking.replay" || alias.state !== "ignored" ||
+        alias.body || alias.proposal || alias.meetingId || alias.reviewedBy || alias.reviewedAt ||
+        alias.tenantId !== obj.tenantId || alias.workspaceId !== obj.workspaceId || alias.subjectId !== obj.subjectId ||
+        alias.eventId !== proof.providerId || alias.eventId === source.eventId || alias.occurredAt !== source.occurredAt ||
+        alias.revision !== source.revision || proof.revision !== source.revision ||
+        proof.digest !== events[index].review?.delivery) return checkChain;
+  }
+  // A join after the read can repeat the same booking fields verbatim.
+  const match = events.filter((e) => e.at <= copy.receivedAt && e.snapshot === copy.snapshotHash);
+  if (match.length !== 1 || match[0].slot !== await savedSlot(m) || match[0].at > copy.receivedAt)
+    return checkCopy;
+  const anchor = match[0].revision;
+  const steps: Step[] = [];
+  const decisions = ["Revision " + obj.applied + " · Keep the original call. Only the creation details remain in Magnus."];
+  let prior: Parameters<typeof transitionIssue>[4];
+  for (const [i, row] of real.entries()) {
+    const f = events[i];
+    if (!f.review || f.id !== row.eventId || f.type !== row.type || f.occurredAt !== row.occurredAt ||
+        f.revision !== row.revision || f.revision !== obj.applied + i || f.at < Date.now() - retention ||
+        f.at > Date.now() || (i && f.at < events[i - 1].at) || (f.revision <= anchor) !== (f.at <= baselineAt) ||
+        row.proposal || row.coveredBy || row.reviewedBy || row.reviewedAt !== undefined ||
+        row.receivedAt < baselineAt || row.fromLog === undefined) return checkChain;
+    if (f.review.issue) return "Revision " + row.revision + " · " + f.review.issue;
+    if (!i) {
+      if (row.type !== "booking.created" || row.state !== "ignored" || row.body ||
+          row.meetingId !== m._id || (row.replayedDigest && row.replayedDigest !== f.review.delivery)) return checkChain;
+      continue;
+    }
+    const processingFailed = row.state === "held" && row.reason === failed && (row.attempts ?? 0) >= 4;
+    if (!row.body || row.meetingId || (i === 1
+      ? row.state !== "held" || row.reason !== predatesImport || row.type !== "booking.updated"
+      : !processingFailed && row.state !== "pending")) return checkChain;
+    try {
+      const item = JSON.parse(await open(s.conn, "event:" + row.eventId, row.body));
+      const event = parseCalvanaEvent(item);
+      const { hash, fields, previous } = await fingerprint(item);
+      if (event.kind !== "booking" || event.test || event.subjectId !== obj.subjectId ||
+          event.workspaceId !== obj.workspaceId || event.timestamp !== f.at || hash !== f.hash ||
+          event.id !== row.eventId || event.type !== row.type || event.revision !== row.revision ||
+          (event.actor?.memberId && !s.conn.catalog.members.some((m) => m.id === event.actor?.memberId)) ||
+          await deliveryDigest(item) !== f.review.delivery || await snapshotHash(event.booking) !== f.snapshot)
+        return checkChain;
+      const question = s.setup.forms.find((form) => form.formId === event.booking.form?.id)?.handleQuestion;
+      // The first transition was verified against the provider creation in
+      // the action. Here its exact second envelope must match our own seal.
+      if (bookingFieldIssue(fields, event.booking, question) ||
+          (prior && transitionIssue(event, item.actor, fields, previous, prior))) return checkChain;
+      prior = { fields, event, complete: true };
+      steps.push({ row, event, delivery: f.review.delivery });
+      const label = processingFailed ? "Earlier processing failed" : row.state === "pending" ? "Waiting" : "Held";
+      decisions.push("Revision " + row.revision + " · " + label + " · " + disposition(event.type));
+    } catch {
+      return checkChain;
+    }
+  }
+  const prefix = steps.filter((step) => step.row.revision <= anchor);
+  const original = prefix.at(-1)?.event.booking;
+  if (!original || prefix.length > 2 || (prefix.length === 2 && prefix[1].row.type !== "booking.confirmed") ||
+      !matchesProposal(s, copy, original) || !sameSlot(m, original) || original.timezone !== m.calvanaTimeZone ||
+      m.calvanaConfirmed !== original.confirmation?.confirmed || m.calvanaFree !== original.free ||
+      m.calvanaEvidence?.attendance !== original.attendance || m.calvanaEvidence?.outcome ||
+      m.calvanaEvidence?.outcomeRecordedAt || m.calvanaEvidence?.outcomeRecordedBy) return checkCopy;
+  const suffix = steps.slice(prefix.length);
+  const sequence = suffix.map((step) => step.row.type).join(",");
+  const effect = sequence === "booking.cancelled" ? "cancel" :
+    sequence === "booking.host_joined,booking.prospect_joined,booking.outcome_recorded" ? "attendance" : undefined;
+  if (!effect || !prior || canonical(prior.fields) !== canonical(bookingFields(raw))) return checkChain;
+  const extra = copies.filter((r) => r.state === "held");
+  const retired = extra[0];
+  if (extra.length > 1 || retired?._id !== obj.driftReceiptId) return checkCopy;
+  if (retired) {
+    if (!retired.proposal?.requiresOwner || retired.proposal.fromId !== m._id ||
+        retired.proposal.before !== m.scheduledAt || retired.reviewedBy || retired.reviewedAt || retired.meetingId ||
+        retired.proposal.beforeHost !== s.conn.catalog.members.find((h) => h.id === m.calvanaHostId)?.name ||
+        retired.snapshotHash !== events.at(-1)!.snapshot || !matchesProposal(s, retired, b)) return checkCopy;
+    decisions.push("The separate owner review copy will be retired only after the call matches Calvana.");
+  }
+  const at = effect === "cancel" ? prior.event.timestamp : b.outcome?.recordedAt;
+  if (!at) return checkChain;
+  return { copy, retired, steps, anchor, through: obj.observed, effect, terminal, decisions, at };
+}
+
+async function records(ctx: QueryCtx, state: LinkedState) {
+  const { meeting: m, deal } = state;
+  const room = createLiveReadState(ctx);
+  const credit = await readLiveQueryRows(ctx.db.query("dealAttributions")
+    .withIndex("by_tenantId_and_opportunityId_and_role", (q) =>
+      q.eq("tenantId", deal.tenantId).eq("opportunityId", deal._id)), 32, room);
+  const answers = await readLiveQueryRows(ctx.db.query("meetingFormResponses")
+    .withIndex("by_meetingId", (q) => q.eq("meetingId", m._id)), 50, room);
+  if (credit.capped || answers.capped) return;
+  const closers = credit.rows.filter((r) => r.role === "closer");
+  if (closers.length !== 1 || closers[0].meetingId !== m._id || closers[0].source.kind !== "booking_closer" ||
+      closers[0].source.userId !== m.assignedCloserId || credit.rows.some((r) => r.role !== "closer" &&
+        (r.meetingId || (r.role !== "setter" && r.role !== "lead_gen"))) ||
+      answers.rows.some((r) => r.tenantId !== deal.tenantId || r.leadId !== deal.leadId || r.opportunityId !== deal._id))
+    return;
+  return { credit: credit.rows, answers: answers.rows };
+}
+
+async function commandGuard(ctx: QueryCtx, state: LinkedState) {
+  const { tenantId, subjectId } = state.obj;
+  const room = createLiveReadState(ctx);
+  const commands = await readLiveQueryRows(ctx.db.query("bookingCommands")
+    .withIndex("by_tenantId_and_providerBookingId", (q) =>
+      q.eq("tenantId", tenantId).eq("providerBookingId", subjectId)), 50, room);
+  if (commands.capped || commands.rows.some((c) => c.state !== "failed")) return;
+  for (const state of ["sending", "uncertain"] as const) {
+    const pending = await readLiveQueryRows(ctx.db.query("bookingCommands")
+      .withIndex("by_tenantId_and_provider_and_state_and_updatedAt", (q) =>
+        q.eq("tenantId", tenantId).eq("provider", "calvana").eq("state", state)), 50, room);
+    if (pending.capped || pending.rows.some((c) => !c.providerBookingId)) return;
+  }
+  return commands.rows;
+}
+
+function profile(lead: Doc<"leads">) {
+  return [lead._id, lead.tenantId, lead.fullName, lead.email, lead.phone, lead.customFields, lead.customFieldLabels];
+}
+
+async function verifyLocal(ctx: QueryCtx, s: Scope, state: LinkedState, b: CalvanaBooking, effect: Effect) {
+  const { meeting: m, deal, lead } = state;
+  const { tenantId, workspaceId } = s.conn;
+  const byBooking = await ctx.db.query("meetings").withIndex("by_tenantId_and_calvanaBookingId", (q) =>
+    q.eq("tenantId", tenantId).eq("calvanaBookingId", b.id)).take(2);
+  const calls = await ctx.db.query("meetings").withIndex("by_opportunityId_and_scheduledAt", (q) =>
+    q.eq("opportunityId", deal._id)).take(2);
+  if (byBooking.length !== 1 || calls.length !== 1 || deal.firstMeetingId !== m._id ||
+      m.status !== "scheduled" || m.heldMarkedAt || m.canceledAt || m.noShowMarkedAt ||
+      m.reassignedFromCloserId || m.callProgram || m.soldProgramId || m.calvanaCancellationLoss ||
+      deal.stage !== "booked" || deal.outcome !== "open" || deal.assignedCloserId !== m.assignedCloserId ||
+      deal.paymentReceivedAt || deal.soldProgramId || deal.potentialDuplicateLeadId || lead.status === "merged")
+    return checkDeal;
+  const blockers = {
+    settled: await hasPayment(ctx, deal._id), siblings: await hasOtherScheduledCall(ctx, m),
+    tasks: await hasPendingWork(ctx, deal._id),
+  };
+  if (effect === "cancel") {
+    if (!await cancellationClosesDeal(ctx, m, deal, blockers))
+      return "The cancellation needs a separate deal decision. Check payments, other calls and tasks.";
+    if (m.fathomLink || await ctx.db.query("callRecordings").withIndex("by_meetingId", (q) =>
+      q.eq("meetingId", m._id)).first()) return "Check the recording attached to this canceled call.";
+  } else if (blockers.settled || blockers.siblings || blockers.tasks || !await inOutcomeQueue(ctx, m)) {
+    return "Verify this call is still waiting for a result in the assigned closer’s queue.";
+  }
+  const commands = await commandGuard(ctx, state);
+  if (!commands) return "Resolve the outstanding Calvana request before applying these changes.";
+  const host = s.conn.catalog.members.find((r) => r.id === m.calvanaHostId);
+  const calendar = s.conn.catalog.calendars.find((r) => r.id === m.calvanaCalendarId);
+  const mapped = s.setup.calendars.filter((r) => r.calendarId === m.calvanaCalendarId);
+  const assigned = s.setup.hosts.filter((r) => r.memberId === m.calvanaHostId);
+  const closer = await ctx.db.get("users", m.assignedCloserId);
+  const program = m.bookingProgramId && await ctx.db.get("tenantPrograms", m.bookingProgramId);
+  if (!calendar?.active || !host?.active || !host.takesCalls || !calendar.hosts.includes(host.id) ||
+      mapped.length !== 1 || assigned.length !== 1 || assigned[0].userId !== m.assignedCloserId ||
+      closer?.tenantId !== tenantId || !closer.isActive || closer.deletedAt || closer.invitationStatus === "pending" ||
+      closer.role !== "closer" || (mapped[0].programId === null
+        ? m.bookingProgramMappingStatus !== "direct" || m.bookingProgramId || calendar.hosts.length !== 1
+        : m.bookingProgramMappingStatus !== "mapped" || !program || program.tenantId !== tenantId ||
+          program.archivedAt || mapped[0].programId !== program._id))
+    return "Check the original calendar, approved program and active mapped closer.";
+  const route = s.setup.forms.find((f) => f.formId === b.form?.id);
+  if ((b.form && !route) || m.utmParams || m.utmTruncated || m.attributionResolution !== "none") return checkRecords;
+  const prospect = b.prospect && await ctx.db.query("calvanaObjects")
+    .withIndex("by_tenantId_and_subjectId", (q) => q.eq("tenantId", tenantId).eq("subjectId", b.prospect!.id)).unique();
+  if (prospect && (prospect.workspaceId !== workspaceId || prospect.deleted || prospect.spam ||
+      (prospect.leadId && prospect.leadId !== lead._id))) return checkRecords;
+  const saved = await records(ctx, state);
+  if (!saved) return checkRecords;
+  try {
+    const { identity, answers, submission } = await bookingInputs(ctx, s.conn, b, route);
+    if (submission && (submission.deleted || submission.workspaceId !== workspaceId ||
+        (submission.leadId && submission.leadId !== lead._id))) return checkRecords;
+    const { match, conflicts, potentialDuplicateLeadId, withholdPhone } = await inspectBookingIdentity(ctx, identity);
+    if (match?.lead._id !== lead._id || conflicts?.length || potentialDuplicateLeadId || withholdPhone) return checkRecords;
+    const stored = saved.answers.map((a) => canonical([a.questionLabelSnapshot, a.answerText])).sort();
+    const expected = answers.map((a) => canonical([a.label.trim(), a.value.trim()])).sort();
+    if (canonical(stored) !== canonical(expected)) return checkRecords;
+    return { saved, stamp: await digest([lead, submission, prospect, commands, saved, host, calendar, program,
+      closer._id, closer.role, route, identity, match.via]) };
+  } catch (error) {
+    if (error instanceof ConvexError) return checkRecords;
+    throw error;
+  }
+}
+
+export async function linkedPlan(
+  ctx: QueryCtx, s: Scope, state: LinkedState | undefined, raw: unknown, b: CalvanaBooking, log: LinkedLog,
+) {
+  if (!state) return changedReview;
+  const chain = await reviewedChain(s, state, b, raw, log);
+  if (typeof chain === "string") return chain;
+  if (!await hasRoom(ctx)) return checkLimit;
+  const local = await verifyLocal(ctx, s, state, b, chain.effect);
+  if (typeof local === "string") return local;
+  const reviewer = await ctx.db.get("users", s.actor.userId);
+  if (!reviewer || !await hasRoom(ctx)) return checkLimit;
+  const { anchor, through, effect, at, decisions } = chain;
+  const key = await digest(["linked-events-v1", s.actor, reviewer.role, s.version, s.cutover,
+    log, local.stamp, anchor, through, effect, at, decisions, Date.now() < state.meeting.scheduledAt]);
+  const plan: LinkedPlan = { key, anchor, through, effect, at, decisions };
+  return { plan, chain, state, saved: local.saved };
+}
+
+function abort(): never {
+  throw new ConvexError({ kind: "linked_review_changed" });
+}
+
+export async function applyLinked(
+  ctx: MutationCtx, s: Scope, b: CalvanaBooking, log: LinkedLog,
+  approved: Exclude<Awaited<ReturnType<typeof linkedPlan>>, string>,
+) {
+  const { plan, chain, state, saved } = approved;
+  const { obj, meeting, deal, lead } = state;
+  const reviewedAt = Date.now();
+  const reviewedBy = s.actor.userId;
+  const { anchor, through, effect, key } = plan;
+  const audit: Audit = {
+    anchor, through, effect, key, reviewedAt, reviewedBy, original: meeting._id, final: meeting._id,
+    terminal: chain.terminal, copy: chain.copy._id, retired: chain.retired?._id, events: [],
+  };
+  const rows = state.rows.filter(realEvent);
+  for (const [i, row] of rows.entries()) {
+    const covered = row.revision <= anchor;
+    const step = chain.steps[i - 1];
+    const delivery = i === 0 ? log.events![0].review!.delivery : step.delivery;
+    if (covered) {
+      if (row.revision === anchor) {
+        await ctx.db.patch("calvanaObjects", obj._id, {
+          applied: anchor, lastType: row.type, lastEventAt: row.occurredAt,
+        });
+      }
+    } else {
+      const cursor = await ctx.db.get("calvanaObjects", obj._id);
+      if (!cursor || cursor.applied !== row.revision - 1 || cursor.meetingId !== meeting._id ||
+          cursor.observed !== through || cursor.linkedConflict || step.event.timestamp <= state.baselineAt) abort();
+      const result = await applySlot(ctx, s.conn, cursor, row, step.event);
+      if (result.ignored || result.deleted || result.meetingId !== meeting._id || result.leadId !== lead._id) abort();
+      await recordApplied(ctx, cursor, row, result);
+    }
+    audit.events.push({ receipt: row._id, prior: row.state, action: covered ? "covered" : "applied" });
+    await ctx.db.patch("calvanaReceipts", row._id, {
+      ...(covered ? { state: "ignored" as const, coveredBy: chain.copy._id, body: undefined } : {}),
+      reviewedBy, reviewedAt,
+      protectedDelivery: { kind: "reviewed", providerId: row.eventId, revision: row.revision, digest: delivery },
+    });
+  }
+  const cursor = await ctx.db.get("calvanaObjects", obj._id);
+  const m = await ctx.db.get("meetings", meeting._id);
+  const updated = await ctx.db.get("opportunities", deal._id);
+  const person = await ctx.db.get("leads", lead._id);
+  if (!cursor || !m || !updated || !person || !await hasRoom(ctx) ||
+      cursor.applied !== through || cursor.observed !== through || cursor.meetingId !== m._id ||
+      cursor.baselineAt !== state.baselineAt || cursor.cancellationReviewId || cursor.linkedConflict ||
+      cursor.driftReceiptId !== chain.retired?._id || cursor.lastEventAt !== chain.steps.at(-1)!.event.timestamp ||
+      !sameSlot(m, b) || m.opportunityId !== deal._id || m.assignedCloserId !== meeting.assignedCloserId ||
+      m.utmParams || m.attributionResolution !== meeting.attributionResolution ||
+      updated.leadId !== lead._id || updated.assignedCloserId !== deal.assignedCloserId ||
+      canonical(profile(person)) !== canonical(profile(lead)) || canonical(saved) !== canonical(await records(ctx, state)))
+    abort();
+  const expected = evidence(b, chain.steps.at(-1)!.row.receivedAt);
+  if (m.calvanaFree !== expected.calvanaFree || m.calvanaConfirmed !== expected.calvanaConfirmed ||
+      canonical(m.calvanaEvidence) !== canonical(expected.calvanaEvidence)) abort();
+  if (effect === "cancel") {
+    if (m.status !== "canceled" || m.canceledAt !== plan.at || !m.calvanaCancellationLoss ||
+        updated.stage !== "closed" || updated.outcome !== "lost" || updated.lostAt !== plan.at ||
+        systemLossReasonOf(updated) !== "canceled") abort();
+  } else if (m.status !== "scheduled" || canonical(updated) !== canonical(deal) || !await inOutcomeQueue(ctx, m)) abort();
+  for (const status of ["pending", "held"] as const) {
+    if (await ctx.db.query("calvanaReceipts").withIndex("by_tenantId_and_subjectId_and_state_and_revision", (q) =>
+      q.eq("tenantId", obj.tenantId).eq("subjectId", obj.subjectId).eq("state", status).gte("revision", 0)).first())
+      abort();
+  }
+  await retireMatchingCopy(ctx, cursor, reviewedAt);
+  await ctx.db.patch("calvanaObjects", obj._id, { linkedReview: audit });
+  const final = await ctx.db.get("calvanaObjects", obj._id);
+  if (!final || !currentSlot(final) || canonical(final.linkedReview) !== canonical(audit) ||
+      (chain.retired && (await ctx.db.get("calvanaReceipts", chain.retired._id))?.state !== "ignored") ||
+      !await hasRoom(ctx)) abort();
+}
