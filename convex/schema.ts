@@ -636,6 +636,7 @@ export default defineSchema({
     .index("by_tenantId_and_eventType", ["tenantId", "eventType"])
     .index("by_tenantId_and_receivedAt", ["tenantId", "receivedAt"])
     .index("by_processed_and_receivedAt", ["processed", "receivedAt"])
+    .index("by_tenantId_and_processed_and_eventType", ["tenantId", "processed", "eventType"])
     .index("by_tenantId_and_eventType_and_calendlyEventUri", [
       "tenantId",
       "eventType",

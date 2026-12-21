@@ -186,6 +186,7 @@ export const pipelineTables = {
   })
     .index("by_tenantId_and_key", ["tenantId", "key"])
     .index("by_rawEventId", ["rawEventId"])
+    .index("by_tenantId_and_eventUri", ["tenantId", "eventUri"])
     .index("by_tenantId_and_inviteeUri_and_status", [
       "tenantId",
       "inviteeUri",

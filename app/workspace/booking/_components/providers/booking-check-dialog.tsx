@@ -151,7 +151,7 @@ function Result({ id, zone, retry, busy, lock }: {
   const [error, setError] = useState("");
   useEffect(() => {
     let active = true;
-    void Promise.resolve().then(() => active ? lookup({ id, reviewOriginals: true, reviewRouteGaps: true }) : undefined).then((value) => {
+    void Promise.resolve().then(() => active ? lookup({ id, reviewOriginals: true, reviewRouteGaps: true, reviewLegacyCancellation: true }) : undefined).then((value) => {
       if (active && value) setInfo(value);
     }, (e) => {
       if (active) setError(getErrorMessage(e, "Couldn’t check this booking. Check the Calvana connection and try again."));
@@ -449,7 +449,16 @@ function ImportPlan({ info, plan, person, zone, busy, run }: {
               {priorHref && !busy ? (
                 <Link className="underline underline-offset-2" href={priorHref}>Lost {when(prior.lostAt, zone)}</Link>
               ) : `Lost ${when(prior.lostAt, zone)}`}
-              {prior.canceledAt ? <span className="block text-[13px] text-muted-foreground">Canceled {when(prior.canceledAt, zone)}</span> : null}
+              {prior.providerCanceledAt ? (
+                <span className="block text-[13px] text-muted-foreground">
+                  Calendly confirmed cancellation on {when(prior.providerCanceledAt, zone)}. The invitation wasn’t rescheduled.
+                </span>
+              ) : null}
+              {prior.canceledAt ? (
+                <span className="block text-[13px] text-muted-foreground">
+                  {prior.providerCanceledAt ? "Recorded in Magnus" : "Canceled"} {when(prior.canceledAt, zone)}
+                </span>
+              ) : null}
             </dd>
           </>
         )}
