@@ -17,6 +17,7 @@ import { CalvanaError } from "./client";
 import { CALVANA_EVENT_TYPES, parseCalvanaBooking, type CalvanaBooking } from "./events";
 import { objectState, recordApplied, resumeQueue } from "./inbox";
 import { originalImport, reviewPerson } from "./inboxQueue";
+import { noInstagramQuestion } from "./routeHistory";
 import { sameSlot } from "./sync";
 import { checkSchedule, otherAppointments, reviewBooking, verifiedCredit, type ScheduleCheck } from "./reviewed";
 import { activeSetup, commitCandidate, connection, rejectedBooking, scope, workerIssue } from "./upcoming";
@@ -395,10 +396,14 @@ async function compare(
     b.status === "scheduled" && b.startAt && b.startAt > Date.now() && b.bookedAt && b.bookedAt < s.cutover
     ? await reviewBooking(ctx, s, b, lead, instagram, proof?.priorCapture, others, original) : undefined;
   const recovery = decision && "consent" in decision ? decision.consent : undefined;
+  // A cleared selection can prevent identification altogether. Explain it
+  // without running the approval path on a person we couldn't identify.
+  const missingQuestion = !link && original && !instagram && b.form &&
+    s.setup.forms.some((f) => f.formId === b.form?.id && !f.handleQuestion);
   return {
     details: {
       id: b.id, checkedAt: Date.now(), current, history, linked: link?.linked, previous, person, warnings: [...warnings],
-      recovery, recoveryIssue: decision && "issue" in decision ? decision.issue : undefined,
+      recovery, recoveryIssue: decision && "issue" in decision ? decision.issue : missingQuestion ? noInstagramQuestion : undefined,
     },
     approval: decision && "candidate" in decision ? decision : undefined,
     needsLog: historical && !eventCheck,

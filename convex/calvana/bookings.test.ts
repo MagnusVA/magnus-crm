@@ -288,6 +288,35 @@ it.each([
   expect((await originalAssignment(([setup]) => edit(setup))).reviewed).toEqual(expect.any(String));
 });
 
+it.each([
+  ["unmapped form", (r: Change) => { r.mappings!.forms = []; r.routes!.forms = []; }, /didn’t include this form/i],
+  ["orphaned route", (r: Change) => { r.mappings!.forms = []; }, /without a form assignment/i],
+  ["duplicate form", (r: Change) => { r.mappings!.forms.push(r.mappings!.forms[0]); }, /more than once/i],
+  ["duplicate route", (r: Change) => { r.routes!.forms.push(r.routes!.forms[0]); }, /multiple routes/i],
+  ["cleared question", (r: Change) => { r.mappings!.forms[0].handleQuestion = "qst_previous"; }, /current setup.*no Instagram question/i],
+  ["return form", (r: Change) => { r.mappings!.forms[0].purpose = "return"; }, /return calls/i],
+  ["other purpose", (r: Change) => { r.mappings!.forms[0].purpose = "personal"; }, /different purpose/i],
+  ["team sharing", (r: Change) => { r.mappings!.forms[0].shared = false; }, /sharing settings/i],
+] as const)("explains the exact original form hold for %s", async (_, edit, expected) => {
+  const { reviewed } = await originalAssignment(([setup]) => edit(setup));
+  expect(reviewed).toMatch(expected);
+});
+
+it("distinguishes a missing Instagram question from a changed one and reports simultaneous differences", async () => {
+  for (const old of [undefined, "qst_previous"]) {
+    const { reviewed } = await originalAssignment(([setup], current) => {
+      current.mappings!.forms[0].handleQuestion = "qst_current";
+      setup.mappings!.forms[0].handleQuestion = old;
+      setup.mappings!.forms[0].shared = false;
+      setup.routes!.forms[0].calendars = [];
+    });
+    expect(reviewed).toMatch(old ? /different Instagram question/i : /no Instagram question/i);
+    expect(reviewed).toMatch(/sharing settings/i);
+    expect(reviewed).toMatch(/booked calendar/i);
+    expect(reviewed).not.toMatch(/qst_/);
+  }
+});
+
 it("holds an original when a later approval discovers drift covering the booking", async () => {
   const result = await originalAssignment(([, latest]) => { latest.invalidatedAt = now - 5_100; });
   expect(result.reviewed).toMatch(/changed|valid/i);
