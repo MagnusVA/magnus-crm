@@ -35,7 +35,6 @@ const checkIdentity = "Magnus couldn’t verify a unique Instagram match from be
 const checkSlack = "Verify the original Slack qualification and its setter before linking this deal.";
 export const checkSchedule = "Magnus couldn’t verify the full Calvana schedule and form details. Check the booking again.";
 const checkReceipts = "Magnus couldn’t verify all waiting Calvana bookings. Check the Inbox before importing.";
-const checkPrior = "Verify the older loss, its setter and any canceled Calendly call before importing.";
 
 function contactKeys(
   conn: Scope["conn"], b: CalvanaBooking, keys: Set<string>,
@@ -155,11 +154,11 @@ export async function otherAppointments(
 async function qualification(ctx: QueryCtx, deal: Deal, handle: string, before: number,
   canceled?: Doc<"meetings">) {
   const { tenantId, leadId } = deal;
-  if (deal.source !== "slack_qualified" || deal.createdAt >= before || deal._creationTime >= before ||
-      deal.paymentReceivedAt || deal.potentialDuplicateLeadId || deal.nextMeetingId || deal.soldProgramId ||
-      await hasPayment(ctx, deal._id) || await hasPendingWork(ctx, deal._id)) return;
+  if (deal.source !== "slack_qualified" || deal.createdAt >= before || deal._creationTime >= before) return checkSlack;
+  if (deal.paymentReceivedAt || deal.potentialDuplicateLeadId || deal.nextMeetingId || deal.soldProgramId ||
+      await hasPayment(ctx, deal._id) || await hasPendingWork(ctx, deal._id)) return checkHistory;
   if (!canceled && (deal.firstMeetingId || deal.firstBookedAt || deal.latestMeetingId ||
-      deal.firstBookingProgramId || deal.firstBookingProgramMappingStatus)) return;
+      deal.firstBookingProgramId || deal.firstBookingProgramMappingStatus)) return checkHistory;
   const credit = await readLiveQueryRows(ctx.db.query("dealAttributions")
     .withIndex("by_tenantId_and_opportunityId_and_role", (q) =>
       q.eq("tenantId", tenantId).eq("opportunityId", deal._id)), 16);
@@ -168,15 +167,16 @@ async function qualification(ctx: QueryCtx, deal: Deal, handle: string, before: 
     if (r.role === "lead_gen") return !!r.meetingId || !["capture", "respark"].includes(r.source.kind);
     if (!canceled || r.meetingId !== canceled._id) return true;
     return r.role === "closer" ? r.source.kind !== "booking_closer" : r.source.kind !== "booking_utm";
-  })) return;
+  })) return "Check the setter and booking credit on the existing deal before importing.";
   if (canceled) {
     const closers = credit.rows.filter((r) => r.role === "closer");
     if (closers.length !== 1 || closers[0].source.kind !== "booking_closer" ||
-        closers[0].source.userId !== canceled.assignedCloserId) return;
+        closers[0].source.userId !== canceled.assignedCloserId)
+      return "Magnus couldn’t verify the original closer’s credit on the canceled call.";
   }
   const setters = credit.rows.filter((r) => r.role === "setter");
   const source = setters[0]?.source;
-  if (setters.length !== 1 || source?.kind !== "slack_qualification") return;
+  if (setters.length !== 1 || source?.kind !== "slack_qualification") return checkSlack;
   // Duplicate Slack submissions leave an audit event on the original
   // deal. Only the event named by the setter credit can authorize the join.
   const events = await readLiveQueryRows(ctx.db.query("slackQualificationEvents")
@@ -187,7 +187,7 @@ async function qualification(ctx: QueryCtx, deal: Deal, handle: string, before: 
         normalizeInstagramHandle(r.handleSnapshot) !== handle || (r !== event && r.resultKind !== "duplicate_pending")) ||
       event.submittedAt >= before || event._creationTime >= before || !deal.qualifiedBy ||
       event.slackUserId !== source.slackUserId || event.slackUserId !== deal.qualifiedBy.slackUserId ||
-      event.slackTeamId !== deal.qualifiedBy.slackTeamId || event.submittedAt !== deal.qualifiedBy.submittedAt) return;
+      event.slackTeamId !== deal.qualifiedBy.slackTeamId || event.submittedAt !== deal.qualifiedBy.submittedAt) return checkSlack;
   return { event, events: events.rows, credit: credit.rows };
 }
 
@@ -197,28 +197,37 @@ async function qualification(ctx: QueryCtx, deal: Deal, handle: string, before: 
 async function priorLoss(ctx: QueryCtx, deal: Deal, handle: string, before: number) {
   const { lostAt } = deal;
   if (deal.stage !== "closed" || deal.outcome !== "lost" || !lostAt || !Number.isFinite(before) || lostAt < deal.createdAt ||
-      lostAt >= before || deal.updatedAt >= before) return;
+      lostAt >= before || deal.updatedAt >= before)
+    return "Check the earlier loss date and the last change to that deal. Both must predate this booking attempt.";
   const calls = await ctx.db.query("meetings")
     .withIndex("by_opportunityId", (q) => q.eq("opportunityId", deal._id)).take(2);
-  if (calls.length > 1) return;
+  if (calls.length > 1) return "The earlier deal has multiple calls. Check their outcomes before importing.";
   const call = calls[0];
   if (call && (call.tenantId !== deal.tenantId || call.calvanaBookingId ||
       (call.bookingProvider ?? "calendly") !== "calendly" || !call.calendlyInviteeUri || !call.calendlyEventUri ||
       call.status !== "canceled" || !call.canceledAt || call.canceledAt < call.createdAt || call.canceledAt >= before ||
       !Number.isFinite(call.scheduledAt) || !Number.isFinite(call.durationMinutes) || call.durationMinutes <= 0 ||
       call.scheduledAt + call.durationMinutes * 60_000 >= before || call._creationTime >= before ||
-      call.rescheduledFromMeetingId || call.heldMarkedAt || call.soldProgramId ||
-      deal.firstMeetingId !== call._id || (deal.latestMeetingId && deal.latestMeetingId !== call._id) ||
-      deal.assignedCloserId !== call.assignedCloserId)) return;
+      call.rescheduledFromMeetingId || call.heldMarkedAt || call.soldProgramId))
+    return "Verify that the earlier Calendly call was canceled and ended before this booking attempt.";
+  if (call && (deal.firstMeetingId !== call._id || (deal.latestMeetingId && deal.latestMeetingId !== call._id) ||
+      deal.assignedCloserId !== call.assignedCloserId))
+    return "Check the earlier deal’s meeting links and assigned closer against the canceled call.";
   const facts = call && await ctx.db.query("calendlyBookingFacts")
     .withIndex("by_tenantId_and_eventUri_and_inviteeUri", (q) => q.eq("tenantId", deal.tenantId)
       .eq("eventUri", call.calendlyEventUri!).eq("inviteeUri", call.calendlyInviteeUri!)).take(2);
   const fact = facts?.[0];
-  if (call && (facts.length !== 1 || !fact || fact.canceledAt !== call.canceledAt || fact.rescheduled ||
-      await ctx.db.query("meetings").withIndex("by_rescheduledFromMeetingId",
-        (q) => q.eq("rescheduledFromMeetingId", call._id)).first())) return;
+  if (call && (facts.length !== 1 || !fact))
+    return "Magnus couldn’t find a unique Calendly booking record for the canceled call.";
+  if (call && fact?.canceledAt !== call.canceledAt)
+    return "The Calendly cancellation time differs from the CRM record. Check the original invitation.";
+  if (call && (fact?.rescheduled || await ctx.db.query("meetings").withIndex("by_rescheduledFromMeetingId",
+    (q) => q.eq("rescheduledFromMeetingId", call._id)).first()))
+    return "The earlier Calendly call was rescheduled. Check the replacement call before importing.";
   const proof = await qualification(ctx, deal, handle, before, call);
-  if (!proof) return;
+  if (proof === checkSlack) return "Verify the earlier lost deal’s Slack qualification and original setter.";
+  if (proof === checkHistory) return "Check the earlier lost deal for payments, outstanding tasks or other calls.";
+  if (typeof proof === "string") return proof;
   return { deal, proof, call, fact, summary: { dealId: deal._id, lostAt, canceledAt: call?.canceledAt } };
 }
 
@@ -330,7 +339,7 @@ export async function reviewCopy(
   if (!deal && deals.length > 1) return { issue: checkHistory };
   const attemptAt = Math.min(bookedAt, deal?.createdAt ?? bookedAt, deal?.qualifiedBy?.submittedAt ?? bookedAt);
   const prior = older && await priorLoss(ctx, older, handle, attemptAt);
-  if (older && !prior) return { issue: checkPrior };
+  if (typeof prior === "string") return { issue: prior };
   const reopens = !!prior && !deal && lead.disposition === "unresponsive" && lead.dispositionSource === "system" &&
     lead.dispositionSetAt !== undefined && lead.dispositionSetAt < bookedAt;
   if (!reopens && lead.disposition !== "open")
@@ -343,7 +352,7 @@ export async function reviewCopy(
       await ctx.db.query("meetings").withIndex("by_opportunityId", (q) => q.eq("opportunityId", deal._id)).first()))
     return { issue: checkHistory };
   const slack = deal && await qualification(ctx, deal, handle, bookedAt);
-  if (deal && !slack) return { issue: checkSlack };
+  if (typeof slack === "string") return { issue: slack };
   if (!deal && !prior && (!capture || capture._creationTime >= bookedAt)) return { issue: checkIdentity };
   const programId = s.setup.calendars.find((c) => c.calendarId === b.calendar?.id)?.programId;
   try {

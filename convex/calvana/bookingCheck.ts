@@ -11,6 +11,7 @@ import { WAITING_FOR_EARLIER_BOOKING } from "../pipeline/holdOrder";
 import { requireIdentity } from "../requireIdentity";
 import { providerError, request } from "./api";
 import { bookingInputs, CHANGED_ROUTE, LATE_BOOKING, OUTSIDE_BOOKING_WINDOW } from "./bookings";
+import { compareHistory, historyLog, readHistory, retention, type EventCheck } from "./bookingHistory";
 import { CalvanaError } from "./client";
 import { CALVANA_EVENT_TYPES, parseCalvanaBooking, type CalvanaBooking } from "./events";
 import { objectState } from "./inbox";
@@ -296,20 +297,36 @@ function heldReason(row: Doc<"calvanaReceipts">) {
   }
 }
 
-async function compare(ctx: QueryCtx, s: Scope, b: CalvanaBooking, others?: ScheduleCheck | null) {
+async function compare(
+  ctx: QueryCtx, s: Scope, b: CalvanaBooking, data: unknown,
+  others?: ScheduleCheck | null, log?: typeof historyLog.type,
+) {
   const { tenantId, workspaceId, catalog } = s.conn;
   const warnings = new Set<string>();
+  const tracking = await objectState(ctx, tenantId, b.id);
+  // Only an unapplied original needs room for several sealed event bodies.
+  // Ordinary live calls and untracked schedule copies keep the standard cap.
+  const pendingOriginal = tracking?.applied === -1 && !tracking.meetingId && b.bookedAt && b.bookedAt < s.cutover;
   const { rows, capped } = await readLiveQueryRows(ctx.db.query("calvanaReceipts")
     .withIndex("by_tenantId_and_subjectId_and_revision", (q) =>
-      q.eq("tenantId", tenantId).eq("subjectId", b.id)), 50);
+      q.eq("tenantId", tenantId).eq("subjectId", b.id)), 50, undefined, pendingOriginal ? 2560 * 1024 : undefined);
   if (rows.some((r) => r.workspaceId !== workspaceId)) throw changed();
   const creation = rows.find((r) => r.type === "booking.created" && !r.baseline);
-  const tracking = await objectState(ctx, tenantId, b.id);
   const receiptIds = new Set(rows.map((row) => row._id));
   const truncated = capped || rows.some((row) => row.coveredBy && !receiptIds.has(row.coveredBy));
   if (truncated) warnings.add(incomplete);
   const first = creation?.proposal ?? rows.filter((r) => r.baseline && r.proposal)
     .sort((a, b) => a.receivedAt - b.receivedAt)[0]?.proposal;
+  const historical = !truncated && creation?.state === "held" && !tracking?.meetingId &&
+    creation.occurredAt < s.cutover && !creation.waitingFor && !creation.proposal?.requiresOwner;
+  let eventCheck: EventCheck | undefined;
+  if (historical) {
+    if (creation.occurredAt < Date.now() - retention) {
+      eventCheck = { verified: false, message: "This booking predates Calvana’s 30-day event history.", changes: [] };
+    } else if (log !== undefined) {
+      eventCheck = await compareHistory(s.conn, data, rows, tracking, log);
+    }
+  }
   const history = {
     origin: creation?.fromLog === false ? "Signed booking" : creation?.fromLog ? "Event log" :
       creation ? "Original event" : rows.some((r) => r.baseline) ? "Schedule copy" : "No creation record available",
@@ -319,6 +336,7 @@ async function compare(ctx: QueryCtx, s: Scope, b: CalvanaBooking, others?: Sche
     applied: rows.filter((r) => r.state === "applied").length,
     observedRevision: tracking?.observed,
     appliedRevision: tracking?.applied,
+    eventCheck,
     truncated,
     receipts: rows.map(({ _id, type, state, revision, coveredBy, fromLog, baseline }) => ({
       id: _id, state, revision,
@@ -328,7 +346,9 @@ async function compare(ctx: QueryCtx, s: Scope, b: CalvanaBooking, others?: Sche
     })),
     original: first && { at: first.after, host: first.afterHost, program: first.program, closer: first.afterCloser },
   };
-  if (history.pending) warnings.add("Updates are still processing. Check again before deciding.");
+  if (history.pending) warnings.add(historical && rows.some((r) => r.state === "pending" && r.revision > creation.revision)
+    ? "Later changes are waiting for review of the original booking."
+    : "Updates are still processing. Check again before deciding.");
   const firstApplied = creation?.state === "applied" ? creation :
     rows.find((r) => r.state === "applied" && r.baseline && !r.proposal?.fromId);
   const link = await verifiedLink(ctx, s, b, warnings, tracking, firstApplied?.meetingId);
@@ -379,6 +399,7 @@ async function compare(ctx: QueryCtx, s: Scope, b: CalvanaBooking, others?: Sche
       recovery, recoveryIssue: decision && "issue" in decision ? decision.issue : undefined,
     },
     approval: decision && "candidate" in decision ? decision : undefined,
+    needsLog: historical && !eventCheck,
   };
 }
 
@@ -392,22 +413,22 @@ type Comparison = Awaited<ReturnType<typeof compare>>["details"];
 
 async function readCase(ctx: QueryCtx, args: {
   tenantId: Id<"tenants">; userId: Id<"users">; workspaceId: string; generation: number;
-  version: number; approvedAt?: number; id: string; raw: string; others?: ScheduleCheck | null;
+  version: number; approvedAt?: number; id: string; raw: string; others?: ScheduleCheck | null; log?: typeof historyLog.type;
 }) {
   const s = await scope(ctx, args);
   if (s.version !== args.version || s.conn.approvedAt !== args.approvedAt) throw changed();
   const data = JSON.parse(args.raw);
   const b = parseCalvanaBooking(data);
   if (b.id !== args.id || (data.workspace_id !== undefined && data.workspace_id !== args.workspaceId)) throw changed();
-  return { s, b, ...await compare(ctx, s, b, args.others) };
+  return { s, b, ...await compare(ctx, s, b, data, args.others, args.log) };
 }
 
 export const verify = internalQuery({
-  args: { ...comparison, others: v.optional(schedule) },
+  args: { ...comparison, others: v.optional(schedule), log: v.optional(historyLog) },
   handler: async (ctx, args) => {
-    const { details, approval } = await readCase(ctx, args);
+    const { details, approval, needsLog } = await readCase(ctx, args);
     // Only the first internal check needs sealed copies for enrichment.
-    return { details, forms: args.others === undefined ? approval?.forms ?? [] : [] };
+    return { details, needsLog, forms: args.others === undefined ? approval?.forms ?? [] : [] };
   },
 });
 
@@ -420,7 +441,8 @@ export const lookup = action({
     const id = idText.trim();
     if (!/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id)) throw new ConvexError("Enter a Calvana booking ID.");
     const { conn, actor, version } = await ctx.runQuery(internal.calvana.upcoming.source, {});
-    const item = await request(ctx, conn, "/bookings/" + encodeURIComponent(id)).catch(async (error: unknown) => {
+    const path = "/bookings/" + encodeURIComponent(id);
+    const currentBooking = (refresh = false) => request(ctx, conn, path, { history: true }).catch(async (error: unknown) => {
       // Even a missing-booking diagnostic belongs only to the same active admin.
       const current = await ctx.runQuery(internal.calvana.upcoming.source, {});
       if (current.actor.tenantId !== actor.tenantId || current.actor.userId !== actor.userId ||
@@ -428,10 +450,18 @@ export const lookup = action({
           current.version !== version || current.conn.approvedAt !== conn.approvedAt) throw changed();
       if (error instanceof CalvanaError && error.status === 404)
         throw new ConvexError("Calvana could not find that booking in this workspace.");
+      if (refresh && error instanceof CalvanaError && [401, 403, 429].includes(error.status)) throw error;
       throw providerError(error);
     });
+    const item = await currentBooking();
     const input = { ...actor, id, version, approvedAt: conn.approvedAt, raw: JSON.stringify(item) };
-    const { details, forms } = await ctx.runQuery(internal.calvana.bookingCheck.verify, input);
+    const { details, forms, needsLog } = await ctx.runQuery(internal.calvana.bookingCheck.verify, input);
+    if (needsLog) {
+      const { log, raw = input.raw } = await readHistory(ctx, conn, id, () => currentBooking(true));
+      const current = await ctx.runQuery(internal.calvana.bookingCheck.verify, { ...input, raw, log });
+      if (current.details.recovery || current.needsLog) throw changed();
+      return current.details;
+    }
     if (!details.recovery) return details;
     // Only read the schedule for a locally eligible match. A partial response
     // still permits comparison, but can never produce consent.
