@@ -1,6 +1,6 @@
 import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
-import type { MutationCtx } from "../_generated/server";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { preserveQualificationAuditMatchForScheduledMeeting } from "../leadGen/auditMatching";
 import { resolveLeadIdentity } from "../leads/identityResolution";
 import { normalizeEmail, normalizePhone, isPlaceholderEmail } from "../lib/normalization";
@@ -257,6 +257,58 @@ async function bookedProgram(
   return { bookingProgramId: program._id, bookingProgramName: program.name, bookingProgramMappingStatus: "mapped" };
 }
 
+/** Use the same contact normalization and submission checks for preview and ingestion. */
+export async function bookingInputs(
+  ctx: QueryCtx,
+  conn: Connection,
+  b: CalvanaBooking,
+  route: Mappings["forms"][number] | undefined,
+  move = false,
+) {
+  const { tenantId } = conn;
+  const { prospect, calendar } = b;
+  if (!prospect || !calendar || !b.bookedAt) hold("The booking has incomplete or unsupported slot details.");
+  const email = prospect.email && normalizeEmail(prospect.email);
+  const phone = prospect.phone ? normalizePhone(prospect.phone) : undefined;
+  if (!move && (!email || isPlaceholderEmail(email)) && !phone) hold("A verified email or phone is needed.");
+  const name =
+    prospect.name || [prospect.firstName, prospect.lastName].filter(Boolean).join(" ") || undefined;
+  const submission =
+    b.submissionId &&
+    (await ctx.db
+      .query("calvanaObjects")
+      .withIndex("by_tenantId_and_subjectId", (q) =>
+        q.eq("tenantId", tenantId).eq("subjectId", b.submissionId!),
+      )
+      .unique());
+  if (
+    submission &&
+    !submission.deleted &&
+    ((submission.bookingId && submission.bookingId !== b.id) ||
+      (submission.formId && submission.formId !== b.form?.id) ||
+      (submission.routedCalendarId && submission.routedCalendarId !== calendar.id) ||
+      (submission.prospectId && submission.prospectId !== prospect.id))
+  )
+    hold("Submission and call do not match.");
+  const answers = submission && submission.deleted ? [] : (b.answers ?? []);
+  const answer = route?.handleQuestion && answers.find((q) => q.id === route.handleQuestion);
+  if (route?.handleQuestion && b.truncated && !answer && !(submission && submission.deleted)) {
+    hold("Check the complete form answers before matching this booking.");
+  }
+  if (!move && answer && (answer.type !== "text" || answer.value.length > 256)) {
+    hold("Review the configured social handle question before using it for identity.");
+  }
+  const socialHandle = answer ? { rawValue: answer.value, platform: "instagram" as const } : undefined;
+  const leadIdentifiers = { email: email || undefined, rawEmail: prospect.email, phone };
+  return {
+    submission, answers, leadIdentifiers,
+    identity: {
+      tenantId, email: leadIdentifiers.email, phone, fullName: name, socialHandle,
+      identifierSource: "calvana_booking" as const, createdAt: b.bookedAt,
+    },
+  };
+}
+
 export async function book(
   ctx: MutationCtx,
   conn: Connection,
@@ -322,38 +374,8 @@ export async function book(
   const closer = await mappedHost(ctx, conn, host.id, move);
   const meetingBookingProgram = await bookedProgram(ctx, conn, cal, move);
   const programId = meetingBookingProgram.bookingProgramId;
-  const email = prospect.email && normalizeEmail(prospect.email);
-  const phone = prospect.phone ? normalizePhone(prospect.phone) : undefined;
-  if (!move && (!email || isPlaceholderEmail(email)) && !phone) hold("A verified email or phone is needed.");
-  const name =
-    prospect.name || [prospect.firstName, prospect.lastName].filter(Boolean).join(" ") || undefined;
-  const submission =
-    b.submissionId &&
-    (await ctx.db
-      .query("calvanaObjects")
-      .withIndex("by_tenantId_and_subjectId", (q) =>
-        q.eq("tenantId", tenantId).eq("subjectId", b.submissionId!),
-      )
-      .unique());
-  if (
-    submission &&
-    !submission.deleted &&
-    ((submission.bookingId && submission.bookingId !== b.id) ||
-      (submission.formId && submission.formId !== b.form?.id) ||
-      (submission.routedCalendarId && submission.routedCalendarId !== calendar.id) ||
-      (submission.prospectId && submission.prospectId !== prospect.id))
-  )
-    hold("Submission and call do not match.");
-  const answers = submission && submission.deleted ? [] : (b.answers ?? []);
-  const answer = route?.handleQuestion && answers.find((q) => q.id === route.handleQuestion);
-  if (route?.handleQuestion && b.truncated && !answer && !(submission && submission.deleted)) {
-    hold("Check the complete form answers before matching this booking.");
-  }
-  if (!move && answer && (answer.type !== "text" || answer.value.length > 256)) {
-    hold("Review the configured social handle question before using it for identity.");
-  }
-  const socialHandle = answer ? { rawValue: answer.value, platform: "instagram" as const } : undefined;
-  const leadIdentifiers = { email: email || undefined, rawEmail: prospect.email, phone };
+  const { submission, answers, leadIdentifiers, identity } = await bookingInputs(ctx, conn, b, route, !!move);
+  const { fullName: name, socialHandle } = identity;
   let lead: Doc<"leads">;
   let deal: Doc<"opportunities"> | undefined;
   let previous = move;
@@ -375,20 +397,16 @@ export async function book(
     lead = person;
   } else {
     const resolution = await resolveLeadIdentity(ctx, {
-      tenantId,
-      email: leadIdentifiers.email,
-      phone,
-      fullName: name,
-      socialHandle,
-      identifierSource: "calvana_booking",
-      createdAt: now,
+      ...identity,
       createIdentifiers: false,
       initialLifecycle: { stage: "booked", at: now },
     });
-    // A historical batch must never join or modify an existing person.
-    // The resolver also checks handles and ambiguous matches absent from the preview.
-    if (importUpcoming && (!resolution.isNewLead || resolution.potentialDuplicateLeadId || resolution.withheld?.length))
-      hold("Review the possible CRM match for this person.");
+    // Keep a final guard on the actual resolution, even after the read-only precheck.
+    if (importUpcoming) {
+      if (resolution.withheld?.length) hold("A prior review reserved this phone for someone else.");
+      if (resolution.potentialDuplicateLeadId) hold("Review the similar person before importing.");
+      if (!resolution.isNewLead) hold("This person already exists in Magnus.");
+    }
     if (resolution.conflicts?.length) hold("The submitted identifiers match different people.");
     if (resolution.withheld?.includes("phone")) leadIdentifiers.phone = undefined;
     lead = resolution.lead;

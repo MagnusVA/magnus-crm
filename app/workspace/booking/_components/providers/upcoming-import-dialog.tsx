@@ -17,6 +17,7 @@ type Scan =
   | { state: "failed"; error: string }
   | { state: "ready"; cutover: number; rows: Row[] };
 type Outcome = { imported: boolean; issue?: string };
+type Group = "ready" | "imported" | "unconfirmed" | "review";
 
 // About 1,000 calls at 20 per page. A longer list stops rather than showing part of it.
 const MAX_PAGES = 50;
@@ -34,11 +35,15 @@ export default function UpcomingImportDialog({ zone, close, trigger }: {
   const preview = useAction(api.calvana.upcoming.preview);
   const applyOne = useAction(api.calvana.upcoming.applyOne);
   const [scan, setScan] = useState<Scan>({ state: "loading" });
-  const [tab, setTab] = useState<"ready" | "review">("ready");
+  const [tab, setTab] = useState<Group>("ready");
   const [results, setResults] = useState<Record<string, Outcome>>({});
   const [running, setRunning] = useState(false);
   const [stopped, setStopped] = useState("");
   const [ran, setRan] = useState(false);
+  // The calls sent in this run, the one in flight, and the one that failed without an answer.
+  const [batch, setBatch] = useState(0);
+  const [current, setCurrent] = useState("");
+  const [unconfirmed, setUnconfirmed] = useState("");
   // Each scan or run gets a ticket; work from an older ticket is dropped.
   const ticket = useRef(0);
 
@@ -49,6 +54,9 @@ export default function UpcomingImportDialog({ zone, close, trigger }: {
     setResults({});
     setStopped("");
     setRan(false);
+    setBatch(0);
+    setCurrent("");
+    setUnconfirmed("");
     try {
       const rows = new Map<string, Row>();
       let page = await preview({});
@@ -75,27 +83,57 @@ export default function UpcomingImportDialog({ zone, close, trigger }: {
   }, [check]);
 
   const rows = scan.state === "ready" ? scan.rows : [];
-  const ready = rows.filter((row) => row.key && !row.issue);
-  const review = rows.filter((row) => !row.key || row.issue);
-  const shown = tab === "ready" ? ready : review;
-  const imported = Object.values(results).filter((r) => r.imported).length;
+  // Groups follow each call's latest answer, so a run moves calls between tabs as it goes.
+  const groupOf = (row: Row): Group => {
+    const result = results[row.id];
+    if (result) return result.imported ? "imported" : "review";
+    if (row.id === unconfirmed) return "unconfirmed";
+    return row.key && !row.issue ? "ready" : "review";
+  };
+  const groups: Record<Group, Row[]> = { ready: [], imported: [], unconfirmed: [], review: [] };
+  for (const row of rows) groups[groupOf(row)].push(row);
+  const ready = groups.ready;
+  const imported = groups.imported.length;
+  const declined = Object.values(results).filter((r) => !r.imported).length;
   const done = Object.keys(results).length;
+  const tabs = ([
+    ["ready", ran && !running ? "Not attempted" : "Ready to import", !ran || ready.length > 0],
+    ["imported", "Imported", ran],
+    ["unconfirmed", "Not confirmed", groups.unconfirmed.length > 0],
+    ["review", "Needs review", true],
+  ] as const).filter(([, , visible]) => visible);
+  const active = tabs.some(([id]) => id === tab) ? tab : tabs[0][0];
+  const shown = groups[active];
 
   const run = async () => {
     const mine = ticket.current;
+    const queue = ready;
+    let accepted = 0;
+    let interrupted = false;
     setRunning(true);
     setRan(true);
-    for (const row of ready) {
+    setBatch(queue.length);
+    for (const row of queue) {
       if (ticket.current !== mine) break;
+      setCurrent(row.id);
       try {
         const result = await applyOne({ id: row.id, key: row.key! });
+        if (result.imported) accepted += 1;
         if (ticket.current === mine) setResults((prev) => ({ ...prev, [row.id]: result }));
       } catch (error) {
-        if (ticket.current === mine) setStopped(getErrorMessage(error, "Calvana stopped responding."));
+        if (ticket.current === mine) {
+          // No answer came back, so this call may or may not be in Magnus.
+          setUnconfirmed(row.id);
+          setStopped(getErrorMessage(error, "Magnus couldn’t confirm the import."));
+        }
+        interrupted = true;
         break;
       }
     }
+    if (ticket.current !== mine) return;
+    setCurrent("");
     setRunning(false);
+    setTab(interrupted ? "unconfirmed" : accepted === queue.length ? "imported" : "review");
   };
 
   return (
@@ -135,30 +173,55 @@ export default function UpcomingImportDialog({ zone, close, trigger }: {
             <p role="status" className="py-6 text-muted-foreground">No upcoming calls from before the switch are waiting. Nothing to import.</p>
           ) : (
             <>
-              <div role="group" aria-label="Upcoming calls" className="flex gap-1 border-b">
-                {([["ready", "Ready to import", ready.length], ["review", "Needs review", review.length]] as const).map(([id, title, count]) => (
-                  <button key={id} type="button" aria-pressed={tab === id} onClick={() => setTab(id)}
+              <div role="group" aria-label="Upcoming calls" className="flex flex-wrap gap-1 border-b">
+                {tabs.map(([id, title]) => (
+                  <button key={id} type="button" aria-pressed={active === id} onClick={() => setTab(id)}
                     className="-mb-px flex items-center gap-1.5 border-b-2 border-transparent px-3 py-2 text-[13px] font-semibold text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset aria-pressed:border-primary aria-pressed:text-foreground">
-                    {title}
-                    <span className="rounded bg-foreground/7 px-1.5 text-xs leading-5 tabular-nums">{count}</span>
+                    <TranslatableText>{title}</TranslatableText>
+                    <span className="rounded bg-foreground/7 px-1.5 text-xs leading-5 tabular-nums">
+                      <TranslatableText>{String(groups[id].length)}</TranslatableText>
+                    </span>
                   </button>
                 ))}
               </div>
+              {active === "unconfirmed" && shown.length ? (
+                <p className="text-[13px] text-warning-ink">
+                  Verify this appointment in Magnus before retrying. Use the booking ID below to compare it with Calvana.
+                  Check again only refreshes the list of eligible calls.
+                </p>
+              ) : null}
               {!shown.length ? (
                 <p role="status" className="py-4 text-muted-foreground">
-                  {tab === "ready" ? "No calls are ready. See Needs review for what to check." : "Every call here can be imported."}
+                  <TranslatableText>
+                    {active === "ready"
+                      ? "No calls are ready. See Needs review for what to check."
+                      : active === "imported"
+                        ? running ? "No calls are imported yet." : "No calls were imported. See Needs review for what to check."
+                        : ran ? "No calls need review." : "Every call here can be imported."}
+                  </TranslatableText>
                 </p>
               ) : (
                 <ul className="divide-y">
                   {shown.map((row) => {
                     const result = results[row.id];
+                    const group = groupOf(row);
+                    const status = result
+                      ? result.imported ? "Imported" : "Not imported"
+                      : row.id === current && running ? "Importing…"
+                        : group === "unconfirmed" ? "Not confirmed"
+                          : ran && !running && group === "ready" ? "Not attempted" : "";
+                    const issue = result && !result.imported
+                      ? result.issue ?? row.issue ?? "Magnus didn’t import this call. Check again before retrying."
+                      : row.issue;
                     return (
-                      <li key={row.id} className="grid gap-0.5 py-2.5">
+                      <li key={row.id} className="grid min-w-0 gap-0.5 py-2.5 wrap-anywhere">
                         <div className="flex flex-wrap items-baseline justify-between gap-x-3">
                           <span className="font-medium">{when(row.start, zone)}</span>
-                          {result ? (
-                            <span className={cn("text-[13px] font-medium", result.imported ? "text-foreground" : "text-warning-ink")}>
-                              {result.imported ? "Imported" : "Not imported"}
+                          {status ? (
+                            <span className={cn("text-[13px] font-medium",
+                              result?.imported || status === "Importing…" ? "text-foreground"
+                                : status === "Not attempted" ? "text-muted-foreground" : "text-warning-ink")}>
+                              <TranslatableText>{status}</TranslatableText>
                             </span>
                           ) : null}
                         </div>
@@ -166,7 +229,7 @@ export default function UpcomingImportDialog({ zone, close, trigger }: {
                           Host · {row.host} → Closer · {row.closer ?? <span className="text-warning-ink">No closer mapped</span>}
                           <span className="text-muted-foreground"> · {row.calendar} · {row.program ?? "Program unavailable"}</span>
                         </p>
-                        {row.issue || result?.issue ? <p className="text-[13px] text-warning-ink">{result?.issue ?? row.issue}</p> : null}
+                        {issue ? <p className="text-[13px] text-warning-ink">{issue}</p> : null}
                         <p className="text-xs text-muted-foreground">
                           {row.source === "event" ? "Original booking" : "Current copy"} · <span className="font-mono">{row.id}</span>
                         </p>
@@ -184,20 +247,29 @@ export default function UpcomingImportDialog({ zone, close, trigger }: {
             <div className="mr-auto grid gap-1 text-[13px] text-muted-foreground">
               <p role="status" className="flex items-center gap-2">
                 {running ? <Spinner /> : null}
-                <TranslatableText>{running ? `Importing ${Math.min(done + 1, ready.length)} of ${ready.length}…` : `${imported} imported · ${done - imported} not imported`}</TranslatableText>
+                <TranslatableText>
+                  {running
+                    ? `Importing ${Math.min(done + 1, batch)} of ${batch}…`
+                    : [
+                      `${imported} imported`,
+                      `${declined} moved to Needs review`,
+                      groups.unconfirmed.length ? `${groups.unconfirmed.length} not confirmed` : "",
+                      ready.length ? `${ready.length} not attempted` : "",
+                    ].filter(Boolean).join(" · ")}
+                </TranslatableText>
               </p>
               {stopped && (
                 <p role="alert" className="wrap-anywhere text-warning-ink">
-                  {stopped} Check again to verify the remaining {ready.length - done} {ready.length - done === 1 ? "call" : "calls"}.
+                  {stopped} Check the call under Not confirmed.
                 </p>
               )}
             </div>
           ) : null}
           <Button variant="outline" disabled={running} onClick={close}>Close</Button>
-          {ran || scan.state !== "ready" ? (
+          {ran || scan.state !== "ready" || !ready.length ? (
             scan.state !== "loading" && <Button variant="outline" disabled={running} onClick={() => void check()}>Check again</Button>
           ) : (
-            <Button disabled={!ready.length || tab !== "ready"} onClick={() => void run()}>
+            <Button disabled={!ready.length || active !== "ready"} onClick={() => void run()}>
               <TranslatableText>{`Import ${ready.length} ${ready.length === 1 ? "call" : "calls"}`}</TranslatableText>
             </Button>
           )}

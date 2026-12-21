@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { bookingHarness } from "../../tests/bookingHarness";
 import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
+import { resolveLeadIdentity } from "../leads/identityResolution";
 import { patchMeetingLifecycle } from "../lib/meetingLifecycle";
 import { sha256Hex } from "../lib/secretBox";
 import { seal } from "./api";
@@ -191,6 +192,7 @@ async function fixture() {
     state: () =>
       t.run(async ({ db }) => ({
         leads: await db.query("leads").take(10),
+        identifiers: await db.query("leadIdentifiers").take(10),
         meetings: await db.query("meetings").take(10),
         deals: await db.query("opportunities").take(10),
         objects: await db.query("calvanaObjects").take(10),
@@ -530,6 +532,194 @@ const preConnectionBooking = {
   updated_at: iso(connectedAt - day),
 };
 
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+const handle = "private_profile";
+
+async function withInstagramForm(h: Fixture) {
+  const conn = (await h.connection())!;
+  const form = {
+    id: "frm_sync", name: "Intake", live: true, url: "https://calvana.com/book/sales/intake",
+    calendars: [booking.calendar.id], updatedAt: iso(connectedAt),
+    questions: [{ id: "qst_handle", text: "Instagram", type: "text", required: false, options: [], contact: "" }],
+  };
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+    catalog: { ...conn.catalog, forms: [form] },
+    mappings: {
+      ...conn.mappings!,
+      forms: [{ formId: form.id, shared: true, purpose: "routing", teamIds: [], handleQuestion: form.questions[0].id }],
+    },
+  }));
+  return {
+    ...preConnectionBooking,
+    form: { id: form.id },
+    answers: [{ question_id: form.questions[0].id, question_text: "Instagram", type: "text", value: "@PRIVATE_Profile" }],
+  };
+}
+
+async function seedPerson(h: Fixture, email: string, fullName?: string, instagram?: string) {
+  const { leadId } = await h.t.run((ctx) => resolveLeadIdentity(ctx, {
+    tenantId: h.tenantId, email, fullName,
+    socialHandle: instagram ? { platform: "instagram", handle: instagram } : undefined,
+    identifierSource: "manual_entry", createIdentifiers: true, createdAt: now,
+    initialLifecycle: { stage: "qualified", at: now },
+  }));
+  return leadId;
+}
+
+it.each(["snapshot", "event"] as const)("holds a normalized Instagram match in a mapped %s preview", async (source) => {
+  const h = await fixture();
+  const remote = await withInstagramForm(h);
+  const existingEmail = "existing@example.org";
+  const leadId = await seedPerson(h, existingEmail, "Private CRM Name", handle);
+  if (source === "event") {
+    await h.receive(event(4, "booking.created", remote));
+    await h.process((await h.state()).receipts[0]._id);
+    expect((await h.state()).receipts).toMatchObject([{ state: "held", reason: expect.stringMatching(/original|window/i) }]);
+  }
+  const before = await h.state();
+  stubCalvana(() => page([remote]));
+
+  const result = await h.admin.action(api.calvana.upcoming.preview, {});
+  expect(result.rows).toMatchObject([{ id: remote.id, source, issue: expect.stringMatching(/Instagram/i) }]);
+  expect(result.rows[0].key).toBeUndefined();
+  const output = JSON.stringify(result).toLowerCase();
+  for (const value of [remote.prospect.email, remote.prospect.id, existingEmail, "Private CRM Name", handle, leadId]) {
+    expect(output).not.toContain(value.toLowerCase());
+  }
+  expect(await h.state()).toEqual(before);
+});
+
+it("flags a mismatched submission before offering to import its call", async () => {
+  const h = await fixture();
+  const remote = { ...preConnectionBooking, submission_id: "sub_mismatch" };
+  await h.t.run(({ db }) => db.insert("calvanaObjects", {
+    tenantId: h.tenantId, workspaceId, subjectId: remote.submission_id, observed: 1, applied: 1,
+    prospectId: "pro_unrelated", bookingId: remote.id,
+  }));
+  const before = await h.state();
+  stubCalvana(() => page([remote]));
+
+  const { rows } = await h.admin.action(api.calvana.upcoming.preview, {});
+  expect(rows).toMatchObject([{ id: remote.id, issue: expect.stringMatching(/submission/i) }]);
+  expect(rows[0].key).toBeUndefined();
+  expect(JSON.stringify(rows)).not.toMatch(/pro_unrelated|sub_mismatch/);
+  expect(await h.state()).toEqual(before);
+});
+
+it.each(["prospect", "prior submission", "current submission"])("holds a Calvana %s linked to a person without any meetings", async (link) => {
+  const h = await fixture();
+  const remote = { ...preConnectionBooking, submission_id: "sub_current" };
+  const leadId = await seedPerson(h, "different-email@example.org");
+  await h.t.run(({ db }) => db.insert("calvanaObjects", {
+    tenantId: h.tenantId, workspaceId, observed: 1, applied: 1, leadId,
+    ...(link === "prospect" ? { subjectId: remote.prospect.id } : {
+      subjectId: link === "prior submission" ? "sub_earlier" : remote.submission_id,
+      prospectId: remote.prospect.id,
+    }),
+  }));
+  const before = await h.state();
+  expect(before.meetings).toEqual([]);
+  stubCalvana(() => page([remote]));
+
+  const { rows } = await h.admin.action(api.calvana.upcoming.preview, {});
+  expect(rows).toMatchObject([{ id: remote.id, issue: expect.stringMatching(/prospect/i) }]);
+  expect(rows[0].key).toBeUndefined();
+  expect(JSON.stringify(rows)).not.toContain(leadId);
+  expect(await h.state()).toEqual(before);
+});
+
+it("explains a phone-only match with a different email without exposing either contact", async () => {
+  const h = await fixture();
+  const phone = "+12025551000";
+  const remote = { ...preConnectionBooking, prospect: { ...booking.prospect, phone } };
+  const existingEmail = "existing@example.org";
+  const leadId = await seedPerson(h, existingEmail);
+  await h.t.run(({ db }) => db.insert("leadIdentifiers", {
+    tenantId: h.tenantId, leadId, type: "phone", value: phone, rawValue: phone,
+    source: "manual_entry", confidence: "verified", createdAt: now,
+  }));
+  const before = await h.state();
+  stubCalvana(() => page([remote]));
+  const { rows: [row] } = await h.admin.action(api.calvana.upcoming.preview, {});
+  expect(row.issue).toMatch(/phone.*different email/i);
+  expect(row.key).toBeUndefined();
+  const output = JSON.stringify(row);
+  for (const value of [phone, phone.slice(2), remote.prospect.email, existingEmail, leadId]) {
+    expect(output).not.toContain(value);
+  }
+  expect(await h.state()).toEqual(before);
+});
+
+it("flags an existing similar name on the same private email domain", async () => {
+  const h = await fixture();
+  const remote = {
+    ...preConnectionBooking,
+    prospect: { id: booking.prospect.id, first_name: "Robin", last_name: "Rivera", email: "r.rivera@private.example" },
+  };
+  await seedPerson(h, "robin@private.example", "Robin Rivera");
+  const before = await h.state();
+  stubCalvana(() => page([remote]));
+
+  const { rows } = await h.admin.action(api.calvana.upcoming.preview, {});
+  expect(rows).toMatchObject([{ id: remote.id, issue: expect.stringMatching(/similar/i) }]);
+  expect(rows[0].key).toBeUndefined();
+  expect(JSON.stringify(rows)).not.toMatch(/Rivera|private\.example/i);
+  expect(await h.state()).toEqual(before);
+});
+
+it("returns a sanitized hold when two people claim a handle after preview and still imports a separate call", async () => {
+  const h = await fixture();
+  const remote = await withInstagramForm(h);
+  const safe = {
+    ...preConnectionBooking,
+    id: "bkg_independent", start_at: movedBooking.start_at, end_at: movedBooking.end_at,
+    prospect: { id: "pro_independent", email: "new@example.org" },
+    url_params: { utm_source: "fixture-routing" },
+  };
+  await h.receive(event(4, "booking.created", safe));
+  const [signed] = (await h.state()).receipts;
+  await h.process(signed._id);
+  const fetch = stubCalvana((url) => {
+    if (url.pathname === `/v1/bookings/${remote.id}`) return Response.json(remote);
+    if (url.pathname === `/v1/bookings/${safe.id}`) return Response.json(safe);
+    expect(url.pathname).toBe("/v1/bookings");
+    const prospectId = url.searchParams.get("prospect_id");
+    return page([remote, safe].filter((b) => !prospectId || b.prospect.id === prospectId));
+  });
+  const { rows: [first, second] } = await h.admin.action(api.calvana.upcoming.preview, {});
+  expect(first).toMatchObject({ id: remote.id, key: expect.any(String) });
+  expect(second).toMatchObject({ id: safe.id, source: "event", key: expect.any(String) });
+
+  const leadIds = [await seedPerson(h, "one@example.org", undefined, handle), await seedPerson(h, "two@example.org")];
+  await h.t.run(({ db }) => db.insert("leadIdentifiers", {
+    tenantId: h.tenantId, leadId: leadIds[1], type: "instagram", value: handle,
+    rawValue: handle, source: "manual_entry", confidence: "verified", createdAt: now,
+  }));
+  const before = await h.state();
+  const held = await h.admin.action(api.calvana.upcoming.applyOne, { id: first.id, key: first.key! });
+  expect(held).toMatchObject({ imported: false, issue: expect.stringMatching(/conflict|more than one/i) });
+  const recheck = await h.admin.action(api.calvana.upcoming.preview, {});
+  expect(recheck.rows[0]).toMatchObject({ id: remote.id, issue: expect.stringMatching(/conflict|more than one/i) });
+  expect(recheck.rows[0].key).toBeUndefined();
+  const output = JSON.stringify([held, recheck]).toLowerCase();
+  for (const value of [...leadIds, handle, remote.prospect.email, remote.prospect.id, "shared_identifier", "one@example.org", "two@example.org"]) {
+    expect(output).not.toContain(value);
+  }
+  expect(await h.state()).toEqual(before);
+
+  await expect(h.admin.action(api.calvana.upcoming.applyOne, { id: second.id, key: second.key! }))
+    .resolves.toMatchObject({ imported: true });
+  expect(await h.state()).toMatchObject({
+    meetings: [{
+      calvanaBookingId: safe.id, assignedCloserId: h.closerId, createdAt: Date.parse(safe.booked_at),
+      utmParams: safe.url_params,
+    }],
+    objects: [{ subjectId: safe.id, observed: signed.revision, applied: signed.revision }],
+    receipts: [{ _id: signed._id, subjectId: safe.id, state: "applied", reviewedBy: h.adminId }],
+  });
+  expect(fetch).toHaveBeenCalledTimes(6);
+});
+
 it("imports current fixed and fresh Direct calls, retires stale snapshots, and resumes after interruption", async () => {
   const h = await fixture();
   const fixed = { ...preConnectionBooking, url_params: { utm_source: "team-a" } };
@@ -823,9 +1013,13 @@ it.each(["admin role", "connection generation"] as const)(
   },
 );
 
-it.each(["an occupied slot", "an existing person", "a likely duplicate"] as const)(
+it.each([
+  ["an occupied slot", /same time|slot/i],
+  ["an existing person", /already.*Magnus|email/i],
+  ["a likely duplicate", /similar/i],
+] as const)(
   "keeps an upcoming appointment for review when ordinary ingestion creates %s after preview",
-  async (conflict) => {
+  async (conflict, issue) => {
     const h = await fixture();
     const remote = {
       ...preConnectionBooking,
@@ -860,7 +1054,7 @@ it.each(["an occupied slot", "an existing person", "a likely duplicate"] as cons
     } finally {
       response.resolve(Response.json(remote));
     }
-    expect(await worker).toMatchObject({ imported: false });
+    expect(await worker).toMatchObject({ imported: false, issue: expect.stringMatching(issue) });
     expect(await h.state()).toMatchObject({
       leads: [{ email: concurrent.prospect.email }],
       meetings: [{ calvanaBookingId: concurrent.id }],

@@ -10,8 +10,9 @@ import { sha256Hex } from "../lib/secretBox";
 import { holdKeyFor } from "../pipeline/holdOrder";
 import { requireIdentity } from "../requireIdentity";
 import { open, providerError, request } from "./api";
-import { crmMatches } from "./appointmentReview";
-import { OUTSIDE_BOOKING_WINDOW, safeTags } from "./bookings";
+import { inspectBookingIdentity } from "../leads/identityResolution";
+import { blockedReason } from "../pipeline/blocked";
+import { bookingInputs, OUTSIDE_BOOKING_WINDOW, safeTags } from "./bookings";
 import { approved, roster, routeIssue } from "./catalog";
 import { CalvanaError } from "./client";
 import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking } from "./events";
@@ -115,6 +116,81 @@ async function original(conn: Scope["conn"], receipt: Receipt, b: CalvanaBooking
   }
 }
 
+const issues = {
+  instagram: "The Instagram handle matches someone in Magnus. Review their calls before linking this appointment.",
+  email: "The email already belongs to someone in Magnus. Check their existing calls.",
+  phone: "The phone already belongs to someone in Magnus. Verify the person and their calls.",
+  phoneChange: "The phone matches someone in Magnus with a different email. Verify whether this is the same person.",
+  existing: "This person is already in Magnus. Check their existing calls.",
+  conflict: "The contact details conflict or match more than one person. Review the identifiers in Magnus.",
+  similar: "Someone in Magnus has a similar name and the same email domain. Check for a duplicate.",
+  withheld: "A previous review assigned this phone to someone else. Verify the contact details.",
+  prospect: "This Calvana prospect is already linked in Magnus. Check their calls and form history.",
+  incomplete: "The prospect history could not be verified. Check the prospect in Calvana.",
+  submission: "The form submission does not match this booking. Check the submitted form, calendar and person.",
+  handle: "Check the Instagram question and its full answer in Calvana before matching this person.",
+  changed: "The appointment history changed. Check booking history and review the latest entry.",
+  review: "Check this booking in Calvana and look for pending changes in the Magnus Inbox.",
+} as const;
+
+// Worker errors can contain private identity evidence. Only translate known
+// business outcomes, and let authentication, transport and unexpected errors surface.
+function workerIssue(reason?: string) {
+  switch (reason) {
+    case "phone_match_new_email": return issues.phoneChange;
+    case "identity_conflict":
+    case "invalid_identity_relationship":
+    case "The submitted identifiers match different people.": return issues.conflict;
+    case "This person already exists in Magnus.": return issues.existing;
+    case "Review the similar person before importing.": return issues.similar;
+    case "A prior review reserved this phone for someone else.": return issues.withheld;
+    case "Submission and call do not match.":
+    case "The form and booking identify different people.": return issues.submission;
+    case "Check the complete form answers before matching this booking.":
+    case "Review the configured social handle question before using it for identity.": return issues.handle;
+    default: return issues.review;
+  }
+}
+
+function rejectedBooking(error: unknown) {
+  const reason = blockedReason(error);
+  if (reason) return workerIssue(reason);
+  if (error instanceof ConvexError && typeof error.data === "string" && error.data.startsWith("Hold: "))
+    return workerIssue(error.data.slice(6));
+}
+
+async function personIssue(ctx: QueryCtx, conn: Scope["conn"], b: CalvanaBooking, route: Scope["setup"]["forms"][number] | undefined) {
+  const { tenantId } = conn;
+  const prospectId = b.prospect!.id;
+  try {
+    const { submission, identity } = await bookingInputs(ctx, conn, b, route);
+    if (submission && submission.workspaceId !== conn.workspaceId) return issues.submission;
+    if (submission && !submission.deleted && submission.leadId) return issues.prospect;
+    const { match, conflicts, withholdPhone, potentialDuplicateLeadId } = await inspectBookingIdentity(ctx, identity);
+    if (conflicts?.length) return issues.conflict;
+    if (withholdPhone) return issues.withheld;
+    if (match) return match.via === "social_handle" ? issues.instagram : issues[match.via];
+    if (potentialDuplicateLeadId) return issues.similar;
+  } catch (error) {
+    const issue = rejectedBooking(error);
+    if (issue) return issue;
+    throw error;
+  }
+
+  // A prospect or an earlier form can be linked before the person's first
+  // meeting. An orphaned meeting is evidence too, even without a readable deal.
+  const prospect = await objectState(ctx, tenantId, prospectId);
+  if (prospect && (prospect.workspaceId !== conn.workspaceId || prospect.deleted || prospect.spam)) return issues.incomplete;
+  if (prospect?.leadId || await ctx.db.query("meetings")
+    .withIndex("by_tenantId_and_calvanaProspectId_and_createdAt", (q) =>
+      q.eq("tenantId", tenantId).eq("calvanaProspectId", prospectId)).first()) return issues.prospect;
+  const related = await readLiveQueryRows(ctx.db.query("calvanaObjects")
+    .withIndex("by_tenantId_and_prospectId", (q) =>
+      q.eq("tenantId", tenantId).eq("prospectId", prospectId)), 50);
+  if (related.capped || related.rows.some((r) => r.workspaceId !== conn.workspaceId)) return issues.incomplete;
+  if (related.rows.some((r) => r.leadId || r.meetingId)) return issues.prospect;
+}
+
 async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking): Promise<Candidate | null> {
   const { conn, setup, version, cutover, actor } = s;
   const { tenantId } = conn;
@@ -175,10 +251,8 @@ async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking): Promise<Candi
       q.eq("tenantId", tenantId).eq("providerBookingId", id)).first())
     return review("Resolve the outstanding staff booking request first.");
   if (await queued(ctx, tenantId, b)) return review("Check the contact details or pending bookings for this person.");
-  const match = await crmMatches(ctx, tenantId, {
-    id, prospectId: prospect.id, email: prospect.email, phone: prospect.phone, start: startAt,
-  });
-  if (match.partial || match.matches.length) return review("This person may already be in Magnus. Check for an existing call.");
+  const person = await personIssue(ctx, conn, b, route);
+  if (person) return review(person);
   if (await ctx.db.query("meetings").withIndex("by_tenantId_and_assignedCloserId_and_scheduledAt",
     (q) => q.eq("tenantId", tenantId).eq("assignedCloserId", closer.id).eq("scheduledAt", startAt)).first())
     return review("This closer already has a call at the same time.");
@@ -280,7 +354,9 @@ export const preview = action({
 
 const approval = { id: v.string(), key: v.string() };
 const stale = "This call or its setup changed. Check upcoming calls again.";
-const manual = "Compare this call in Calvana with the person and their calls in Magnus.";
+function rollback(issue: (typeof issues)[keyof typeof issues]): never {
+  throw new ConvexError({ kind: "upcoming_rejected", issue });
+}
 
 export const commitOne = internalMutation({
   args: { ...read, ...approval },
@@ -296,7 +372,7 @@ export const commitOne = internalMutation({
     const at = Date.now();
     const id: Id<"calvanaReceipts"> | null = signed?.receipt._id ??
       await ctx.runMutation(internal.calvana.sync.observe, { tenantId, generation, raw, at });
-    if (!id) throw new ConvexError(manual);
+    if (!id) rollback(issues.changed);
     await ctx.db.patch("calvanaReceipts", id, {
       state: "pending", reviewedBy: userId, reviewedAt: at, reason: undefined,
       ...(signed && { proposal: {
@@ -311,7 +387,7 @@ export const commitOne = internalMutation({
     // Both workers can return after holding an item. Throw to roll back the
     // entire invitation, including a freshly observed snapshot and CRM writes.
     const applied = await ctx.db.get("calvanaReceipts", id);
-    if (applied?.state !== "applied" || !applied.meetingId) throw new ConvexError(manual);
+    if (applied?.state !== "applied" || !applied.meetingId) rollback(workerIssue(applied?.reason));
     for (const copy of copies) {
       if (copy._id !== id) await ctx.db.patch("calvanaReceipts", copy._id, { state: "ignored", coveredBy: id });
     }
@@ -338,8 +414,10 @@ export const applyOne = action({
     } catch (e) {
       if (e instanceof CalvanaError && e.status === 404 && e.code === "resource_not_found")
         return { imported: false, issue: "Calvana no longer lists this booking. Check its invitation." };
-      if (e instanceof ConvexError && typeof e.data === "string" && (e.data === manual || e.data.startsWith("Hold: ")))
-        return { imported: false, issue: manual };
+      const issue = rejectedBooking(e);
+      if (issue) return { imported: false, issue };
+      if (e instanceof ConvexError && e.data?.kind === "upcoming_rejected" && Object.values(issues).includes(e.data.issue))
+        return { imported: false, issue: e.data.issue };
       throw providerError(e);
     }
   },
