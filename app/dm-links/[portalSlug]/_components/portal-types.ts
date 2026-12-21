@@ -43,6 +43,7 @@ export type PortalCalvanaForm = {
 	teamIds: Id<"attributionTeams">[];
 	programName?: string;
 	hostName?: string;
+	direct?: "only" | "mixed";
 };
 
 export type PortalProgram = { id: Id<"tenantPrograms">; name: string };

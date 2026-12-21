@@ -25,7 +25,8 @@ export const closerFactsCte = `facts AS (
       - toInt64(m.scheduled_at_ms) - toFloat64(m.duration_minutes) * 60000) / 60000)) AS record_minutes,
     coalesce(m.held_marked_at_ms, m.no_show_marked_at_ms) IS NOT NULL AS has_record_time,
     coalesce(m.lead_name, nullIf(person.full_name, ''), 'Unknown person') AS lead_name,
-    ifNull(m.booking_program_name, 'Unknown program') AS program_name,
+    if(m.booking_program_mapping_status = 'direct', 'Direct · unassigned',
+      ifNull(m.booking_program_name, 'Unknown program')) AS program_name,
     nullIf(d.outcome, '') AS deal_outcome
   FROM (
     SELECT * FROM analytics.meetings WHERE tenant_id = {tenant_id:String}

@@ -153,7 +153,7 @@ function MeetingRow({
                 {row.dealPosition ? <StageChip position={row.dealPosition} systemLoss={row.dealSystemLoss} /> : <span className="text-muted-foreground">No deal linked</span>}
               </DetailRow>
               <DetailRow label="Booked for">
-                {row.bookingProgramName ?? <span className="text-muted-foreground">No program mapped for this Calendly event type</span>}
+                {row.bookingProgramName ?? <span className="text-muted-foreground">No program recorded for this booking</span>}
               </DetailRow>
               <DetailRow label="Sold">{row.soldProgramName ?? <Dash />}</DetailRow>
               <DetailRow label="DM team">{row.attributionTeamName ?? <Dash />}</DetailRow>

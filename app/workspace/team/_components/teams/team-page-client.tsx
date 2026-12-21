@@ -5,9 +5,10 @@ import Link from "next/link";
 import { useParams, usePathname, useSearchParams } from "next/navigation";
 import { useQuery } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
-import { ArrowRightIcon, ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
+import { ArrowRightIcon, ChevronLeftIcon, ChevronRightIcon, FileTextIcon } from "lucide-react";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
+import { useRole } from "@/components/auth/role-context";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useBreadcrumbTrail } from "@/hooks/use-breadcrumbs";
@@ -22,9 +23,10 @@ import {
 } from "@/app/workspace/booking/_components/booking-model";
 import { CalendlyDot } from "@/app/workspace/booking/_components/calendly-dot";
 import { DmCloserDialog } from "./dm-closer-dialog";
+import { CalvanaFormRows } from "./gets-table";
 import { RosterCard } from "./roster-card";
 import { formatHours, weekTotal, WeekStrip, type WeekHours } from "../schedule-editor";
-import { teamAccess, type TeamAccess } from "./team-access";
+import { calvanaTeamLinks, teamAccess, type CalvanaTeamLinks, type TeamAccess } from "./team-access";
 import { useTeamsDirectory, workerName, type LeadGenWorker } from "./teams-data";
 import { ActiveWord, CardHead, CARD, daysAgo, FIGURE, HelpTip, Initials, LABEL, plural } from "../team-ui";
 import { MemberCardHost, useMemberCardHref } from "../member-card/member-card-host";
@@ -37,8 +39,10 @@ const COPY_LIMIT = 100;
  * A team's page: its DM closers, each editable in a modal (`?closer=<id>`,
  * `&schedule=1` opens their week), and its lead generators, each opening
  * their member card. What the closers' links book stays in Booking setup;
- * the page links to the team's column on Coverage. The band above shows the
- * team's title, figures, Edit team and Archive.
+ * the page links to the team's column on Coverage. While Calvana takes new
+ * bookings, the links show as the team's Calvana form labels instead of
+ * Calendly programs and lanes. The band above shows the team's title,
+ * figures, Edit team and Archive.
  */
 export function TeamPageClient() {
   const { teamId } = useParams<{ teamId: string }>();
@@ -50,6 +54,9 @@ export function TeamPageClient() {
   const teamMembers = useQuery(api.users.queries.listTeamMembers, {});
   const presets = useQuery(api.linkPortal.campaignQueries.listCampaignPresetsForSettings, {});
   const copies = useQuery(api.linkPortal.copyQueries.listRecentCopyEvents, { limit: COPY_LIMIT });
+  // Only booking admins read the provider; everyone else keeps the Calendly view.
+  const canReadProvider = useRole().hasPermission("settings:manage");
+  const provider = useQuery(api.calvana.settings.status, canReadProvider ? {} : "skip");
   const board = useMemo(() => (coverage ? buildBoard(coverage) : null), [coverage]);
   const team = coverage?.teams.find((row) => row._id === teamId);
   usePageTitle(team ? `${team.displayName} · Teams` : "Team");
@@ -75,7 +82,11 @@ export function TeamPageClient() {
   }
 
   const loaded =
-    coverage !== undefined && activity !== undefined && directory !== undefined && board !== null;
+    coverage !== undefined &&
+    activity !== undefined &&
+    directory !== undefined &&
+    board !== null &&
+    (!canReadProvider || provider !== undefined);
 
   // Arriving with ?closer=, bring that row into view once.
   const scrolled = useRef(false);
@@ -90,6 +101,7 @@ export function TeamPageClient() {
 
   const stats = directory.statsFor(team._id);
   const access = teamAccess(board, coverage, team);
+  const calvana = calvanaTeamLinks(provider, team._id);
   const campaignPreset = presets?.find((preset) => preset.isActive && preset.isDefault) ?? presets?.find((preset) => preset.isActive);
   const campaign = campaignPreset ? { label: campaignPreset.label, utmCampaign: campaignPreset.utmCampaign } : null;
 
@@ -104,6 +116,7 @@ export function TeamPageClient() {
           bookings={activity.bookings30d.dmClosers}
           teamMembers={teamMembers ?? []}
           access={access}
+          calvana={calvana}
           campaign={campaign}
           unmatched={activity.unmatchedUtms}
           openId={openId}
@@ -120,7 +133,7 @@ export function TeamPageClient() {
         <LeadGenCard teamName={team.displayName} workers={stats.leadGen} weeks={directory.leadGenWeeks} />
       </div>
       <div className="flex min-w-0 flex-col gap-3.5 short:gap-3">
-        <BookingLinksCard team={team} access={access} activeDm={stats.activeDm} />
+        <BookingLinksCard team={team} access={access} calvana={calvana} activeDm={stats.activeDm} />
         <RecentCopies teamId={team._id} copies={copies} board={board} onOpenCloser={setOpen} />
       </div>
       <DmCloserDialog
@@ -241,7 +254,18 @@ function LeadGenCard({
 }
 
 /** What the team's closers' links book stays in Booking setup; this links there. */
-function BookingLinksCard({ team, access, activeDm }: { team: CoverageTeam; access: TeamAccess; activeDm: number }) {
+function BookingLinksCard({
+  team,
+  access,
+  calvana,
+  activeDm,
+}: {
+  team: CoverageTeam;
+  access: TeamAccess;
+  calvana: CalvanaTeamLinks | null;
+  activeDm: number;
+}) {
+  if (calvana) return <CalvanaLinksCard team={team} calvana={calvana} activeDm={activeDm} />;
   return (
     <section className={CARD} aria-labelledby="booking-links-title">
       <CardHead title={<span id="booking-links-title">Booking links</span>} meta="Stays in Booking setup" />
@@ -269,6 +293,63 @@ function BookingLinksCard({ team, access, activeDm }: { team: CoverageTeam; acce
           className="ml-auto inline-flex min-h-6 items-center gap-1 rounded-sm text-[13px] font-semibold underline decoration-foreground/40 underline-offset-2 outline-none hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
         >
           What its closers get, on Coverage
+          <ArrowRightIcon className="size-3.5" aria-hidden="true" />
+        </Link>
+      </div>
+    </section>
+  );
+}
+
+/** The same card while Calvana takes new bookings: the team's form labels, or why there are none. */
+function CalvanaLinksCard({ team, calvana, activeDm }: { team: CoverageTeam; calvana: CalvanaTeamLinks; activeDm: number }) {
+  const forms = team.isActive && calvana.state === "ready" ? calvana.forms : [];
+  return (
+    <section className={CARD} aria-labelledby="booking-links-title">
+      <CardHead title={<span id="booking-links-title">Booking links</span>} meta="Calvana forms · stays in Booking setup" />
+      <p className="px-4 py-3 text-[13.5px]">
+        {!team.isActive ? (
+          <>{team.displayName} is archived, so its DM closers get no links.</>
+        ) : calvana.state === "paused" ? (
+          <>
+            <b className="font-semibold">New bookings are paused.</b> {team.displayName}’s DM closers get no links until
+            they resume.
+          </>
+        ) : calvana.state === "not_ready" ? (
+          <>
+            <b className="font-semibold">Calvana isn’t ready to take bookings</b>, so {team.displayName}’s DM closers get no
+            links.{calvana.issue ? <span className="text-muted-foreground"> {calvana.issue}</span> : null}
+          </>
+        ) : forms.length === 0 ? (
+          <>
+            <b className="font-semibold">No Calvana forms</b> are set up for {team.displayName}, so its DM closers get no
+            links.
+          </>
+        ) : (
+          <>
+            <b className="font-semibold">{plural(forms.length, "Calvana form")}</b> can be booked from{" "}
+            {team.displayName}’s portal links.{" "}
+            <span className="text-muted-foreground">The portal builds each link when a DM closer copies it.</span>
+          </>
+        )}
+      </p>
+      {forms.length > 0 ? (
+        <div className="border-t border-border">
+          <CalvanaFormRows forms={forms} />
+        </div>
+      ) : null}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-border px-4 py-2.5">
+        <span className="text-[13px] text-muted-foreground">
+          {activeDm === 0
+            ? "No active DM closers copy these links"
+            : forms.length > 0
+              ? `${plural(activeDm, "DM closer")} copy these links`
+              : plural(activeDm, "active DM closer")}
+        </span>
+        <Link
+          href={`/workspace/booking?team=${team._id}`}
+          className="ml-auto inline-flex min-h-6 items-center gap-1 rounded-sm text-[13px] font-semibold underline decoration-foreground/40 underline-offset-2 outline-none hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          Preview its portal, on Coverage
           <ArrowRightIcon className="size-3.5" aria-hidden="true" />
         </Link>
       </div>
@@ -344,7 +425,11 @@ function RecentCopies({
                     {eventType ? ` · ${modeLabel(modeOf(eventType))}` : ""} · {copy.campaignLabel}
                   </small>
                   <small className="flex min-w-0 items-center gap-1.5 text-[12.5px] text-muted-foreground">
-                    <CalendlyDot color={eventType?.calendlyColor} className="size-2.5" />
+                    {copy.eventTypeConfigId ? (
+                      <CalendlyDot color={eventType?.calendlyColor} className="size-2.5" />
+                    ) : (
+                      <FileTextIcon aria-hidden="true" className="size-3 shrink-0" />
+                    )}
                     <span className="truncate">{copy.eventTypeName}</span>
                   </small>
                 </span>

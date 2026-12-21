@@ -9,7 +9,7 @@ import {
 } from "../dashboard/overviewRange";
 import {
   attributionResolutionValidator,
-  bookingProgramMappingStatusValidator,
+  bookedProgramStatusValidator,
 } from "../lib/attribution/validators";
 import { memberAvatarIdentityValidator } from "../lib/memberIdentity";
 import {
@@ -100,7 +100,7 @@ const salesCallsMeetingRowValidator = v.object({
   dealSystemLoss: v.union(systemLossReasonValidator, v.null()),
   bookingProgramName: v.union(v.string(), v.null()),
   bookingProgramMappingStatus: v.union(
-    bookingProgramMappingStatusValidator,
+    bookedProgramStatusValidator,
     v.null(),
   ),
   soldProgramName: v.union(v.string(), v.null()),

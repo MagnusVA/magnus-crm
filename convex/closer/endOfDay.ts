@@ -1,3 +1,4 @@
+import { callProgramLabel } from "../../lib/meeting-program";
 import { getConvexSize, v } from "convex/values";
 import type { Infer } from "convex/values";
 import { internal } from "../_generated/api";
@@ -274,15 +275,14 @@ export async function buildCloserDaySummary(
         ? (lead.fullName ?? meeting?.leadName)
         : meeting?.leadName,
     );
+    const chosen = meeting ? callProgramLabel(meeting, deal.firstBookingProgramName) : deal.firstBookingProgramName;
     const eventType =
-      !meeting?.bookingProgramName &&
-      !deal.firstBookingProgramName &&
+      !chosen &&
       deal.eventTypeConfigId
         ? await ctx.db.get("eventTypeConfigs", deal.eventTypeConfigId)
         : null;
     const program =
-      meeting?.bookingProgramName ??
-      deal.firstBookingProgramName ??
+      chosen ??
       (eventType?.tenantId === tenantId ? eventType.displayName : undefined);
     const callType = meeting?.callClassification ?? "new";
     const { stage, outcome } = dealStageOf(deal);

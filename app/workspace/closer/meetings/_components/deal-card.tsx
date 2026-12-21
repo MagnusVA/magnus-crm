@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import type { Id } from "@/convex/_generated/dataModel";
+import { callProgramLabel } from "@/lib/meeting-program";
+import type { Doc, Id } from "@/convex/_generated/dataModel";
 import type { DealAttributionDetail } from "@/convex/lib/attribution/detailPayload";
 import type { DealPosition, SystemLossReason } from "@/convex/opportunities/stages";
 import {
@@ -26,7 +27,7 @@ export type DealCardDetail = {
     firstBookingProgramName?: string;
   };
   /** The page's call, whose programs come before the deal's. */
-  meeting?: { soldProgramName?: string; bookingProgramName?: string } | null;
+  meeting?: Pick<Doc<"meetings">, "soldProgramName" | "bookingProgramName" | "bookingProgramMappingStatus" | "callProgram"> | null;
   lead: { _id: Id<"leads"> };
   dealAttribution: Pick<DealAttributionDetail, "credits" | "firstTouch"> | null;
   attributionTeam: { displayName: string } | null;
@@ -54,8 +55,7 @@ export function DealCard({
     (position === "won"
       ? (meeting?.soldProgramName ?? opportunity.soldProgramName)
       : null) ??
-    meeting?.bookingProgramName ??
-    opportunity.firstBookingProgramName ??
+    (meeting ? callProgramLabel(meeting, opportunity.firstBookingProgramName) : opportunity.firstBookingProgramName) ??
     null;
   const firstTouch = detail.dealAttribution?.firstTouch ?? null;
   const format = useLocalFormat();

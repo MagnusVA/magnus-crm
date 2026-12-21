@@ -1,22 +1,20 @@
 "use client";
 
 import { Suspense, useEffect } from "react";
-import { type Preloaded, usePreloadedQuery, useQuery } from "convex/react";
+import { type Preloaded, usePreloadedQuery } from "convex/react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { api } from "@/convex/_generated/api";
+import type { api } from "@/convex/_generated/api";
 import { useRole } from "@/components/auth/role-context";
 import { SectionErrorBoundary } from "@/app/workspace/_components/section-error-boundary";
 import { usePageTitle } from "@/hooks/use-page-title";
-import { useNow } from "@/hooks/use-now";
 import { cn } from "@/lib/utils";
 import { BusinessDayCard } from "./business-day-card";
-import { BookingProviderCard, type Provider } from "./integrations/booking-provider-card";
 import { IntegrationsTab } from "./integrations/integrations-tab";
-import { calendlyState, slackState } from "./integrations/integration-status";
+import { slackState } from "./integrations/integration-status";
 import { LeadGenRulesCard } from "./lead-gen-rules-card";
 import { ResparkSettingsCard } from "./respark-settings-card";
 import { SETTINGS_TABS, SettingsBandFrame, TAB_CLASS, type SettingsTab } from "./settings-band-frame";
-import { IntegrationCardSkeleton, SettingsPageSkeleton } from "./settings-skeleton";
+import { SettingsPageSkeleton } from "./settings-skeleton";
 import { SETTINGS_ROOT } from "./settings-ui";
 
 type SettingsPageClientProps = {
@@ -25,18 +23,14 @@ type SettingsPageClientProps = {
 
 const LEAD_GEN_RULES_HASH = "#lead-gen-rules";
 
-// Preserve the old Calendly settings link.
 function tabFromParam(value: string | null): SettingsTab {
-  if (value === "calendly") return "booking";
   return SETTINGS_TABS.some((tab) => tab.value === value) ? (value as SettingsTab) : "integrations";
 }
 
 /** Writes `?tab=` in place (no navigation), so a tab is linkable. */
-function writeTabToUrl(tab: SettingsTab, provider?: Provider) {
+function writeTabToUrl(tab: SettingsTab) {
   const url = new URL(window.location.href);
   url.searchParams.set("tab", tab);
-  if (provider) url.searchParams.set("provider", provider);
-  else url.searchParams.delete("provider");
   // The lead gen rules anchor only belongs to its tab.
   if (tab !== "lead-gen" && url.hash === LEAD_GEN_RULES_HASH) url.hash = "";
   window.history.replaceState(null, "", url);
@@ -56,32 +50,11 @@ function SettingsContent({ preloadedSlackStatus }: SettingsPageClientProps) {
   const searchParams = useSearchParams();
   const { isAdmin, hasPermission } = useRole();
   const canManageSettings = hasPermission("settings:manage");
-  const tabParam = searchParams.get("tab");
-  const tab = tabFromParam(tabParam);
-  const provider = tabParam === "calendly" ? "calendly" : searchParams.get("provider");
-  const shownTab = (tab === "respark" || tab === "booking") && !canManageSettings ? "integrations" : tab;
+  const tab = tabFromParam(searchParams.get("tab"));
+  const shownTab = tab === "respark" && !canManageSettings ? "integrations" : tab;
 
-  const calendlyStatus = useQuery(api.calendly.oauthQueries.getConnectionStatus, isAdmin ? {} : "skip");
   const slackStatus = usePreloadedQuery(preloadedSlackStatus);
-  const now = useNow();
-  const booking = useQuery(api.calvana.settings.status, canManageSettings ? {} : "skip");
-  const alerts = {
-    integrations: slackState(slackStatus).tone,
-    booking:
-      booking?.held.length ||
-      booking?.cancellations.length ||
-      booking?.calvana?.syncError ||
-      booking?.calendly.deliveryGapAt ||
-      booking?.paused
-        ? "warning"
-        : booking?.selected === "calvana"
-          ? booking.calvana?.ready
-            ? "ok"
-            : "warning"
-          : calendlyStatus
-            ? calendlyState(calendlyStatus, now).tone
-            : "ok",
-  } as const;
+  const integrationsTone = slackState(slackStatus).tone;
 
   useEffect(() => {
     if (!isAdmin) {
@@ -108,9 +81,7 @@ function SettingsContent({ preloadedSlackStatus }: SettingsPageClientProps) {
     return <SettingsPageSkeleton />;
   }
 
-  const tabs = SETTINGS_TABS.filter(
-    ({ value }) => canManageSettings || (value !== "respark" && value !== "booking"),
-  );
+  const tabs = SETTINGS_TABS.filter(({ value }) => canManageSettings || value !== "respark");
 
   return (
     <div className={SETTINGS_ROOT}>
@@ -130,12 +101,11 @@ function SettingsContent({ preloadedSlackStatus }: SettingsPageClientProps) {
             }}
           >
             {candidate.label}
-            {(candidate.value === "integrations" || candidate.value === "booking") &&
-            alerts[candidate.value] !== "ok" ? (
+            {candidate.value === "integrations" && integrationsTone !== "ok" ? (
               <span
                 className={cn(
                   "rounded-[4px] bg-board-foreground/8 px-[5px] py-[3px] font-condensed text-[12px] leading-none tracking-[0.02em] tabular-nums",
-                  alerts[candidate.value] === "danger" ? "text-board-danger" : "text-warning",
+                  integrationsTone === "danger" ? "text-board-danger" : "text-warning",
                 )}
               >
                 1<span className="sr-only"> item needs attention</span>
@@ -146,20 +116,6 @@ function SettingsContent({ preloadedSlackStatus }: SettingsPageClientProps) {
       />
 
       {shownTab === "integrations" ? <IntegrationsTab preloadedSlackStatus={preloadedSlackStatus} /> : null}
-      {shownTab === "booking" ? (
-        <SectionErrorBoundary sectionName="Booking provider">
-          {booking ? (
-            <BookingProviderCard
-              status={booking}
-              calendlyStatus={calendlyStatus}
-              provider={provider === "calendly" || provider === "calvana" ? provider : null}
-              onBrowse={(next) => writeTabToUrl("booking", next)}
-            />
-          ) : (
-            <IntegrationCardSkeleton label="Loading booking provider" />
-          )}
-        </SectionErrorBoundary>
-      ) : null}
       {shownTab === "business-day" ? (
         <SectionErrorBoundary sectionName="business day">
           <BusinessDayCard />

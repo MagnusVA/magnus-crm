@@ -1,3 +1,4 @@
+import { bookedProgramLabel } from "../../../lib/meeting-program";
 import type { Doc, Id } from "../../_generated/dataModel";
 import { buildCallsSummary, type getCallsSummary } from "../../reports/calls";
 import { REPORT_ADMIN_ROLES } from "../../reports/lib/access";
@@ -35,7 +36,7 @@ export const CALL_MEETING_COLUMNS = [
   "scheduled_at_ms", "duration_minutes", "status", "created_at_ms",
   "rescheduled_from_meeting_id", "held_marked_at_ms", "no_show_marked_at_ms",
   "no_show_source", "no_show_reason", "call_classification", "booking_program_id",
-  "booking_program_name", "lead_name",
+  "booking_program_name", "booking_program_mapping_status", "lead_name",
 ] as const;
 export const CALL_EVIDENCE_COLUMNS = [
   "report_closer_id", "report_moved", "report_rebooked", "report_deal_outcome",
@@ -174,7 +175,7 @@ export function buildWarehouseCallFacts(tenantId: Id<"tenants">, rows: SqlRow[],
       return {
         ...proof, meeting, ...callState(meeting, proof, now),
         closerName: closer ? getUserDisplayName(closer) : "Removed closer",
-        programName: meeting.bookingProgramName ?? "Unknown program",
+        programName: bookedProgramLabel(meeting) ?? "Unknown program",
       };
     }),
   };

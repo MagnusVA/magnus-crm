@@ -34,7 +34,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-async function fixture() {
+async function fixture({ direct = false } = {}) {
   const h = await bookingHarness({ transactionLimits: true });
   const { t, tenantId, admin } = h;
   const programId = await admin.mutation(api.tenantPrograms.mutations.upsertProgram, {
@@ -45,6 +45,7 @@ async function fixture() {
     name: "Gold",
     linkCode: "gold-vip",
   });
+  const destinationNames = direct ? ["blue", "gold", "direct"] : ["blue", "gold"];
   const rawCatalog: Record<string, unknown> = {
     "/members": [
       {
@@ -56,7 +57,7 @@ async function fixture() {
         pickable: true,
       },
     ],
-    "/calendars": ["blue", "gold"].map((name) => ({
+    "/calendars": destinationNames.map((name) => ({
       id: `cal_${name}`,
       name,
       active: true,
@@ -68,14 +69,14 @@ async function fixture() {
       {
         id: "frm_strategy",
         name: "Strategy",
-        calendar_ids: ["cal_blue", "cal_gold"],
+        calendar_ids: destinationNames.map((name) => `cal_${name}`),
         booking_link: `${routingUrl}?route=shared&UTM_SOURCE=old&utm_source=duplicate&utm_medium=old&UtM_Campaign=old&utm_term=old&utm_content=old&email=old%40example.com#details`,
       },
       {
         id: "frm_sam",
         name: "Sam's link",
         booking_link: `${personalUrl}?UtM_CoNtEnT=old`,
-        calendar_ids: ["cal_blue"],
+        calendar_ids: [direct ? "cal_direct" : "cal_blue"],
       },
       {
         id: "frm_return",
@@ -157,6 +158,7 @@ async function fixture() {
         calendars: [
           { calendarId: "cal_blue", programId },
           { calendarId: "cal_gold", programId: secondProgramId },
+          ...(direct ? [{ calendarId: "cal_direct", programId: null }] : []),
         ],
         forms: [
           { formId: "frm_strategy", purpose: "routing", shared: true, teamIds: [] },
@@ -314,20 +316,49 @@ describe("DM portal Calvana links", () => {
     });
     expect(await h.admin.query(api.linkPortal.copyQueries.listRecentCopyEvents, {})).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ eventTypeName: "Strategy", bookingProgramName: "Chosen on booking" }),
+        expect.objectContaining({ eventTypeName: "Strategy", bookingProgramName: "No fixed program" }),
         expect.objectContaining({ eventTypeName: "Sam's link", bookingProgramName: "Blue" }),
       ]),
     );
   });
 
-  it("credits distinct prospects who book different programs from the same issued URL", async () => {
-    const h = await fixture();
+  it("labels a Direct personal link and copies DM tracking without requiring a program code", async () => {
+    const h = await fixture({ direct: true });
+    const { calvanaForms } = await h.bootstrap();
+    expect(calvanaForms).toMatchObject([
+      { formId: "frm_strategy", purpose: "routing", direct: "mixed" },
+      { formId: "frm_sam", purpose: "personal", direct: "only", hostName: "Sam" },
+    ]);
+    expect(calvanaForms[1].programName).toBeUndefined();
+
+    const personal = new URL((await h.copy({ formId: "frm_sam", dmCloserId: h.southSetterId })).url);
+    expect(personal.origin + personal.pathname).toBe(personalUrl);
+    expect(Object.fromEntries(personal.searchParams)).toEqual({
+      utm_source: "south",
+      utm_medium: "jose",
+      utm_campaign: tags.utm_campaign,
+    });
+    const copies = await h.copies();
+    expect(copies).toMatchObject([
+      { calvanaFormId: "frm_sam", linkHostUserId: h.closerId, dmCloserId: h.southSetterId },
+    ]);
+    expect(copies[0].bookingProgramId).toBeUndefined();
+    expect(await h.admin.query(api.linkPortal.copyQueries.listRecentCopyEvents, {})).toMatchObject([
+      { eventTypeName: "Sam's link", bookingProgramName: "No fixed program" },
+    ]);
+  });
+
+  it("credits distinct prospects across fixed and Direct destinations from the same issued URL", async () => {
+    const h = await fixture({ direct: true });
     const { tenantId, t } = h;
     const { url } = await h.copy();
+    expect(await h.admin.query(api.linkPortal.copyQueries.listRecentCopyEvents, {})).toMatchObject([
+      { eventTypeName: "Strategy", bookingProgramName: "No fixed program" },
+    ]);
     const urlParams = Object.fromEntries(new URL(url).searchParams);
-    for (const [offset, color] of ["blue", "gold"].entries()) {
-      const eventId = `evt_${color}`;
-      const subjectId = `bkg_${color}`;
+    for (const [offset, destination] of ["blue", "gold", "direct"].entries()) {
+      const eventId = `evt_${destination}`;
+      const subjectId = `bkg_${destination}`;
       const type = "booking.created";
       const start = NOW + 86_400_000 + offset * 3_600_000;
       const raw = JSON.stringify({
@@ -349,9 +380,9 @@ describe("DM portal Calvana links", () => {
             start_at: iso(start),
             end_at: iso(start + 3_600_000),
             form: { id: "frm_strategy" },
-            calendar: { id: `cal_${color}` },
+            calendar: { id: `cal_${destination}` },
             host: { id: "mem_sam" },
-            prospect: { id: `pro_${color}`, email: `${color}@example.com` },
+            prospect: { id: `pro_${destination}`, email: `${destination}@example.com` },
             url_params: urlParams,
           },
         },
@@ -385,18 +416,35 @@ describe("DM portal Calvana links", () => {
       meetings: await db.query("meetings").take(3),
       credits: await db.query("dealAttributions").take(10),
     }));
-    expect(state.leads.map(({ email }) => email).sort()).toEqual(["blue@example.com", "gold@example.com"]);
-    expect(state.meetings).toMatchObject([
-      { bookingProgramId: h.programId, utmParams: tags, attributionResolution: "mapped" },
-      { bookingProgramId: h.secondProgramId, utmParams: tags, attributionResolution: "mapped" },
+    expect(state.leads.map(({ email }) => email).sort()).toEqual([
+      "blue@example.com", "direct@example.com", "gold@example.com",
     ]);
+    expect(state.meetings).toMatchObject([
+      {
+        bookingProgramId: h.programId,
+        bookingProgramMappingStatus: "mapped",
+        utmParams: tags,
+        attributionResolution: "mapped",
+      },
+      {
+        bookingProgramId: h.secondProgramId,
+        bookingProgramMappingStatus: "mapped",
+        utmParams: tags,
+        attributionResolution: "mapped",
+      },
+      { bookingProgramMappingStatus: "direct", utmParams: tags, attributionResolution: "mapped" },
+    ]);
+    expect(state.meetings[2].bookingProgramId).toBeUndefined();
+    expect(state.meetings[2].bookingProgramName).toBeUndefined();
     const dmCredits = state.credits.filter(({ role }) => role === "dm_closer");
     expect(dmCredits.map(({ source }) => source)).toEqual([
       { kind: "booking_utm", dmCloserId: h.dmCloserId },
       { kind: "booking_utm", dmCloserId: h.dmCloserId },
+      { kind: "booking_utm", dmCloserId: h.dmCloserId },
     ]);
-    expect(new Set(dmCredits.map(({ opportunityId }) => opportunityId)).size).toBe(2);
+    expect(new Set(dmCredits.map(({ opportunityId }) => opportunityId)).size).toBe(3);
     expect(state.credits.filter(({ role }) => role === "dm_team").map(({ teamId }) => teamId)).toEqual([
+      h.northId,
       h.northId,
       h.northId,
     ]);

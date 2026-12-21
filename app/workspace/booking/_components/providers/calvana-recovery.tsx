@@ -29,7 +29,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { LABEL } from "@/app/workspace/team/_components/team-ui";
 import { formatCalendlyLastRefresh } from "@/lib/calendly-connection-status";
 import { getErrorMessage } from "@/lib/errors";
-import { NoteLine } from "../settings-ui";
+import { NoteLine } from "@/app/workspace/settings/_components/settings-ui";
 
 type Item = FunctionReturnType<typeof api.calvana.recovery.list>[number];
 type Details = NonNullable<FunctionReturnType<typeof api.calvana.recovery.review>>;

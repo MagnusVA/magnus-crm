@@ -133,6 +133,7 @@ export async function callsReportFixture() {
         leadName: "Person",
         bookingProgramId: programId,
         bookingProgramName: "Coaching",
+        bookingProgramMappingStatus: "mapped",
         ...fields,
       });
     const hostChanged = await meeting(won, {

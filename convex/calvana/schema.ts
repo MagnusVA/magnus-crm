@@ -52,7 +52,9 @@ export type Catalog = Infer<typeof catalog>;
 
 export const mappings = v.object({
   hosts: v.array(v.object({ memberId: v.string(), userId: v.id("users") })),
-  calendars: v.array(v.object({ calendarId: v.string(), programId: v.id("tenantPrograms") })),
+  // A missing row means setup is incomplete. Only an explicit null means
+  // a single-host Direct call whose program is chosen on the call or sale.
+  calendars: v.array(v.object({ calendarId: v.string(), programId: v.union(v.id("tenantPrograms"), v.null()) })),
   forms: v.array(
     v.object({
       formId: v.string(),
@@ -89,6 +91,7 @@ export const calvanaTables = {
     key: v.string(),
     routeHash: v.string(),
     catalog,
+    catalogReadAt: v.optional(v.number()),
     expiresAt: v.number(),
     // Only until endpoint creation is acknowledged. Replay must send the identical callback.
     sealedCallback: v.optional(v.string()),
@@ -117,6 +120,7 @@ export const calvanaTables = {
     connectedAt: v.number(),
     verifiedAt: v.optional(v.number()),
     checkedAt: v.number(),
+    lastGoodCatalogAt: v.optional(v.number()),
     error: v.optional(v.string()),
     catalog,
     mappings: v.optional(mappings),
@@ -147,7 +151,19 @@ export const calvanaTables = {
     changedAt: v.number(),
     reason: v.union(v.literal("connection"), v.literal("setup"), v.literal("switch"), v.literal("pause")),
     mappings: v.optional(mappings),
-  }).index("by_tenantId_and_changedAt", ["tenantId", "changedAt"]),
+    // Capture only the approved routing edges. No URLs, questions or credentials.
+    routes: v.optional(v.object({
+      workspaceId: v.string(),
+      generation: v.number(),
+      forms: v.array(v.object({ id: v.string(), calendars: v.array(v.string()) })),
+      calendars: v.array(v.object({ id: v.string(), hosts: v.array(v.string()) })),
+    })),
+    invalidatedAt: v.optional(v.number()),
+  })
+    .index("by_tenantId_and_changedAt", ["tenantId", "changedAt"])
+    .index("by_tenantId_and_invalidatedAt", ["tenantId", "invalidatedAt"])
+    .index("by_tenantId_and_reason_and_changedAt", ["tenantId", "reason", "changedAt"])
+    .index("by_tenantId_and_reason_and_version", ["tenantId", "reason", "version"]),
 
   // Calendly deliveries require invitee URIs. Calvana has neither invitees nor
   // one event per slot, so its receipt key is the provider's immutable event ID.
@@ -173,7 +189,9 @@ export const calvanaTables = {
         beforeHost: v.optional(v.string()),
         after: v.optional(v.number()),
         afterHost: v.optional(v.string()),
+        afterCloser: v.optional(v.string()),
         program: v.optional(v.string()),
+        setupVersion: v.optional(v.number()),
         status: v.optional(v.string()),
         requiresOwner: v.boolean(),
       }),

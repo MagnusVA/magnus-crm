@@ -550,6 +550,45 @@ it("onboards the owner only after the signed workspace test and stores a live re
   ]);
 });
 
+it.each([false, true])("keeps the newest catalog and its approval during key verification (reapproved: %s)", async (reapproved) => {
+  const f = await fixture();
+  const remote = fakeCalvana();
+  await f.connect();
+  vi.setSystemTime(NOW + 1000);
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+  expect(await f.connection()).toMatchObject({
+    checkedAt: NOW, lastGoodCatalogAt: NOW, verifiedAt: NOW + 1000,
+  });
+  await f.activateCloser();
+  await f.save();
+  vi.setSystemTime(NOW + 2000);
+  await f.connect(REPLACEMENT_KEY);
+  vi.setSystemTime(NOW + 3000);
+  remote.form.updated_at = new Date(Date.now()).toISOString();
+  await f.admin.action(connections.refresh);
+  const fresh = (await f.connection())!;
+  expect(fresh.approvedAt).toBeUndefined();
+  if (reapproved) await f.save();
+  vi.setSystemTime(NOW + 4000);
+  expect(await deliver(f.t, remote.endpoints[1])).toBe(204);
+  const replacement = (await f.connection())!;
+  expect(replacement).toMatchObject({
+    generation: 2,
+    checkedAt: NOW + 3000,
+    lastGoodCatalogAt: NOW + 3000,
+    verifiedAt: NOW + 4000,
+    catalog: fresh.catalog,
+  });
+  expect(replacement.approvedAt).toBe(reapproved ? NOW + 3000 : undefined);
+  if (reapproved) {
+    const latest = await f.t.run(({ db }) => db.query("bookingProviderChanges")
+      .withIndex("by_tenantId_and_reason_and_changedAt", (q) => q.eq("tenantId", f.tenantId).eq("reason", "setup"))
+      .order("desc").first());
+    expect(latest?.changedAt).toBe(NOW + 3000);
+    expect(latest?.invalidatedAt).toBeUndefined();
+  }
+});
+
 it("isolates pending and verified workspace claims and retains the live key until replacement verification", async () => {
   const f = await fixture();
   const remote = fakeCalvana();
@@ -650,7 +689,7 @@ it("replays webhook creation after its response is lost and still requires the s
   expect(await f.connection()).toMatchObject({ endpointId: endpoint.id, generation: 1 });
 });
 
-it("requires every form destination to resolve to a program and an active closer from the workspace", async () => {
+it("requires every form destination to have an assignment and an active closer from the workspace", async () => {
   const f = await fixture();
   const remote = fakeCalvana();
   await f.connect();
@@ -670,6 +709,60 @@ it("requires every form destination to resolve to a program and an active closer
   ).rejects.toThrow("Connect every available host on secondary");
   await f.activateCloser();
   expect((await f.status()).calvana).toMatchObject({ ready: true });
+});
+
+it("allows a mixed routing form with explicit Direct and fixed single-host destinations", async () => {
+  const f = await fixture();
+  const remote = fakeCalvana();
+  await f.connect();
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+  await f.activateCloser();
+  const mixed = {
+    ...f.mappings,
+    calendars: [f.mappings.calendars[0], { calendarId: "cal_secondary", programId: null }],
+  };
+  const reports = () => f.t.run(async ({ db }) => (await db.get("tenants", f.tenantId))!.analyticsReports);
+  await f.t.run(({ db }) => db.patch("tenants", f.tenantId, { analyticsReports: ["scorecard"] }));
+  const version = await f.save(mixed);
+  expect((await f.status()).calvana).toMatchObject({ ready: true, mappings: mixed });
+  expect(await reports()).toEqual(["scorecard"]);
+  await f.admin.mutation(settings.select, { provider: "calvana", expectedVersion: version });
+  expect(await reports()).toEqual([]);
+
+  await f.save({ ...mixed, forms: [{ ...mixed.forms[0], purpose: "program" }] });
+  expect((await f.status()).calvana).toMatchObject({
+    ready: false,
+    issue: expect.stringMatching(/program.*Direct/i),
+  });
+  await f.save({ ...mixed, calendars: mixed.calendars.slice(0, 1) });
+  expect((await f.status()).calvana).toMatchObject({ ready: false, issue: expect.stringContaining("secondary") });
+});
+
+it("rejects a pooled Direct calendar and stops offering it if an approved calendar gains a second host", async () => {
+  const f = await fixture();
+  const remote = fakeCalvana();
+  await f.connect();
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+  await f.activateCloser();
+  const mixed = {
+    ...f.mappings,
+    calendars: [f.mappings.calendars[0], { calendarId: "cal_secondary", programId: null }],
+  };
+  await f.save(mixed);
+  const conn = (await f.connection())!;
+  await f.t.run(({ db }) => db.patch("calvanaConnections", conn._id, {
+    catalog: {
+      ...conn.catalog,
+      calendars: conn.catalog.calendars.map((calendar) =>
+        calendar.id === "cal_secondary" ? { ...calendar, hosts: ["mem_primary", "mem_secondary"] } : calendar,
+      ),
+    },
+  }));
+  expect((await f.status()).calvana).toMatchObject({
+    ready: false,
+    issue: expect.stringMatching(/Direct.*one host/i),
+  });
+  await expect(f.save(mixed)).rejects.toThrow(/Direct.*one host/i);
 });
 
 it("versions switches in both directions and rejects paused or stale booking requests", async () => {

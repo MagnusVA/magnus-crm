@@ -107,7 +107,13 @@ export async function recordProviderChange(
   tenant: Doc<"tenants">,
   userId: Id<"users">,
   reason: Doc<"bookingProviderChanges">["reason"],
-  options: { selected?: BookingProvider; paused?: boolean; mappings?: Mappings } = {},
+  options: {
+    selected?: BookingProvider;
+    paused?: boolean;
+    mappings?: Mappings;
+    routes?: Doc<"bookingProviderChanges">["routes"];
+    resetReports?: boolean;
+  } = {},
 ) {
   const version = (tenant.bookingProviderVersion ?? 0) + 1;
   const previous = selectedProvider(tenant);
@@ -119,7 +125,7 @@ export async function recordProviderChange(
     bookingProviderVersion: version,
     newBookingsPaused: paused,
     // Reports use their existing live source until warehouse parity is verified.
-    ...(options.selected === "calvana" ? { analyticsReports: [] } : {}),
+    ...(options.selected === "calvana" || options.resetReports ? { analyticsReports: [] } : {}),
   });
   await ctx.db.insert("bookingProviderChanges", {
     tenantId: tenant._id,
@@ -131,6 +137,7 @@ export async function recordProviderChange(
     reason,
     version,
     mappings: options.mappings,
+    routes: options.routes,
   });
   return version;
 }

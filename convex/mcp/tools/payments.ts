@@ -1,3 +1,4 @@
+import { paymentProgramId } from "../../../lib/meeting-program";
 import { v, type Infer } from "convex/values";
 import { internal } from "../../_generated/api";
 import type { Doc, Id } from "../../_generated/dataModel";
@@ -114,7 +115,9 @@ async function resolvePayment(ctx: MutationCtx, me: McpUser, input: PaymentInput
       .first();
   } else {
     const bookedId =
-      ("meeting" in target ? target.meeting.bookingProgramId : undefined) ?? deal?.firstBookingProgramId;
+      "meeting" in target
+        ? paymentProgramId(target.meeting, deal?.firstBookingProgramId)
+        : deal?.firstBookingProgramId;
     program = bookedId ? await ctx.db.get("tenantPrograms", bookedId) : null;
   }
   if (!program || program.tenantId !== me.tenantId || program.archivedAt !== undefined) {

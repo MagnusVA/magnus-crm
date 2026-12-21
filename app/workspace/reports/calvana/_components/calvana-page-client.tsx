@@ -102,19 +102,11 @@ export function CalvanaPageClient() {
 
   if (!allowed) return <CalvanaUnavailable title="Calvana reports need report access." />;
   if (status === undefined) return <ReportsLoading />;
-  if (status === null) {
+  if (!status?.enabled) {
     return (
       <CalvanaUnavailable title="Calvana reporting is off.">
-        It needs a connected Calvana workspace with analytics turned on in the Calvana settings, after an
-        owner or admin approves whole-workspace visibility. Magnus reports don&apos;t change either way.
-      </CalvanaUnavailable>
-    );
-  }
-  if (!status.enabled) {
-    return (
-      <CalvanaUnavailable title="Calvana reporting is off.">
-        An owner or admin turns it on in the Calvana settings after approving whole-workspace visibility.
-        Magnus reports don&apos;t change either way.
+        An owner or admin can enable analytics for the whole Calvana workspace on the Review step
+        of Calvana setup in Booking → Providers. Magnus reports don&apos;t change either way.
       </CalvanaUnavailable>
     );
   }

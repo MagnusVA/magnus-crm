@@ -1,3 +1,5 @@
+import type { FunctionReturnType } from "convex/server";
+import type { api } from "@/convex/_generated/api";
 import { CELL_ISSUE_LABEL } from "@/convex/lib/bookingSetup/coverage";
 import {
   SCHEDULING_MODES,
@@ -93,4 +95,26 @@ export function routesLine(access: TeamAccess, usesShared: boolean) {
   if (access.ownRoutes === 0) return usesShared ? "Shared links only" : "No routes and no Shared";
   const routes = `${access.ownRoutes} own ${access.ownRoutes === 1 ? "route" : "routes"}`;
   return usesShared ? routes : `Own routes only · ${access.ownRoutes}`;
+}
+
+type ProviderStatus = FunctionReturnType<typeof api.calvana.settings.status>;
+export type CalvanaPortalForm = NonNullable<ProviderStatus["calvana"]>["portalForms"][number];
+
+/**
+ * What a team's DM closers get while Calvana takes new bookings: the portal's
+ * form labels for the team (never URLs), or why they get none. Null when
+ * Calendly takes new bookings or the provider status isn't readable, so the
+ * Calendly program × lane view stays as it is.
+ */
+export type CalvanaTeamLinks =
+  | { state: "paused" }
+  | { state: "not_ready"; issue: string | null }
+  | { state: "ready"; forms: CalvanaPortalForm[] };
+
+export function calvanaTeamLinks(status: ProviderStatus | undefined, teamId: string): CalvanaTeamLinks | null {
+  if (status?.selected !== "calvana") return null;
+  if (status.paused) return { state: "paused" };
+  const { calvana } = status;
+  if (!calvana || (!calvana.ready && !calvana.portalForms.length)) return { state: "not_ready", issue: calvana?.issue ?? null };
+  return { state: "ready", forms: calvana.portalForms.filter((form) => form.teamIds.some((id) => id === teamId)) };
 }

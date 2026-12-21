@@ -9,9 +9,20 @@ import { toast } from "sonner";
 import posthog from "@/lib/posthog-browser";
 import { reportClientError } from "@/lib/observability/report-client-error";
 
+import { useBookingView } from "./booking-sections";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import {
@@ -98,6 +109,7 @@ export function ProgramFormDialog({
   onOpenChange,
   program,
 }: ProgramFormDialogProps) {
+  const { provider } = useBookingView();
   const ids = useId();
   const isEdit = !!program;
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -289,11 +301,14 @@ export function ProgramFormDialog({
                   invalid={fieldState.invalid}
                   error={fieldState.error}
                   description={
-                    program?.linkCode
-                      ? "Closer links send it as utm_content. Changing a code means links already sent with the old code book without a program."
+                    (provider === "calvana"
+                      ? "Personal links for a fixed program send this as utm_content. Direct calls skip this code."
+                      : "Closer links send this as utm_content.") +
+                    (program?.linkCode
+                      ? " Calendly links with the old code will book without a program if you change it."
                       : program
-                        ? "Optional. Closer links send it as utm_content."
-                        : "Optional. Closer links send it as utm_content. Left blank, it’s made from the name."
+                        ? " This is optional."
+                        : " Leave it blank to generate a code from the name.")
                   }
                 >
                   <Input
@@ -322,5 +337,83 @@ export function ProgramFormDialog({
         </form>
       </DialogContent>
     </Dialog>
+  );
+}
+
+type ProgramIdentity = { _id: Id<"tenantPrograms">; name: string };
+
+export function useRestoreProgram() {
+  const restoreProgram = useMutation(api.tenantPrograms.mutations.restoreProgram);
+
+  return async function restore(program: ProgramIdentity) {
+    try {
+      await restoreProgram({ programId: program._id });
+      posthog.capture("program_restored", { programId: program._id });
+      toast.success(`${program.name} restored`);
+    } catch (error) {
+      reportClientError(error, { flow: "booking_program_restore" });
+      toast.error(getErrorMessage(error, "Couldn't restore this program."));
+    }
+  };
+}
+
+export function ArchiveProgramDialog({ program, onDone }: { program: ProgramIdentity | null; onDone: () => void }) {
+  const archiveProgram = useMutation(api.tenantPrograms.mutations.archiveProgram);
+  const restoreProgram = useMutation(api.tenantPrograms.mutations.restoreProgram);
+  const [busy, setBusy] = useState(false);
+
+  async function confirm() {
+    if (!program) return;
+    const programId = program._id;
+    setBusy(true);
+    try {
+      await archiveProgram({ programId });
+      posthog.capture("program_archived", { programId });
+      toast.success(`${program.name} archived`, {
+        description: "Existing payments and reports keep this program.",
+        action: {
+          label: "Undo",
+          onClick: () => {
+            restoreProgram({ programId }).catch((error: unknown) => {
+              reportClientError(error, { flow: "booking_program_archive_undo" });
+              toast.error(getErrorMessage(error, "Couldn't undo that change."));
+            });
+          },
+        },
+      });
+      onDone();
+    } catch (error) {
+      reportClientError(error, { flow: "booking_program_archive" });
+      toast.error(getErrorMessage(error, "Couldn't archive this program."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <AlertDialog open={program !== null} onOpenChange={(open) => !open && onDone()}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Archive {program?.name}?</AlertDialogTitle>
+          <AlertDialogDescription>
+            This affects both schedulers. Links for this program will stop working in the portal, and Calvana
+            forms using it will need a new assignment. Existing payments and reports keep the program.
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
+          <AlertDialogAction
+            variant="destructive"
+            disabled={busy}
+            onClick={(event) => {
+              event.preventDefault();
+              void confirm();
+            }}
+          >
+            Archive
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }

@@ -1,7 +1,9 @@
 import Link from "next/link";
+import { FileTextIcon } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { CalendlyDot } from "@/app/workspace/booking/_components/calendly-dot";
-import { ACCESS_TIP, ACCESS_TONE, ACCESS_WORD, type LaneAccess, type ProgramAccess } from "./team-access";
+import { ACCESS_TIP, ACCESS_TONE, ACCESS_WORD, type CalvanaPortalForm, type LaneAccess, type ProgramAccess } from "./team-access";
 import { HelpTip, LABEL } from "../team-ui";
 
 const ROW = "grid grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_minmax(0,1fr)] items-start gap-2.5 px-3 py-[7px] text-[13px]";
@@ -83,5 +85,35 @@ export function GetsRows({
         </div>
       ))}
     </div>
+  );
+}
+
+/**
+ * The Calvana forms a team's DM closers see in the portal, by label only:
+ * the portal builds each link when they copy it.
+ */
+export function CalvanaFormRows({ forms }: { forms: readonly CalvanaPortalForm[] }) {
+  return (
+    <ul aria-label="Calvana booking forms">
+      {forms.map((form) => {
+        const detail = [
+          form.programName === form.name ? undefined : form.programName,
+          form.hostName ? `Book with ${form.hostName}` : undefined,
+          form.purpose === "routing" && !form.programName && !form.direct ? "Program chosen at booking" : undefined,
+        ].filter(Boolean).join(" · ");
+        return (
+          <li key={form.formId} className="flex items-start gap-2 border-t border-border px-3 py-[7px] text-[13px] first:border-t-0">
+            <FileTextIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 flex-1">
+              <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="font-medium [overflow-wrap:anywhere]">{form.name}</span>
+                {form.direct ? <Badge variant="muted">{form.direct === "only" ? "Direct" : "Program or Direct"}</Badge> : null}
+              </span>
+              {detail ? <small className="block text-[12px] text-muted-foreground [overflow-wrap:anywhere]">{detail}</small> : null}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
   );
 }

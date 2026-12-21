@@ -109,7 +109,7 @@ export function ProgramLinkCodesCard({ programs }: { programs: ProgramRow[] }) {
                     <p className="text-[12px] text-muted-foreground">
                       Lowercase letters, numbers and dashes.
                       {program.linkCode
-                        ? " Changing a code means links already sent with the old code book without a program."
+                        ? " Calendly links with the old code will book without a program if you change it."
                         : null}
                     </p>
                   </form>

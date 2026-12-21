@@ -1,3 +1,4 @@
+import { bookedProgramLabel } from "../../lib/meeting-program";
 import { getTenantBusinessDay } from "../lib/tenantBusinessDay";
 import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
@@ -279,9 +280,7 @@ async function enrichBookedCallRows(
       durationMinutes: meeting.durationMinutes,
       meetingStatus: meeting.status,
       programName:
-        meeting.bookingProgramName ??
-        opportunity?.firstBookingProgramName ??
-        null,
+        bookedProgramLabel(meeting, opportunity?.firstBookingProgramName) ?? null,
       opportunityId: meeting.opportunityId,
       dealPosition: deal?.position ?? null,
       dealSystemLoss: deal?.systemLoss ?? null,

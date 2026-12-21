@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import Link from "next/link";
+import { CalendlyLink as Link } from "@/app/workspace/booking/_components/booking-sections";
 import { useMutation } from "convex/react";
 import posthog from "@/lib/posthog-browser";
 import { toast } from "sonner";
@@ -16,10 +16,9 @@ import { reportClientError } from "@/lib/observability/report-client-error";
 import { cn } from "@/lib/utils";
 import { eventTypeFacts, linkIssue, modeLabel, modeOf, SCHEDULING_MODES, type CoverageProgram, type CoverageTeam } from "../booking-model";
 import { CoverageHalf, EventTypeMark } from "../coverage-cell";
-import { ProgramFormDialog } from "../program-form-dialog";
+import { ArchiveProgramDialog, ProgramFormDialog } from "../program-form-dialog";
 import { useCoverage } from "./coverage-context";
 import { eventTypesOfProgram, ISSUE_WORD, looksLikeEventTypeName, plural, usesSharedDelta } from "./coverage-model";
-import { ArchiveProgramDialog } from "./coverage-matrix";
 
 const H3 = "mb-2.5 flex items-center gap-2 font-condensed text-[11px] leading-none font-semibold tracking-[0.14em] text-muted-foreground uppercase";
 const TH = "border-b border-border px-2 py-1.5 text-left font-condensed text-[11px] leading-none font-semibold tracking-[0.14em] text-muted-foreground uppercase";

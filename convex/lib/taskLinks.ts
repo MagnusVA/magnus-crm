@@ -59,7 +59,7 @@ export async function returnTarget(
   if (provider === "calvana") {
     const form = await returnForm(ctx, deal, closerId);
     if (!form)
-      throw new ConvexError("Set up a Calvana return form for this closer and program in Integrations.");
+      throw new ConvexError("Set up a Calvana return form for this closer in Booking → Hosts & links.");
     return { base: form.url, formId: form.formId, closerId, version };
   }
   if (!closer.personalEventTypeUri) {

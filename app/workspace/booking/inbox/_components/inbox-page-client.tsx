@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
-import Link from "next/link";
+import { CalendlyLink as Link } from "@/app/workspace/booking/_components/booking-sections";
 import { useMutation, useQuery } from "convex/react";
 import { format, formatDistanceToNowStrict } from "date-fns";
 import { CheckIcon } from "lucide-react";

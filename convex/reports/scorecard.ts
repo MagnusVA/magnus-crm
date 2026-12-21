@@ -63,8 +63,15 @@ function firstPaymentsByDeal(facts: ScorecardFacts) {
 // no booked program, so it counts for the program its first payment sold.
 function winners(facts: ScorecardFacts, range: ResolvedAnalyticsRange, filters: ScorecardFilters) {
   const firstPayments = filters.programId ? firstPaymentsByDeal(facts) : null;
-  return [...new Map(facts.deals.filter(d => inRange(d.paymentReceivedAt, range) &&
-    (!filters.programId || (d.firstBookingProgramId ?? firstPayments?.get(d._id)?.programId) === filters.programId)).map(d => [d._id, d])).values()];
+  const deals = facts.deals.filter((deal) => {
+    if (!inRange(deal.paymentReceivedAt, range)) return false;
+    if (!filters.programId) return true;
+    // Direct is an intentional booking without a program. A later sale
+    // counts toward revenue but cannot move it into a booked cohort.
+    if (deal.firstBookingProgramMappingStatus === "direct") return false;
+    return (deal.firstBookingProgramId ?? firstPayments?.get(deal._id)?.programId) === filters.programId;
+  });
+  return [...new Map(deals.map((deal) => [deal._id, deal])).values()];
 }
 export function buildFunnel(facts: ScorecardFacts, range: ResolvedAnalyticsRange, filters: ScorecardFilters, lifecycle: LifecycleCounts = emptyLifecycle()): FunnelOutput {
   const payments = selectedPayments(facts, range, filters);

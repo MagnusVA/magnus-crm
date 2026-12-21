@@ -21,21 +21,20 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { TranslatableText } from "@/components/translatable-text";
 import { CARD, LABEL, plural } from "@/app/workspace/team/_components/team-ui";
+import { PROVIDER_NAME } from "@/lib/booking-setup/navigation";
+import type { BookingProvider as Provider } from "@/convex/calvana/schema";
 import { useNow } from "@/hooks/use-now";
 import { formatCalendlyLastRefresh } from "@/lib/calendly-connection-status";
 import { getErrorMessage } from "@/lib/errors";
 import { cn } from "@/lib/utils";
 import { SectionErrorBoundary } from "@/app/workspace/_components/section-error-boundary";
-import { IntegrationCardSkeleton } from "../settings-skeleton";
-import { FACT_FIGURE, NoteLine } from "../settings-ui";
+import { IntegrationCardSkeleton } from "@/app/workspace/settings/_components/settings-skeleton";
+import { FACT_FIGURE, NoteLine } from "@/app/workspace/settings/_components/settings-ui";
 import { CalendlyConnection } from "./calendly-connection";
 import { CalvanaConnection } from "./booking-provider-calvana";
-import type { CalendlyStatus } from "./integration-status";
+import type { CalendlyStatus } from "@/app/workspace/settings/_components/integrations/integration-status";
 
 export type ProviderStatus = FunctionReturnType<typeof api.calvana.settings.status>;
-export type Provider = "calendly" | "calvana";
-
-export const PROVIDER_NAME: Record<Provider, string> = { calendly: "Calendly", calvana: "Calvana" };
 
 function readiness(status: ProviderStatus, provider: Provider): { ready: boolean; line: string } {
   if (provider === "calendly") {
@@ -86,7 +85,7 @@ export function BookingProviderCard({
   return (
     <div className="grid gap-3.5">
       {status.selected ? (
-        <BookingRouting status={status} selected={status.selected} focused={focused} />
+        <BookingRouting status={status} selected={status.selected} focused={focused} onSelected={onBrowse} />
       ) : null}
       <div className="grid items-start gap-3.5 @4xl:grid-cols-[14rem_minmax(0,1fr)]">
         <nav
@@ -99,7 +98,7 @@ export function BookingProviderCard({
             return (
               <a
                 key={provider}
-                href={`?tab=booking&provider=${provider}`}
+                href={`?provider=${provider}`}
                 aria-current={current ? "page" : undefined}
                 className={cn(
                   "relative grid min-w-0 gap-1 px-4 py-3.5 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
@@ -152,10 +151,12 @@ function BookingRouting({
   status,
   selected,
   focused,
+  onSelected,
 }: {
   status: ProviderStatus;
   selected: Provider;
   focused: Provider;
+  onSelected: (provider: Provider) => void;
 }) {
   const verifyCalendly = useAction(api.calendly.healthCheck.verifyForSwitch);
   const verifyCalvana = useAction(api.calvana.connections.refresh);
@@ -187,6 +188,7 @@ function BookingRouting({
     try {
       await (target === "calendly" ? verifyCalendly({}) : verifyCalvana({}));
       await select({ provider: target, expectedVersion: preview.version, confirmation: review.confirmation });
+      onSelected(target);
       toast.success(
         status.paused
           ? `${PROVIDER_NAME[target]} selected. New bookings are still paused.`

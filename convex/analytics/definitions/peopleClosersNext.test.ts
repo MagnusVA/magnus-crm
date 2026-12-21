@@ -19,8 +19,8 @@ afterEach(() => vi.useRealTimers());
 
 describe("People closers aggregate candidate", () => {
   it("keeps the raw closers' exact SQL and serves the panel from the switch's build only", () => {
-    // Captured before exporting the shared fragment, so formatting changes fail too.
-    expect(createHash("sha256").update(callFactsSql).digest("hex")).toBe("da7d3c8a62bb99b69a4b1adb8a6ff1f4159e1bdf7558a44e334233b02a8ab970");
+    // Pinned with the Direct mapping column. The shared joins must stay byte-for-byte stable.
+    expect(createHash("sha256").update(callFactsSql).digest("hex")).toBe("dd40161de669bfb728327791a6849ccb5544f1bd8b9377a2f8e0c6a434c4d83f");
     expect(callFactsSql).toContain(callEvidenceJoinsSql);
     expect(peopleClosers.sql({ tenantId: "test" as Id<"tenants">, filters: { memberId: null }, range }).meetings.sql).toBe(callFactsSql);
     expect(getReportDefinition(peopleSlot("closers", "aggregate").id)).toBe(peopleClosersNext);
@@ -39,7 +39,11 @@ describe("People closers aggregate candidate", () => {
   it("matches the live roster and member answers with signed gaps, payment-only closers, ties and case-sensitive currencies", async () => {
     const f = await callsReportFixture();
     const tiedDeals = await f.t.run(async ctx => {
-      await ctx.db.patch("meetings", f.hostChanged, { heldMarkedAt: from + DAY + 28.5 * 60000 });
+      await ctx.db.patch("meetings", f.hostChanged, {
+        heldMarkedAt: from + DAY + 28.5 * 60000, bookingProvider: "calvana",
+        calendlyEventUri: undefined, calendlyInviteeUri: undefined,
+        bookingProgramId: undefined, bookingProgramName: undefined, bookingProgramMappingStatus: "direct",
+      });
       await ctx.db.patch("meetings", f.moved, { heldMarkedAt: to + DAY });
       const originalCredit = (await ctx.db.query("dealAttributions").withIndex("by_tenantId_and_meetingId", q => q.eq("tenantId", f.tenantId).eq("meetingId", f.hostChanged)).first())!;
       const { _id: creditId, _creationTime: creditCreated, ...credit } = originalCredit; void creditId; void creditCreated;
@@ -87,6 +91,8 @@ describe("People closers aggregate candidate", () => {
       } else {
         // The member only sees reconciliation ids for deals they participated in.
         expect(answer.firstPaymentDealIds).not.toContain(f.owedDeal);
+        if (memberId === f.memberA) expect(answer.calls.find(c => c.meetingId === f.hostChanged)?.programName)
+          .toBe("Direct · unassigned");
         if (memberId === f.memberA) expect(answer.calls.find(c => c.meetingId === f.hostChanged)?.paidMinor)
           .toContainEqual({ currency: "usd", paidMinor: 123 });
       }

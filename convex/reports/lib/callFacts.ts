@@ -1,3 +1,4 @@
+import { bookedProgramLabel } from "../../../lib/meeting-program";
 import type { Doc, Id } from "../../_generated/dataModel";
 import type { QueryCtx } from "../../_generated/server";
 import {
@@ -240,7 +241,7 @@ export async function loadCallFacts(
           meeting.leadName ??
           (deal ? leadById.get(deal.leadId)?.fullName : null) ??
           "Unknown person",
-        programName: meeting.bookingProgramName ?? "Unknown program",
+        programName: bookedProgramLabel(meeting) ?? "Unknown program",
         schedulingMode: callSchedulingMode(
           meeting,
           deal?.eventTypeConfigId

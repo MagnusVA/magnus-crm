@@ -58,7 +58,7 @@ export const post = internalAction({
       reportSlackNotifyFailed("app_url_not_configured", attrs);
       return null;
     }
-    const path = "booking" in alert ? RECOVERY_PATH : "/workspace/settings?tab=booking&provider=calvana";
+    const path = "booking" in alert ? RECOVERY_PATH : "/workspace/booking/inbox?setup=calvana";
     const url = new URL(path, appUrl.replace(/\/$/, "")).toString();
     const booking =
       "booking" in alert
@@ -71,7 +71,7 @@ export const post = internalAction({
             startTime: alert.start,
             explanation: {
               cause: "Check the original booking time and provider.",
-              nextStep: "Review the call in Settings → Booking → Calvana.",
+              nextStep: "Review the call in Booking → Calvana Inbox.",
             },
           };
     const invitee = escapeSlackMrkdwn(booking.inviteeName ?? "Someone");

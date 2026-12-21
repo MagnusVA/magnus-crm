@@ -1,5 +1,7 @@
 "use client";
 
+import { paymentProgramId } from "@/lib/meeting-program";
+
 import { Suspense, useEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
@@ -143,7 +145,7 @@ export function OutcomeSection({
   const leadName = lead.fullName ?? lead.email ?? null;
   const firstName = firstNameOf(lead.fullName);
   const defaultProgramId =
-    meeting.bookingProgramId ?? opportunity.firstBookingProgramId ?? null;
+    paymentProgramId(meeting, opportunity.firstBookingProgramId) ?? null;
 
   // The suggested result, while the outcome can be recorded. The dialogs
   // opened from it read it again to notice a new reading or its end.

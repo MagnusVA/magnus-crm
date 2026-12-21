@@ -16,14 +16,15 @@ import {
   recordProviderChange,
   selectedProvider,
 } from "../lib/bookingProvider";
-import { approved, roster, routeIssue, validateMappings } from "./catalog";
+import { approved, CATALOG_TTL, roster, routeIssue, validateMappings } from "./catalog";
 import { mappings, provider, type Mappings, type BookingProvider } from "./schema";
-import { formLinks, uniqueReturnForm } from "./links";
+import { eligibleForms, formLinks, portalLabels, uniqueReturnForm } from "./links";
 import { listActivePhoneClosers } from "../lib/closerLinkData";
 import { portalOptions } from "../linkPortal/portalQueries";
 import { sha256Hex } from "../lib/secretBox";
 import { calendlyReturnCheck, pendingLinkDeal } from "../lib/taskLinks";
 import { invitationCurrent } from "../lib/bookingSlots";
+import { approvedRoutes } from "./routeHistory";
 
 function checkVersion(tenant: Doc<"tenants">, version: number) {
   if (version !== (tenant.bookingProviderVersion ?? 0)) {
@@ -103,6 +104,16 @@ function readiness(conn: Doc<"calvanaConnections"> | null, people: Awaited<Retur
   return null;
 }
 
+// The workspace navigation should not subscribe to the full catalog, inbox
+// and upcoming calls just to label its sections.
+export const navigation = query({
+  args: {},
+  handler: async (ctx) => {
+    const { tenant } = await requireBookingAdmin(ctx);
+    return { selected: selectedProvider(tenant), paused: !!tenant.newBookingsPaused };
+  },
+});
+
 export const status = query({
   args: {},
   handler: async (ctx) => {
@@ -169,6 +180,7 @@ export const status = query({
             catalog: conn.catalog,
             mappings: conn.mappings,
             verified: !!conn.verifiedAt,
+            needsRefresh: !!conn.error || conn.checkedAt < Date.now() - CATALOG_TTL,
             generation: conn.generation,
             ready: !issue,
             issue,
@@ -179,6 +191,9 @@ export const status = query({
             lastSyncAt: conn.lastSyncAt,
             syncError: conn.syncError,
             analytics: !!conn.mappings?.analytics,
+            portalForms: conn.mappings && approved(conn)
+              ? portalLabels(eligibleForms(conn.catalog, conn.mappings, people))
+              : [],
           }
         : null,
       upcoming: {
@@ -260,7 +275,12 @@ export const saveMappings = mutation({
     validateMappings(conn.catalog, setup, people);
     const approvedAt = Date.now();
     await ctx.db.patch("calvanaConnections", conn._id, { mappings: setup, approvedAt, approvedBy: userId });
-    return recordProviderChange(ctx, tenant, userId, "setup", { mappings: setup });
+    return recordProviderChange(ctx, tenant, userId, "setup", {
+      mappings: setup,
+      routes: approvedRoutes(conn, setup),
+      resetReports: selectedProvider(tenant) === "calvana" && setup.calendars.some((c) => c.programId === null) &&
+        !conn.mappings?.calendars.some((c) => c.programId === null),
+    });
   },
 });
 
@@ -317,6 +337,7 @@ async function retiringLinks(
       }
     } else {
       for (const link of links) {
+        if (link.hasDirect) retiring.add(team + " · " + link.name + " · Direct");
         for (const { id, name } of link.programs) {
           const covered =
             link.purpose === "personal"

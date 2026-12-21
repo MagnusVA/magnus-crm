@@ -65,6 +65,10 @@ describe("Scorecard builders", () => {
     expect(buildFunnel(side, whole, { programId: f.programId }).activity.dealsWon).toBe(3);
     expect(buildFunnel(side, whole, { programId: other }).activity.dealsWon).toBe(0);
     expect(buildOrigins(side, whole, { programId: f.programId }).origins.reduce((sum, o) => sum + o.dealsWon, 0)).toBe(3);
+    const direct = withDealB({ firstBookingProgramId: undefined, firstBookingProgramMappingStatus: "direct" });
+    expect(buildFunnel(direct, whole, {}).activity.dealsWon).toBe(3);
+    expect(buildFunnel(direct, whole, { programId: f.programId }).activity.dealsWon).toBe(2);
+    expect(buildOrigins(direct, whole, { programId: f.programId }).origins.reduce((sum, o) => sum + o.dealsWon, 0)).toBe(2);
     // Booked for another program and sold as this one: the booked program decides.
     const sold = withDealB({ firstBookingProgramId: other });
     expect(buildFunnel(sold, whole, { programId: f.programId }).activity.dealsWon).toBe(2);

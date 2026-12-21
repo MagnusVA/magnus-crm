@@ -67,7 +67,8 @@ export async function closerAggregateRows(t: TestConvex<typeof schema>, tenantId
       for (const p of eligible.filter(p => p.meetingId === m._id)) paid.set(p.currency, (paid.get(p.currency) ?? 0) + p.amountMinor);
       return { closer, meeting_id: m._id, opportunity_id: m.opportunityId, scheduled_at_ms: m.scheduledAt,
         lead_name: m.leadName ?? people.find(p => p._id === deal?.leadId)?.fullName ?? "Unknown person",
-        program_name: m.bookingProgramName ?? "Unknown program", call_status: status, call_type: type,
+        program_name: m.bookingProgramMappingStatus === "direct" ? "Direct · unassigned" : m.bookingProgramName ?? "Unknown program",
+        call_status: status, call_type: type,
         deal_outcome: deal?.outcome ?? null, paid_minor: [...paid.entries()] };
     });
     const cash = new Map<string, SqlRow>();

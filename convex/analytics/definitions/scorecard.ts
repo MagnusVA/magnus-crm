@@ -38,7 +38,7 @@ const factsFromRows = (rows: Record<string, SqlRow[]>): ScorecardFacts => ({
 });
 const stageTime = (stage: string) => `JSONExtract(ifNull(lifecycle_stage_entered_at_json, '{}'), '${stage}', 'Nullable(Float64)')`;
 const entryInRange = (stage: string) => `${stageTime(stage)} >= {from_ms:Int64} AND ${stageTime(stage)} < {to_ms:Int64}`;
-export const FUNNEL_DEAL_COLUMNS = ["id", "payment_received_at_ms", "first_booking_program_id"] as const;
+export const FUNNEL_DEAL_COLUMNS = ["id", "payment_received_at_ms", "first_booking_program_id", "first_booking_program_mapping_status"] as const;
 export const FUNNEL_MEETING_COLUMNS = ["id", "booking_program_id", "created_at_ms", "rescheduled_from_meeting_id", "status", "scheduled_at_ms"] as const;
 export const FUNNEL_QUERY_NAMES = ["payments", "deals", "meetings", "lifecycle"] as const;
 function funnelSql(input: ReportInput<Filters>) {

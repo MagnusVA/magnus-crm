@@ -1,23 +1,9 @@
 "use client";
 
 import { useState } from "react";
-import Link from "next/link";
-import { useMutation } from "convex/react";
+import { CalendlyLink as Link } from "@/app/workspace/booking/_components/booking-sections";
 import posthog from "@/lib/posthog-browser";
-import { toast } from "sonner";
 import { ChevronDownIcon, ChevronRightIcon, EyeIcon, MoreHorizontalIcon, PlusIcon, SmartphoneIcon } from "lucide-react";
-import { api } from "@/convex/_generated/api";
-import type { Id } from "@/convex/_generated/dataModel";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -26,12 +12,10 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { getErrorMessage } from "@/lib/errors";
-import { reportClientError } from "@/lib/observability/report-client-error";
 import { cn } from "@/lib/utils";
 import { SCHEDULING_MODES, type CoverageProgram, type CoverageTeam } from "../booking-model";
 import { CoverageHalf } from "../coverage-cell";
-import { ProgramFormDialog } from "../program-form-dialog";
+import { ArchiveProgramDialog, ProgramFormDialog, useRestoreProgram } from "../program-form-dialog";
 import { useCoverage, useHighlight } from "./coverage-context";
 import { eventTypesOfProgram, looksLikeEventTypeName, plural } from "./coverage-model";
 import { TickingNumber } from "./coverage-motion";
@@ -78,13 +62,13 @@ export function CoverageMatrix({ onOpenPreview }: { onOpenPreview: () => void })
       aria-labelledby="coverage-title"
       className="@container/mx flex min-w-0 flex-col overflow-hidden rounded-[10px] border border-border bg-card [--rh:146px] @5xl/mx:[--rh:166px]"
     >
-      <div className="flex min-h-11 flex-none items-center gap-3 border-b border-border px-4 py-1.5">
+      <div className="flex min-h-11 flex-none flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-4 py-2 @lg/mx:flex-nowrap @lg/mx:py-1.5">
         <h2 id="coverage-title" className="text-[15px] font-semibold whitespace-nowrap">Coverage</h2>
-        <p className="min-w-0 truncate text-[13px] text-muted-foreground">
-          Where each team’s portal link lands ·{" "}
+        <p className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground">
+          <span className="hidden @2xl/mx:inline">Where each team’s portal link lands · </span>
           <TickingNumber value={figures.covered} /> of {figures.cells} cells have a working link
         </p>
-        <div className="ml-auto flex flex-none items-center gap-2">
+        <div className="ml-auto flex w-full flex-wrap items-center justify-between gap-2 @lg/mx:w-auto @lg/mx:flex-none">
           <Button variant="outline" size="sm" className="@[62rem]/coverage:hidden" onClick={onOpenPreview}>
             <SmartphoneIcon aria-hidden />
             Preview
@@ -461,19 +445,8 @@ function FoldRow({
   onToggle: () => void;
   locked: boolean;
 }) {
-  const restoreProgram = useMutation(api.tenantPrograms.mutations.restoreProgram);
+  const restore = useRestoreProgram();
   const { openProgram } = useCoverage();
-
-  async function restore(program: CoverageProgram) {
-    try {
-      await restoreProgram({ programId: program._id as Id<"tenantPrograms"> });
-      posthog.capture("program_restored", { programId: program._id });
-      toast.success(`${program.name} is back on the board`);
-    } catch (error) {
-      reportClientError(error, { flow: "booking_program_restore" });
-      toast.error(getErrorMessage(error, "Couldn't restore this program."));
-    }
-  }
 
   return (
     <div className="border-b border-border bg-background/60 text-[12.5px] text-muted-foreground" style={{ minWidth }}>
@@ -513,66 +486,5 @@ function FoldRow({
         </div>
       ) : null}
     </div>
-  );
-}
-
-export function ArchiveProgramDialog({ program, onDone }: { program: CoverageProgram | null; onDone: () => void }) {
-  const archiveProgram = useMutation(api.tenantPrograms.mutations.archiveProgram);
-  const restoreProgram = useMutation(api.tenantPrograms.mutations.restoreProgram);
-  const [busy, setBusy] = useState(false);
-
-  async function confirm() {
-    if (!program) return;
-    const programId = program._id as Id<"tenantPrograms">;
-    setBusy(true);
-    try {
-      await archiveProgram({ programId });
-      posthog.capture("program_archived", { programId });
-      toast.success(`${program.name} archived`, {
-        description: "Its row left the board. Payments and reports keep it.",
-        action: {
-          label: "Undo",
-          onClick: () => {
-            restoreProgram({ programId }).catch((error: unknown) => {
-              reportClientError(error, { flow: "booking_program_archive_undo" });
-              toast.error(getErrorMessage(error, "Couldn't undo that change."));
-            });
-          },
-        },
-      });
-      onDone();
-    } catch (error) {
-      reportClientError(error, { flow: "booking_program_archive" });
-      toast.error(getErrorMessage(error, "Couldn't archive this program."));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <AlertDialog open={program !== null} onOpenChange={(open) => !open && onDone()}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Archive {program?.name}?</AlertDialogTitle>
-          <AlertDialogDescription>
-            Its row leaves the board and DM closers can’t copy links for it. Payments and reports keep it, and you can restore it from
-            the foot of the board.
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
-          <AlertDialogAction
-            variant="destructive"
-            disabled={busy}
-            onClick={(event) => {
-              event.preventDefault();
-              void confirm();
-            }}
-          >
-            Archive
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
   );
 }

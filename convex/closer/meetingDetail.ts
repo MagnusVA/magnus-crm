@@ -1,8 +1,9 @@
-import { ownsMeeting } from "../lib/outcomeEligibility";
 import { meetingDetailValidator } from "./meetingDetailValidator";
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
-import { query, type QueryCtx } from "../_generated/server";
+import { mutation, query, type QueryCtx } from "../_generated/server";
+import { patchMeetingLifecycle } from "../lib/meetingLifecycle";
+import { requireActiveProgram } from "../lib/paymentHelpers";
 import {
   buildDealAttributionDetail,
   resolveBookingDmAttribution,
@@ -21,7 +22,10 @@ import { loadActiveFollowUpSummary } from "../lib/activeFollowUp";
 import { loadPendingRescheduleLink } from "../opportunities/dealState";
 import { dealLabelOf, meetingDealLabelOf } from "../opportunities/stageLabels";
 import {
+  assertCanRecordMeetingOutcome,
+  isMeetingOutcomeEligible,
   isMissedMeetingWithConfirmedRecording,
+  ownsMeeting,
   type MissedMeetingStatus,
 } from "../lib/outcomeEligibility";
 import { missedResultRefusal } from "../lib/missedMeetingResult";
@@ -74,6 +78,39 @@ export const getMeetingDetail = query({
     ]);
 
     return await buildMeetingDetail(ctx, { userId, tenantId, role }, meetingId);
+  },
+});
+
+// A Direct call has no booked program. Capture what was discussed only on
+// this slot. Payment and acquisition each keep their own program history.
+export const assignCallProgram = mutation({
+  args: { meetingId: v.id("meetings"), programId: v.id("tenantPrograms") },
+  returns: v.null(),
+  handler: async (ctx, { meetingId, programId }) => {
+    const { userId, tenantId, role } = await requireTenantUser(ctx, [
+      "closer", "tenant_master", "tenant_admin",
+    ]);
+    const meeting = await ctx.db.get("meetings", meetingId);
+    if (!meeting || meeting.tenantId !== tenantId) throw new Error("Meeting not found");
+    const opportunity = await ctx.db.get("opportunities", meeting.opportunityId);
+    if (!opportunity || opportunity.tenantId !== tenantId) throw new Error("Opportunity not found");
+    const now = Date.now();
+    await assertCanRecordMeetingOutcome(ctx, { meeting, opportunity, userId, role, now });
+    if (
+      meeting.bookingProvider !== "calvana" || meeting.bookingProgramMappingStatus !== "direct" ||
+      meeting.bookingProgramId || meeting.soldProgramId || !isMeetingOutcomeEligible(meeting, now)
+    ) {
+      throw new ConvexError("Choose a program during a Direct call.");
+    }
+    if (meeting.callProgram) {
+      if (meeting.callProgram.id === programId) return null;
+      throw new ConvexError("A program was already chosen for this call.");
+    }
+    const program = await requireActiveProgram(ctx, tenantId, programId);
+    await patchMeetingLifecycle(ctx, meetingId, {
+      callProgram: { id: program._id, name: program.name, userId, selectedAt: now },
+    });
+    return null;
   },
 });
 

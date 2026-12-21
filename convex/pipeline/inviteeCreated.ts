@@ -1576,7 +1576,10 @@ export const process = internalMutation({
 		// link waiting, or a Slack deal. It never joins a deal a missed meeting
 		// closed: the next booking is a new one.
 		let existingFollowUp: Doc<"opportunities"> | null = null;
-    const followUps = await followUpJoinTargets(ctx, reachable);
+    const followUps = await followUpJoinTargets(
+      ctx,
+      reachable.filter((deal) => deal.firstBookingProgramMappingStatus !== "direct"),
+    );
     if (followUps.length > 1) blockBooking("ambiguous_booking_target");
     existingFollowUp = followUps[0] ?? null;
 

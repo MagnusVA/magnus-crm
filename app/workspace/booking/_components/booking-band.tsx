@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useRef } from "react";
-import Link from "next/link";
+import { BookingSections, CalendlyLink as Link, useBookingView } from "./booking-sections";
+import { sectionFromPath, sectionLabel, type BookingSection as Section } from "@/lib/booking-setup/navigation";
 import { usePathname } from "next/navigation";
 import { useMutation, useQuery } from "convex/react";
 import { formatDistanceToNowStrict } from "date-fns";
@@ -15,39 +16,15 @@ import { buildBoard, eventTypeStatus, type Board, type Coverage } from "./bookin
 
 export { BOOKING_ROOT_CLASS as BOOKING_ROOT } from "./booking-layout";
 
-export type BookingSection = "coverage" | "inbox" | "event-types" | "closer-links" | "portal";
-
-export function sectionFromPath(pathname: string): BookingSection {
-  if (pathname.startsWith("/workspace/booking/inbox")) return "inbox";
-  if (pathname.startsWith("/workspace/booking/event-types")) return "event-types";
-  if (pathname.startsWith("/workspace/booking/closer-links")) return "closer-links";
-  if (pathname.startsWith("/workspace/booking/portal")) return "portal";
-  return "coverage";
-}
-
-const TITLE: Record<BookingSection, string> = {
-  coverage: "Booking setup",
-  inbox: "Inbox",
-  "event-types": "Booking setup",
-  "closer-links": "Booking setup",
-  portal: "Booking setup",
-};
+type BookingSection = Exclude<Section, "providers">;
 
 const DESCRIPTION: Record<BookingSection, string> = {
-  coverage: "Who can book what: every program against every DM team, and the exact link each DM closer gets.",
+  coverage: "Check which programs each DM team can book and preview a closer’s links.",
   inbox: "Calendly event types nobody has sorted yet. File each one under a program and lane, or set it aside as not a sales call.",
-  "event-types": "Calendly’s event types, sorted: sales calls, the unsorted, look-alikes and the noise.",
+  "event-types": "Review Calendly event types, match them to programs and resolve duplicates.",
   "closer-links": "Each phone closer’s own Calendly link, which DM closers can copy from the portal with a program attached.",
   portal: "The password-protected page where DM closers copy their links, and what they did with it.",
 };
-
-const TABS: Array<{ section: BookingSection; href: string; label: string }> = [
-  { section: "coverage", href: "/workspace/booking", label: "Coverage" },
-  { section: "inbox", href: "/workspace/booking/inbox", label: "Inbox" },
-  { section: "event-types", href: "/workspace/booking/event-types", label: "Event types" },
-  { section: "closer-links", href: "/workspace/booking/closer-links", label: "Closer links" },
-  { section: "portal", href: "/workspace/booking/portal", label: "Link portal" },
-];
 
 const LABEL =
   "font-condensed text-[11px] leading-none font-semibold tracking-[0.14em] whitespace-nowrap text-board-muted uppercase";
@@ -64,7 +41,8 @@ const LABEL =
  */
 export function BookingBand() {
   const pathname = usePathname();
-  const section = sectionFromPath(pathname);
+  const page = sectionFromPath(pathname);
+  const section = page === "providers" ? "coverage" : page;
   const coverage = useQuery(api.bookingSetup.queries.getCoverage, {});
   const board = useMemo(() => (coverage ? buildBoard(coverage) : null), [coverage]);
   useEnsureCoverage(coverage?.migrated);
@@ -81,7 +59,8 @@ export function BookingBand() {
         <div className="flex min-h-[78px] flex-wrap items-end gap-x-[18px] gap-y-3 pb-3">
           <div className="min-w-0 flex-[1_1_260px]">
             <h1 className="flex flex-wrap items-center gap-2.5 text-[26px] leading-[1.1] font-semibold tracking-[-0.01em]">
-              {TITLE[section]}
+              {section === "coverage" ? "Booking coverage" : sectionLabel(section, "calendly")}
+              <span className="rounded border border-board-line px-2 py-1 text-xs font-medium tracking-normal text-board-muted">Calendly</span>
             </h1>
             <p className="mt-[5px] max-w-[520px] text-[13px] leading-[19px] text-board-muted @4xl:min-h-[38px]">
               {DESCRIPTION[section]}
@@ -96,35 +75,8 @@ export function BookingBand() {
           )}
           <PortalStatus />
         </div>
-        <nav
-          aria-label="Booking setup sections"
-          className="-mx-4 flex items-center gap-[22px] overflow-x-auto border-t border-board-line px-4 [scrollbar-width:none] @lg:-mx-[18px] @lg:px-[18px]"
-        >
-          {TABS.map((tab) => {
-            const active = tab.section === section;
-            const count = tab.section === "coverage" ? problems : tab.section === "inbox" ? unsorted : 0;
-            return (
-              <Link
-                key={tab.href}
-                href={tab.href}
-                aria-current={active ? "page" : undefined}
-                className="flex h-10 shrink-0 items-center gap-[7px] border-b-2 border-transparent font-condensed text-[13px] font-semibold tracking-[0.12em] whitespace-nowrap text-board-muted uppercase outline-none hover:text-board-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset aria-[current=page]:border-primary aria-[current=page]:text-board-foreground"
-              >
-                {tab.label}
-                {count > 0 ? (
-                  <span
-                    className={cn(
-                      "rounded-[4px] bg-board-foreground/8 px-[5px] py-[3px] font-condensed text-[12px] leading-none tracking-[0.02em] tabular-nums",
-                      tab.section === "coverage" ? "text-board-danger" : "text-warning",
-                    )}
-                  >
-                    {count}
-                  </span>
-                ) : null}
-              </Link>
-            );
-          })}
-          <span className="ml-auto hidden items-center gap-1.5 text-[12.5px] whitespace-nowrap text-board-muted @3xl:flex">
+        <BookingSections section={section} problems={problems} inbox={unsorted}>
+          <span className="ml-auto hidden items-center gap-1.5 text-[12.5px] whitespace-nowrap text-board-muted @5xl:flex">
             {coverage ? (
               <>
                 <span className="size-1.5 rounded-full bg-primary" aria-hidden />
@@ -136,7 +88,7 @@ export function BookingBand() {
               </>
             ) : null}
           </span>
-        </nav>
+        </BookingSections>
       </div>
     </header>
   );
@@ -313,9 +265,10 @@ function CloserLinkFigures() {
 }
 
 function PortalStatus() {
+  const { canIssue } = useBookingView();
   const portal = useQuery(api.linkPortal.configQueries.getPortalConfigForSettings, {});
   if (portal === undefined) return <div className="w-[170px]" aria-hidden />;
-  const live = portal?.isEnabled === true;
+  const live = portal?.isEnabled === true && canIssue;
   return (
     <div className="flex flex-col items-end gap-[5px] pl-1.5">
       <Link
@@ -323,10 +276,10 @@ function PortalStatus() {
         className="inline-flex h-8 items-center gap-2 rounded-[7px] border border-board-foreground/15 bg-board-raised px-3 text-[13px] font-medium text-board-foreground outline-none hover:bg-board-foreground/10 focus-visible:ring-2 focus-visible:ring-ring"
       >
         <span className={cn("size-1.5 rounded-full", live ? "bg-primary" : "bg-board-muted")} aria-hidden />
-        {live ? "Portal is live" : portal ? "Portal is off" : "No portal yet"}
+        {!canIssue ? "Portal preview" : live ? "Portal is live" : portal ? "Portal is off" : "No portal yet"}
       </Link>
       <span className="text-[12px] whitespace-nowrap text-board-muted">
-        {live ? "Changes reach DM closers right away" : "DM closers can’t copy links"}
+        {!canIssue ? "Calendly copies are unavailable" : live ? "Changes reach DM closers right away" : "DM closers can’t copy links"}
       </span>
     </div>
   );

@@ -16,7 +16,7 @@ import { log } from "../lib/observability/log";
 import { isInPortal, listActivePhoneClosers, readCloserLinkState } from "../lib/closerLinkData";
 import { publicDmCloserIdentity, publicPhoneCloserIdentity } from "../lib/memberIdentity";
 import { portalForms } from "../calvana/links";
-import { calendlyDisconnected, selectedProvider } from "../lib/bookingProvider";
+import { calendlyDisconnected, requireBookingAdmin, selectedProvider } from "../lib/bookingProvider";
 import { verifyPortalSessionToken } from "./sessionToken";
 
 /**
@@ -72,6 +72,17 @@ async function loadPortalBootstrap(
 	};
 }
 
+// The admin preview must show exactly the active DMs and campaign presets
+// a signed portal session would see, including the same bounds and ordering.
+export const previewAudience = query({
+	args: {},
+	handler: async (ctx) => {
+		const { tenant } = await requireBookingAdmin(ctx);
+		const { dmClosers, campaignPresets } = await portalOptions(ctx, tenant, false);
+		return { dmClosers, campaignPresets };
+	},
+});
+
 // The switch preview and the signed portal must agree on actual team routes,
 // including legacy coverage, disabled event types and named closer links.
 export async function portalOptions(ctx: QueryCtx, tenant: Doc<"tenants">, calendly: boolean) {
@@ -93,19 +104,19 @@ export async function portalOptions(ctx: QueryCtx, tenant: Doc<"tenants">, calen
 					q.eq("tenantId", tenantId).eq("isActive", true),
 				)
 				.take(100),
-			ctx.db
+			calendly ? ctx.db
 				.query("eventTypeConfigs")
 				.withIndex("by_tenantId", (q) => q.eq("tenantId", tenantId))
-				.take(500),
-			listTeamProgramEventTypesForTenant(ctx, tenantId),
-			migrated ? listSharedRoutes(ctx, tenantId) : Promise.resolve([]),
+				.take(500) : [],
+			calendly ? listTeamProgramEventTypesForTenant(ctx, tenantId) : [],
+			calendly && migrated ? listSharedRoutes(ctx, tenantId) : Promise.resolve([]),
 			// Coverage and closer links both read the active programs.
-			ctx.db
+			calendly ? ctx.db
 				.query("tenantPrograms")
 				.withIndex("by_tenantId_and_archivedAt", (q) =>
 					q.eq("tenantId", tenantId).eq("archivedAt", undefined),
 				)
-				.take(200),
+				.take(200) : [],
 		]);
 	const phoneClosers = calendly ? await loadPortalPhoneClosers(ctx, tenantId) : [];
 
@@ -119,8 +130,10 @@ export async function portalOptions(ctx: QueryCtx, tenant: Doc<"tenants">, calen
 		list.push(teamId);
 		teamIdsByEventType.set(eventTypeConfigId, list);
 	};
-	let bookable: typeof eventTypeConfigs;
-	if (migrated) {
+	let bookable: Doc<"eventTypeConfigs">[];
+	if (!calendly) {
+		bookable = [];
+	} else if (migrated) {
 		// Booking coverage: a cell publishes its event type.
 		const eventTypesById = new Map(eventTypeConfigs.map((config) => [config._id as string, config]));
 		for (const team of activeTeamById.values()) {

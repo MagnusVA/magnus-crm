@@ -12,6 +12,13 @@ export const bookingProgramMappingStatusValidator = v.union(
   v.literal("unmapped"),
 );
 
+// Only historical booking facts can be intentionally program-free. A
+// Calendly event type still has the original two configuration states.
+export const bookedProgramStatusValidator = v.union(
+  bookingProgramMappingStatusValidator,
+  v.literal("direct"),
+);
+
 // docs/plans/phase-3-attribution.md §3.1. The job a team member (or, for
 // dm_team, a team) did on a deal.
 export const dealAttributionRoleValidator = v.union(

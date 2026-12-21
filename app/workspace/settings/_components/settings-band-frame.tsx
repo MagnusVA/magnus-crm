@@ -8,7 +8,6 @@ import { PageBand } from "@/app/workspace/_components/page-band";
 
 export const SETTINGS_TABS = [
   { value: "integrations", label: "Integrations" },
-  { value: "booking", label: "Booking" },
   { value: "business-day", label: "Business day" },
   { value: "lead-gen", label: "Lead gen" },
   { value: "respark", label: "Respark" },
@@ -29,9 +28,9 @@ export function SettingsBandFrame({ tabs }: { tabs: ReactNode }) {
       title="Settings"
       description={
         <>
-          Event types and programs are in{" "}
-          <Link href="/workspace/booking" className={BOARD_LINK}>
-            Booking setup
+          Connect or switch schedulers in{" "}
+          <Link href="/workspace/booking/providers" className={BOARD_LINK}>
+            Booking → Providers
           </Link>
           . Manage members, teams and goals in{" "}
           <Link href="/workspace/team" className={BOARD_LINK}>

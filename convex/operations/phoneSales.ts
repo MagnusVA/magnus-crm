@@ -1,3 +1,4 @@
+import { bookedProgramLabel } from "../../lib/meeting-program";
 import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
@@ -240,7 +241,7 @@ export async function enrichPhoneSalesRows(
       // deal (docs/plans/phase-5-deal-status.md §6.6).
       dealPosition: deal?.position ?? null,
       dealSystemLoss: deal?.systemLoss ?? null,
-      bookingProgramName: meeting.bookingProgramName ?? opportunity?.firstBookingProgramName ?? null,
+      bookingProgramName: bookedProgramLabel(meeting, opportunity?.firstBookingProgramName) ?? null,
       bookingProgramMappingStatus:
         meeting.bookingProgramMappingStatus ??
         opportunity?.firstBookingProgramMappingStatus ??

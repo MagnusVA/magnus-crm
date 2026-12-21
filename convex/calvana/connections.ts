@@ -22,6 +22,7 @@ import {
 import { randomToken, sha256Hex } from "../lib/secretBox";
 import { open, providerError, request, seal, tokenKey } from "./api";
 import { needsApproval, readCatalog } from "./catalog";
+import { closeApproval } from "./routeHistory";
 import { catalog } from "./schema";
 import { CalvanaError, calvanaRequest } from "./client";
 
@@ -87,6 +88,7 @@ export const begin = internalMutation({
     name: v.string(),
     timezone: v.string(),
     catalog,
+    catalogReadAt: v.optional(v.number()),
     key: v.string(),
     routeHash: v.string(),
     generation: v.number(),
@@ -129,6 +131,7 @@ export const begin = internalMutation({
       }
       await ctx.db.patch("calvanaSetups", args.resume, {
         catalog: args.catalog,
+        catalogReadAt: args.catalogReadAt,
         name: args.name,
         timezone: args.timezone,
         attemptedAt: Date.now(),
@@ -201,6 +204,7 @@ export const connect = action({
       if (current && current.workspaceId !== ws.id) {
         throw new ConvexError("Use a key from the connected Calvana workspace.");
       }
+      const catalogReadAt = Date.now();
       const snapshot = await readCatalog((path, query) => calvanaRequest(key, path, { query }));
       // Probe reads before subscribing to '*'. Calvana otherwise silently
       // leaves out event families that the credential cannot read.
@@ -241,6 +245,7 @@ export const connect = action({
         name: ws.name,
         timezone: ws.timezone,
         catalog: snapshot,
+        catalogReadAt,
         key: await seal(scope, "key", key),
         routeHash,
         generation: (current?.generation ?? 0) + 1,
@@ -353,21 +358,29 @@ export const verify = internalMutation({
       .unique();
     if (other?._id !== old?._id || (old?.generation ?? 0) + 1 !== setup.generation) return false;
     const now = Date.now();
+    // The signed test verifies delivery. Its arrival time says nothing
+    // about the catalog, which can refresh while the test is in flight.
+    const readAt = setup.catalogReadAt ?? setup.attemptedAt ?? setup._creationTime;
+    const lastGood = old?.lastGoodCatalogAt ?? old?.checkedAt ?? readAt;
+    const newer = old && lastGood > readAt;
+    const checkedAt = Math.max(lastGood, readAt);
+    const catalog = newer ? old.catalog : setup.catalog;
     const values = {
       tenantId,
       workspaceId,
       routeHash,
       name: setup.name,
-      timezone: setup.timezone,
+      timezone: newer ? old.timezone : setup.timezone,
       key: setup.key,
       keyId: setup.keyId,
       endpointId: setup.endpointId,
       secret: setup.secret,
       generation: setup.generation,
-      catalog: setup.catalog,
+      catalog,
       connectedAt: old?.connectedAt ?? setup._creationTime,
       verifiedAt: now,
-      checkedAt: now,
+      checkedAt,
+      lastGoodCatalogAt: checkedAt,
       error: undefined,
       syncError: undefined,
       ...(old?.error
@@ -379,8 +392,9 @@ export const verify = internalMutation({
             snapshotStartedAt: undefined,
           }
         : {}),
-      approvedAt: old && !needsApproval(old, setup.catalog) ? old.approvedAt : undefined,
+      approvedAt: old && !needsApproval(old, catalog) ? old.approvedAt : undefined,
     };
+    if (old?.approvedAt && !values.approvedAt) await closeApproval(ctx, old);
     if (old && old.endpointId !== setup.endpointId) await disableLater(ctx, old);
     if (old) await ctx.db.patch("calvanaConnections", old._id, values);
     else await ctx.db.insert("calvanaConnections", values);
@@ -409,9 +423,11 @@ export const updateCatalog = internalMutation({
     const conn = await getCalvana(ctx, args.tenantId);
     if (!conn || conn.generation !== args.generation || conn.checkedAt > args.checkedAt) return;
     const changed = args.catalog && needsApproval(conn, args.catalog);
+    if (changed) await closeApproval(ctx, conn);
     await ctx.db.patch("calvanaConnections", conn._id, {
       error: args.error,
       checkedAt: args.checkedAt,
+      lastGoodCatalogAt: args.catalog && !args.error ? args.checkedAt : conn.lastGoodCatalogAt ?? conn.checkedAt,
       // An endpoint can stay healthy while Calvana silently filters event
       // families. Rewind the retained log after permissions are restored.
       ...(!args.error && conn.error

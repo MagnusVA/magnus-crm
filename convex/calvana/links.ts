@@ -1,7 +1,8 @@
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
 import { getCalvana } from "../lib/bookingProvider";
-import { approved, roster, routeIssue } from "./catalog";
+import { approved, roster, routeIssue, type Roster } from "./catalog";
+import type { Catalog, Mappings } from "./schema";
 
 type Reader = Pick<QueryCtx, "db">;
 
@@ -10,8 +11,10 @@ type Reader = Pick<QueryCtx, "db">;
 export async function formLinks(ctx: Reader, tenantId: Id<"tenants">) {
   const conn = await getCalvana(ctx, tenantId);
   if (!conn?.mappings || !approved(conn)) return [];
-  const people = await roster(ctx, tenantId);
-  const { catalog, mappings } = conn;
+  return eligibleForms(conn.catalog, conn.mappings, await roster(ctx, tenantId));
+}
+
+export function eligibleForms(catalog: Catalog, mappings: Mappings, people: Roster) {
   return mappings.forms.flatMap((route) => {
     if (routeIssue(catalog, mappings, people, route)) return [];
     const form = catalog.forms.find((f) => f.id === route.formId);
@@ -31,6 +34,7 @@ export async function formLinks(ctx: Reader, tenantId: Id<"tenants">) {
         name: form.name,
         url: form.url,
         purpose: route.purpose,
+        hasDirect: programs.has(null),
         programs: people.programs.filter((p) => programs.has(p.id)),
         programId: program?.id,
         programName: program?.name,
@@ -45,17 +49,29 @@ export async function formLinks(ctx: Reader, tenantId: Id<"tenants">) {
   });
 }
 
-export async function portalForms(ctx: Reader, tenantId: Id<"tenants">) {
-  return (await formLinks(ctx, tenantId))
+export function portalLabels(links: ReturnType<typeof eligibleForms>) {
+  return links
     .filter((f) => f.purpose !== "return")
-    .map(({ formId, name, purpose, programName, hostName, teamIds }) => ({
+    .map(({ formId, name, purpose, programName, hostName, teamIds, hasDirect, programs }) => ({
       formId,
       name,
       purpose,
       programName,
       hostName,
       teamIds,
+      ...(hasDirect ? { direct: programs.length === 0 ? "only" as const : "mixed" as const } : {}),
     }));
+}
+
+export async function portalForms(ctx: Reader, tenantId: Id<"tenants">) {
+  return portalLabels(await formLinks(ctx, tenantId));
+}
+
+// A missing legacy program used to permit a single known return form.
+// A Direct booking is an explicit choice and can only return via Direct.
+export function matchesReturnProgram(deal: Doc<"opportunities">, programId: Id<"tenantPrograms"> | null) {
+  if (deal.firstBookingProgramMappingStatus === "direct") return programId === null;
+  return programId !== null && (!deal.firstBookingProgramId || deal.firstBookingProgramId === programId);
 }
 
 export async function returnForm(ctx: Reader, deal: Doc<"opportunities">, closerId: Id<"users">) {
@@ -71,7 +87,7 @@ export function uniqueReturnForm(
     (f) =>
       f.purpose === "return" &&
       f.hostId === closerId &&
-      (!deal.firstBookingProgramId || deal.firstBookingProgramId === f.programId),
+      matchesReturnProgram(deal, f.programId ?? null),
   );
   return forms.length === 1 ? forms[0] : null;
 }

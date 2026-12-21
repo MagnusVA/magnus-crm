@@ -576,7 +576,9 @@ export function PortalLinkSheet({
 function calvanaFormDetails(form: PortalCalvanaForm) {
 	const program = form.programName === form.name ? undefined : form.programName;
 	const host = form.hostName ? `Book with ${form.hostName}` : undefined;
-	return [program, host].filter(Boolean).join(" · ") || undefined;
+	const direct = form.direct === "only" ? "Direct · program chosen later" :
+		form.direct === "mixed" ? "Program or Direct" : undefined;
+	return [program, host, direct].filter(Boolean).join(" · ") || undefined;
 }
 
 /** Priority tiles in one column and Standard in the other, side by side. */

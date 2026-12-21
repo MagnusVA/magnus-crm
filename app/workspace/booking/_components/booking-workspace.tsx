@@ -1,98 +1,86 @@
 "use client";
 
-import { useState } from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
 import { useQuery } from "convex/react";
-import { PlusIcon } from "lucide-react";
+import { ArrowRightIcon, PauseCircleIcon } from "lucide-react";
 import { api } from "@/convex/_generated/api";
-import { Button } from "@/components/ui/button";
-import { CalvanaBookingDialog } from "@/components/calvana/booking-dialog";
-import { CalvanaConnection } from "../../settings/_components/integrations/booking-provider-calvana";
+import { useBreadcrumbTrail } from "@/hooks/use-breadcrumbs";
+import { PROVIDER_NAME, bookingView, sectionFromPath, sectionHref, sectionLabel } from "@/lib/booking-setup/navigation";
 import { BookingBand } from "./booking-band";
+import { BookingSections, BookingViewContext } from "./booking-sections";
 import { BookingPageSkeleton } from "./booking-page-skeleton";
-import { ProgramFormDialog } from "./program-form-dialog";
+
+const CalvanaWorkspace = dynamic(() => import("./calvana/workspace"), { loading: BookingPageSkeleton });
 
 export function BookingWorkspace({ children }: { children: React.ReactNode }) {
   const status = useQuery(api.calvana.settings.status, {});
   const pathname = usePathname();
   const search = useSearchParams();
-  const [creating, setCreating] = useState(false);
-  const portal = pathname.endsWith("/portal");
+  const section = sectionFromPath(pathname);
+  const providers = section === "providers";
+  const selected = status?.selected ?? "calendly";
+  const { provider, preview } = bookingView(pathname, search, selected);
+
+  useBreadcrumbTrail([
+    { label: "Home", href: "/workspace" },
+    { label: "Booking", href: sectionHref("coverage", preview ? provider : null) },
+    ...(section === "coverage" ? [] : [{ label: sectionLabel(section, provider), href: sectionHref(section, preview ? provider : null) }]),
+  ]);
   if (!status) return <BookingPageSkeleton />;
-  if (status.selected !== "calvana")
-    return (
-      <>
-        <BookingBand />
-        {children}
-      </>
-    );
-  const calendlySetup = !portal && (search.get("setup") === "calendly" || pathname.endsWith("/event-types"));
-  if (calendlySetup) {
-    return (
-      <>
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-4 py-3 text-sm">
-          <span>These settings apply to Calendly. New bookings still use Calvana.</span>
-          <Link href="/workspace/booking" className="font-medium underline">
-            Back to Calvana
-          </Link>
-        </div>
-        <BookingBand />
-        {children}
-      </>
-    );
-  }
+
+  const needsAttention = !!(status.paused || status.calendly.deliveryGapAt || status.calvana?.syncError ||
+    status.held.length || status.cancellations.length || !status[selected]?.ready);
+  // Readiness covers the whole setup for a switch. An active provider can
+  // keep using each approved form while another still needs attention.
+  const canIssue = !preview && !status.paused &&
+    (provider === "calvana" ? !!status.calvana?.portalForms.length : status.calendly.connected);
   return (
-    <>
-      <header className="rounded-xl bg-board px-5 pt-5 text-board-foreground">
-        <div className="flex flex-wrap items-start justify-between gap-3 pb-4">
-          <div>
-            <h1 className="text-[26px] font-semibold tracking-tight">
-              {portal ? "Link portal" : "Booking setup"}
-            </h1>
-            <p className="text-sm text-board-muted">
-              {status.paused ? "New bookings paused" : "New bookings through Calvana"}
-              {status.calvana && " · " + status.calvana.name}
+    <BookingViewContext value={{ provider, preview, canIssue, needsAttention }}>
+      {providers ? (
+        <>
+          <header className="overflow-hidden rounded-xl bg-board px-4 pt-4 text-board-foreground @lg:px-[18px]">
+            <h1 className="text-[26px] leading-tight font-semibold tracking-tight">Booking providers</h1>
+            <p className="pt-1 pb-4 text-[13px] leading-5 text-board-muted">
+              Connect a scheduler and choose where new bookings go. Existing invitations stay with their original provider.
             </p>
-          </div>
-          <div className="dark flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" onClick={() => setCreating(true)}>
-              <PlusIcon aria-hidden />
-              New program
-            </Button>
-            <CalvanaBookingDialog />
-          </div>
-        </div>
-        <nav
-          aria-label="Booking setup sections"
-          className="flex flex-wrap items-center gap-x-6 border-t border-board-line text-sm"
-        >
-          <Link
-            className="py-3 text-board-muted aria-[current=page]:text-board-foreground"
-            aria-current={!portal ? "page" : undefined}
-            href="/workspace/booking"
-          >
-            Forms and hosts
-          </Link>
-          <Link
-            className="py-3 text-board-muted aria-[current=page]:text-board-foreground"
-            aria-current={portal ? "page" : undefined}
-            href="/workspace/booking/portal"
-          >
-            Link portal
-          </Link>
-          <Link className="py-3 text-board-muted" href="/workspace/settings?tab=booking&provider=calendly">
-            Switch provider
-          </Link>
-          {status.calendly.connected ? (
-            <Link className="ml-auto py-3 text-board-muted" href="/workspace/booking?setup=calendly">
-              Calendly setup
-            </Link>
+            <BookingSections section={section} />
+          </header>
+          {children}
+        </>
+      ) : (
+        <>
+          {preview || status.paused ? (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border bg-card px-4 py-2.5 text-[13px]">
+              {status.paused && <PauseCircleIcon aria-hidden className="size-4 text-warning-ink" />}
+              <span className="min-w-0 flex-[1_1_18rem]">
+                {preview && <strong className="font-semibold">Editing {PROVIDER_NAME[provider]} setup. </strong>}
+                {status.paused ? "New bookings are paused." : `New bookings still use ${PROVIDER_NAME[selected]}.`}
+                {preview && section === "portal" && " Portal access and campaigns are shared across providers."}
+                {preview && (section === "coverage" || section === "event-types" || section === "closer-links") &&
+                  " Program edits apply to both providers."}
+              </span>
+              {preview && (
+                <Link href={sectionHref(section)} className="font-semibold text-primary-ink hover:underline">
+                  View {PROVIDER_NAME[selected]}
+                </Link>
+              )}
+              <Link href={sectionHref("providers", provider)} className="ml-auto inline-flex items-center gap-1 font-semibold text-primary-ink hover:underline">
+                Manage providers <ArrowRightIcon aria-hidden className="size-3.5" />
+              </Link>
+            </div>
           ) : null}
-        </nav>
-      </header>
-      {portal ? children : <CalvanaConnection status={status} />}
-      <ProgramFormDialog open={creating} onOpenChange={setCreating} />
-    </>
+          {provider === "calvana" ? (
+            <CalvanaWorkspace section={section} status={status} />
+          ) : (
+            <>
+              <BookingBand />
+              {children}
+            </>
+          )}
+        </>
+      )}
+    </BookingViewContext>
   );
 }

@@ -22,7 +22,9 @@ import {
 } from "../lib/attribution/resolveAttribution";
 import { insertOpportunityAggregate } from "../reporting/writeHooks";
 import { roster, routeIssue } from "./catalog";
-import { returnForm } from "./links";
+import { matchesReturnProgram, returnForm } from "./links";
+import { routeStillMatches } from "./routeHistory";
+import type { BookedProgram } from "../pipeline/bookedProgram";
 import type { CalvanaBooking } from "./events";
 import type { Mappings } from "./schema";
 
@@ -31,17 +33,21 @@ type Meeting = Doc<"meetings">;
 // These reviews cannot restore chronological order. Do not stall a later
 // valid booking while an admin decides whether to import the old one.
 export const OUTSIDE_BOOKING_WINDOW = "Booking from an earlier link or outside the active booking window.";
+export const CHANGED_ROUTE = "The original Calvana route is uncertain or has changed. Review the current host and program before importing.";
 export const LATE_BOOKING =
   "A later booking has already been recorded. Verify the earlier booking before attaching it without new credit.";
 export function hold(reason: string): never {
   throw new ConvexError("Hold: " + reason);
 }
 
-export async function mappedHost(ctx: MutationCtx, conn: Connection, memberId: string) {
+export async function mappedHost(ctx: MutationCtx, conn: Connection, memberId: string, previous?: Meeting) {
   const member = conn.catalog.members.find((m) => m.id === memberId);
-  const link = conn.mappings?.hosts.find((h) => h.memberId === memberId);
-  if (!member?.active || !member.takesCalls || !link) hold("Link the Calvana host to a closer.");
-  const user = await ctx.db.get("users", link.userId);
+  // Changing the time of an invitation is not a transfer of ownership.
+  const userId = previous?.calvanaHostId === memberId
+    ? previous.assignedCloserId
+    : conn.mappings?.hosts.find((h) => h.memberId === memberId)?.userId;
+  if (!member?.active || !member.takesCalls || !userId) hold("Link the Calvana host to a closer.");
+  const user = await ctx.db.get("users", userId);
   if (
     user?.tenantId !== conn.tenantId ||
     user.role !== "closer" ||
@@ -168,9 +174,13 @@ async function targetDeal(
   ctx: MutationCtx,
   tenantId: Id<"tenants">,
   leadId: Id<"leads">,
-  programId: Id<"tenantPrograms">,
+  programId: Id<"tenantPrograms"> | undefined,
   now: number,
 ) {
+  const slack = await findOpenSlackQualifiedOpportunity(ctx, { tenantId, leadId, referenceTime: now });
+  // A Direct calendar makes no program promise. A verified task or a
+  // qualification can identify its deal. An empty program never can.
+  if (!programId) return slack ?? undefined;
   const all = await ctx.db
     .query("opportunities")
     .withIndex("by_tenantId_and_leadId", (q) => q.eq("tenantId", tenantId).eq("leadId", leadId))
@@ -180,9 +190,9 @@ async function targetDeal(
   const same = all.filter((d) => d.firstBookingProgramId === programId);
   const follow = await followUpJoinTargets(
     ctx,
-    all.filter((d) => !d.firstBookingProgramId || d.firstBookingProgramId === programId),
+    all.filter((d) => d.firstBookingProgramMappingStatus !== "direct" &&
+      (!d.firstBookingProgramId || d.firstBookingProgramId === programId)),
   );
-  const slack = await findOpenSlackQualifiedOpportunity(ctx, { tenantId, leadId, referenceTime: now });
   const candidates = [
     ...same.filter((d) => positionOf(d) === "booked"),
     ...follow,
@@ -222,13 +232,38 @@ export function evidence(b: CalvanaBooking, at: number) {
   };
 }
 
+async function bookedProgram(
+  ctx: MutationCtx,
+  conn: Connection,
+  calendar: Connection["catalog"]["calendars"][number],
+  move?: Meeting,
+): Promise<BookedProgram> {
+  if (move) {
+    return {
+      bookingProgramId: move.bookingProgramId,
+      bookingProgramName: move.bookingProgramName,
+      bookingProgramMappingStatus: move.bookingProgramMappingStatus ?? "unmapped",
+    };
+  }
+  const rule = conn.mappings?.calendars.find((c) => c.calendarId === calendar.id);
+  if (!rule || !calendar.active) hold("Map this calendar to an active program.");
+  if (rule.programId === null) {
+    if (calendar.hosts.length !== 1) hold("Direct calls need exactly one host.");
+    return { bookingProgramId: undefined, bookingProgramName: undefined, bookingProgramMappingStatus: "direct" };
+  }
+  const program = await ctx.db.get("tenantPrograms", rule.programId);
+  if (!program || program.tenantId !== conn.tenantId || program.archivedAt !== undefined)
+    hold("Map this calendar to an active program.");
+  return { bookingProgramId: program._id, bookingProgramName: program.name, bookingProgramMappingStatus: "mapped" };
+}
+
 export async function book(
   ctx: MutationCtx,
   conn: Connection,
   receipt: Doc<"calvanaReceipts">,
   b: CalvanaBooking,
   move?: Meeting,
-  staffCreate = false,
+  staffCreate?: Doc<"bookingCommands">,
 ) {
   const { tenantId } = conn;
   const { calendar, host, prospect, startAt, endAt } = b;
@@ -249,9 +284,22 @@ export async function book(
   const tags = move?.utmParams ?? (staffCreate || receipt.baseline ? undefined : safeTags(b));
   if (receipt.baseline && isInternalUtm(safeTags(b)))
     hold("Verify this return against its original booking task.");
-  if (!move && !receipt.reviewedAt && !staffCreate && !isInternalUtm(tags)) {
-    if (now < conn.connectedAt || !(await issuedWhileSelected(ctx, tenant, "calvana", now)))
+  if (!move && !receipt.baseline) {
+    // Approval is for the displayed assignment only. A later edit can
+    // restore an earlier mapping while a different proposal is on screen.
+    const reviewed = !!receipt.reviewedBy && !!receipt.proposal;
+    if (reviewed && receipt.proposal?.setupVersion !== (tenant.bookingProviderVersion ?? 0)) {
+      hold(CHANGED_ROUTE);
+    }
+    if (!reviewed && !staffCreate && !isInternalUtm(tags) &&
+      (now < conn.connectedAt || !(await issuedWhileSelected(ctx, tenant, "calvana", now)))) {
       hold(OUTSIDE_BOOKING_WINDOW);
+    }
+    // Superseded routes belong in historical review, even when the host
+    // or form has been removed. They must not block later live bookings.
+    if (!reviewed && conn.mappings && !(await routeStillMatches(ctx, conn, {
+      calendarId: calendar.id, formId: b.form?.id, hostId: host.id,
+    }, staffCreate?.createdAt ?? now, staffCreate?.version))) hold(CHANGED_ROUTE);
   }
   const setup = conn.mappings;
   if (!setup || (!move && !conn.approvedAt)) hold("Approve the Calvana booking setup.");
@@ -270,17 +318,9 @@ export async function book(
     const issue = routeIssue(conn.catalog, setup, await roster(ctx, tenantId), route);
     if (issue) hold(issue);
   }
-  const closer = await mappedHost(ctx, conn, host.id);
-  const programId =
-    move?.bookingProgramId ?? setup.calendars.find((c) => c.calendarId === calendar.id)?.programId;
-  const program = programId && (await ctx.db.get("tenantPrograms", programId));
-  if (!program || program.tenantId !== tenantId || (!move && program.archivedAt))
-    hold("Map this calendar to an active program.");
-  const meetingBookingProgram = {
-    bookingProgramId: program._id,
-    bookingProgramName: program.name,
-    bookingProgramMappingStatus: "mapped" as const,
-  };
+  const closer = await mappedHost(ctx, conn, host.id, move);
+  const meetingBookingProgram = await bookedProgram(ctx, conn, cal, move);
+  const programId = meetingBookingProgram.bookingProgramId;
   const email = prospect.email && normalizeEmail(prospect.email);
   const phone = prospect.phone ? normalizePhone(prospect.phone) : undefined;
   if (!move && (!email || isPlaceholderEmail(email)) && !phone) hold("A verified email or phone is needed.");
@@ -355,7 +395,7 @@ export async function book(
       .first();
     if (prior) {
       historical = prior.createdAt > now;
-      if (historical && !receipt.reviewedBy) {
+      if (historical && !(receipt.reviewedBy && receipt.proposal)) {
         hold(LATE_BOOKING);
       }
       const seen = await ctx.db.get("opportunities", prior.opportunityId);
@@ -394,11 +434,11 @@ export async function book(
       (route?.purpose !== "return" ||
         !form ||
         taskForm !== form.id ||
-        (linked.deal.firstBookingProgramId && linked.deal.firstBookingProgramId !== program._id))
+        !matchesReturnProgram(linked.deal, programId ?? null))
     ) {
       hold("The link and the booked program do not agree.");
     }
-    deal = linked?.deal ?? (await targetDeal(ctx, tenantId, lead._id, program._id, now));
+    deal = linked?.deal ?? (await targetDeal(ctx, tenantId, lead._id, programId, now));
     if (receipt.baseline && deal) hold("Review the existing deal before importing another appointment.");
     previous = linked?.from ?? undefined;
     if (linked) {
@@ -517,6 +557,7 @@ export async function book(
     utmParams: tags,
     rescheduledFromMeetingId: previous?._id,
     ...meetingBookingProgram,
+    callProgram: move?.callProgram,
     ...resolutionPatch(attribution),
   });
   await recordInsertedBooking(ctx, {

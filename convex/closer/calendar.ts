@@ -1,3 +1,4 @@
+import { callProgramLabel } from "../../lib/meeting-program";
 import { v } from "convex/values";
 import { literals } from "convex-helpers/validators";
 import type { Doc, Id } from "../_generated/dataModel";
@@ -212,7 +213,7 @@ export async function readCloserCalendarMeetings(
         ...(meeting.calvanaFree ? { calvanaFree: true } : {}),
         ...(overlaps.has(meeting._id) ? { overlap: true } : {}),
         bookingProgramName:
-          meeting.bookingProgramName ?? (hostOnly ? undefined : opportunity?.firstBookingProgramName),
+          hostOnly ? meeting.bookingProgramName : callProgramLabel(meeting, opportunity?.firstBookingProgramName),
       },
       leadName: meeting.leadName ?? "Unknown",
       eventTypeName,

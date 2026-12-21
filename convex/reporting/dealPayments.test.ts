@@ -55,8 +55,9 @@ async function seed(ctx: MutationCtx, tenantId: Id<"tenants">) {
       amountMinor, currency: "USD", programId, programName: "Program",
       paymentType: "pif", status: "recorded", recordedAt: CALL + 60_000, origin: "closer_meeting",
     });
-  await pay(wonA.opportunityId, wonA.meetingId, programA, 100_000);
+  const paymentA = await pay(wonA.opportunityId, wonA.meetingId, programA, 100_000);
   await pay(wonB.opportunityId, wonB.meetingId, programB, 250_000);
+  return { wonA, wonB, paymentA, programB };
 }
 
 it("counts each payment on its deal in team outcomes and booked vs sold", async () => {
@@ -72,4 +73,26 @@ it("counts each payment on its deal in team outcomes and booked vs sold", async 
     { paymentCount: 1, totalAmountMinor: 100_000 },
   ]);
   expect(matrix.rows.every((row) => row.bookingProgramName === "A")).toBe(true);
+});
+
+it("separates an intentionally unassigned Direct booking from missing data even for the same sale", async () => {
+  vi.useFakeTimers();
+  const harness = await bookingHarness();
+  await harness.t.run(async (ctx) => {
+    const { wonA, wonB, paymentA, programB } = await seed(ctx, harness.tenantId);
+    await ctx.db.patch("opportunities", wonA.opportunityId, {
+      firstBookingProgramId: undefined, firstBookingProgramMappingStatus: "direct",
+    });
+    await ctx.db.patch("opportunities", wonB.opportunityId, {
+      firstBookingProgramId: undefined, firstBookingProgramMappingStatus: "unmapped",
+    });
+    await ctx.db.patch("paymentRecords", paymentA, { programId: programB });
+  });
+  const matrix = await harness.admin.query(api.reporting.bookedVsSold.getBookedVsSoldMatrix, {
+    startDate: START, endDate: END,
+  });
+  expect(matrix.rows).toMatchObject([
+    { bookingProgramId: "unknown", bookingProgramName: "Unknown booked program", soldProgramName: "B", totalAmountMinor: 250_000 },
+    { bookingProgramId: null, bookingProgramName: "Direct · unassigned", soldProgramName: "B", totalAmountMinor: 100_000 },
+  ]);
 });

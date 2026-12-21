@@ -21,7 +21,7 @@ import { z } from "zod";
 import { normalizeEmail, normalizePhone, isPlaceholderEmail } from "../lib/normalization";
 import { correlate } from "./commands";
 import { blockedReason } from "../pipeline/blocked";
-import { LATE_BOOKING, OUTSIDE_BOOKING_WINDOW } from "./bookings";
+import { CHANGED_ROUTE, LATE_BOOKING, OUTSIDE_BOOKING_WINDOW } from "./bookings";
 import {
   earlierBookingWaiting,
   releaseNextHeldBooking,
@@ -473,23 +473,30 @@ export const commit = internalMutation({
             ? error.data.slice(6, 206)
             : undefined);
         if (!reason) throw error;
-        const historical = reason === OUTSIDE_BOOKING_WINDOW || reason === LATE_BOOKING;
-        if (historical && event.kind === "booking" && !row.proposal) {
+        const historical = reason === OUTSIDE_BOOKING_WINDOW || reason === LATE_BOOKING || reason === CHANGED_ROUTE;
+        if (historical && event.kind === "booking") {
           const b = event.booking;
           const mapped = conn.mappings?.calendars.find((c) => c.calendarId === b.calendar?.id);
-          const program = mapped && (await ctx.db.get("tenantPrograms", mapped.programId));
+          const program = mapped?.programId && (await ctx.db.get("tenantPrograms", mapped.programId));
+          const closerId = conn.mappings?.hosts.find((h) => h.memberId === b.host?.id)?.userId;
+          const closer = closerId && (await ctx.db.get("users", closerId));
           await ctx.db.patch("calvanaReceipts", id, {
+            reviewedAt: undefined,
+            reviewedBy: undefined,
             proposal: {
               after: b.startAt,
-              afterHost: conn.catalog.members.find((m) => m.id === b.host?.id)?.name ?? "Unmapped host",
-              program: program?.tenantId === tenantId ? program.name : "Unmapped program",
+              afterHost: b.host?.name ?? conn.catalog.members.find((m) => m.id === b.host?.id)?.name ?? "Unknown host",
+              afterCloser: closer?.tenantId === tenantId ? closer.fullName || closer.email : "No closer mapped",
+              program: mapped?.programId === null ? "Direct · unassigned" :
+                program?.tenantId === tenantId ? program.name : "Unmapped program",
+              setupVersion: tenant.bookingProviderVersion ?? 0,
               status: b.status,
               requiresOwner: false,
             },
           });
           // The proposal and the single opt-in alert commit together. A
           // webhook retry, replay or unsuccessful review cannot notify twice.
-          await ctx.scheduler.runAfter(0, internal.slack.heldBookingNotify.post, { receiptId: id });
+          if (!row.proposal) await ctx.scheduler.runAfter(0, internal.slack.heldBookingNotify.post, { receiptId: id });
         }
         await ctx.db.patch("calvanaReceipts", id, {
           state: "held",
@@ -519,8 +526,11 @@ export const heldAlert = internalQuery({
 });
 
 export const review = mutation({
-  args: { ...receiptArg, decision: v.union(v.literal("retry"), v.literal("dismiss")) },
-  handler: async (ctx, { id, decision }) => {
+  args: {
+    ...receiptArg, decision: v.union(v.literal("retry"), v.literal("dismiss")),
+    setupVersion: v.optional(v.number()),
+  },
+  handler: async (ctx, { id, decision, setupVersion }) => {
     const { tenant, userId } = await requireBookingAdmin(ctx);
     const row = await ctx.db.get("calvanaReceipts", id);
     if (!row || row.tenantId !== tenant._id || row.state !== "held" || tenant.status !== "active") {
@@ -534,6 +544,9 @@ export const review = mutation({
     }
     if (row.waitingFor) throw new ConvexError("Resolve the pending request first.");
     const retry = decision === "retry";
+    if (retry && row.proposal?.setupVersion !== setupVersion) {
+      throw new ConvexError("The booking details changed. Open the appointment again before approving it.");
+    }
     await ctx.db.patch("calvanaReceipts", id, {
       state: retry ? "pending" : "ignored",
       attempts: 0,

@@ -154,14 +154,14 @@ function available(headers?: HeadersInit) {
   );
 }
 
-function acknowledged({ host = HOST, startAt = START } = {}) {
+function acknowledged({ host = HOST, startAt = START, formId = FORM, calendarId = CALENDAR } = {}) {
   return Response.json({
     object: "booking",
     id: BOOKING,
     status: "scheduled",
     start_at: startAt,
-    calendar: { id: CALENDAR },
-    form: { id: FORM },
+    calendar: { id: calendarId },
+    form: { id: formId },
     host: { id: host },
   });
 }
@@ -536,6 +536,63 @@ it.each([true, false])(
     expect(finished.request).toBeUndefined();
   },
 );
+
+it.each([
+  { change: "analytics only", remapped: false },
+  { change: "personal calendar remapped to Direct", remapped: true },
+])("checks the original route when retrying a staff create ($change)", async ({ remapped }) => {
+  const { admin, mappings, commands } = await fixture();
+  const originalVersion = await admin.mutation(settings.saveMappings, {
+    expectedVersion: guard.version,
+    checkedAt: NOW,
+    mappings,
+  });
+  vi.setSystemTime(Date.now() + 1000);
+  const input = {
+    ...create,
+    formId: PERSONAL_FORM,
+    calendarId: PERSONAL_CALENDAR,
+    hostMemberId: HOST,
+  };
+  const request = command(input, "request_booking_1", { ...guard, version: originalVersion });
+  fetchStub.mockRejectedValueOnce(new Error("Provider response was lost"));
+  await expect(admin.action(scheduling.submit, request)).resolves.toEqual({ status: "uncertain" });
+  const [saved] = await commands();
+  expect(saved).toMatchObject({ state: "uncertain", version: originalVersion, createdAt: Date.now() });
+
+  // A reservation and an approval can happen in the same millisecond.
+  const version = await admin.mutation(settings.saveMappings, {
+    expectedVersion: originalVersion,
+    checkedAt: NOW,
+    mappings: remapped ? {
+      ...mappings,
+      calendars: mappings.calendars.map((cal) => cal.calendarId === PERSONAL_CALENDAR
+        ? { ...cal, programId: null }
+        : cal),
+    } : { ...mappings, analytics: true },
+  });
+  const retry = { ...request, version };
+  if (remapped) {
+    expect(await admin.query(scheduling.options, {})).toMatchObject({
+      version,
+      forms: expect.arrayContaining([expect.objectContaining({
+        id: PERSONAL_FORM,
+        calendars: [PERSONAL_CALENDAR],
+        hostMemberId: HOST,
+      })]),
+    });
+    await expect(admin.action(scheduling.submit, retry)).rejects.toThrow("settings changed");
+    expect(fetchStub).toHaveBeenCalledTimes(1);
+    expect(await commands()).toEqual([saved]);
+    return;
+  }
+
+  fetchStub.mockResolvedValueOnce(acknowledged({ formId: PERSONAL_FORM, calendarId: PERSONAL_CALENDAR }));
+  await expect(admin.action(scheduling.submit, retry)).resolves.toEqual({ status: "sent", bookingId: BOOKING });
+  expect(fetchStub).toHaveBeenCalledTimes(2);
+  expect(outgoing(1).headers.get("Idempotency-Key")).toBe(saved.key);
+  expect(await commands()).toMatchObject([{ _id: saved._id, state: "sent", providerBookingId: BOOKING }]);
+});
 
 it("a host cannot control someone else's deal through an assigned invitation", async () => {
   const { t, closer, admin, existingMeeting } = await fixture();

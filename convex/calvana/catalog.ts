@@ -175,7 +175,7 @@ export async function roster(ctx: Reader, tenantId: Id<"tenants">) {
       })),
   };
 }
-type Roster = Awaited<ReturnType<typeof roster>>;
+export type Roster = Awaited<ReturnType<typeof roster>>;
 
 function unique(keys: string[]) {
   return new Set(keys).size === keys.length;
@@ -191,7 +191,7 @@ export function validateMappings(catalog: Catalog, setup: Mappings, people: Rost
     !unique(calendars.map((c) => c.calendarId)) ||
     !unique(forms.map((f) => f.formId))
   ) {
-    throw new ConvexError("Choose one closer per member and one program per calendar.");
+    throw new ConvexError("Choose one closer per member and one assignment per calendar.");
   }
   for (const h of hosts) {
     if (
@@ -202,10 +202,11 @@ export function validateMappings(catalog: Catalog, setup: Mappings, people: Rost
     }
   }
   for (const c of calendars) {
-    if (
-      !catalog.calendars.some((row) => row.id === c.calendarId && row.active) ||
-      !people.programs.some((p) => p.id === c.programId)
-    ) {
+    const cal = catalog.calendars.find((row) => row.id === c.calendarId && row.active);
+    if (c.programId === null && cal?.hosts.length !== 1) {
+      throw new ConvexError("Direct calls need an active calendar with exactly one host.");
+    }
+    if (!cal || (c.programId !== null && !people.programs.some((p) => p.id === c.programId))) {
       throw new ConvexError("Choose an active calendar and a program in this workspace.");
     }
   }
@@ -231,7 +232,7 @@ export function routeIssue(
   const form = catalog.forms.find((f) => f.id === route.formId);
   if (!form?.live || !form.url || !form.calendars.length)
     return "Publish a form with a booking link and destinations.";
-  const programs = new Set<string>();
+  const programs = new Set<string | null>();
   const hosts = new Set<string>();
   for (const id of form.calendars) {
     const cal = catalog.calendars.find((c) => c.id === id);
@@ -244,9 +245,15 @@ export function routeIssue(
     ) {
       return "Check calendar health and host coverage for " + (cal?.name ?? "a destination") + ".";
     }
-    if (!program) return "Choose a program for " + cal.name + ".";
-    if (route.purpose === "personal" && !program.linkCode) return "Add a link code to " + program.name + ".";
-    programs.add(program.id);
+    if (programId === null) {
+      if (cal.hosts.length !== 1) return "Direct calls need exactly one host on " + cal.name + ".";
+      if (route.purpose === "program") return "A one-program form cannot include a Direct calendar.";
+      programs.add(null);
+    } else {
+      if (!program) return "Choose a program for " + cal.name + ".";
+      if (route.purpose === "personal" && !program.linkCode) return "Add a link code to " + program.name + ".";
+      programs.add(program.id);
+    }
     for (const host of cal.hosts) {
       const member = catalog.members.find((m) => m.id === host);
       const mapping = setup.hosts.find((h) => h.memberId === host);
@@ -261,7 +268,11 @@ export function routeIssue(
       hosts.add(host);
     }
   }
-  if (route.purpose !== "routing" && programs.size !== 1) return "This link must lead to one program.";
+  if (route.purpose !== "routing" && programs.size !== 1) {
+    return programs.has(null)
+      ? "Use one fixed program or only Direct calendars for this link."
+      : "This link must lead to one program.";
+  }
   if ((route.purpose === "personal" || route.purpose === "return") && hosts.size !== 1) {
     return "Use a dedicated form that always books the same closer.";
   }
@@ -271,25 +282,34 @@ export function routeIssue(
   return null;
 }
 
+export function calendarChange(previous: Catalog, next: Catalog, calendarId: string) {
+  const a = previous.calendars.find((c) => c.id === calendarId);
+  const b = next.calendars.find((c) => c.id === calendarId);
+  if (!a || !b) return a === b ? null : b ? "New calendar" : "Calendar unavailable";
+  if (a.active !== b.active) return b.active ? "Calendar enabled" : "Calendar disabled";
+  return a.hosts.join() === b.hosts.join() ? null : "Hosts changed";
+}
+
 export function formChange(previous: Catalog, next: Catalog, formId: string) {
   const a = previous.forms.find((f) => f.id === formId);
   const b = next.forms.find((f) => f.id === formId);
   if (!a || !b) return b ? "New form" : "Form unavailable";
   if (a.calendars.join() !== b.calendars.join()) return "Calendars changed";
-  if (
-    a.calendars.some(
-      (id) =>
-        previous.calendars.find((c) => c.id === id)?.hosts.join() !==
-        next.calendars.find((c) => c.id === id)?.hosts.join(),
-    )
-  ) return "Hosts changed";
+  for (const id of a.calendars) {
+    const change = calendarChange(previous, next, id);
+    if (change) return change;
+  }
   if (a.live !== b.live) return b.live ? "Published" : "Unpublished";
   if (a.url !== b.url) return "Booking link changed";
   return a.updatedAt !== b.updatedAt ? "Form edited" : null;
 }
 
 export function needsApproval(old: Doc<"calvanaConnections">, next: Catalog) {
-  return old.mappings?.forms.some(({ formId }) => formChange(old.catalog, next, formId)) ?? false;
+  // Calendar bookings may arrive without a form.
+  return !!old.mappings && (
+    old.mappings.forms.some(({ formId }) => formChange(old.catalog, next, formId)) ||
+    old.mappings.calendars.some(({ calendarId }) => calendarChange(old.catalog, next, calendarId))
+  );
 }
 
 export const CATALOG_TTL = 20 * 60_000;

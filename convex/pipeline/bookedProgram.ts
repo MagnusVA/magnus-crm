@@ -11,7 +11,7 @@ type UtmParams = ReturnType<typeof extractUtmParams>;
 export type BookedProgram = {
 	bookingProgramId: Id<"tenantPrograms"> | undefined;
 	bookingProgramName: string | undefined;
-	bookingProgramMappingStatus: "mapped" | "unmapped";
+	bookingProgramMappingStatus: NonNullable<Doc<"meetings">["bookingProgramMappingStatus"]>;
 };
 
 /** The event type's own program: what every booking recorded before closer links. */

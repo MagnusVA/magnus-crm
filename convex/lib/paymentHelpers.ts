@@ -31,7 +31,7 @@ export async function requireActiveProgram(
   }
   if (program.archivedAt !== undefined) {
     throw new Error(
-      `Program "${program.name}" is archived and cannot accept new payments. Restore it in Settings → Programs first.`,
+      `Program "${program.name}" is archived and cannot accept new payments. Choose an active program or ask an admin to restore it in Booking.`,
     );
   }
   return program;
