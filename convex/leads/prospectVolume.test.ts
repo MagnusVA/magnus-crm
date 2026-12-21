@@ -8,7 +8,7 @@ import type { Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { bookingHarness, qualifiedLifecycle } from "../../tests/bookingHarness";
 import { rebuildLeadCustomerSearchRow } from "../leadCustomers/projection";
-import { resolveLeadIdentity } from "./identityResolution";
+import { inspectBookingIdentity, resolveLeadIdentity } from "./identityResolution";
 
 afterEach(() => vi.useRealTimers());
 
@@ -72,6 +72,26 @@ it("flags a likely duplicate behind more than 50 newer prospects", async () => {
   );
 
   expect(result.potentialDuplicateLeadId).toBe(existingId);
+});
+
+it.each([-1, 0, 1])("predicts whether a booking displaces the 50th duplicate candidate (offset %i)", async (offset) => {
+  const { t, tenantId } = await setup();
+  const candidate = await t.run(async (ctx) => {
+    const id = await insertPerson(ctx, tenantId, { fullName: "Sam Smith", email: "sam@acme.io" });
+    for (let i = 1; i <= 49; i++) {
+      await insertPerson(ctx, tenantId, { fullName: "Other", email: `other${i}@other.io`, at: AT + i });
+    }
+    return id;
+  });
+  const input = {
+    tenantId, fullName: "Sam Smith", email: "samuel@acme.io", createdAt: AT + offset,
+    identifierSource: "calvana_booking" as const,
+    initialLifecycle: { stage: "booked" as const, at: AT + offset },
+  };
+  const preview = await t.run((ctx) => inspectBookingIdentity(ctx, input));
+  const saved = await t.run((ctx) => resolveLeadIdentity(ctx, input));
+  expect(saved.potentialDuplicateLeadId).toBe(offset < 0 ? candidate : undefined);
+  expect(preview.potentialDuplicateLeadId).toBe(saved.potentialDuplicateLeadId);
 });
 
 it("checks the newest leads, whatever their activity", async () => {

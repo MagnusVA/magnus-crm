@@ -161,7 +161,7 @@ function viaOf(type: IdentifierType): IdentityConflict["via"] {
 }
 
 async function findLeadByIdentifier(
-  ctx: MutationCtx,
+  ctx: QueryCtx,
   args: {
     tenantId: Id<"tenants">;
     type: IdentifierType;
@@ -205,7 +205,7 @@ const POLLUTION_SCAN_LIMIT = 50;
  * TODO: drop once the split migration in docs/plans/polluted-lead-split.md ships.
  */
 export async function isPlaceholderPollutedLead(
-  ctx: MutationCtx,
+  ctx: QueryCtx,
   leadId: Id<"leads">,
 ): Promise<boolean> {
   const identifiers = await ctx.db
@@ -231,7 +231,7 @@ const IDENTITY_ANSWER_LIMIT = 16;
  * ignored, which leaves the booking to today's rules: it holds.
  */
 async function readIdentityAnswers(
-  ctx: MutationCtx,
+  ctx: QueryCtx,
   args: {
     tenantId: Id<"tenants">;
     identityEmail: string | undefined;
@@ -264,11 +264,11 @@ async function readIdentityAnswers(
 }
 
 async function detectPotentialDuplicate(
-  ctx: MutationCtx,
+  ctx: QueryCtx,
   tenantId: Id<"tenants">,
   newLeadName: string | undefined,
   newLeadEmail: string,
-  newLeadId: Id<"leads">,
+  target: { id: Id<"leads"> } | { firstSeenAt: number },
 ): Promise<Id<"leads"> | undefined> {
   if (!newLeadName) {
     return undefined;
@@ -290,11 +290,18 @@ async function detectPotentialDuplicate(
     .order("desc")
     .take(50);
 
+  // The writer already inserted its search row. In a preview the incoming
+  // row would displace the last candidate if it sorts ahead of it (including
+  // equal firstSeenAt, because the new row has the newest creation time).
+  if ("firstSeenAt" in target && recentRows.length === 50 && target.firstSeenAt >= recentRows[49].firstSeenAt) {
+    recentRows.pop();
+  }
   for (const row of recentRows) {
     const candidate = await ctx.db.get("leads", row.leadId);
     if (
       !candidate ||
-      candidate._id === newLeadId ||
+      candidate.tenantId !== tenantId ||
+      ("id" in target && candidate._id === target.id) ||
       candidate.status === "merged" ||
       candidate.status === "converted"
     ) {
@@ -488,11 +495,9 @@ async function syncSubmittedIdentifiersForExistingLead(
   return (await ctx.db.get("leads", lead._id)) ?? lead;
 }
 
-export async function resolveLeadIdentity(
-  ctx: MutationCtx,
-  args: ResolveLeadIdentityArgs,
-): Promise<ResolveLeadIdentityResult> {
-  const createIfMissing = args.createIfMissing ?? true;
+// Keep matching separate from identifier and lifecycle writes. In particular,
+// reviewers must see the same normalized handles and prior phone decisions.
+async function findLeadMatch(ctx: QueryCtx, args: ResolveLeadIdentityArgs) {
   const normalizedEmail = args.email ? normalizeEmail(args.email) : undefined;
   // A placeholder email (email@gmail.com) never decides identity: it is not
   // looked up, not stored as an identifier, and never becomes the lead's email.
@@ -617,6 +622,32 @@ export async function resolveLeadIdentity(
           ]),
         );
     }
+  }
+  return { match, conflicts, booking, withholdPhone, identityEmail, normalizedEmail, normalizedPhone, normalizedSocialHandle };
+}
+
+/** Read-only counterpart of resolving a booking that would create a booked person. */
+export async function inspectBookingIdentity(
+  ctx: QueryCtx,
+  args: ResolveLeadIdentityArgs & { identifierSource: "calvana_booking" | "calendly_booking" },
+) {
+  const { match, conflicts, withholdPhone, identityEmail } = await findLeadMatch(ctx, args);
+  const potentialDuplicateLeadId = !match && identityEmail
+    ? await detectPotentialDuplicate(ctx, args.tenantId, args.fullName?.trim(), identityEmail, {
+        firstSeenAt: args.createdAt,
+      })
+    : undefined;
+  return { match, conflicts, withholdPhone, potentialDuplicateLeadId };
+}
+
+export async function resolveLeadIdentity(
+  ctx: MutationCtx,
+  args: ResolveLeadIdentityArgs,
+): Promise<ResolveLeadIdentityResult> {
+  const createIfMissing = args.createIfMissing ?? true;
+  const { match, conflicts, booking, withholdPhone, identityEmail, normalizedEmail, normalizedPhone, normalizedSocialHandle } =
+    await findLeadMatch(ctx, args);
+  if (match) {
     // An identifier another person holds is theirs, not this booking's.
     const contested = new Set(conflicts?.map(c => c.via));
     if (withholdPhone) contested.add("phone");
@@ -730,7 +761,7 @@ export async function resolveLeadIdentity(
         args.tenantId,
         fullName,
         identityEmail,
-        leadId,
+        { id: leadId },
       )
     : undefined;
 
