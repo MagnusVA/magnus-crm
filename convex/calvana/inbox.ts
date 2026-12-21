@@ -331,13 +331,13 @@ const fullAnswers = z.object({
   answers: z.array(answerLabel),
 });
 export async function completeAnswers(
-  ctx: ActionCtx, conn: Doc<"calvanaConnections">, raw: string, checkOmitted = false,
+  ctx: ActionCtx, conn: Doc<"calvanaConnections">, raw: string, forComparison = false,
 ) {
   const envelope = JSON.parse(raw);
   const event = parseCalvanaEvent(envelope);
-  if (event.kind !== "booking" || !event.booking.submissionId || (!event.booking.truncated && !checkOmitted)) return raw;
+  if (event.kind !== "booking" || !event.booking.submissionId || (!event.booking.truncated && !forComparison)) return raw;
   const b = event.booking;
-  const sub = fullAnswers.parse(await request(ctx, conn, "/submissions/" + b.submissionId));
+  const sub = fullAnswers.parse(await request(ctx, conn, "/submissions/" + b.submissionId, { history: forComparison }));
   if (
     sub.id !== b.submissionId ||
     sub.prospect.id !== b.prospect?.id ||
@@ -346,7 +346,7 @@ export async function completeAnswers(
   )
     throw new Error("Mismatched submission");
   const answers = envelope.data.object.answers;
-  const captured = z.array(answerLabel).parse(checkOmitted && answers === undefined ? [] : answers);
+  const captured = z.array(answerLabel).parse(forComparison && answers === undefined ? [] : answers);
   const labels = new Map(captured.map((a) => [a.question_id, a.question_text]));
   envelope.data.object.answers = sub.answers.map((answer) => ({
     ...answer,
@@ -446,6 +446,34 @@ async function first(ctx: QueryCtx, row: Receipt, state: "held" | "pending") {
     .first();
 }
 
+// A caller must first apply this exact event. Only then advance its revision
+// and discard the retained body. Reviewed chains share this bookkeeping with
+// live ingestion but resume the queue only after their last event.
+export async function recordApplied(
+  ctx: MutationCtx, object: Doc<"calvanaObjects">, row: Receipt,
+  applied: { meetingId?: Id<"meetings">; leadId?: Id<"leads">; ignored?: boolean; deleted?: boolean },
+) {
+  await ctx.db.patch("calvanaObjects", object._id, {
+    applied: row.revision,
+    lastType: row.type,
+    lastEventAt: row.occurredAt,
+    meetingId: applied.meetingId ?? object.meetingId,
+    leadId: applied.deleted ? undefined : (applied.leadId ?? object.leadId),
+    deleted: applied.deleted ?? object.deleted,
+  });
+  await ctx.db.patch("calvanaReceipts", row._id, {
+    state: applied.ignored ? "ignored" : "applied",
+    body: undefined,
+    meetingId: applied.meetingId,
+  });
+}
+
+export async function resumeQueue(ctx: MutationCtx, row: Receipt) {
+  if (row.identityKey) await releaseNextHeldBooking(ctx, row, row.identityKey);
+  const next = await first(ctx, row, "pending");
+  if (next) await schedule(ctx, next._id);
+}
+
 export const commit = internalMutation({
   args: {
     ...receiptArg,
@@ -532,19 +560,7 @@ export const commit = internalMutation({
           commandId: match?.command?._id,
           importUpcoming,
         });
-        await ctx.db.patch("calvanaObjects", object._id, {
-          applied: row.revision,
-          lastType: row.type,
-          lastEventAt: row.occurredAt,
-          meetingId: applied.meetingId ?? object.meetingId,
-          leadId: applied.deleted ? undefined : (applied.leadId ?? object.leadId),
-          deleted: applied.deleted ?? object.deleted,
-        });
-        await ctx.db.patch("calvanaReceipts", id, {
-          state: applied.ignored ? "ignored" : "applied",
-          body: undefined,
-          meetingId: applied.meetingId,
-        });
+        await recordApplied(ctx, object, row, applied);
       } catch (error) {
         const reason =
           blockedReason(error) ??
@@ -586,9 +602,7 @@ export const commit = internalMutation({
         return;
       }
     }
-    if (row.identityKey) await releaseNextHeldBooking(ctx, row, row.identityKey);
-    const next = await first(ctx, row, "pending");
-    if (next) await schedule(ctx, next._id);
+    await resumeQueue(ctx, row);
   },
 });
 

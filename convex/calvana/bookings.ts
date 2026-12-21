@@ -318,7 +318,10 @@ export async function bookingInputs(
 
 // Only a single, reviewed invitation can carry this server-selected target.
 // An absent deal ID commits the reviewer to a new deal on that same person.
-export type ReviewedTarget = { leadId: Id<"leads">; dealId?: Id<"opportunities"> };
+export type OriginalTarget = { original: true; leadId: Id<"leads">; dealId: Id<"opportunities"> };
+export type ReviewedTarget = OriginalTarget | {
+  original?: false; leadId: Id<"leads">; dealId?: Id<"opportunities">;
+};
 
 export async function book(
   ctx: MutationCtx,
@@ -344,14 +347,15 @@ export async function book(
   )
     hold("The booking has incomplete or unsupported slot details.");
   const now = move ? receipt.occurredAt : b.bookedAt;
-  if (target && (move || staffCreate || importUpcoming || !receipt.baseline || !receipt.reviewedBy ||
+  if (target && (move || staffCreate || importUpcoming || !receipt.reviewedBy ||
+      (target.original ? receipt.baseline || receipt.type !== "booking.created" || !target.dealId : !receipt.baseline) ||
       receipt.proposal?.requiresOwner !== false || receipt.proposal.fromId)) {
     hold("Review the original booking again.");
   }
   const tenant = await ctx.db.get("tenants", tenantId);
   if (!tenant || tenant.status !== "active") hold("Workspace unavailable.");
-  const tags = move?.utmParams ?? (staffCreate || receipt.baseline ? undefined : safeTags(b));
-  if (receipt.baseline && isInternalUtm(safeTags(b)))
+  const tags = move?.utmParams ?? (staffCreate || receipt.baseline || target ? undefined : safeTags(b));
+  if ((receipt.baseline || target) && isInternalUtm(safeTags(b)))
     hold("Verify this return against its original booking task.");
   if (!move && !receipt.baseline) {
     // Approval is for the displayed assignment only. A later edit can

@@ -10,6 +10,7 @@ import { sha256Hex } from "../lib/secretBox";
 import { holdKeyFor } from "../pipeline/holdOrder";
 import { requireIdentity } from "../requireIdentity";
 import { providerError, request } from "./api";
+import type { OriginalProof } from "./bookingHistory";
 import { inspectBookingIdentity } from "../leads/identityResolution";
 import { blockedReason } from "../pipeline/blocked";
 import { bookingInputs, OUTSIDE_BOOKING_WINDOW, safeTags, type ReviewedTarget } from "./bookings";
@@ -35,7 +36,7 @@ type Row = {
 type Preview = { after: number; cutover: number; cursor: string | null; rows: Row[] };
 type Result = { imported: boolean; issue?: string };
 type Receipt = Doc<"calvanaReceipts">;
-type Candidate = { row: Row; copies: Receipt[]; signed?: { receipt: Receipt; raw: string } };
+type Candidate = { row: Row; copies: Receipt[]; signed?: { receipt: Receipt; raw: string }; hasPriorSetup?: boolean };
 
 export const connection = {
   tenantId: v.id("tenants"), userId: v.id("users"), generation: v.number(), workspaceId: v.string(),
@@ -73,7 +74,8 @@ export const source = internalQuery({
   },
 });
 
-export async function queued(ctx: QueryCtx, tenantId: Id<"tenants">, email?: string, rawPhone?: string) {
+export async function queued(ctx: QueryCtx, tenantId: Id<"tenants">, email?: string, rawPhone?: string,
+  except?: Id<"calvanaReceipts">) {
   const emailKey = await holdKeyFor(tenantId, email);
   const phone = rawPhone && normalizePhone(rawPhone);
   const key = emailKey ?? (phone && await sha256Hex(tenantId + ":" + phone));
@@ -82,8 +84,9 @@ export async function queued(ctx: QueryCtx, tenantId: Id<"tenants">, email?: str
     .withIndex("by_tenantId_and_holdKey_and_occurredAt", (q) =>
       q.eq("tenantId", tenantId).eq("holdKey", emailKey)).first()) return true;
   for (const state of ["pending", "held"] as const) {
-    if (await ctx.db.query("calvanaReceipts").withIndex("by_tenantId_and_identityKey_and_state", (q) =>
-      q.eq("tenantId", tenantId).eq("identityKey", key).eq("state", state)).first()) return true;
+    const waiting = await ctx.db.query("calvanaReceipts").withIndex("by_tenantId_and_identityKey_and_state", (q) =>
+      q.eq("tenantId", tenantId).eq("identityKey", key).eq("state", state)).take(except ? 2 : 1);
+    if (waiting.some((r) => r._id !== except)) return true;
   }
   return false;
 }
@@ -179,17 +182,18 @@ async function personIssue(ctx: QueryCtx, conn: Scope["conn"], b: CalvanaBooking
 }
 
 export async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking,
-  reviewedLead?: Id<"leads">): Promise<Candidate | null> {
+  reviewFor?: { leadId: Id<"leads">; proof?: OriginalProof }): Promise<Candidate | null> {
   const { conn, setup, version, cutover, actor } = s;
+  const { leadId: reviewedLead, proof } = reviewFor ?? {};
   const { tenantId } = conn;
   const { id, startAt, bookedAt, prospect } = b;
   if (b.status !== "scheduled" || !startAt || startAt <= Date.now() ||
       (bookedAt !== undefined && bookedAt >= cutover)) return null;
-  const obj = await objectState(ctx, tenantId, id);
+  const obj = proof?.tracking ?? await objectState(ctx, tenantId, id);
   if (obj?.meetingId || await ctx.db.query("meetings").withIndex("by_tenantId_and_calvanaBookingId",
     (q) => q.eq("tenantId", tenantId).eq("calvanaBookingId", id)).first()) return null;
 
-  const { rows: receipts, capped } = await readLiveQueryRows(ctx.db.query("calvanaReceipts")
+  const { rows: receipts, capped } = proof ? { rows: proof.rows, capped: false } : await readLiveQueryRows(ctx.db.query("calvanaReceipts")
     .withIndex("by_tenantId_and_subjectId_and_revision", (q) =>
       q.eq("tenantId", tenantId).eq("subjectId", id)), 50);
   const copies = receipts.filter((r) => r.baseline);
@@ -220,7 +224,8 @@ export async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking,
   if (issue) return review(issue);
   // Calls predating the first setup use the displayed mapping. A known,
   // conflicting earlier assignment cannot be overwritten by a batch.
-  if (await setupAt(ctx, conn, bookedAt) && !await routeStillMatches(ctx, conn, {
+  const hasPriorSetup = !!await setupAt(ctx, conn, bookedAt);
+  if (hasPriorSetup && !await routeStillMatches(ctx, conn, {
     calendarId: calendar.id, hostId: member.id, formId: b.form?.id,
   }, bookedAt)) return review("The original host or program assignment may have changed.");
   // Older times can already have passed after a move. Eligibility depends
@@ -228,10 +233,13 @@ export async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking,
   if (capped || receipts.some((r) => r.workspaceId !== conn.workspaceId) ||
       copies.some((r) => !optionalImport(r, Infinity, !!reviewedLead)))
     return review("Check the existing Inbox reviews for this booking.");
-  if (reviewedLead && (obj || events.length || !copies.length))
+  if (reviewedLead && !proof && (obj || events.length || !copies.length))
     return review("Only an unlinked schedule copy can be imported here.");
-  const signed = events.length === 1 ? await original(conn, events[0], b) : undefined;
-  if (obj || events.length) {
+  const signed = !proof && events.length === 1 ? await original(conn, events[0], b) : undefined;
+  if (proof) {
+    if (!reviewedLead || obj?.subjectId !== id || !events.length || events.length !== proof.events.length)
+      return review("Check the original booking and its changes in the Inbox.");
+  } else if (obj || events.length) {
     if (!signed || !obj || obj.workspaceId !== conn.workspaceId || obj.applied !== -1 ||
         obj.observed !== signed.receipt.revision || obj.deleted || obj.driftReceiptId || obj.baselineAt)
       return review("Check the original booking and its changes in the Inbox.");
@@ -240,7 +248,8 @@ export async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking,
     .withIndex("by_tenantId_and_providerBookingId", (q) =>
       q.eq("tenantId", tenantId).eq("providerBookingId", id)).first())
     return review("Resolve the outstanding staff booking request first.");
-  if (await queued(ctx, tenantId, prospect.email, prospect.phone)) return review("Check the contact details or pending bookings for this person.");
+  if (await queued(ctx, tenantId, prospect.email, prospect.phone, proof?.events[0].row._id))
+    return review("Check the contact details or pending bookings for this person.");
   const person = await personIssue(ctx, conn, b, route, reviewedLead);
   if (person) return review(person);
   if (!reviewedLead && await ctx.db.query("meetings").withIndex("by_tenantId_and_assignedCloserId_and_scheduledAt",
@@ -251,7 +260,7 @@ export async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking,
     actor.tenantId, actor.userId, actor.workspaceId, actor.generation, cutover, version, conn.approvedAt,
     b, row, closer.id, programId, receipts.map((r) => [r._id, r.eventId, r.snapshotHash, r.bindingHash]),
   ]));
-  return { row, copies, signed };
+  return { row, copies, signed, hasPriorSetup };
 }
 
 const read = { ...connection, raw: v.string() };

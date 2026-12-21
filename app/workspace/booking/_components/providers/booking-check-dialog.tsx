@@ -151,7 +151,7 @@ function Result({ id, zone, retry, busy, lock }: {
   const [error, setError] = useState("");
   useEffect(() => {
     let active = true;
-    void Promise.resolve().then(() => active ? lookup({ id }) : undefined).then((value) => {
+    void Promise.resolve().then(() => active ? lookup({ id, reviewOriginals: true }) : undefined).then((value) => {
       if (active && value) setInfo(value);
     }, (e) => {
       if (active) setError(getErrorMessage(e, "Couldn’t check this booking. Check the Calvana connection and try again."));
@@ -250,7 +250,11 @@ function Evidence({ info, zone, retry, busy, lock }: {
               </ul>
             )}
             {history.eventCheck.verified && (
-              <p className="text-muted-foreground">Calvana can omit events from its log. This check leaves the call on hold.</p>
+              <p className="text-muted-foreground">
+                Calvana can omit events from its log. {recovery?.original
+                  ? "The call stays on hold until you confirm the import below."
+                  : "This check leaves the call on hold."}
+              </p>
             )}
           </div>
         )}
@@ -406,6 +410,7 @@ function ImportPlan({ info, plan, person, zone, busy, run }: {
   const prior = plan.prior;
   const priorHref = prior && `/workspace/leads-customers/${person.id}?opportunityId=${prior.dealId}`;
   const leadGen = plan.target === "new" ? plan.leadGen ?? [] : [];
+  const original = plan.original;
 
   useEffect(() => {
     if (review) prompt.current?.focus();
@@ -457,16 +462,29 @@ function ImportPlan({ info, plan, person, zone, busy, run }: {
         <dt>Call time</dt><dd>{when(info.current.at, zone)}</dd>
         <dt>Closer</dt><dd>{info.current.closer || <span className="text-warning-ink">No closer mapped</span>}</dd>
         <dt>Program</dt><dd>{info.current.program || "No program mapped"}</dd>
+        {original && (
+          <>
+            <dt>Revisions to apply</dt><dd>{original.revisions.join(" → ")}</dd>
+            {original.copies > 0 && (
+              <><dt>Schedule copies</dt><dd>{original.copies} covered by this import</dd></>
+            )}
+          </>
+        )}
       </dl>
       {plan.reopens && (
         <p className="font-medium">
           This booking returns {displayName} to Open. Magnus previously marked this person Unresponsive automatically.
         </p>
       )}
+      {original?.currentAssignment && (
+        <p className="font-medium">
+          Magnus couldn’t verify the full assignment at booking time. Confirming this import approves the closer and program shown above.
+        </p>
+      )}
       <p className="text-[13px] text-muted-foreground">
         {plan.target === "qualified" && "The deal keeps its setter credit. "}
         {prior && "The earlier deal stays closed and keeps its credit. "}
-        Magnus keeps the person’s contact details unchanged. Importing this copy sends no invitation and adds no DM credit.
+        Magnus keeps the person’s contact details unchanged. Importing this {original ? "booking" : "copy"} sends no invitation and adds no DM credit.
       </p>
       {review ? (
         <div ref={prompt} tabIndex={-1} role="group" aria-labelledby="booking-check-confirm"
