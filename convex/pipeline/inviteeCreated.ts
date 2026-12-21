@@ -753,7 +753,7 @@ async function checkReturnHost(
   if (pending.length > 64 || pending.some(task =>
     task.tenantId === tenantId && task.type === "scheduling_link" &&
     (task.bookingProviderVersion ?? 0) < lastSwitch.version &&
-    (!tracked || (tracked.sourceId ? task.sourceMeetingId === tracked.sourceId : task._id === tracked.taskId))
+    (tracked?.sourceId ? task.sourceMeetingId === tracked.sourceId : !tracked?.taskId || task._id === tracked.taskId)
   )) blockBooking("booking_target_requires_review");
 }
 

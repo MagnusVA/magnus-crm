@@ -23,7 +23,7 @@ import { eligibleForms, formLinks, portalLabels, uniqueReturnForm } from "./link
 import { listActivePhoneClosers } from "../lib/closerLinkData";
 import { portalOptions } from "../linkPortal/portalQueries";
 import { sha256Hex } from "../lib/secretBox";
-import { calendlyReturnCheck, pendingLinkDeal } from "../lib/taskLinks";
+import { calendlyFallbackCheck, calendlyReturnCheck, pendingLinkDeal } from "../lib/taskLinks";
 import { invitationCurrent } from "../lib/bookingSlots";
 import { approvedRoutes } from "./routeHistory";
 
@@ -382,6 +382,7 @@ async function switchReview(ctx: QueryCtx, tenant: Doc<"tenants">, target: Booki
   const byId = new Map(closers.filter((c) => c.invitationStatus !== "pending").map((c) => [c._id, c]));
   const links = tasks.filter((t) => t.type === "scheduling_link");
   const available = target === "calendly" && links.length ? await calendlyReturnCheck(ctx, tenantId) : null;
+  const fallback = target === "calvana" && links.length ? await calendlyFallbackCheck(ctx, tenantId) : null;
   for (const t of links) {
     const deal = await pendingLinkDeal(ctx, t);
     const closer = byId.get(t.closerId);
@@ -396,7 +397,11 @@ async function switchReview(ctx: QueryCtx, tenant: Doc<"tenants">, target: Booki
     if (target === "calvana") {
       const form = uniqueReturnForm(forms, deal, t.closerId);
       if (!form || (t.calvanaFormId && t.calvanaFormId !== form.formId)) {
-        warnings.add(label);
+        const saved = fallback?.(t.schedulingLinkUrl, closer);
+        const action = saved === "single"
+          ? "Copy the tracked link again. Earlier single-use links may need review."
+          : saved === "personal" ? "Use the saved Calendly link." : "No link available. Set up a return form to copy again.";
+        warnings.add(label + " — " + action);
         continue;
       }
     } else if (

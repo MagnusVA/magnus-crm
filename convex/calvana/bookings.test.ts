@@ -1666,6 +1666,15 @@ it.each(["calendly", "calvana"])("redeems the exact Calendly return with %s sele
   if (provider === "calvana") {
     await h.t.run(async ({ db }) => {
       await db.patch("calvanaConnections", h.connectionId, { checkedAt: Date.now() });
+      await db.insert("eventTypeConfigs", {
+        tenantId: h.tenantId,
+        displayName: "Return",
+        calendlyEventTypeUri: "https://api.calendly.com/event_types/return",
+        calendlySchedulingUrl: "https://calendly.com/closer/return",
+        calendlyOwnerUri: (await db.get("users", h.firstId))!.calendlyUserUri,
+        calendlySyncStatus: "active",
+        createdAt: Date.now(),
+      });
       await db.insert("tenantCalendlyConnections", {
         tenantId: h.tenantId,
         connectionStatus: "connected",

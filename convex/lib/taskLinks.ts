@@ -4,7 +4,7 @@ import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { returnForm } from "../calvana/links";
 import { calendlyDisconnected, checkNewBooking, selectedProvider } from "./bookingProvider";
 import { loadFollowedMeeting } from "./followedMeeting";
-import { bookingUrlKey, calendarHolderUri, isCalendlyHost, sameBookingUrl } from "./closerLinks";
+import { bookingUrlKey, calendarHolderUri, isCalendlyHost } from "./closerLinks";
 import { calendlyConnected, getTenantCalendlyConnectionState } from "./tenantCalendlyConnection";
 import { isCalendlyBookable } from "./bookingSetup/coverage";
 import { personalCalendarMissing } from "./outcomeCores";
@@ -41,6 +41,21 @@ export async function calendlyReturnCheck(ctx: Reader, tenantId: Id<"tenants">) 
   };
 }
 
+// Preview and copy use the same check. Only Calendly's single-use URLs
+// lack a reusable event page to match against the synced host catalog.
+export async function calendlyFallbackCheck(ctx: Reader, tenantId: Id<"tenants">) {
+  const connected = calendlyConnected(await getTenantCalendlyConnectionState(ctx, tenantId));
+  const available = connected ? await calendlyReturnCheck(ctx, tenantId) : null;
+  return (saved: string | undefined, closer: Doc<"users">) => {
+    if (!available || !saved || !bookingUrlKey(saved)) return null;
+    const url = new URL(saved);
+    if (url.protocol !== "https:" || !isCalendlyHost(url.hostname)) return null;
+    if (url.pathname.startsWith("/d/") && !url.searchParams.has("utm_source"))
+      return available(saved) ? "single" : null;
+    return closer.calendlyUserUri && available(saved, closer.calendlyUserUri) ? "personal" : null;
+  };
+}
+
 // A return promises the assigned closer and the deal's program. A routing
 // form could disqualify a returning customer or book them with another host.
 export async function returnTarget(
@@ -73,18 +88,9 @@ export async function returnTarget(
     }
     // Only a validated pending task can reuse an existing Calendly destination.
     // Copying a Calvana form records its ID but leaves the original URL intact.
-    const saved = pending?.schedulingLinkUrl;
-    if (saved && bookingUrlKey(saved)) {
-      const url = new URL(saved);
-      const singleUse = url.pathname.startsWith("/d/") && !url.searchParams.has("utm_source");
-      if (url.protocol === "https:" && isCalendlyHost(url.hostname) &&
-          calendlyConnected(await getTenantCalendlyConnectionState(ctx, tenant._id))) {
-        const available = await calendlyReturnCheck(ctx, tenant._id);
-        const usable = singleUse || sameBookingUrl(saved, closer.personalEventTypeUri)
-          ? available(saved)
-          : closer.calendlyUserUri && available(saved, closer.calendlyUserUri);
-        if (usable) return { base: saved, closerId, version };
-      }
+    if (pending?.schedulingLinkUrl) {
+      const fallback = await calendlyFallbackCheck(ctx, tenant._id);
+      if (fallback(pending.schedulingLinkUrl, closer)) return { base: pending.schedulingLinkUrl, closerId, version };
     }
     throw new ConvexError("Set up a Calvana return form for this closer in Booking → Hosts & links.");
   }

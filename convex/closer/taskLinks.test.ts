@@ -139,6 +139,9 @@ async function fixture() {
       displayName: "Program",
       calendlyEventTypeUri: "https://api.calendly.com/event_types/program",
       bookingBaseUrl: calendlyUrl,
+      calendlySchedulingUrl: calendlyUrl,
+      calendlyOwnerUri: (await db.get("users", closerId))!.calendlyUserUri,
+      calendlySyncStatus: "active",
       bookingProgramId: programId,
       bookingProgramMappingStatus: "mapped",
       createdAt: NOW,
@@ -353,6 +356,7 @@ describe("pending booking links", () => {
     expect(review.pending).toBe(0);
     expect(review.warnings).toEqual(expect.arrayContaining([expect.stringContaining(closerName)]));
 
+    expect(review.warnings[0]).toContain("Use the saved Calendly link");
     const pausedVersion = await h.admin.mutation(pause, { paused: true, expectedVersion: 0 });
     const switchedVersion = await h.admin.mutation(select, {
       provider: "calvana",
@@ -409,6 +413,22 @@ describe("pending booking links", () => {
     await expect(h.closer.mutation(copy, { followUpId, version })).rejects.toThrow(unavailable);
   });
 
+  it("warns and refuses a current personal page synced to another host", async () => {
+    const h = await fixture();
+    const { followUpId } = await h.closer.mutation(
+      api.closer.followUpMutations.createSchedulingLinkFollowUp, await h.deal("scheduled"),
+    );
+    await h.removeReturnForm();
+    await h.t.run(async ({ db }) => {
+      const config = (await db.query("eventTypeConfigs").unique())!;
+      await db.patch("eventTypeConfigs", config._id, { calendlyOwnerUri: otherHost });
+    });
+    const review = await h.admin.query(previewSwitch, { provider: "calvana" });
+    expect(review.warnings[0]).toContain("No link available");
+    const version = await h.switchToCalvana();
+    await expect(h.closer.mutation(copy, { followUpId, version })).rejects.toThrow(unavailable);
+  });
+
   it("keeps a previous personal calendar only while the catalog verifies the same sole closer", async () => {
     const h = await fixture();
     const { followUpId, schedulingLinkUrl } = await h.closer.mutation(
@@ -427,6 +447,8 @@ describe("pending booking links", () => {
       return config._id;
     });
     await h.removeReturnForm();
+    const review = await h.admin.query(previewSwitch, { provider: "calvana" });
+    expect(review.warnings[0]).toContain("No link available");
     const version = await h.switchToCalvana();
     await expect(h.closer.query(preview, { followUpId })).resolves.toBeNull();
     await h.t.run(({ db }) => db.patch("eventTypeConfigs", configId, { calendlySchedulingUrl: calendlyUrl }));
@@ -454,7 +476,7 @@ describe("pending booking links", () => {
   });
 
   it.each(["other", "missing", "original"].flatMap(host =>
-    ["calvana", "switchback", "original URL"].map(path => ({ host, path })),
+    ["calvana", "switchback", "original URL", "campaign only"].map(path => ({ host, path })),
   ))("checks the host of a single-use return ($host, $path)", async ({ host, path }) => {
     const h = await fixture();
     const { opportunityId } = await h.deal("scheduled");
@@ -491,6 +513,7 @@ describe("pending booking links", () => {
     const payload = bookingPayload("single-use", lead?.email);
     if (host === "other") payload.scheduled_event.event_memberships[0].user = otherHost;
     if (host === "missing") payload.scheduled_event.event_memberships = [];
+    if (path === "campaign only") url.searchParams.delete("utm_content");
     await deliverBooking(h, payload, path === "original URL" ? undefined : Object.fromEntries(url.searchParams));
     expect((await h.t.run(({ db }) => db.get("opportunities", opportunityId)))?.assignedCloserId).toBe(h.closerId);
     expect((await h.t.run(({ db }) => db.get("followUps", followUpId)))?.status).toBe(host === "original" ? "booked" : "pending");
@@ -527,6 +550,7 @@ describe("pending booking links", () => {
         const closer = (await db.get("users", h.closerId))!;
         const program = (await db.query("eventTypeConfigs").unique())!;
         await db.patch("eventTypeConfigs", program._id, {
+          calendlySchedulingUrl: "https://calendly.com/team/sales",
           bookingBaseUrl: "https://calendly.com/team/sales",
         });
         return db.insert("eventTypeConfigs", {
