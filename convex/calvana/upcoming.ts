@@ -1,0 +1,346 @@
+import { ConvexError, v, type ObjectType } from "convex/values";
+import { internal } from "../_generated/api";
+import type { Doc, Id } from "../_generated/dataModel";
+import { action, internalMutation, internalQuery, type ActionCtx, type QueryCtx } from "../_generated/server";
+import { isInternalUtm } from "../lib/attribution/resolveAttribution";
+import { getCalvana, requireBookingAdmin, selectedProvider } from "../lib/bookingProvider";
+import { readLiveQueryRows } from "../lib/liveQueryBounds";
+import { normalizePhone } from "../lib/normalization";
+import { sha256Hex } from "../lib/secretBox";
+import { holdKeyFor } from "../pipeline/holdOrder";
+import { requireIdentity } from "../requireIdentity";
+import { open, providerError, request } from "./api";
+import { crmMatches } from "./appointmentReview";
+import { OUTSIDE_BOOKING_WINDOW, safeTags } from "./bookings";
+import { approved, roster, routeIssue } from "./catalog";
+import { CalvanaError } from "./client";
+import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking } from "./events";
+import { objectState } from "./inbox";
+import { optionalImport, outstandingCreate } from "./inboxQueue";
+import { routeStillMatches, setupAt } from "./routeHistory";
+import { page } from "./sync";
+
+type Row = {
+  id: string;
+  start: number;
+  host: string;
+  calendar: string;
+  closer?: string;
+  program?: string;
+  source: "event" | "snapshot";
+  key?: string;
+  issue?: string;
+};
+type Preview = { after: number; cutover: number; cursor: string | null; rows: Row[] };
+type Result = { imported: boolean; issue?: string };
+type Receipt = Doc<"calvanaReceipts">;
+type Candidate = { row: Row; copies: Receipt[]; signed?: { receipt: Receipt; raw: string } };
+
+const connection = {
+  tenantId: v.id("tenants"), userId: v.id("users"), generation: v.number(), workspaceId: v.string(),
+};
+
+async function scope(ctx: QueryCtx, expected?: ObjectType<typeof connection>) {
+  const { tenant, userId } = await requireBookingAdmin(ctx);
+  const conn = await getCalvana(ctx, tenant._id);
+  if (tenant.status !== "active" || selectedProvider(tenant) !== "calvana" ||
+      !conn?.mappings || !approved(conn) || conn.syncError) {
+    throw new ConvexError("Check the Calvana connection and confirm the setup in Booking before importing.");
+  }
+  if (expected && (expected.userId !== userId || expected.tenantId !== tenant._id ||
+      expected.workspaceId !== conn.workspaceId || expected.generation !== conn.generation)) {
+    throw new ConvexError("The Calvana connection changed. Check upcoming calls again.");
+  }
+  // A switch *back* to Calvana must never bring ordinary live calls into this import.
+  const first = await ctx.db.query("bookingProviderChanges")
+    .withIndex("by_tenantId_and_reason_and_changedAt", (q) =>
+      q.eq("tenantId", tenant._id).eq("reason", "switch")).first();
+  let cutover = conn.connectedAt;
+  if (first?.previous === "calendly" && first.selected === "calvana") {
+    cutover = first.changedAt;
+  } else {
+    // Onboarding selects Calvana when the webhook verifies, after setup started.
+    // A later key replacement leaves the selection unchanged.
+    const initial = await ctx.db.query("bookingProviderChanges")
+      .withIndex("by_tenantId_and_reason_and_changedAt", (q) =>
+        q.eq("tenantId", tenant._id).eq("reason", "connection")).first();
+    if (initial?.previous === "calendly" && initial.selected === "calvana" &&
+        (!first || initial.changedAt <= first.changedAt)) cutover = initial.changedAt;
+  }
+  return {
+    conn, setup: conn.mappings, version: tenant.bookingProviderVersion ?? 0, cutover,
+    actor: { tenantId: tenant._id, userId, workspaceId: conn.workspaceId, generation: conn.generation },
+  };
+}
+
+type Scope = Awaited<ReturnType<typeof scope>>;
+export const source = internalQuery({
+  args: {},
+  handler: async (ctx) => {
+    const { conn, actor, cutover, version } = await scope(ctx);
+    return { conn, actor, cutover, version };
+  },
+});
+
+async function queued(ctx: QueryCtx, tenantId: Id<"tenants">, b: CalvanaBooking) {
+  const emailKey = await holdKeyFor(tenantId, b.prospect?.email);
+  const phone = b.prospect?.phone && normalizePhone(b.prospect.phone);
+  const key = emailKey ?? (phone && await sha256Hex(tenantId + ":" + phone));
+  if (!key) return true;
+  if (emailKey && await ctx.db.query("webhookDeliveries")
+    .withIndex("by_tenantId_and_holdKey_and_occurredAt", (q) =>
+      q.eq("tenantId", tenantId).eq("holdKey", emailKey)).first()) return true;
+  for (const state of ["pending", "held"] as const) {
+    if (await ctx.db.query("calvanaReceipts").withIndex("by_tenantId_and_identityKey_and_state", (q) =>
+      q.eq("tenantId", tenantId).eq("identityKey", key).eq("state", state)).first()) return true;
+  }
+  return false;
+}
+
+// Only an unchanged, unreviewed creation can take precedence over snapshots.
+// Other signed history must go through the individual Inbox review.
+async function original(conn: Scope["conn"], receipt: Receipt, b: CalvanaBooking) {
+  if (receipt.fromLog !== false || receipt.type !== "booking.created" || receipt.reason !== OUTSIDE_BOOKING_WINDOW ||
+      receipt.state !== "held" || receipt.baseline || !receipt.body || receipt.waitingFor ||
+      receipt.reviewedAt !== undefined || receipt.reviewedBy || receipt.meetingId || receipt.coveredBy ||
+      receipt.proposal?.requiresOwner !== false || receipt.proposal.fromId) return;
+  try {
+    const raw = await open(conn, "event:" + receipt.eventId, receipt.body);
+    const event = parseCalvanaEvent(JSON.parse(raw));
+    if (event.kind === "booking" && event.type === receipt.type && event.id === receipt.eventId &&
+        event.revision === receipt.revision && !event.test && event.workspaceId === conn.workspaceId &&
+        JSON.stringify(event.booking) === JSON.stringify(b)) return { receipt, raw };
+  } catch {
+    // Keep unreadable events for individual repair.
+  }
+}
+
+async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking): Promise<Candidate | null> {
+  const { conn, setup, version, cutover, actor } = s;
+  const { tenantId } = conn;
+  const { id, startAt, bookedAt, prospect } = b;
+  if (b.status !== "scheduled" || !startAt || startAt <= Date.now() ||
+      (bookedAt !== undefined && bookedAt >= cutover)) return null;
+  const obj = await objectState(ctx, tenantId, id);
+  if (obj?.meetingId || await ctx.db.query("meetings").withIndex("by_tenantId_and_calvanaBookingId",
+    (q) => q.eq("tenantId", tenantId).eq("calvanaBookingId", id)).first()) return null;
+
+  const { rows: receipts, capped } = await readLiveQueryRows(ctx.db.query("calvanaReceipts")
+    .withIndex("by_tenantId_and_subjectId_and_revision", (q) =>
+      q.eq("tenantId", tenantId).eq("subjectId", id)), 50);
+  const copies = receipts.filter((r) => r.baseline);
+  const events = receipts.filter((r) => !r.baseline);
+  const member = conn.catalog.members.find((m) => m.id === b.host?.id);
+  const calendar = conn.catalog.calendars.find((c) => c.id === b.calendar?.id);
+  const route = setup.forms.find((f) => f.formId === b.form?.id);
+  const people = await roster(ctx, tenantId);
+  const closerId = setup.hosts.find((m) => m.memberId === member?.id)?.userId;
+  const closer = people.closers.find((c) => c.id === closerId && !c.pending);
+  const programId = setup.calendars.find((c) => c.calendarId === calendar?.id)?.programId;
+  const program = programId === null ? "Direct · unassigned" : people.programs.find((p) => p.id === programId)?.name;
+  const row: Row = {
+    id, start: startAt, host: b.host?.name || member?.name || "Unknown host",
+    calendar: b.calendar?.name || calendar?.name || "Unknown calendar",
+    closer: closer?.name, program, source: events.length ? "event" : "snapshot",
+  };
+  const review = (issue: string): Candidate => ({ row: { ...row, issue }, copies: [] });
+  if (!bookedAt) return review("Check when this call was booked in Calvana. Its booking date is missing.");
+  if (!prospect || !b.endAt || b.endAt <= startAt || b.truncated || b.outcome ||
+      (b.attendance && b.attendance !== "upcoming") || isInternalUtm(safeTags(b)) || route?.purpose === "return")
+    return review("Check the call details and any original follow-up link individually.");
+  if (!calendar?.active || !program || (programId === null && calendar.hosts.length !== 1) ||
+      !member?.active || !member.takesCalls || !member.pickable || !closer || !calendar.hosts.includes(member.id) ||
+      (b.form && (!route || !conn.catalog.forms.find((f) => f.id === b.form?.id)?.calendars.includes(calendar.id))))
+    return review("Check the calendar, program and closer in the Calvana setup.");
+  const issue = route && routeIssue(conn.catalog, setup, people, route);
+  if (issue) return review(issue);
+  // Calls predating the first setup use the displayed mapping. A known,
+  // conflicting earlier assignment cannot be overwritten by a batch.
+  if (await setupAt(ctx, conn, bookedAt) && !await routeStillMatches(ctx, conn, {
+    calendarId: calendar.id, hostId: member.id, formId: b.form?.id,
+  }, bookedAt)) return review("The original host or program assignment may have changed.");
+  // Older times can already have passed after a move. Eligibility depends
+  // on the live slot. Only untouched copies may be covered by its import.
+  if (capped || receipts.some((r) => r.workspaceId !== conn.workspaceId) ||
+      copies.some((r) => !optionalImport(r, Infinity)))
+    return review("Check the existing Inbox reviews for this booking.");
+  const signed = events.length === 1 ? await original(conn, events[0], b) : undefined;
+  if (obj || events.length) {
+    if (!signed || !obj || obj.workspaceId !== conn.workspaceId || obj.applied !== -1 ||
+        obj.observed !== signed.receipt.revision || obj.deleted || obj.driftReceiptId || obj.baselineAt)
+      return review("Check the original booking and its changes in the Inbox.");
+  }
+  if (await outstandingCreate(ctx, tenantId) || await ctx.db.query("bookingCommands")
+    .withIndex("by_tenantId_and_providerBookingId", (q) =>
+      q.eq("tenantId", tenantId).eq("providerBookingId", id)).first())
+    return review("Resolve the outstanding staff booking request first.");
+  if (await queued(ctx, tenantId, b)) return review("Check the contact details or pending bookings for this person.");
+  const match = await crmMatches(ctx, tenantId, {
+    id, prospectId: prospect.id, email: prospect.email, phone: prospect.phone, start: startAt,
+  });
+  if (match.partial || match.matches.length) return review("This person may already be in Magnus. Check for an existing call.");
+  if (await ctx.db.query("meetings").withIndex("by_tenantId_and_assignedCloserId_and_scheduledAt",
+    (q) => q.eq("tenantId", tenantId).eq("assignedCloserId", closer.id).eq("scheduledAt", startAt)).first())
+    return review("This closer already has a call at the same time.");
+
+  row.key = await sha256Hex(JSON.stringify([
+    actor.tenantId, actor.userId, actor.workspaceId, actor.generation, cutover, version, conn.approvedAt,
+    b, row, closer.id, programId, receipts.map((r) => [r._id, r.eventId, r.snapshotHash, r.bindingHash]),
+  ]));
+  return { row, copies, signed };
+}
+
+const read = { ...connection, raw: v.string() };
+export const inspect = internalQuery({
+  args: { ...read, version: v.number(), cutover: v.number() },
+  handler: async (ctx, args): Promise<Row | null> => {
+    const current = await scope(ctx, args);
+    if (args.version !== current.version || args.cutover !== current.cutover)
+      throw new ConvexError("The setup changed. Check upcoming calls again.");
+    const result = await assess(ctx, current, parseCalvanaBooking(JSON.parse(args.raw)));
+    return result?.row ?? null;
+  },
+});
+
+// One prospect can have calls on different pages. When the first page is
+// incomplete, ask Calvana for all calls for the page's candidates together.
+// Repeat for one prospect on confirmation, without returning contact IDs.
+async function uniqueBookings(
+  ctx: ActionCtx, conn: Scope["conn"], candidates: CalvanaBooking[],
+  after: number, cutover: number, completePage?: CalvanaBooking[],
+) {
+  const ids = new Set(candidates.map((b) => b.prospect?.id).filter(Boolean));
+  const unique = new Set<string>();
+  if (!ids.size) return unique;
+  let calls = completePage;
+  if (!calls) {
+    const result = page.parse(await request(ctx, conn, "/bookings", {
+      query: {
+        prospect_id: [...ids].join(","), start_after: new Date(after).toISOString(),
+        status: "scheduled", sort: "start_at", limit: 100,
+      },
+    }));
+    if (result.has_more) return unique;
+    calls = result.data.map(parseCalvanaBooking);
+  }
+  for (const candidate of candidates) {
+    const matches = calls.filter((b) => b.prospect?.id === candidate.prospect?.id &&
+      b.status === "scheduled" && b.startAt && b.startAt > after &&
+      (b.bookedAt === undefined || b.bookedAt < cutover));
+    // The prospect lookup can also reveal a move since the first read.
+    const reviewed = JSON.stringify(candidate);
+    if (matches.length && matches.every((b) => JSON.stringify(b) === reviewed)) unique.add(candidate.id);
+  }
+  return unique;
+}
+
+const multiple = "Check Calvana for a changed appointment or more than one upcoming call for this person.";
+
+export const preview = action({
+  args: { after: v.optional(v.number()), cursor: v.optional(v.string()) },
+  handler: async (ctx, { after = Date.now(), cursor }): Promise<Preview> => {
+    await requireIdentity(ctx);
+    if (!Number.isSafeInteger(after) || after > Date.now() || after < Date.now() - 3_600_000 ||
+        (cursor !== undefined && (!cursor || cursor.length > 20_000)))
+      throw new ConvexError("Start a new check for upcoming calls.");
+    const { conn, actor, version, cutover } = await ctx.runQuery(internal.calvana.upcoming.source, {});
+    try {
+      const result = page.parse(await request(ctx, conn, "/bookings", {
+        query: { start_after: new Date(after).toISOString(), status: "scheduled", sort: "start_at", limit: 20, cursor },
+      }));
+      if (result.data.length > 20 || (result.has_more && (!result.next_cursor || result.next_cursor === cursor)))
+        throw new ConvexError("Calvana returned an incomplete list. Check again.");
+      const calls = result.data.map(parseCalvanaBooking);
+      const seen = new Set<string>();
+      const rows: Row[] = [];
+      const candidates: CalvanaBooking[] = [];
+      for (const [index, b] of calls.entries()) {
+        if (seen.has(b.id) || (b.bookedAt && b.bookedAt >= cutover)) continue;
+        seen.add(b.id);
+        const row = await ctx.runQuery(internal.calvana.upcoming.inspect, {
+          ...actor, version, cutover, raw: JSON.stringify(result.data[index]),
+        });
+        if (row) rows.push(row);
+        if (row?.key) candidates.push(b);
+      }
+      const unique = await uniqueBookings(ctx, conn, candidates, after, cutover,
+        !cursor && !result.has_more ? calls : undefined);
+      for (const row of rows) {
+        if (row.key && !unique.has(row.id)) {
+          delete row.key;
+          row.issue = multiple;
+        }
+      }
+      return { rows, after, cutover, cursor: result.has_more ? result.next_cursor : null };
+    } catch (e) {
+      throw providerError(e);
+    }
+  },
+});
+
+const approval = { id: v.string(), key: v.string() };
+const stale = "This call or its setup changed. Check upcoming calls again.";
+const manual = "Compare this call in Calvana with the person and their calls in Magnus.";
+
+export const commitOne = internalMutation({
+  args: { ...read, ...approval },
+  handler: async (ctx, args): Promise<Result> => {
+    const current = await scope(ctx, args);
+    const b = parseCalvanaBooking(JSON.parse(args.raw));
+    const checked = b.id === args.id ? await assess(ctx, current, b) : null;
+    if (!checked || checked.row.key !== args.key)
+      return { imported: false, issue: checked?.row.issue ?? stale };
+
+    const { generation, raw, tenantId, userId } = args;
+    const { copies, signed, row } = checked;
+    const at = Date.now();
+    const id: Id<"calvanaReceipts"> | null = signed?.receipt._id ??
+      await ctx.runMutation(internal.calvana.sync.observe, { tenantId, generation, raw, at });
+    if (!id) throw new ConvexError(manual);
+    await ctx.db.patch("calvanaReceipts", id, {
+      state: "pending", reviewedBy: userId, reviewedAt: at, reason: undefined,
+      ...(signed && { proposal: {
+        ...signed.receipt.proposal!, afterCloser: row.closer, program: row.program, setupVersion: current.version,
+      } }),
+    });
+    if (signed) {
+      await ctx.runMutation(internal.calvana.inbox.commit, { id, generation, raw: signed.raw, importUpcoming: true });
+    } else {
+      await ctx.runMutation(internal.calvana.sync.adopt, { id, generation, raw, importUpcoming: true });
+    }
+    // Both workers can return after holding an item. Throw to roll back the
+    // entire invitation, including a freshly observed snapshot and CRM writes.
+    const applied = await ctx.db.get("calvanaReceipts", id);
+    if (applied?.state !== "applied" || !applied.meetingId) throw new ConvexError(manual);
+    for (const copy of copies) {
+      if (copy._id !== id) await ctx.db.patch("calvanaReceipts", copy._id, { state: "ignored", coveredBy: id });
+    }
+    return { imported: true };
+  },
+});
+
+export const applyOne = action({
+  args: approval,
+  handler: async (ctx, { id, key }): Promise<Result> => {
+    await requireIdentity(ctx);
+    if (!/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id) || !/^[a-f0-9]{64}$/.test(key))
+      throw new ConvexError("Check upcoming calls before importing.");
+    const { conn, actor, cutover } = await ctx.runQuery(internal.calvana.upcoming.source, {});
+    try {
+      const item = await request(ctx, conn, "/bookings/" + encodeURIComponent(id));
+      const booking = parseCalvanaBooking(item);
+      if (booking.id !== id || booking.status !== "scheduled" || !booking.startAt || booking.startAt <= Date.now())
+        return { imported: false, issue: stale };
+      if (!(await uniqueBookings(ctx, conn, [booking], Date.now(), cutover)).has(id))
+        return { imported: false, issue: multiple };
+      const raw = JSON.stringify(item);
+      return await ctx.runMutation(internal.calvana.upcoming.commitOne, { ...actor, raw, id, key });
+    } catch (e) {
+      if (e instanceof CalvanaError && e.status === 404 && e.code === "resource_not_found")
+        return { imported: false, issue: "Calvana no longer lists this booking. Check its invitation." };
+      if (e instanceof ConvexError && typeof e.data === "string" && (e.data === manual || e.data.startsWith("Hold: ")))
+        return { imported: false, issue: manual };
+      throw providerError(e);
+    }
+  },
+});

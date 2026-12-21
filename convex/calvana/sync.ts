@@ -22,7 +22,7 @@ import { ingest, objectState } from "./inbox";
 
 const minute = 60_000;
 const day = 1440 * minute;
-const page = z.object({
+export const page = z.object({
   data: z.array(z.unknown()),
   has_more: z.boolean(),
   next_cursor: z.string().nullable(),
@@ -309,7 +309,7 @@ export const observe = internalMutation({
       .first();
     if (found && (found.state === "pending" || found.state === "held")) {
       if (m && obj) await ctx.db.patch("calvanaObjects", obj._id, { driftReceiptId: found._id });
-      return;
+      return found._id;
     }
     if (found) return;
     if (obj?.driftReceiptId) {
@@ -352,13 +352,14 @@ export const observe = internalMutation({
         : originalImport,
     });
     if (obj) await ctx.db.patch("calvanaObjects", obj._id, { driftReceiptId: id, checkedAt: args.at });
+    return id;
   },
 });
 
 // An operator can adopt a missing original after the event log expires. Re-read
 // the booking on retry. Never infer moves, results or a provider revision.
 export const adopt = internalMutation({
-  args: { id: v.id("calvanaReceipts"), raw: v.string(), generation: v.number() },
+  args: { id: v.id("calvanaReceipts"), raw: v.string(), generation: v.number(), importUpcoming: v.optional(v.boolean()) },
   handler: async (ctx, args) => {
     const row = await ctx.db.get("calvanaReceipts", args.id);
     if (!row?.baseline || row.state !== "pending" || !row.reviewedBy) return;
@@ -448,7 +449,7 @@ export const adopt = internalMutation({
       );
     } else {
       if (b.status !== "scheduled") hold("Only a scheduled appointment can be imported.");
-      result = await book(ctx, conn, row, b);
+      result = await book(ctx, conn, row, b, undefined, undefined, args.importUpcoming);
     }
     const applied = {
       meetingId: result.meetingId,

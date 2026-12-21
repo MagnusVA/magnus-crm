@@ -33,7 +33,7 @@ export async function closeApproval(ctx: MutationCtx, conn: Connection) {
   }
 }
 
-function setupAt(ctx: Reader, conn: Connection, at: number, version?: number) {
+export function setupAt(ctx: Reader, conn: Connection, at: number, version?: number) {
   const history = ctx.db.query("bookingProviderChanges");
   return (version === undefined
     ? history.withIndex("by_tenantId_and_reason_and_changedAt", (q) =>

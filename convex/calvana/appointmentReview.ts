@@ -31,7 +31,7 @@ export const source = internalQuery({
 
 // This is a read-only duplicate warning. The identity resolver also writes
 // identifiers and must only run during actual ingestion.
-async function crmMatches(ctx: QueryCtx, tenantId: Id<"tenants">, booking: {
+export async function crmMatches(ctx: QueryCtx, tenantId: Id<"tenants">, booking: {
   id: string; prospectId?: string; email?: string; phone?: string; start?: number;
 }) {
   const ids = new Set<Id<"leads">>();
