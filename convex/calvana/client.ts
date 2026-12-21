@@ -82,6 +82,12 @@ export class CalvanaError extends Error {
   }
 }
 
+export class CalvanaResponseTooLarge extends CalvanaError {
+  constructor(status: number) {
+    super(status, "invalid_response");
+  }
+}
+
 type RateLimit = { remaining: number; resetAfterMs: number };
 
 type RequestOptions = {
@@ -148,7 +154,7 @@ async function readBoundedJson(response: Response, remainingBytes: number): Prom
       const { done, value } = await reader.read();
       if (done) return JSON.parse(json + decoder.decode());
       remainingBytes -= value.byteLength;
-      if (remainingBytes < 0) throw new Error("Calvana response exceeded its byte limit");
+      if (remainingBytes < 0) throw new CalvanaResponseTooLarge(response.status);
       json += decoder.decode(value, { stream: true });
     }
   } catch (error) {
@@ -212,11 +218,15 @@ export async function calvanaRequest(
       payload = maxResponseBytes === undefined
         ? await response.json()
         : await readBoundedJson(response, maxResponseBytes);
-    } catch {
+    } catch (error) {
       if (response.ok) {
-        successBodyError = signal?.aborted
-          ? new CalvanaError(0, "request_timeout")
-          : new CalvanaError(response.status, "invalid_response");
+        if (signal?.aborted) {
+          successBodyError = new CalvanaError(0, "request_timeout");
+        } else {
+          successBodyError = error instanceof CalvanaResponseTooLarge
+            ? error
+            : new CalvanaError(response.status, "invalid_response");
+        }
       }
     }
   }

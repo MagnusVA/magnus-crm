@@ -46,14 +46,14 @@ export const historyLog = v.union(
 );
 type Log = Infer<typeof historyLog>;
 
-async function fingerprint(raw: unknown) {
+export async function fingerprint(raw: unknown) {
   if (!isRecord(raw) || !isRecord(raw.data)) throw new Error("Invalid event history");
   const fields = bookingFields(raw.data.object);
   const hash = await sha256Hex(canonical({ ...raw, data: { ...raw.data, object: fields } }));
   return { fields, hash, previous: raw.data.previous };
 }
 
-function validCursor(cursor: string | null | undefined): cursor is string {
+export function validCursor(cursor: string | null | undefined): cursor is string {
   // Calvana's EventList always provides a continuation, even on the last
   // page. Without it we can't check for activity during the invitation read.
   return !!cursor?.trim() && cursor.length <= 20_000;
@@ -165,7 +165,13 @@ function completeAnswers(raw: unknown, booking: BookingEvent["booking"], handleQ
   });
 }
 
-function difference(a: Fields, b: Fields) {
+export function completeBookingFields(fields: Fields, b: BookingEvent["booking"], handleQuestion?: string) {
+  return !!(b.bookedAt && b.startAt && b.endAt && b.updatedAt && b.endAt > b.startAt &&
+    b.calendar && b.host && b.prospect && metadata.safeParse(fields).success && source.safeParse(fields).success &&
+    completeAnswers(fields.answers, b, handleQuestion));
+}
+
+export function difference(a: Fields, b: Fields) {
   return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => canonical(a[k]) !== canonical(b[k]));
 }
 
@@ -183,7 +189,7 @@ function describe(keys: string[]) {
   return "The booking differs from its recorded changes. Check the latest invitation and event history.";
 }
 
-function checkedChange(event: BookingEvent, before: Fields, after: Fields, previous: unknown) {
+export function checkedChange(event: BookingEvent, before: Fields, after: Fields, previous: unknown) {
   const key = event.type === "booking.updated" ? "conferencing" :
     event.type === "booking.confirmed" || event.type === "booking.unconfirmed" ? "confirmation" : undefined;
   const changed = difference(before, after).filter((k) => k !== "updated_at");
