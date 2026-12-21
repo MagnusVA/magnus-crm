@@ -275,7 +275,9 @@ export const calvanaTables = {
       key: v.string(),
       anchor: v.number(),
       through: v.number(),
-      effect: v.union(v.literal("cancel"), v.literal("attendance"), v.literal("move")),
+      effect: v.union(v.literal("cancel"), v.literal("attendance"), v.literal("move"), v.literal("cancelOnly")),
+      // The appointment kept at review time. Later moves have their own history.
+      siblingAt: v.optional(v.number()),
       original: v.id("meetings"),
       final: v.id("meetings"),
       terminal: v.string(),
