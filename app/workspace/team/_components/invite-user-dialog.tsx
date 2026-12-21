@@ -245,7 +245,7 @@ export function InviteUserDialog({ onSuccess, trigger, defaultValues, note }: In
                   error={fieldState.error}
                   description={
                     field.value === "closer" && calvana.selected
-                      ? "New bookings use Calvana. After the invite, an admin assigns this closer a Calvana host in Booking → Forms and hosts. Hosts are never matched by email."
+                      ? "New bookings use Calvana. After the invite, an admin assigns this closer a Calvana host in Booking → Hosts & links. Hosts are never matched by email."
                       : undefined
                   }
                 >

@@ -19,8 +19,8 @@ import {
 import { hostCheckWarning } from "@/lib/booking-setup/host-check";
 import { getErrorMessage } from "@/lib/errors";
 import posthog from "@/lib/posthog-browser";
-import { ActionRow, FACT_FIGURE, Fact, Facts, NoteLine, StatusWord, type Tone } from "../settings-ui";
-import { calendlyState, calendlyWebhookReady, type CalendlyStatus } from "./integration-status";
+import { ActionRow, FACT_FIGURE, Fact, Facts, NoteLine, StatusWord, type Tone } from "@/app/workspace/settings/_components/settings-ui";
+import { calendlyState, calendlyWebhookReady, type CalendlyStatus } from "@/app/workspace/settings/_components/integrations/integration-status";
 
 const SYNC_RESULT: Record<
   NonNullable<CalendlyStatus["lastEventTypeSyncStatus"]>,
@@ -33,9 +33,9 @@ const SYNC_RESULT: Record<
 
 // Event types are set up on the booking page. `setup=calendly` opens the
 // Calendly setup there even while Calvana takes new bookings.
-const EVENT_TYPES_HREF = "/workspace/booking?setup=calendly";
+const EVENT_TYPES_HREF = "/workspace/booking/event-types?setup=calendly";
 const TEAM_HREF = "/workspace/team";
-const RETURN_TO = "/workspace/settings?tab=booking&provider=calendly";
+const RETURN_TO = "/workspace/booking/providers?provider=calendly";
 
 function FocusRow({
   title,

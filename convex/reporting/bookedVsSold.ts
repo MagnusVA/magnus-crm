@@ -62,7 +62,9 @@ export async function buildBookedVsSoldMatrix(
   const buckets = new Map<
     MatrixKey,
     {
-      bookingProgramId: ProgramBucket;
+      // Direct calls intentionally have no booked program. Keep them apart
+      // from older payments whose original program is unknown.
+      bookingProgramId: ProgramBucket | null;
       soldProgramId: ProgramBucket;
       paymentCount: number;
       totalAmountMinor: number;
@@ -73,8 +75,9 @@ export async function buildBookedVsSoldMatrix(
     // Every payment is a deal payment (docs/plans/phase-4-customers.md D12).
     const opportunityId = payment.opportunityId;
     const opportunity = opportunityId ? opportunityById.get(opportunityId) : null;
-    const bookingProgramId =
-      opportunity?.firstBookingProgramId ?? "unknown";
+    const bookingProgramId = opportunity?.firstBookingProgramMappingStatus === "direct"
+      ? null
+      : opportunity?.firstBookingProgramId ?? "unknown";
     const soldProgramId = payment.programId ?? "unknown";
     const key: MatrixKey = `${bookingProgramId}:${soldProgramId}`;
     const current = buckets.get(key) ?? {
@@ -91,7 +94,7 @@ export async function buildBookedVsSoldMatrix(
 
   const programIds = new Set<Id<"tenantPrograms">>();
   for (const bucket of buckets.values()) {
-    if (bucket.bookingProgramId !== "unknown") {
+    if (bucket.bookingProgramId !== null && bucket.bookingProgramId !== "unknown") {
       programIds.add(bucket.bookingProgramId);
     }
     if (bucket.soldProgramId !== "unknown") {
@@ -114,10 +117,11 @@ export async function buildBookedVsSoldMatrix(
       .map((bucket) => ({
         ...bucket,
         bookingProgramName:
-          bucket.bookingProgramId === "unknown"
-            ? "Unknown booked program"
-            : programNameById.get(bucket.bookingProgramId) ??
-              "Unknown booked program",
+          bucket.bookingProgramId === null
+            ? "Direct · unassigned"
+            : bucket.bookingProgramId === "unknown"
+              ? "Unknown booked program"
+              : programNameById.get(bucket.bookingProgramId) ?? "Unknown booked program",
         soldProgramName:
           bucket.soldProgramId === "unknown"
             ? "Unknown sold program"

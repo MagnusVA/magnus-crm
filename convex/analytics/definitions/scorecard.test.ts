@@ -19,11 +19,14 @@ describe("Scorecard source parity", () => {
   it("matches each live reader from the SQL rows with the same builder", async () => {
     vi.useFakeTimers(); vi.setSystemTime(whole.toMs + 1000);
     const f = await scorecardFixture();
+    // This sale has a real payment program but had no program at booking.
+    const direct = { firstBookingProgramId: undefined, firstBookingProgramMappingStatus: "direct" as const };
+    await f.t.run(ctx => ctx.db.patch("opportunities", f.dealB, direct));
     const counts = buildLifecycle(f.people, whole);
     const lifecycle = { ...counts.stages, entered: counts.cohort.entered,
       cohort_qualified: counts.cohort.qualified, cohort_booked: counts.cohort.booked, cohort_showed: counts.cohort.showed, cohort_customer: counts.cohort.customer };
     const rows = {
-      payments: f.payments.map(d => rowFromDoc("paymentRecords", d)), deals: f.deals.map(d => rowFromDoc("opportunities", d)),
+      payments: f.payments.map(d => rowFromDoc("paymentRecords", d)), deals: f.deals.map(d => rowFromDoc("opportunities", d._id === f.dealB ? { ...d, ...direct } : d)),
       meetings: f.meetings.map(d => rowFromDoc("meetings", d)), reminders: f.reminders.filter(r => r.type === "manual_reminder").map(d => rowFromDoc("followUps", d)),
       lifecycle: [lifecycle], responses: f.responses.map(d => rowFromDoc("meetingFormResponses", d)),
       held: [{ opportunity_id: f.dealA }, { opportunity_id: f.dealB }],

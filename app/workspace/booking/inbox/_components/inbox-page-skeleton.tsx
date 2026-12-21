@@ -4,8 +4,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 export function InboxPageSkeleton() {
   return (
     <div className="@container min-w-0" role="status" aria-label="Loading the inbox">
-      <div className="grid items-start gap-3.5 @4xl:grid-cols-[minmax(0,1fr)_300px]">
-        <div className="flex flex-col gap-3.5 rounded-xl border border-border bg-card px-5 py-4">
+      <div className="grid grid-cols-1 items-start gap-3.5 @4xl:grid-cols-[minmax(0,1fr)_300px]">
+        <div className="flex min-w-0 flex-col gap-3.5 rounded-xl border border-border bg-card px-5 py-4">
           <Skeleton className="h-6 w-2/3" />
           <Skeleton className="h-4 w-1/2" />
           <div className="grid grid-cols-3 gap-2">
@@ -18,7 +18,7 @@ export function InboxPageSkeleton() {
             <Skeleton className="h-9 w-64" />
             <Skeleton className="h-9 w-48" />
           </div>
-          <Skeleton className="h-6 w-80" />
+          <Skeleton className="h-6 w-80 max-w-full" />
         </div>
         <div className="overflow-hidden rounded-xl border border-border bg-card">
           <div className="flex min-h-11 items-center border-b border-border px-4">

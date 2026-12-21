@@ -110,6 +110,10 @@ describe("Calls warehouse parity", () => {
       for (const id of calvanaIds) {
         await ctx.db.patch("meetings", id, {
           bookingProvider: "calvana",
+          ...(id === f.owed && {
+            bookingProgramMappingStatus: "direct" as const,
+            bookingProgramId: undefined, bookingProgramName: undefined,
+          }),
           calendlyEventUri: undefined,
           calendlyInviteeUri: undefined,
         });
@@ -118,6 +122,9 @@ describe("Calls warehouse parity", () => {
     const rows = {
       meetings: f.rows.meetings.map((row: Record<string, unknown>) => ({
         ...row,
+        ...(row.id === f.owed && {
+          booking_program_mapping_status: "direct", booking_program_id: null, booking_program_name: null,
+        }),
         booking_provider: calvanaIds.some(id => row.id === id) ? "calvana" : "calendly",
         is_extended: row.id === f.hostChanged ? 0 : row.id === f.rebooked ? 1 : null,
       })),
@@ -140,6 +147,9 @@ describe("Calls warehouse parity", () => {
       standard: { held: 2, noShow: 1, notRecorded: 0 },
     });
     expect(answer.calvana).toEqual({ slots: 3, due: 2 });
+    expect(answer.owed).toContainEqual(expect.objectContaining({
+      meetingId: f.owed, programName: "Direct · unassigned",
+    }));
   });
   it("normalizes closer keys and excludes another tenant's user from context", async () => {
     const f = await callsReportFixture();

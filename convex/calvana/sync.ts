@@ -441,7 +441,6 @@ export const adopt = internalMutation({
             status: meeting.status === "canceled" ? "cancelled" : "scheduled",
           },
         },
-        false,
       );
     } else {
       if (b.status !== "scheduled") hold("Only a scheduled appointment can be imported.");

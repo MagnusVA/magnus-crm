@@ -23,6 +23,7 @@ import {
   UsersIcon,
 } from "lucide-react";
 import { useRole } from "@/components/auth/role-context";
+import { useBookingNavigation } from "@/app/workspace/booking/_components/booking-sections";
 import { WORKSPACE_NAV } from "@/components/page-transitions";
 import {
   navForRole,
@@ -71,7 +72,8 @@ export function CommandPalette({
   );
 
   // The sidebar's pages in its order, so ⌘1 to ⌘4 match the shell's shortcuts.
-  const nav = navForRole(role, isAdmin, billingOpsEnabled);
+  const { provider, preview } = useBookingNavigation(isAdmin);
+  const nav = navForRole(role, isAdmin, billingOpsEnabled, provider, preview);
   const calvanaReports = useQuery(api.calvana.settings.analyticsStatus, isAdmin ? {} : "skip");
   const reportNavItems = availableReports(!!calvanaReports?.enabled);
   const allowed = (page: NavItem) => page.href !== RESPARK_HREF || hasPermission("lead-gen:respark");

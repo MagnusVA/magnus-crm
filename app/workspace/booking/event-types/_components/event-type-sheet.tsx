@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import dynamic from "next/dynamic";
-import Link from "next/link";
+import { CalendlyLink as Link } from "@/app/workspace/booking/_components/booking-sections";
 import { useMutation } from "convex/react";
 import { formatDistanceToNowStrict } from "date-fns";
 import { CheckIcon, TriangleAlertIcon, XIcon } from "lucide-react";

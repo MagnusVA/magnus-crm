@@ -8,11 +8,14 @@ import { CallNotesCard } from "./call-notes-card";
 
 import { useState } from "react";
 import { useMutation } from "convex/react";
+import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
 import { Button } from "@/components/ui/button";
 import { format } from "date-fns";
 import { ShuffleIcon } from "lucide-react";
-import type { Doc } from "@/convex/_generated/dataModel";
+import type { Doc, Id } from "@/convex/_generated/dataModel";
+import { ProgramSelect } from "@/app/workspace/closer/_components/program-select";
+import { callProgramLabel } from "@/lib/meeting-program";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Dialog, DialogContent, DialogTitle, DialogHeader, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { useBreadcrumbTrail } from "@/hooks/use-breadcrumbs";
@@ -134,9 +137,7 @@ export function MeetingDetailView({
         now={now}
         leadName={lead.fullName ?? lead.email ?? "Unknown person"}
         bookedVia={bookedViaLine(detail)}
-        programName={
-          meeting.bookingProgramName ?? opportunity.firstBookingProgramName ?? null
-        }
+        programName={callProgramLabel(meeting, opportunity.firstBookingProgramName) ?? null}
         programValue={paidValue(detail)}
       />
 
@@ -155,6 +156,14 @@ export function MeetingDetailView({
                 : "Use your calendar invitation to join as host."}
             </p>
           </div>
+          {meeting.bookingProgramMappingStatus === "direct" && (
+            <DirectProgram
+              key={meeting._id}
+              meeting={meeting}
+              canChoose={eligible && isAwaitingOutcome(opportunity)}
+              onSaved={onStatusChanged}
+            />
+          )}
           {meeting.calvanaProspectId ? <CalvanaContactDialog meetingId={meeting._id} /> : null}
           <CalvanaBookingDialog meetingId={meeting._id} />
         </section>
@@ -236,6 +245,65 @@ export function MeetingDetailView({
         </Dialog>
       ) : null}
     </div>
+  );
+}
+
+function DirectProgram({ meeting, canChoose, onSaved }: {
+  meeting: Doc<"meetings">;
+  canChoose: boolean;
+  onSaved?: () => Promise<void>;
+}) {
+  const assign = useMutation(api.closer.meetingDetail.assignCallProgram);
+  const [open, setOpen] = useState(false);
+  const [programId, setProgramId] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  if (meeting.callProgram) {
+    return <span className="text-sm wrap-anywhere">Discussed · {meeting.callProgram.name}</span>;
+  }
+  if (!canChoose || meeting.soldProgramId) return null;
+
+  async function save() {
+    if (!programId || busy) return;
+    setBusy(true);
+    try {
+      await assign({ meetingId: meeting._id, programId: programId as Id<"tenantPrograms"> });
+      setOpen(false);
+      await onSaved?.();
+    } catch (err) {
+      setError(err instanceof ConvexError && typeof err.data === "string"
+        ? err.data : "Couldn’t save the program. Refresh the call and check that it’s still current.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <Button size="sm" variant="outline" aria-haspopup="dialog" onClick={() => {
+        setError("");
+        setProgramId(undefined);
+        setOpen(true);
+      }}>Choose call program</Button>
+      <Dialog open={open} onOpenChange={(value) => { if (!busy) setOpen(value); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Which program did you discuss?</DialogTitle>
+            <DialogDescription>
+              This saves your choice on this Direct call. You can also leave it unassigned and choose a program at the sale.
+            </DialogDescription>
+          </DialogHeader>
+          <ProgramSelect className="w-full" value={programId ?? ""} onChange={setProgramId} disabled={busy} />
+          <p className="text-sm text-muted-foreground">You can save this choice once. You’ll confirm the sold program separately when recording payment.</p>
+          {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+          <DialogFooter>
+            <Button variant="outline" disabled={busy} onClick={() => setOpen(false)}>Cancel</Button>
+            <Button disabled={!programId || busy} onClick={save}>Save call program</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }
 

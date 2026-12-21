@@ -63,7 +63,7 @@ export const listRecentCopyEvents = query({
           bookingProgramName:
             bookingProgram?.tenantId === tenantId
               ? bookingProgram.name
-              : row.calvanaFormId ? "Chosen on booking" : "Unknown program",
+              : row.calvanaFormId && !row.bookingProgramId ? "No fixed program" : "Unknown program",
           attributionTeamName:
             team?.tenantId === tenantId ? team.displayName : "Unknown team",
           dmCloserName:

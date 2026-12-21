@@ -6,6 +6,7 @@ import { api } from "@/convex/_generated/api";
 import { Skeleton } from "@/components/ui/skeleton";
 import { usePageTitle } from "@/hooks/use-page-title";
 import { buildBoard } from "./booking-model";
+import { CalvanaPortalPreview } from "./calvana/portal-preview";
 import { CampaignPresetsCard } from "./campaign-presets-card";
 import { CellPicker } from "./coverage/cell-picker";
 import { CellTipProvider } from "./coverage/cell-tip";
@@ -14,18 +15,16 @@ import { CoverageMotionStyles } from "./coverage/coverage-motion";
 import { PortalPreview } from "./coverage/portal-preview";
 import { PortalAccessCard } from "./portal-access-card";
 import { PortalUsageCard } from "./portal-usage-card";
+import type { ProviderStatus } from "./providers/booking-provider-card";
 
 const EMPTY_BOOKINGS: Record<string, number> = {};
 
 /**
- * Link portal: concept C's three columns at full width (Access and Campaign
- * presets, Recent link copies, the live portal preview), folding to the
- * cards plus the preview, then to one column, as the container narrows.
- * The preview is the Coverage tab's, so both tabs show the same phone.
+ * Portal access, campaign presets and recent copies share a layout with the
+ * selected provider's Coverage preview.
  */
-export function PortalPageClient() {
+export function PortalPageClient({ calvanaStatus }: { calvanaStatus?: ProviderStatus } = {}) {
   usePageTitle("Link portal · Booking setup");
-  const status = useQuery(api.calvana.settings.status, {});
 
   return (
     <div className="@container/portal min-w-0">
@@ -37,22 +36,7 @@ export function PortalPageClient() {
           </div>
           <PortalUsageCard />
         </div>
-        {status?.selected === "calvana" ? (
-          <aside className="space-y-3 rounded-xl border bg-card p-4 text-sm">
-            <h2 className="font-semibold">Calvana forms</h2>
-            <p className="text-muted-foreground">
-              {status.paused ? "New links are paused." : status.calvana?.issue ??
-                "Each team sees its shared and assigned forms. The booked calendar determines the program."}
-            </p>
-            {status.calvana?.mappings?.forms.filter(f=>f.purpose!=="return").map(route => (
-              <div key={route.formId} className="border-t pt-3">
-                <p className="font-medium">{status.calvana?.catalog.forms.find(f=>f.id===route.formId)?.name}</p>
-                <p className="text-muted-foreground">{status.people.teams.filter(t=>
-                  route.teamIds.includes(t.id) || (route.shared && t.shared)).map(t=>t.name).join(", ") || "No teams"}</p>
-              </div>
-            ))}
-          </aside>
-        ) : <PreviewColumn />}
+        {calvanaStatus ? <CalvanaPortalPreview status={calvanaStatus} /> : <PreviewColumn />}
       </div>
     </div>
   );

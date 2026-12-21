@@ -14,7 +14,7 @@ export const read = action({
   handler: async (ctx, { input }): Promise<CalvanaAnalyticsResult> => {
     await requireIdentity(ctx);
     const conn = await ctx.runQuery(internal.calvana.settings.reporting);
-    if (!conn) throw new ConvexError("Enable workspace analytics in Calvana settings first.");
+    if (!conn) throw new ConvexError("Enable workspace analytics in Booking → Providers → Calvana first.");
     let selection;
     try {
       if (input.length > 16_384) throw new Error();

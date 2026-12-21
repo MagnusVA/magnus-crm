@@ -55,6 +55,7 @@ import { MemberIdentity } from "./member-identity";
 import { PageAreaTransition, WORKSPACE_NAV } from "@/components/page-transitions";
 import type { MemberAvatarIdentity } from "./member-avatar";
 import { navForRole, REVIEW_HREF, availableReports, type NavItem } from "./workspace-nav";
+import { useBookingNavigation } from "../booking/_components/booking-sections";
 
 // Dynamic import for command palette (vercel-react-best-practices: bundle-dynamic-imports)
 const CommandPalette = dynamic(
@@ -84,7 +85,7 @@ function CollapsibleNavItem({
   pathname: string;
   isAdmin: boolean;
 }) {
-  const isSectionActive = pathname.startsWith(item.href);
+  const isSectionActive = pathname.startsWith(item.href.split("?")[0]);
   const [userOpen, setUserOpen] = useState(isSectionActive);
   const open = isSectionActive || userOpen;
 
@@ -109,7 +110,7 @@ function CollapsibleNavItem({
               <SidebarMenuSubItem key={child.href}>
                 <SidebarMenuSubButton
                   asChild
-                  isActive={child.exact ? pathname === child.href : pathname.startsWith(child.href)}
+                  isActive={child.exact ? pathname === child.href.split("?")[0] : pathname.startsWith(child.href.split("?")[0])}
                 >
                   <Link href={child.href} transitionTypes={WORKSPACE_NAV}>
                     <child.icon />
@@ -241,7 +242,8 @@ function WorkspaceShellClientInner({
     if ((event.target as HTMLElement).closest("a[href]")) setOpenMobile(false);
   };
 
-  const navItems = navForRole(role, isAdmin, billingOpsEnabled);
+  const { provider, preview } = useBookingNavigation(isAdmin);
+  const navItems = navForRole(role, isAdmin, billingOpsEnabled, provider, preview);
   const calvanaReports = useQuery(api.calvana.settings.analyticsStatus, isAdmin ? {} : "skip");
   const reportNavItems = availableReports(!!calvanaReports?.enabled);
   const homeHref = homeHrefForRole(role, isAdmin);

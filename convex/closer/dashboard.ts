@@ -1,3 +1,4 @@
+import { callProgramLabel } from "../../lib/meeting-program";
 import { v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
@@ -319,8 +320,9 @@ export const getMeetingsNeedingOutcome = query({
       ) {
         continue;
       }
+      const program = callProgramLabel(meeting, opportunity.firstBookingProgramName);
       const eventTypeConfig =
-        meeting.bookingProgramName || opportunity.firstBookingProgramName || !opportunity.eventTypeConfigId
+        program || !opportunity.eventTypeConfigId
           ? null
           : await ctx.db.get("eventTypeConfigs", opportunity.eventTypeConfigId);
       meetings.push({
@@ -329,8 +331,7 @@ export const getMeetingsNeedingOutcome = query({
         durationMinutes: meeting.durationMinutes,
         leadName: meeting.leadName ?? "Unknown",
         programName:
-          meeting.bookingProgramName ??
-          opportunity.firstBookingProgramName ??
+          program ??
           eventTypeConfig?.displayName ??
           null,
       });

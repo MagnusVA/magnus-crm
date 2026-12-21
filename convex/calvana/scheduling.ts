@@ -24,6 +24,7 @@ import { sha256Hex, randomToken } from "../lib/secretBox";
 import { providerError, request, seal } from "./api";
 import { approved, roster, routeIssue } from "./catalog";
 import { createLock } from "./commands";
+import { routeStillMatches } from "./routeHistory";
 import { CalvanaError } from "./client";
 import { parseCalvanaBooking } from "./events";
 import { objectState } from "./inbox";
@@ -540,6 +541,10 @@ export const reserve = internalMutation({
     ) {
       throw new ConvexError("The API key changed. Check Calvana before retrying this request.");
     }
+    if (existing && input.operation === "create" && !(await routeStillMatches(
+      ctx, scope.conn, { calendarId: input.calendarId, formId: input.formId, hostId },
+      existing.createdAt, existing.version,
+    ))) changed();
     const lock = await sha256Hex(tenantId + ":" + prepared.lock);
     const earlier = await ctx.db
       .query("bookingCommands")

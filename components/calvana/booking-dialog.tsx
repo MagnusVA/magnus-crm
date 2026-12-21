@@ -3,7 +3,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { useAction, useQuery, useMutation } from "convex/react";
 import { ConvexError } from "convex/values";
-import { Controller, useForm } from "react-hook-form";
+import { Controller, useForm, useWatch } from "react-hook-form";
 import { standardSchemaResolver } from "@hookform/resolvers/standard-schema";
 import { z } from "zod";
 import {
@@ -298,6 +298,9 @@ function CreateFlow({ setup, changed, restart, setBusy, close }: Flow) {
     answers: CalvanaAnswerInput[];
   } | null>(null);
   const [routeError, setRouteError] = useState<string | null>(null);
+  // Calvana said a question on the route is unanswered. Mixed forms only
+  // ask some required questions on one branch, so Calvana decides which.
+  const [incomplete, setIncomplete] = useState(false);
   const [routing, setRouting] = useState(false);
   const routingNow = useRef(false);
   const [picked, setPicked] = useState<Picked | null>(null);
@@ -314,7 +317,7 @@ function CreateFlow({ setup, changed, restart, setBusy, close }: Flow) {
             </EmptyMedia>
             <EmptyTitle>No booking forms are ready</EmptyTitle>
             <EmptyDescription>
-              An admin approves Calvana forms for staff bookings in Settings.
+              An admin can approve Calvana forms in Booking → Forms &amp; calendars.
             </EmptyDescription>
           </EmptyHeader>
         </Empty>
@@ -353,6 +356,7 @@ function CreateFlow({ setup, changed, restart, setBusy, close }: Flow) {
     routingNow.current = true;
     setRouting(true);
     setRouteError(null);
+    setIncomplete(false);
     try {
       const result: Route = await route({
         version: setup.version,
@@ -362,13 +366,14 @@ function CreateFlow({ setup, changed, restart, setBusy, close }: Flow) {
         ...(hostMemberId ? { hostMemberId } : {}),
       });
       if (result.result !== "calendar") {
+        setIncomplete(result.result === "incomplete");
         setRouteError(ROUTE_PROBLEM[result.result]);
         return;
       }
       const target = setup.calendars.find((entry) => entry.id === result.calendarId);
       if (!target || !form.calendars.includes(result.calendarId)) {
         setRouteError(
-          "Calvana sent these answers to a calendar this form isn't approved for. Ask an admin to check the form in Settings.",
+          "Calvana sent these answers to a calendar this form isn't approved for. Ask an admin to check Booking → Forms & calendars.",
         );
         return;
       }
@@ -416,6 +421,7 @@ function CreateFlow({ setup, changed, restart, setBusy, close }: Flow) {
           draft={drafts[form.id]}
           busy={routing}
           error={routeError}
+          incomplete={incomplete}
           onSubmit={findTimes}
           onCancel={close}
           before={
@@ -433,6 +439,7 @@ function CreateFlow({ setup, changed, restart, setBusy, close }: Flow) {
                       setHost("");
                       setRouted(null);
                       setRouteError(null);
+                      setIncomplete(false);
                     }}
                   >
                     {setup.forms.map((entry) => (
@@ -551,7 +558,8 @@ function CreateHeader({ step }: { step?: "answers" | "times" | "review" }) {
 
 const ROUTE_PROBLEM: Record<Exclude<Route["result"], "calendar">, string> = {
   disqualified: "This form's rules don't book a call for these answers.",
-  incomplete: "Calvana needs more answers to pick a calendar. Answer the remaining questions and try again.",
+  incomplete:
+    "Calvana needs another answer to pick a calendar. Answer the required question that applies to these answers, then find times again.",
   unavailable: "This form can't book these answers right now. Try another form or ask an admin to check it.",
 };
 
@@ -568,9 +576,17 @@ function draftSchema(questions: Question[]) {
   });
 }
 
-// Calvana needs the prospect's name and email for every booking.
+// Calvana needs the prospect's name and email for every booking, so Magnus
+// asks for them up front.
+function isContact(question: Question) {
+  return question.contact === "email" || question.contact === "first_name";
+}
+
+// Other required questions can sit on one branch of a routing form, such as a
+// Direct closer picker. Calvana's route check decides whether these answers
+// reach them, so Magnus never blocks on them itself.
 function isRequired(question: Question) {
-  return question.required || question.contact === "email" || question.contact === "first_name";
+  return question.required || isContact(question);
 }
 
 function isEmpty(value: Value | undefined) {
@@ -582,10 +598,7 @@ function isEmpty(value: Value | undefined) {
 }
 
 function answerProblem(question: Question, value: Value | undefined): string | undefined {
-  if (isEmpty(value)) {
-    if (!isRequired(question)) return undefined;
-    return question.type === "checkbox" ? "Check this box to continue." : "Answer this question.";
-  }
+  if (isEmpty(value)) return isContact(question) ? "Answer this question." : undefined;
   const text = typeof value === "string" ? value.trim() : "";
   if (question.type === "email" && !z.email().safeParse(text).success) return "Enter an email address.";
   if (text.length > (question.type === "text" || question.type === "website" ? 200 : 3_000))
@@ -607,6 +620,7 @@ function AnswersForm({
   draft,
   busy,
   error,
+  incomplete,
   before,
   onSubmit,
   onCancel,
@@ -615,6 +629,7 @@ function AnswersForm({
   draft?: Draft;
   busy: boolean;
   error: string | null;
+  incomplete: boolean;
   before: ReactNode;
   onSubmit: (values: Draft) => Promise<void>;
   onCancel: () => void;
@@ -622,6 +637,12 @@ function AnswersForm({
   const ids = useId();
   const schema = useMemo(() => draftSchema(form.questions), [form.questions]);
   const answers = useForm({ resolver: standardSchemaResolver(schema), defaultValues: draft ?? {} });
+  const values = useWatch({ control: answers.control }) as Draft;
+  // After an incomplete route, mark each required question still unanswered.
+  // The one on this route is among them; Magnus can't tell which.
+  const unanswered = incomplete
+    ? form.questions.filter((question) => isRequired(question) && isEmpty(values[question.id]))
+    : [];
   return (
     <form onSubmit={answers.handleSubmit(onSubmit)} className="flex flex-col gap-4" noValidate>
       <FieldGroup>
@@ -631,22 +652,39 @@ function AnswersForm({
             key={question.id}
             control={answers.control}
             name={question.id}
-            render={({ field, fieldState }) => (
-              <QuestionField
-                id={`${ids}-${question.id}`}
-                question={question}
-                value={field.value}
-                onChange={field.onChange}
-                onBlur={field.onBlur}
-                invalid={fieldState.invalid}
-                disabled={busy}
-                error={<FieldError errors={[fieldState.error]} />}
-              />
-            )}
+            render={({ field, fieldState }) => {
+              const marked = !fieldState.error && unanswered.includes(question);
+              return (
+                <QuestionField
+                  id={`${ids}-${question.id}`}
+                  question={question}
+                  value={field.value}
+                  onChange={field.onChange}
+                  onBlur={field.onBlur}
+                  invalid={fieldState.invalid || marked}
+                  disabled={busy}
+                  error={
+                    <FieldError
+                      errors={[
+                        fieldState.error ??
+                          (marked ? { message: "Answer this if it applies to these answers." } : undefined),
+                      ]}
+                    />
+                  }
+                />
+              );
+            }}
           />
         ))}
       </FieldGroup>
-      {error ? <Problem title="No times to show">{error}</Problem> : null}
+      {error ? (
+        <Problem title="No times to show">
+          {error}
+          {incomplete && unanswered.length ? (
+            <> Unanswered required questions are marked above.</>
+          ) : null}
+        </Problem>
+      ) : null}
       <DialogFooter>
         <Button type="button" variant="outline" onClick={onCancel} disabled={busy}>
           Cancel
@@ -680,6 +718,11 @@ function QuestionField({
   error: ReactNode;
 }) {
   const label = `${question.text}${isRequired(question) ? "" : " (optional)"}`;
+  // A required question that isn't contact may only apply on some branches.
+  const hint =
+    isRequired(question) && !isContact(question) ? (
+      <FieldDescription>Required when the answers lead to it. Calvana checks this when you find times.</FieldDescription>
+    ) : null;
   const text = typeof value === "string" ? value : "";
   const list = Array.isArray(value) ? value : [];
 
@@ -698,6 +741,7 @@ function QuestionField({
           <FieldLabel htmlFor={id} className="font-normal">
             {label}
           </FieldLabel>
+          {hint}
           {error}
         </FieldContent>
       </Field>
@@ -737,6 +781,7 @@ function QuestionField({
             ))}
           </div>
         )}
+        {hint}
         {error}
       </FieldSet>
     );
@@ -773,6 +818,7 @@ function QuestionField({
           onChange={(event) => onChange(event.target.value)}
         />
       )}
+      {hint}
       {error}
     </Field>
   );

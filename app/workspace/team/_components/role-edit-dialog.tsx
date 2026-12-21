@@ -71,10 +71,10 @@ function roleChangeNote(
       ? `Moving ${first} off Closer unlinks any Calendly member and clears the personal event type.`
       : "";
     if (calvana.host(userId).state === "none") return calendly || undefined;
-    return `${first} hosts in Calvana. Give that host to another closer in Booking → Forms and hosts, or Calvana setup reports a problem. ${calendly}`.trim();
+    return `${first} hosts in Calvana. Give that host to another closer in Booking → Hosts & links, or Calvana setup reports a problem. ${calendly}`.trim();
   }
   if (nextRole === "closer") {
-    return `New bookings use Calvana. Assign ${first} a Calvana host in Booking → Forms and hosts after this.`;
+    return `New bookings use Calvana. Assign ${first} a Calvana host in Booking → Hosts & links after this.`;
   }
   return undefined;
 }

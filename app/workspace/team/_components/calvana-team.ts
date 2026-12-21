@@ -6,7 +6,7 @@ import type { Id } from "@/convex/_generated/dataModel";
 import { useRole } from "@/components/auth/role-context";
 
 /** Where an admin assigns and reviews Calvana hosts (the one mapping editor). */
-export const CALVANA_HOSTS_HREF = "/workspace/booking";
+export const CALVANA_HOSTS_HREF = "/workspace/booking/closer-links?setup=calvana";
 
 /** A closer's Calvana host, read from the saved mapping by member ID only. */
 export type CalvanaHost =

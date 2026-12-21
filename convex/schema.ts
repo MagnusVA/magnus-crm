@@ -12,6 +12,7 @@ import {
 import {
   attributionResolutionValidator,
   bookingProgramMappingStatusValidator,
+  bookedProgramStatusValidator,
   dealAttributionRoleValidator,
   dealAttributionSourceValidator,
 } from "./lib/attribution/validators";
@@ -1191,9 +1192,7 @@ export default defineSchema({
     utmParams: v.optional(utmParamsValidator),
     firstBookingProgramId: v.optional(v.id("tenantPrograms")),
     firstBookingProgramName: v.optional(v.string()),
-    firstBookingProgramMappingStatus: v.optional(
-      bookingProgramMappingStatusValidator,
-    ),
+    firstBookingProgramMappingStatus: v.optional(bookedProgramStatusValidator),
     soldProgramId: v.optional(v.id("tenantPrograms")),
     soldProgramName: v.optional(v.string()),
     firstBookedAt: v.optional(v.number()),
@@ -1427,7 +1426,7 @@ export default defineSchema({
     dealOutcome: v.optional(dealOutcomeValidator),
     bookingProgramId: v.optional(v.id("tenantPrograms")),
     bookingProgramName: v.optional(v.string()),
-    bookingProgramMappingStatus: v.optional(bookingProgramMappingStatusValidator),
+    bookingProgramMappingStatus: v.optional(bookedProgramStatusValidator),
     soldProgramId: v.optional(v.id("tenantPrograms")),
     soldProgramName: v.optional(v.string()),
     qualifiedAt: v.number(),
@@ -1561,7 +1560,15 @@ export default defineSchema({
     utmParams: v.optional(utmParamsValidator),
     bookingProgramId: v.optional(v.id("tenantPrograms")),
     bookingProgramName: v.optional(v.string()),
-    bookingProgramMappingStatus: v.optional(bookingProgramMappingStatusValidator),
+    bookingProgramMappingStatus: v.optional(bookedProgramStatusValidator),
+    // Staff can identify the program discussed on a Direct call without
+    // changing acquisition history or recording a sale.
+    callProgram: v.optional(v.object({
+      id: v.id("tenantPrograms"),
+      name: v.string(),
+      userId: v.id("users"),
+      selectedAt: v.number(),
+    })),
     soldProgramId: v.optional(v.id("tenantPrograms")),
     soldProgramName: v.optional(v.string()),
     // The booking's own record of whether its UTMs matched the registry. Its

@@ -106,14 +106,14 @@ export const run = internalQuery({
       isPartial = programs.length >= 200;
     } else if ((area==="event_types" || area==="coverage") &&
         (await ctx.db.get("tenants",me.tenantId))?.bookingProvider==="calvana") {
-      editor="/workspace/booking";
+      editor=area==="event_types" ? "/workspace/booking/event-types" : "/workspace/booking";
       const conn=await getCalvana(ctx,me.tenantId);
       const mappings=conn?.mappings;
       if (conn && area==="event_types") {
         items=conn.catalog.calendars.map(calendar=>{
           const program=mappings?.calendars.find(c=>c.calendarId===calendar.id)?.programId;
-          return entry(calendar.id,calendar.name,!calendar.active?"gone":program?"sorted":"unsorted",
-            {provider:"calvana",programId:program??null,durationMinutes:calendar.duration,
+          return entry(calendar.id,calendar.name,!calendar.active?"gone":program !== undefined ? "sorted" : "unsorted",
+            {provider:"calvana",programId:program??null,direct:program===null,durationMinutes:calendar.duration,
               hostCount:calendar.hosts.length},editor,"integration");
         });
       } else if (conn && mappings) {

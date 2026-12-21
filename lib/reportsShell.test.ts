@@ -12,6 +12,32 @@ import { parseRangeFromSearchParams } from "@/app/workspace/_components/use-dash
 import { freshnessSummary } from "@/app/workspace/_components/analytics/analytics-freshness";
 import type { AnalyticsFreshness } from "@/app/workspace/_components/analytics/use-analytics-report";
 import { navForRole, reportNavItems } from "@/app/workspace/_components/workspace-nav";
+import { bookingView } from "./booking-setup/navigation";
+
+describe("Booking navigation", () => {
+  const nav = (path: string, query: string, selected: "calendly" | "calvana") => {
+    const { provider, preview } = bookingView(path, new URLSearchParams(query), selected);
+    return navForRole("tenant_admin", true, false, provider, preview).find((item) => item.label === "Booking")!;
+  };
+
+  it("uses the active provider outside Booking and switches labels inside a preview", () => {
+    const live = nav("/workspace/team", "setup=calendly", "calvana");
+    expect(live.children).toContainEqual(expect.objectContaining({
+      label: "Forms & calendars", href: "/workspace/booking/event-types",
+    }));
+    const preview = nav("/workspace/booking/providers", "provider=calendly", "calvana");
+    expect(preview.href).toBe("/workspace/booking?setup=calendly");
+    expect(preview.children).toContainEqual(expect.objectContaining({
+      label: "Closer links", href: "/workspace/booking/closer-links?setup=calendly",
+    }));
+    expect(preview.children?.[0].href).toBe(preview.href);
+    const other = nav("/workspace/booking/inbox", "setup=calvana", "calendly");
+    expect(other.children).toContainEqual(expect.objectContaining({
+      label: "Providers", href: "/workspace/booking/providers?provider=calvana",
+    }));
+    expect(navForRole("closer", false, false, "calvana", true).some((item) => item.label === "Booking")).toBe(false);
+  });
+});
 
 describe("range in the URL", () => {
   const parse = (search: string, presets: readonly ReportRangePreset[] = ["today", "this_week", "this_month"]) =>

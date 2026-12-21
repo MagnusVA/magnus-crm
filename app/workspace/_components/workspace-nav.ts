@@ -1,4 +1,6 @@
 import type { CrmRole } from "@/convex/lib/roleMapping";
+import type { BookingProvider } from "@/convex/calvana/schema";
+import { SECTIONS, sectionHref, sectionLabel, type BookingSection } from "@/lib/booking-setup/navigation";
 import {
   ActivityIcon,
   BarChart3Icon,
@@ -96,17 +98,32 @@ const operationsNavItem: NavItem = {
   ],
 };
 
-const bookingNavItem: NavItem = {
-  href: "/workspace/booking",
-  label: "Booking setup",
-  icon: CalendarCogIcon,
-  children: [
-    { href: "/workspace/booking", label: "Coverage", icon: LayoutGridIcon, exact: true },
-    { href: "/workspace/booking/inbox", label: "Inbox", icon: InboxIcon },
-    { href: "/workspace/booking/event-types", label: "Event types", icon: CalendarRangeIcon },
-    { href: "/workspace/booking/portal", label: "Link portal", icon: LinkIcon },
-  ],
+const bookingIcons: Record<BookingSection, LucideIcon> = {
+  coverage: LayoutGridIcon,
+  inbox: InboxIcon,
+  "event-types": CalendarRangeIcon,
+  "closer-links": UsersIcon,
+  portal: LinkIcon,
+  providers: SettingsIcon,
 };
+
+function bookingNavigation(provider: BookingProvider, preview = false): NavItem {
+  const view = preview ? provider : null;
+  return {
+    href: sectionHref("coverage", view),
+    label: "Booking",
+    icon: CalendarCogIcon,
+    children: SECTIONS.map((section) => ({
+      href: sectionHref(section, view),
+      label: sectionLabel(section, provider),
+      icon: bookingIcons[section],
+      exact: section === "coverage",
+    })),
+  };
+}
+
+const bookingNavItem = bookingNavigation("calendly");
+const calvanaNavItem = bookingNavigation("calvana");
 
 export const REVIEW_HREF = "/workspace/team/review";
 
@@ -188,15 +205,20 @@ export function navForRole(
   role: CrmRole,
   isAdmin: boolean,
   billingOpsEnabled: boolean,
+  provider: BookingProvider = "calendly",
+  preview = false,
 ) {
   if (isAdmin) {
-    return billingOpsEnabled
+    const nav = billingOpsEnabled
       ? [
           ...adminNavItems.slice(0, 2),
           billingNavItem,
           ...adminNavItems.slice(2),
         ]
       : adminNavItems;
+    if (!preview && provider === "calendly") return nav;
+    const booking = preview ? bookingNavigation(provider, true) : calvanaNavItem;
+    return nav.map((item) => item === bookingNavItem ? booking : item);
   }
   if (role === "lead_generator") return leadGeneratorNavItems;
   return closerNavItems;

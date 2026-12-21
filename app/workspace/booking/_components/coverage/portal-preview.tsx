@@ -8,6 +8,7 @@ import { api } from "@/convex/_generated/api";
 import { cn } from "@/lib/utils";
 import { buildBookingUrl } from "@/app/dm-links/[portalSlug]/_components/build-booking-url";
 import { modeLabel, type CoverageEventType, type SchedulingMode } from "../booking-model";
+import { useBookingView } from "../booking-sections";
 import { EventTypeMark } from "../coverage-cell";
 import { useCoverage, useHighlight } from "./coverage-context";
 import { closerLinks, firstName, ISSUE_WORD, isWorking, plural, refKey } from "./coverage-model";
@@ -22,6 +23,7 @@ type UrlParts = { base: string; source: string; medium: string; campaign: string
  * gets it now. Only working links show; X-ray says where each comes from.
  */
 export function PortalPreview({ className }: { className?: string }) {
+  const { canIssue } = useBookingView();
   const { board, closers, previewCloserId, setPreviewCloser, xray, setXray, openCell, hint, dismissHint } = useCoverage();
   const presets = useQuery(api.linkPortal.campaignQueries.listCampaignPresetsForSettings, {});
   const portal = useQuery(api.linkPortal.configQueries.getPortalConfigForSettings, {});
@@ -45,10 +47,10 @@ export function PortalPreview({ className }: { className?: string }) {
   const hintCloser = hintTeam ? closers?.find((candidate) => candidate.teamId === hintTeam._id) : null;
 
   return (
-    <aside aria-label="Live portal preview" className={cn("flex min-h-0 flex-col gap-[9px]", className)}>
+    <aside aria-label="Portal preview" className={cn("flex min-h-0 flex-col gap-[9px]", className)}>
       <div className="flex flex-none flex-col gap-[7px]">
         <div className="flex items-center gap-2">
-          <span className={LABEL}>Live portal preview</span>
+          <span className={LABEL}>{canIssue ? "Live portal preview" : "Portal preview"}</span>
           <span className="ml-auto inline-flex h-5 items-center rounded-[4px] border border-input px-1.5 font-condensed text-[11px] leading-none font-bold tracking-[0.1em] text-muted-foreground uppercase">
             {portal && !portal.isEnabled ? "Portal is off" : "Matches live"}
           </span>
@@ -184,6 +186,7 @@ function Phone({
   onCampaign: (id: string) => void;
   loading: boolean;
 }) {
+  const { canIssue } = useBookingView();
   const { xray, setLitCell, openCell } = useCoverage();
   const litTile = useHighlight((highlight) => highlight.litTile);
   const [copied, setCopied] = useState<Copied>(null);
@@ -229,7 +232,7 @@ function Phone({
   }, [litTile]);
 
   async function copy(programId: string, programName: string, mode: SchedulingMode, eventType: CoverageEventType) {
-    if (!team || !campaign || !eventType.bookingBaseUrl) return;
+    if (!canIssue || !team || !campaign || !eventType.bookingBaseUrl) return;
     let url: string;
     try {
       url = buildBookingUrl({
@@ -334,7 +337,7 @@ function Phone({
                               key={link.mode}
                               type="button"
                               data-tile={tileKey}
-                              disabled={!campaign || !eventType}
+                              disabled={!canIssue || !campaign || !eventType}
                               onClick={() => eventType && void copy(group.program._id, group.program.name, link.mode, eventType)}
                               onMouseEnter={() => setLitCell(refKey(sourceRef))}
                               onMouseLeave={() => setLitCell(null)}
@@ -353,7 +356,7 @@ function Phone({
                                   {isCopied ? "Copied" : modeLabel(link.mode)}
                                 </span>
                                 <span className={cn("mt-[3px] truncate text-[12px] whitespace-nowrap", isCopied ? "text-primary-foreground" : "text-muted-foreground")}>
-                                  {eventType?.calendlyDurationMinutes ? `${eventType.calendlyDurationMinutes} min` : "Tap to copy"}
+                                  {eventType?.calendlyDurationMinutes ? `${eventType.calendlyDurationMinutes} min` : canIssue ? "Tap to copy" : "Preview"}
                                 </span>
                                 {xray ? (
                                   <span className="mt-1 flex min-w-0 items-center gap-1 text-[12px] leading-[1.2] text-stage-booked-ink">
@@ -363,7 +366,7 @@ function Phone({
                                   </span>
                                 ) : null}
                               </span>
-                              {isCopied ? <CheckIcon aria-hidden className="size-[15px] flex-none" /> : <CopyIcon aria-hidden className="size-[15px] flex-none" />}
+                              {!canIssue ? null : isCopied ? <CheckIcon aria-hidden className="size-[15px] flex-none" /> : <CopyIcon aria-hidden className="size-[15px] flex-none" />}
                             </button>
                           );
                         }
@@ -400,7 +403,7 @@ function Phone({
           ) : null}
           {team && closerName ? (
             <p className="px-3.5 pt-2.5 pb-4 text-center text-[12px] text-muted-foreground">
-              Tap a link to copy it. Each link carries your name, so the booking credits you.
+              {canIssue ? "Tap a link to copy it. Each link carries your name, so the booking credits you." : "Preview only. Copying Calendly links is unavailable."}
             </p>
           ) : null}
         </div>

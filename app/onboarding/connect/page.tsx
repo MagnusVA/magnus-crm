@@ -23,7 +23,7 @@ import {
   calvanaTestPhase,
   type CalvanaTest,
   type CalvanaTestPhase,
-} from "@/app/workspace/settings/_components/integrations/booking-provider-calvana";
+} from "@/app/workspace/booking/_components/providers/booking-provider-calvana";
 import { useNow } from "@/hooks/use-now";
 import { SYSTEM_ADMIN_ORG_ID } from "@/lib/system-admin-org";
 import { cn } from "@/lib/utils";
@@ -496,7 +496,7 @@ function CalvanaPanel({ test, onTest }: { test: CalvanaTest; onTest: (test: NonN
         )}
       </div>
 
-      <CardFooter aside="After the test, connect hosts, calendars and forms in Settings before sending booking links.">
+      <CardFooter aside="After the test, set up forms, calendars and hosts in Booking before sending links.">
         {phase === "verified" ? (
           <Button asChild className="font-semibold">
             <Link href="/">Open workspace</Link>

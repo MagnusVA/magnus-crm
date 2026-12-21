@@ -1,3 +1,4 @@
+import { bookedProgramLabel } from "../../../lib/meeting-program";
 import { meetingAttendanceDisplay, meetingStatusConfig } from "../../../lib/status-config";
 import { withAttendanceCounts } from "../../lib/meetingAttendance";
 import { requireReportingReady } from "../reportingReadiness";
@@ -439,7 +440,7 @@ async function readBookedMeetings(ctx: QueryCtx, args: ReportSourcePageRequest) 
       kind: "booked_meeting", meetingId: meeting._id, opportunityId: meeting.opportunityId,
       leadId: lead?._id ?? tenantOpportunity?.leadId ?? null, bookedAt: meeting.createdAt, scheduledAt: meeting.scheduledAt,
       meetingStatus: meeting.status, attendance: meetingStatusConfig[meetingAttendanceDisplay(meeting, Date.now())].label, dealStage: deal?.stage ?? null, dealOutcome: deal?.outcome ?? null,
-      bookingProgramId: meeting.bookingProgramId ?? null, bookingProgramName: meeting.bookingProgramName ?? tenantOpportunity?.firstBookingProgramName ?? null,
+      bookingProgramId: meeting.bookingProgramId ?? null, bookingProgramName: bookedProgramLabel(meeting, tenantOpportunity?.firstBookingProgramName) ?? null,
       leadLabel: lead ? leadDisplayFromShape({ fullName: lead.fullName, email: lead.email, leadId: lead._id }) : meeting.leadName?.trim() || "Unknown lead",
       leadHandle: lead?.socialHandles?.[0]?.handle ?? lead?.email ?? lead?.phone ?? null,
       initialSource: lead?.initialSource ?? null, selfReportedIncome: lead?.selfReportedIncome ?? null,
@@ -478,7 +479,7 @@ async function readSalesCalls(ctx: QueryCtx, args: ReportSourcePageRequest) {
     const tenantOpportunity = opportunity?.tenantId === args.tenantId ? opportunity : null;
     const leadCandidate = tenantOpportunity ? await ctx.db.get("leads", tenantOpportunity.leadId) : null;
     const lead = leadCandidate?.tenantId === args.tenantId ? leadCandidate : null;
-    return { kind: "sales_call", meetingId: meeting._id, opportunityId: meeting.opportunityId, assignedCloserId: meeting.assignedCloserId, scheduledAt: meeting.scheduledAt, status: meeting.status, attendance: meetingStatusConfig[meetingAttendanceDisplay(meeting, Date.now())].label, bookingProgramId: meeting.bookingProgramId ?? null, bookingProgramName: meeting.bookingProgramName ?? tenantOpportunity?.firstBookingProgramName ?? null, soldProgramId: meeting.soldProgramId ?? null, soldProgramName: meeting.soldProgramName ?? tenantOpportunity?.soldProgramName ?? null, leadId: lead?._id ?? tenantOpportunity?.leadId ?? null, leadLabel: lead ? leadDisplayFromShape({ fullName: lead.fullName, email: lead.email, leadId: lead._id }) : meeting.leadName?.trim() || "Unknown lead" };
+    return { kind: "sales_call", meetingId: meeting._id, opportunityId: meeting.opportunityId, assignedCloserId: meeting.assignedCloserId, scheduledAt: meeting.scheduledAt, status: meeting.status, attendance: meetingStatusConfig[meetingAttendanceDisplay(meeting, Date.now())].label, bookingProgramId: meeting.bookingProgramId ?? null, bookingProgramName: bookedProgramLabel(meeting, tenantOpportunity?.firstBookingProgramName) ?? null, soldProgramId: meeting.soldProgramId ?? null, soldProgramName: meeting.soldProgramName ?? tenantOpportunity?.soldProgramName ?? null, leadId: lead?._id ?? tenantOpportunity?.leadId ?? null, leadLabel: lead ? leadDisplayFromShape({ fullName: lead.fullName, email: lead.email, leadId: lead._id }) : meeting.leadName?.trim() || "Unknown lead" };
   }));
   return projectedPage(result, page);
 }

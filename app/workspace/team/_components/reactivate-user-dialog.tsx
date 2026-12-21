@@ -92,8 +92,8 @@ export function ReactivateUserDialog({
               : null}
             {isCloser && calvana.selected
               ? calvana.host(userId).state === "none"
-                ? " New bookings use Calvana: assign them a Calvana host in Booking → Forms and hosts."
-                : " New bookings use Calvana: review their Calvana host in Booking → Forms and hosts."
+                ? " New bookings use Calvana: assign them a Calvana host in Booking → Hosts & links."
+                : " New bookings use Calvana: review their Calvana host in Booking → Hosts & links."
               : null}
           </AlertDialogDescription>
         </AlertDialogHeader>

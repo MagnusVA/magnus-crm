@@ -1,5 +1,7 @@
 "use client";
 
+import { paymentProgramId } from "@/lib/meeting-program";
+
 import { Suspense } from "react";
 import dynamic from "next/dynamic";
 import { isAwaitingOutcome } from "@/lib/deal-controls";
@@ -52,7 +54,7 @@ function MeetingPaymentLinkDialog({
       meetingId={meeting._id}
       onSuccess={onStatusChanged}
       leadName={lead.fullName ?? lead.email ?? null}
-      defaultProgramId={meeting.bookingProgramId ?? opportunity.firstBookingProgramId ?? null}
+      defaultProgramId={paymentProgramId(meeting, opportunity.firstBookingProgramId) ?? null}
       prefill={prefill}
     />
   );

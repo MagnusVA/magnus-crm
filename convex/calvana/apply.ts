@@ -78,7 +78,7 @@ export async function applySlot(
   object: ObjectState,
   row: Doc<"calvanaReceipts">,
   event: BookingEvent,
-  staffCreate: boolean,
+  staffCreate?: Doc<"bookingCommands">,
 ): Promise<Applied> {
   const { tenantId } = conn;
   const { type, booking: b, timestamp: at } = event;
@@ -471,7 +471,7 @@ export const event = internalMutation({
       command?.tenantId === conn.tenantId &&
       command.operation === "create" &&
       command.eventId === e.id &&
-      command.providerBookingId === e.booking.id;
+      command.providerBookingId === e.booking.id ? command : undefined;
     return applySlot(ctx, conn, object, row, e, staffCreate);
   },
 });

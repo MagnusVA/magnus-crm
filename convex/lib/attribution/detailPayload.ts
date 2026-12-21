@@ -352,9 +352,11 @@ export async function buildOpportunityAttributionSummary(
     : meeting?.utmParams ?? opportunity.utmParams;
   const phoneCloserId = meeting?.assignedCloserId ?? opportunity.assignedCloserId;
   const bookedProgramId =
-    meeting?.bookingProgramId ?? opportunity.firstBookingProgramId;
+    meeting?.bookingProgramMappingStatus === "direct" ? undefined :
+      meeting?.bookingProgramId ?? opportunity.firstBookingProgramId;
   const bookedProgramName =
-    meeting?.bookingProgramName ?? opportunity.firstBookingProgramName;
+    meeting?.bookingProgramMappingStatus === "direct" ? undefined :
+      meeting?.bookingProgramName ?? opportunity.firstBookingProgramName;
   const soldProgramId = meeting?.soldProgramId ?? opportunity.soldProgramId;
   const soldProgramName = meeting?.soldProgramName ?? opportunity.soldProgramName;
 

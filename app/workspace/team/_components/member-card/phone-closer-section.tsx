@@ -77,7 +77,7 @@ export function PhoneCloserSection({ member }: { member: DirectoryMember }) {
               {host ? (
                 <RecordRow
                   label="Calvana host"
-                  tip="The Calvana member whose new bookings land on this closer. Admins assign hosts in Booking › Forms and hosts; an email match never links them."
+                  tip="The Calvana member whose new bookings land on this closer. Admins assign hosts in Booking › Hosts & links. An email match only suggests a closer."
                   primary={<span className={host.warn ? "font-medium text-warning-ink" : "font-medium"}>{host.primary}</span>}
                   secondary={host.secondary}
                   actions={
@@ -138,7 +138,7 @@ export function PhoneCloserSection({ member }: { member: DirectoryMember }) {
                     }
                     secondary={
                       isAdmin ? (
-                        <Link href="/workspace/booking/closer-links" className="underline underline-offset-2 hover:text-foreground">
+                        <Link href="/workspace/booking/closer-links?setup=calendly" className="underline underline-offset-2 hover:text-foreground">
                           Manage in Booking → Closer links
                         </Link>
                       ) : (

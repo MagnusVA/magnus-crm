@@ -1,11 +1,12 @@
 "use client";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import Link from "next/link";
 import { useMutation } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
 import { toast } from "sonner";
 import posthog from "@/lib/posthog-browser";
-import { ChevronRightIcon, PlusIcon } from "lucide-react";
+import { ArrowRightIcon, ChevronRightIcon, PlusIcon } from "lucide-react";
 import { api } from "@/convex/_generated/api";
 import type { Doc, Id } from "@/convex/_generated/dataModel";
 import { buildBookingUrl } from "@/app/dm-links/[portalSlug]/_components/build-booking-url";
@@ -18,9 +19,9 @@ import { getErrorMessage } from "@/lib/errors";
 import { reportClientError } from "@/lib/observability/report-client-error";
 import { cn } from "@/lib/utils";
 import type { CoverageTeam } from "@/app/workspace/booking/_components/booking-model";
-import { GetsRows } from "./gets-table";
+import { CalvanaFormRows, GetsRows } from "./gets-table";
 import { isLinkableMember } from "./linkable-members";
-import { canBook, type TeamAccess } from "./team-access";
+import { canBook, type CalvanaTeamLinks, type TeamAccess } from "./team-access";
 import { formatHours, ScheduleBlock, weekTotal, type WeekHours } from "../schedule-editor";
 import { ActiveWord, CardHead, CARD, Code, FIGURE, firstName, HelpTip, Initials, LABEL } from "../team-ui";
 import { normalizeUtm } from "./utm-suggestions";
@@ -40,6 +41,7 @@ export function RosterCard({
   bookings,
   teamMembers,
   access,
+  calvana,
   campaign,
   unmatched,
   openId,
@@ -56,6 +58,7 @@ export function RosterCard({
   bookings: Record<string, number>;
   teamMembers: readonly TeamMember[];
   access: TeamAccess;
+  calvana: CalvanaTeamLinks | null;
   campaign: { label: string; utmCampaign: string } | null;
   unmatched: readonly UnmatchedGroup[];
   openId: string | null;
@@ -123,6 +126,7 @@ export function RosterCard({
               booked={bookings[closer._id] ?? 0}
               teamMembers={teamMembers}
               access={access}
+              calvana={calvana}
               campaign={campaign}
               unmatched={unmatched}
               open={openId === closer._id}
@@ -146,6 +150,7 @@ function CloserRow({
   booked,
   teamMembers,
   access,
+  calvana,
   campaign,
   unmatched,
   open,
@@ -161,6 +166,7 @@ function CloserRow({
   booked: number;
   teamMembers: readonly TeamMember[];
   access: TeamAccess;
+  calvana: CalvanaTeamLinks | null;
   campaign: { label: string; utmCampaign: string } | null;
   unmatched: readonly UnmatchedGroup[];
   open: boolean;
@@ -243,6 +249,7 @@ function CloserRow({
           teams={teams}
           teamMembers={teamMembers}
           access={access}
+          calvana={calvana}
           campaign={campaign}
           week={week}
               scheduleOpen={scheduleOpen}
@@ -395,6 +402,7 @@ function CloserEditor({
   teams,
   teamMembers,
   access,
+  calvana,
   campaign,
   week,
   scheduleOpen,
@@ -406,6 +414,7 @@ function CloserEditor({
   teams: readonly Doc<"attributionTeams">[];
   teamMembers: readonly TeamMember[];
   access: TeamAccess;
+  calvana: CalvanaTeamLinks | null;
   campaign: { label: string; utmCampaign: string } | null;
   week: WeekHours | null;
   scheduleOpen: boolean;
@@ -422,7 +431,7 @@ function CloserEditor({
         open={scheduleOpen}
         onOpenChange={onScheduleChange}
       />
-      <CloserGets closer={closer} team={team} access={access} campaign={campaign} />
+      <CloserGets closer={closer} team={team} access={access} calvana={calvana} campaign={campaign} />
     </div>
   );
 }
@@ -636,16 +645,21 @@ export function DmCloserFields({
   );
 }
 
-/** "What Ana gets · 6 of 7 programs": the team's links, bookable programs first. */
+/**
+ * "What Ana gets · 6 of 7 programs": the team's links, bookable programs
+ * first. While Calvana takes new bookings, "What Ana gets · 3 Calvana forms".
+ */
 function CloserGets({
   closer,
   team,
   access,
+  calvana,
   campaign,
 }: {
   closer: RosterDmCloser;
   team: CoverageTeam;
   access: TeamAccess;
+  calvana: CalvanaTeamLinks | null;
   campaign: { label: string; utmCampaign: string } | null;
 }) {
   const first = firstName(closer.displayName);
@@ -660,6 +674,36 @@ function CloserGets({
             ? `Disabled: ${first} can’t pick their name in the portal, so they get no links.`
             : `${team.displayName} is disabled, so its DM closers get no links.`}
         </p>
+      </div>
+    );
+  }
+  if (calvana) {
+    const forms = calvana.state === "ready" ? calvana.forms : [];
+    return (
+      <div className={frame}>
+        <div className={head}>
+          What {first} gets{calvana.state === "ready" ? ` · ${forms.length} Calvana ${forms.length === 1 ? "form" : "forms"}` : ""}
+        </div>
+        {forms.length > 0 ? (
+          <CalvanaFormRows forms={forms} />
+        ) : (
+          <p className="px-3 py-2.5 text-[13px] text-muted-foreground">
+            {calvana.state === "paused"
+              ? "New bookings are paused, so the portal offers no links until they resume."
+              : calvana.state === "not_ready"
+                ? `Calvana isn’t ready to take bookings, so the portal offers no links.${calvana.issue ? ` ${calvana.issue}` : ""}`
+                : `No Calvana forms are set up for ${team.displayName}.`}
+          </p>
+        )}
+        <div className="flex border-t border-border bg-muted/40 px-3 py-2">
+          <Link
+            href={`/workspace/booking?team=${team._id}&closer=${closer._id}`}
+            className="ml-auto inline-flex min-h-6 items-center gap-1 rounded-sm text-[12.5px] font-semibold underline decoration-foreground/40 underline-offset-2 outline-none hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            Preview as {first}, on Coverage
+            <ArrowRightIcon className="size-3.5" aria-hidden="true" />
+          </Link>
+        </div>
       </div>
     );
   }

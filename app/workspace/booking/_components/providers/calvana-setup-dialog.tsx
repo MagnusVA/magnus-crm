@@ -5,7 +5,7 @@ import { useMutation } from "convex/react";
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, SearchIcon } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
-import { formChange, routeIssue } from "@/convex/calvana/catalog";
+import { calendarChange, formChange, routeIssue } from "@/convex/calvana/catalog";
 import type { Catalog, Mappings } from "@/convex/calvana/schema";
 import { ActionDialogHeader, ACTION_DIALOG_WIDE } from "@/app/workspace/_components/action-dialog";
 import { Initials, LABEL, plural } from "@/app/workspace/team/_components/team-ui";
@@ -14,13 +14,21 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
+import { NativeSelect, NativeSelectOptGroup, NativeSelectOption } from "@/components/ui/native-select";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
-import { setupLabel, setupScope } from "@/lib/booking-setup/calvana-setup";
+import {
+  applyDirect,
+  calendarCounts,
+  calendarState,
+  directEligible,
+  setupLabel,
+  setupScope,
+  unavailableAssignments,
+} from "@/lib/booking-setup/calvana-setup";
 import { getErrorMessage } from "@/lib/errors";
 import { cn } from "@/lib/utils";
-import { NoteLine, StatusWord } from "../settings-ui";
+import { NoteLine, StatusWord } from "@/app/workspace/settings/_components/settings-ui";
 import type { ProviderStatus } from "./booking-provider-card";
 
 type Calvana = NonNullable<ProviderStatus["calvana"]>;
@@ -31,18 +39,22 @@ type Purpose = Route["purpose"];
 const STEPS = ["Forms", "Calendars", "Hosts", "Review"] as const;
 const INSTRUCTIONS = [
   "Choose the forms Magnus can use. Open a selected form to edit its purpose and team access.",
-  "Choose a Magnus program for each calendar on your selected forms.",
+  "Choose a Magnus program for each calendar on your selected forms. A one-host calendar can be Direct, so its program is chosen on the call or sale.",
   "Choose the Magnus closer for each host. Check the name and email before accepting a match.",
   "Check each form and choose whether to share Calvana analytics with your reporting team.",
 ];
 const ROW = "grid gap-2 px-5 py-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] sm:items-center sm:gap-x-5";
 
 const PURPOSES: Record<Purpose, { label: string; help: string }> = {
-  routing: { label: "Booking portal", help: "Calvana routes each prospect to one of this form’s calendars." },
+  routing: { label: "Booking portal", help: "Calvana chooses the calendar. A form can include fixed programs and Direct calls." },
   program: { label: "One program", help: "Every booking from this form lands in one program." },
-  personal: { label: "Personal link", help: "Always books the same closer, for their own link." },
-  return: { label: "Return after a no-show", help: "Rebooks the same closer. Never offered in the portal." },
+  personal: { label: "Personal link", help: "Always books one closer. Use one fixed program or only Direct calendars." },
+  return: { label: "Return link", help: "For private follow-up and no-show links. Use one closer and either one fixed program or only Direct calendars." },
 };
+
+// Select value for an explicit Direct row (programId: null). An empty value means no row.
+const DIRECT = "direct";
+const DIRECT_LABEL = "Direct · assign later";
 
 const EMPTY: Mappings = { hosts: [], calendars: [], forms: [], analytics: false };
 
@@ -56,19 +68,23 @@ export default function CalvanaSetupDialog({
   version,
   trigger,
   onDone,
+  initialStep = 0,
 }: {
   conn: Calvana;
   people: People;
   version: number;
   trigger: RefObject<HTMLButtonElement | null>;
   onDone: () => void;
+  initialStep?: 0 | 1 | 2 | 3;
 }) {
   const save = useMutation(api.calvana.settings.saveMappings);
   const [initial] = useState(() => conn.mappings ?? EMPTY);
   const [draft, setDraft] = useState<Mappings>(initial);
   const [initialVersion] = useState(version);
   const stale = initialVersion !== version;
-  const [step, setStep] = useState(0);
+  const [step, setStep] = useState<number>(initialStep);
+  const [picked, setPicked] = useState<ReadonlySet<string>>(() => new Set());
+  const [confirmDirect, setConfirmDirect] = useState(false);
   const [discard, setDiscard] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -98,12 +114,12 @@ export default function CalvanaSetupDialog({
     }));
   };
   const setProgram = (calendarId: string, value: string) => {
-    const programId = people.programs.find((p) => p.id === value)?.id;
+    const programId = value === DIRECT ? null : people.programs.find((p) => p.id === value)?.id;
     setDraft((d) => ({
       ...d,
       calendars: [
         ...d.calendars.filter((c) => c.calendarId !== calendarId),
-        ...(programId ? [{ calendarId, programId }] : []),
+        ...(programId !== undefined ? [{ calendarId, programId }] : []),
       ],
     }));
   };
@@ -118,29 +134,78 @@ export default function CalvanaSetupDialog({
     (m) =>
       memberIds.has(m.id) && m.pickable && people.closers.some((c) => c.id === hostOf(m.id) && !c.pending),
   ).length;
-  const assigned = calendars.filter(
-    (c) => calendarIds.has(c.id) && people.programs.some((p) => p.id === programOf(c.id)),
-  ).length;
-  const routes = draft.forms.map((route) => ({
-    ...route,
-    name:
-      forms.find((f) => f.id === route.formId)?.name ??
-      reviewedCatalog.forms.find((f) => f.id === route.formId)?.name ??
-      "Unavailable form",
-    issue: routeIssue(catalog, draft, people, route),
-    change: catalog !== reviewedCatalog && formChange(reviewedCatalog, catalog, route.formId),
-  }));
-  const changes = routes.filter((route) => route.change);
+  const programIds = new Set<string>(people.programs.map((p) => p.id));
+  const rowOf = (calendarId: string) => draft.calendars.find((c) => c.calendarId === calendarId);
+  const stateOf = (cal: Catalog["calendars"][number]) => calendarState(cal, rowOf(cal.id), programIds);
+  const counts = calendarCounts(calendars, draft.calendars, programIds, calendarIds);
+  const assigned = counts.program + counts.direct;
+  const needsSetup = new Set(
+    calendars.filter((c) => calendarIds.has(c.id) && stateOf(c) === "unset").map((c) => c.id),
+  );
+  // Bulk Direct only offers calendars with no row at all, so it can't replace a choice.
+  const eligible = calendars.filter((c) => directEligible(c, draft.calendars));
+  const chosen = eligible.filter((c) => picked.has(c.id));
+  const togglePick = (id: string, on: boolean) =>
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  const applyBulkDirect = () => {
+    setDraft((d) => applyDirect(d, calendars, chosen.map((c) => c.id)));
+    toast.success(`${plural(chosen.length, "calendar")} marked Direct in this draft.`);
+    setPicked(new Set());
+    setConfirmDirect(false);
+  };
+  const formMix = (formId: string) => {
+    const form = catalog.forms.find((f) => f.id === formId);
+    if (!form?.calendars.length) return null;
+    const mix = calendarCounts(calendars, draft.calendars, programIds, new Set(form.calendars));
+    return [
+      plural(form.calendars.length, "calendar"),
+      mix.direct ? `${mix.direct} Direct` : null,
+      mix.unset ? `${mix.unset} need${mix.unset === 1 ? "s" : ""} setup` : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  };
+  const { removed, repaired } = unavailableAssignments(draft, catalog, people);
+  const routes = draft.forms.map((route) => {
+    const previous = reviewedCatalog.forms.find((f) => f.id === route.formId);
+    const current = catalog.forms.find((f) => f.id === route.formId);
+    const form = current ?? previous;
+    return {
+      ...route,
+      name: form ? setupLabel(form, reviewedCatalog.forms, catalog.forms) : "Unavailable form · " + route.formId,
+      issue: routeIssue(catalog, draft, people, route),
+      change: catalog !== reviewedCatalog && formChange(reviewedCatalog, catalog, route.formId),
+      before: previous?.calendars,
+      after: current?.calendars,
+    };
+  });
+  const extraCalendars = draft.calendars.map((c) => c.calendarId).filter((id) => !calendarIds.has(id));
+  const changes = routes.filter((route) => route.change).map(({ formId, name, issue, change, before, after }) =>
+    ({ key: formId, name, issue, change, before, after }),
+  );
+  if (catalog !== reviewedCatalog) {
+    for (const id of extraCalendars) {
+      const change = calendarChange(reviewedCatalog, catalog, id);
+      if (change) {
+        changes.push({ key: id, name: "Calendar outside selected forms", issue: null, change, before: [id], after: [id] });
+      }
+    }
+  }
   const changed = changes.length > 0;
-  const destinations = (source: Catalog, formId: string) => {
-    const form = source.forms.find((f) => f.id === formId);
-    if (!form) return <NoteLine tone="warning">Form unavailable</NoteLine>;
-    if (!form.calendars.length) return <NoteLine tone="warning">No calendars</NoteLine>;
+  const destinations = (source: Catalog, ids?: string[]) => {
+    if (!ids) return <NoteLine tone="warning">Form unavailable</NoteLine>;
+    if (!ids.length) return <NoteLine tone="warning">No calendars</NoteLine>;
     return (
       <ul className="grid gap-2 text-[13px] wrap-anywhere">
-        {form.calendars.map((id) => {
+        {ids.map((id) => {
           const calendar = source.calendars.find((c) => c.id === id);
-          const program = people.programs.find((p) => p.id === programOf(id));
+          const programId = programOf(id);
+          const program = people.programs.find((p) => p.id === programId);
           const hosts = calendar?.hosts.map((memberId) => {
             const member = source.members.find((m) => m.id === memberId);
             const host = member
@@ -152,9 +217,12 @@ export default function CalvanaSetupDialog({
           return (
             <li key={id}>
               <span className="font-medium">
-                {calendar ? calendarLabel(calendar) : "Unavailable calendar"}
+                {calendar ? calendarLabel(calendar) : "Unavailable calendar · " + id}
+                {calendar && !calendar.active && " · Disabled"}
               </span>
-              <NoteLine>Program · {program?.name ?? "Unassigned"}</NoteLine>
+              <NoteLine>
+                {programId === null ? DIRECT_LABEL : program ? `Program · ${program.name}` : "Needs setup"}
+              </NoteLine>
               <NoteLine>Hosts · {hosts?.join(", ") || "None"}</NoteLine>
             </li>
           );
@@ -163,15 +231,16 @@ export default function CalvanaSetupDialog({
     );
   };
   const needsBookingForm = !draft.forms.some((r) => r.purpose !== "return");
-  const incomplete = needsBookingForm || routes.some((route) => route.issue);
+  const incomplete = needsBookingForm || removed.length > 0 || routes.some((route) => route.issue);
   const summaries = [
     `${routes.length} selected`,
-    `${assigned} of ${calendarIds.size} assigned`,
+    `${assigned} of ${calendarIds.size} set`,
     `${hostsReady} of ${memberIds.size} ready`,
     changed ? "Check changes" : incomplete ? "Needs setup" : "Ready to confirm",
   ];
   const close = () => {
     if (saving) return;
+    if (confirmDirect) return setConfirmDirect(false);
     if (draft === initial) onDone();
     else setDiscard(true);
   };
@@ -229,7 +298,7 @@ export default function CalvanaSetupDialog({
               type="button"
               onClick={() => setStep(index)}
               aria-current={step === index ? "step" : undefined}
-              disabled={saving || discard}
+              disabled={saving || discard || confirmDirect}
               className="flex min-w-0 flex-col items-center gap-1.5 border-b-2 border-transparent px-1 py-3 text-[13px] text-muted-foreground outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset aria-[current=step]:border-primary aria-[current=step]:bg-primary/10 aria-[current=step]:text-foreground @xl:flex-row @xl:gap-2.5 @xl:px-4 @xl:text-left"
             >
               <span
@@ -248,7 +317,32 @@ export default function CalvanaSetupDialog({
             </button>
           ))}
         </nav>
-        <div key={step} inert={saving || discard} className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+        {confirmDirect && (
+          <div className="flex min-h-0 flex-1 flex-col" role="alert">
+            <div className="border-b px-5 py-4">
+              <h3 className="font-semibold">Set {plural(chosen.length, "one-host calendar")} to Direct?</h3>
+              <NoteLine className="mt-1">
+                These bookings will start without a program. The closer can choose one on the call or at sale.
+                Your existing assignments stay in place.
+              </NoteLine>
+            </div>
+            <ul aria-label="Selected calendars and hosts" className="min-h-0 flex-1 divide-y overflow-y-auto">
+              {chosen.map((cal) => {
+                const member = catalog.members.find((m) => m.id === cal.hosts[0]);
+                return (
+                  <li key={cal.id} className={cn(ROW, "gap-y-0.5 py-2.5 text-[13px] wrap-anywhere")}>
+                    <span className="font-medium">{calendarLabel(cal)}</span>
+                    <span className="text-muted-foreground">
+                      {member ? setupLabel(member, reviewedCatalog.members, catalog.members) : "Unavailable host"}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+            <NoteLine className="border-t bg-muted/30 px-5 py-2">Changes stay in this draft until you confirm setup.</NoteLine>
+          </div>
+        )}
+        <div key={step} inert={saving || discard} className={cn("min-h-0 flex-1 flex-col overflow-y-auto", confirmDirect ? "hidden" : "flex")}>
           <div
             className="flex flex-wrap items-baseline justify-between gap-1 px-5 py-3.5 [@media(max-height:30rem)]:sr-only"
             aria-live="polite"
@@ -256,7 +350,7 @@ export default function CalvanaSetupDialog({
             <h3 className="font-semibold @xl:hidden">{summaries[step]}</h3>
             <NoteLine>
               {reviewing && changed
-                ? "Calvana updated these forms while you were editing. Compare the assignments before continuing."
+                ? "Calvana updated these forms or calendars while you were editing. Compare the assignments before continuing."
                 : INSTRUCTIONS[step]}
             </NoteLine>
           </div>
@@ -280,36 +374,115 @@ export default function CalvanaSetupDialog({
               label="calendars"
               items={calendars}
               required={calendarIds}
+              pending={needsSetup}
               empty="There are no active calendars. Check your calendar settings in Calvana."
+              toolbar={(visible) => {
+                const shown = visible.filter((cal) => eligible.includes(cal));
+                return (
+                  <div
+                    className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t bg-muted/30 px-5 py-2 text-[13px]"
+                    aria-live="polite"
+                  >
+                    <span className="mr-auto text-muted-foreground tabular-nums">
+                      {counts.program} with a fixed program · {counts.direct} Direct ·{" "}
+                      <span className={cn(counts.unset > 0 && "text-warning-ink")}>
+                        {counts.unset} need{counts.unset === 1 ? "s" : ""} setup
+                      </span>
+                    </span>
+                    {chosen.length > 0 ? (
+                      <>
+                        <span className="tabular-nums">{chosen.length} selected</span>
+                        <Button size="sm" variant="ghost" onClick={() => setPicked(new Set())}>
+                          Clear
+                        </Button>
+                        <Button size="sm" variant="outline" onClick={() => setConfirmDirect(true)}>
+                          Set Direct…
+                        </Button>
+                      </>
+                    ) : shown.length > 0 ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setPicked(new Set(shown.map((cal) => cal.id)))}
+                      >
+                        Select {plural(shown.length, "eligible calendar")}
+                      </Button>
+                    ) : null}
+                  </div>
+                );
+              }}
               render={(cal) => {
                 const id = `calvana-calendar-${cal.id}`;
                 const healthy =
                   !cal.health || cal.health === "operational" || cal.health === "no_availability";
+                const row = rowOf(cal.id);
+                const state = stateOf(cal);
+                const oneHost = cal.hosts.length === 1;
+                const canPick = eligible.includes(cal);
                 return (
                   <div className={ROW}>
-                    <label htmlFor={id} className="min-w-0">
-                      <span className="block font-medium wrap-anywhere">{calendarLabel(cal)}</span>
-                      <span className="block text-[13px] text-muted-foreground">
-                        {cal.duration} min · {plural(cal.hosts.length, "host")}
-                      </span>
-                      {!healthy || !cal.hosts.length ? (
-                        <span className="text-[13px] text-warning-ink">
-                          {!healthy ? cal.health?.replace(/_/g, " ") : "No hosts in Calvana"}
+                    <div className="flex min-w-0 items-start gap-3">
+                      {eligible.length > 0 &&
+                        (canPick ? (
+                          <Checkbox
+                            className="mt-0.5"
+                            aria-label={`Select ${calendarLabel(cal)} for Direct`}
+                            checked={picked.has(cal.id)}
+                            disabled={confirmDirect}
+                            onCheckedChange={(checked) => togglePick(cal.id, checked === true)}
+                          />
+                        ) : (
+                          <span aria-hidden className="w-4 shrink-0" />
+                        ))}
+                      <label htmlFor={id} className="min-w-0">
+                        <span className="block font-medium wrap-anywhere">{calendarLabel(cal)}</span>
+                        <span className="block text-[13px] text-muted-foreground">
+                          {cal.duration} min · {plural(cal.hosts.length, "host")}
                         </span>
-                      ) : null}
-                    </label>
+                        {!healthy || !cal.hosts.length ? (
+                          <span className="block text-[13px] text-warning-ink">
+                            {!healthy ? cal.health?.replace(/_/g, " ") : "No hosts in Calvana"}
+                          </span>
+                        ) : null}
+                        {row?.programId === null && !oneHost ? (
+                          <span className="block text-[13px] text-warning-ink">
+                            Direct needs one host. Choose a program.
+                          </span>
+                        ) : state === "direct" ? (
+                          <span className="block text-[13px] text-muted-foreground">
+                            Program chosen on the call or sale
+                          </span>
+                        ) : state === "unset" && calendarIds.has(cal.id) ? (
+                          <span className="block text-[13px] text-warning-ink">
+                            {row ? "Program unavailable. Choose another." : "Needs setup"}
+                          </span>
+                        ) : null}
+                      </label>
+                    </div>
                     <NativeSelect
                       id={id}
                       className="w-full"
-                      value={programOf(cal.id) ?? ""}
+                      value={row ? (row.programId ?? DIRECT) : ""}
                       onChange={(e) => setProgram(cal.id, e.target.value)}
                     >
-                      <NativeSelectOption value="">Choose program</NativeSelectOption>
-                      {people.programs.map((p) => (
-                        <NativeSelectOption key={p.id} value={p.id}>
-                          {p.name}
+                      <NativeSelectOption value="">Not set up</NativeSelectOption>
+                      {(oneHost || row?.programId === null) && (
+                        <NativeSelectOption value={DIRECT} disabled={!oneHost}>
+                          {DIRECT_LABEL}
                         </NativeSelectOption>
-                      ))}
+                      )}
+                      <NativeSelectOptGroup label="Program">
+                        {row?.programId && !programIds.has(row.programId) && (
+                          <NativeSelectOption value={row.programId} disabled>
+                            Unavailable program
+                          </NativeSelectOption>
+                        )}
+                        {people.programs.map((p) => (
+                          <NativeSelectOption key={p.id} value={p.id}>
+                            {p.name}
+                          </NativeSelectOption>
+                        ))}
+                      </NativeSelectOptGroup>
                     </NativeSelect>
                   </div>
                 );
@@ -388,8 +561,8 @@ export default function CalvanaSetupDialog({
               className="min-h-0 flex-1 divide-y overflow-y-auto border-t"
               role="alert"
             >
-              {changes.map(({ formId, name, issue, change }) => (
-                <section key={formId} className="px-5 py-4">
+              {changes.map(({ key, name, issue, change, before, after }) => (
+                <section key={key} className="px-5 py-4">
                   <div className="flex flex-wrap items-center justify-between gap-1">
                     <h4 className="font-semibold wrap-anywhere">{name}</h4>
                     <StatusWord tone="warning">{change}</StatusWord>
@@ -397,11 +570,11 @@ export default function CalvanaSetupDialog({
                   <dl className="mt-2 grid gap-3 @xl:grid-cols-2">
                     <div>
                       <dt className={LABEL}>Before</dt>
-                      <dd className="mt-1">{destinations(reviewedCatalog, formId)}</dd>
+                      <dd className="mt-1">{destinations(reviewedCatalog, before)}</dd>
                     </div>
                     <div>
                       <dt className={cn(LABEL, "text-primary-ink")}>Now</dt>
-                      <dd className="mt-1">{destinations(catalog, formId)}</dd>
+                      <dd className="mt-1">{destinations(catalog, after)}</dd>
                     </div>
                   </dl>
                   {issue && (
@@ -415,6 +588,18 @@ export default function CalvanaSetupDialog({
           )}
           {reviewing && !changed && (
             <div className="min-h-0 flex-1 overflow-y-auto border-t">
+              {removed.length > 0 && (
+                <div role="alert" className="grid justify-items-start gap-2 border-b bg-warning-surface px-5 py-3 text-[13px] text-warning-ink">
+                  <strong>Remove unavailable assignments before saving</strong>
+                  <ul className="list-disc pl-4 wrap-anywhere">
+                    {removed.map((label, index) => <li key={index}>{label}</li>)}
+                  </ul>
+                  <Button size="sm" variant="outline" onClick={() => {
+                    setDraft(repaired);
+                    setError(null);
+                  }}>Remove from draft</Button>
+                </div>
+              )}
               {needsBookingForm && (
                 <NoteLine tone="warning" className="border-b px-5 py-3">
                   Select at least one form for new bookings. Return links only rebook existing calls.
@@ -424,6 +609,7 @@ export default function CalvanaSetupDialog({
                 <div className="flex items-start justify-between gap-3 border-b px-5 py-3" key={route.formId}>
                   <div className="grid gap-1">
                     <h4 className="font-medium wrap-anywhere">{route.name}</h4>
+                    <NoteLine>{formMix(route.formId)}</NoteLine>
                     <NoteLine>
                       {PURPOSES[route.purpose].label}
                       {route.purpose !== "return" &&
@@ -437,7 +623,7 @@ export default function CalvanaSetupDialog({
                     </NoteLine>
                     <details className="text-[13px]">
                       <summary className="w-fit cursor-pointer text-primary-ink">Calendars and hosts</summary>
-                      <div className="mt-2">{destinations(catalog, route.formId)}</div>
+                      <div className="mt-2">{destinations(catalog, route.after)}</div>
                     </details>
                     {route.issue && <NoteLine tone="warning">{route.issue}</NoteLine>}
                   </div>
@@ -446,6 +632,14 @@ export default function CalvanaSetupDialog({
                   </StatusWord>
                 </div>
               ))}
+              {extraCalendars.length > 0 && (
+                <details className="border-b px-5 py-3 text-[13px]">
+                  <summary className="w-fit cursor-pointer text-primary-ink">
+                    {plural(extraCalendars.length, "calendar")} outside selected forms
+                  </summary>
+                  <div className="mt-2">{destinations(catalog, extraCalendars)}</div>
+                </details>
+              )}
               <label className="flex items-start gap-3 border-b px-5 py-4" htmlFor="calvana-analytics">
                 <Switch
                   id="calvana-analytics"
@@ -464,14 +658,14 @@ export default function CalvanaSetupDialog({
               <NoteLine className="px-5 py-4" tone={incomplete ? "warning" : "muted"}>
                 {incomplete
                   ? "Saving replaces the current setup. Incomplete forms can block new bookings."
-                  : "Confirming saves these settings. Change the provider for new bookings separately in Settings → Booking."}
+                  : "Confirming saves these settings. Change the provider for new bookings in Booking → Providers."}
               </NoteLine>
             </div>
           )}
         </div>
-        {changed && !stale && !reviewing && (
+        {changed && !stale && !reviewing && !confirmDirect && (
           <NoteLine role="alert" tone="warning" className="border-t px-5 py-2">
-            A selected form or its hosts changed in Calvana. Check the latest assignments before saving.
+            A form, calendar or host changed in Calvana. Check the latest assignments before saving.
           </NoteLine>
         )}
         {(stale || error) && (
@@ -482,7 +676,16 @@ export default function CalvanaSetupDialog({
           </NoteLine>
         )}
         <footer className="flex flex-wrap items-center gap-2 border-t bg-background px-4 py-3">
-          {discard ? (
+          {confirmDirect ? (
+            <>
+              <Button size="sm" variant="outline" onClick={() => setConfirmDirect(false)}>
+                Back to selection
+              </Button>
+              <Button className="ml-auto" size="sm" onClick={applyBulkDirect} disabled={!chosen.length || stale}>
+                Set {chosen.length} to Direct
+              </Button>
+            </>
+          ) : discard ? (
             <>
               <span role="alert" className="mr-auto text-[13px]">
                 Discard your changes?
@@ -519,7 +722,7 @@ export default function CalvanaSetupDialog({
                     {reviewing ? "Accept changes" : "Review changes"}
                   </Button>
                 ) : reviewing ? (
-                  <Button size="sm" onClick={submit} disabled={saving || stale || !routes.length}>
+                  <Button size="sm" onClick={submit} disabled={saving || stale || !routes.length || !!removed.length}>
                     {saving ? <Spinner data-icon="inline-start" /> : <CheckIcon aria-hidden />}
                     <TranslatableText>
                       {saving ? "Saving…" : incomplete ? "Save mappings" : "Confirm setup"}
@@ -540,32 +743,43 @@ export default function CalvanaSetupDialog({
   );
 }
 
+type View = "used" | "pending" | "all";
+
 function SetupList<T extends { id: string; name: string; email?: string }>({
   label,
   items,
   required,
+  pending,
+  toolbar,
   render,
   empty,
 }: {
   label: "forms" | "calendars" | "hosts";
   items: T[];
   required?: Set<string>;
+  /** Required items still missing a decision. Adds a "Needs setup" view. */
+  pending?: ReadonlySet<string>;
+  /** Rendered under the filters with the items currently shown. */
+  toolbar?: (visible: T[]) => ReactNode;
   render: (item: T) => ReactNode;
   empty: string;
 }) {
   const [search, setSearch] = useState("");
-  const [showAll, setShowAll] = useState(false);
-  const scoped = required && required.size > 0 && items.some((item) => !required.has(item.id));
+  const [view, setView] = useState<View>("used");
+  const scoped = !!required && required.size > 0 && items.some((item) => !required.has(item.id));
+  // Keep the pending view selectable after its last item is resolved.
+  const pendingView = !!pending && (pending.size > 0 || view === "pending");
+  const mode: View = view === "pending" && pending ? "pending" : view === "used" && scoped ? "used" : "all";
   const needle = search.trim().toLowerCase();
   const visible = items.filter(
     (item) =>
-      (!scoped || showAll || required.has(item.id)) &&
+      (mode === "all" || (mode === "used" ? required?.has(item.id) : pending?.has(item.id))) &&
       (!needle || [item.name, item.email].some((value) => value?.toLowerCase().includes(needle))),
   );
   if (!items.length) return <NoteLine className="border-t px-5 py-4">{empty}</NoteLine>;
   return (
     <>
-      {(items.length > 5 || scoped) && (
+      {(items.length > 5 || scoped || pendingView) && (
         <div className="flex flex-wrap items-center gap-2 px-5 pb-3 [@media(max-height:30rem)]:py-2">
           <div className="relative min-w-0 flex-[1_1_12rem]">
             <SearchIcon
@@ -581,13 +795,17 @@ function SetupList<T extends { id: string; name: string; email?: string }>({
               className="pl-8"
             />
           </div>
-          {scoped && (
+          {(scoped || pendingView) && (
             <NativeSelect
               aria-label={`Show ${label}`}
-              value={showAll ? "all" : "used"}
-              onChange={(e) => setShowAll(e.target.value === "all")}
+              value={mode}
+              onChange={(e) => {
+                const next = e.target.value;
+                setView(next === "pending" || next === "used" ? next : "all");
+              }}
             >
-              <NativeSelectOption value="used">On selected forms ({required.size})</NativeSelectOption>
+              {scoped && <NativeSelectOption value="used">On selected forms ({required?.size})</NativeSelectOption>}
+              {pendingView && <NativeSelectOption value="pending">Needs setup ({pending?.size})</NativeSelectOption>}
               <NativeSelectOption value="all">
                 All {label} ({items.length})
               </NativeSelectOption>
@@ -595,6 +813,7 @@ function SetupList<T extends { id: string; name: string; email?: string }>({
           )}
         </div>
       )}
+      {toolbar?.(visible)}
       {label !== "forms" && (
         <div className={cn(ROW, LABEL, "hidden border-y bg-muted/40 py-2 sm:grid")}>
           <span>Calvana {label === "hosts" ? "host" : "calendar"}</span>
@@ -609,7 +828,9 @@ function SetupList<T extends { id: string; name: string; email?: string }>({
         </ul>
         {!visible.length && (
           <NoteLine role="status" className="px-5 py-4">
-            No matching {label}. {scoped && !showAll ? `Try all ${label}.` : ""}
+            {mode === "pending" && !needle
+              ? `Every ${label.slice(0, -1)} on the selected forms is set up.`
+              : `No matching ${label}. ${mode !== "all" ? `Try all ${label}.` : ""}`}
           </NoteLine>
         )}
       </div>
@@ -646,7 +867,7 @@ function FormRoute({
                     formId: form.id,
                     teamIds: [],
                     shared: true,
-                    purpose: form.calendars.length > 1 ? "routing" : "program",
+                    purpose: "routing",
                   }
                 : null,
             );

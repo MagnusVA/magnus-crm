@@ -71,7 +71,7 @@ export function ProgramSelect({
 				role="alert"
 			>
 				No programs configured yet. Ask an admin to add one in{" "}
-				<strong>Settings → Programs</strong>.
+				<strong>Booking</strong>.
 			</p>
 		);
 	}
