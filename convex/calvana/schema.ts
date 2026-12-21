@@ -275,7 +275,7 @@ export const calvanaTables = {
       key: v.string(),
       anchor: v.number(),
       through: v.number(),
-      effect: v.union(v.literal("cancel"), v.literal("attendance")),
+      effect: v.union(v.literal("cancel"), v.literal("attendance"), v.literal("move")),
       original: v.id("meetings"),
       final: v.id("meetings"),
       terminal: v.string(),

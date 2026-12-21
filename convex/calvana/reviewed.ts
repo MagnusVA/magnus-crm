@@ -327,7 +327,8 @@ async function priorLoss(ctx: QueryCtx, deal: Deal, handle: string, before: numb
   return { deal, proof, call, fact, summary: { dealId: deal._id, lostAt, canceledAt: call?.canceledAt } };
 }
 
-async function slotIssue(ctx: QueryCtx, s: Scope, closerId: Id<"users">, start: number, end: number, elapsed?: true) {
+export async function slotIssue(ctx: QueryCtx, s: Scope, closerId: Id<"users">, start: number, end: number,
+  elapsed?: true, replacing?: Id<"meetings">) {
   const { tenantId } = s.conn;
   const busy = "Another call or a pending calendar change may overlap this slot. Check the closer’s schedule.";
   const incomplete = "Magnus couldn’t check the closer’s full schedule for overlap. Review it before importing.";
@@ -344,7 +345,7 @@ async function slotIssue(ctx: QueryCtx, s: Scope, closerId: Id<"users">, start: 
     if (calls.capped || calls.rows.some((m) =>
       !Number.isFinite(m.scheduledAt) || !Number.isFinite(m.durationMinutes) || m.durationMinutes <= 0))
       return incomplete;
-    if (calls.rows.some((m) => m.scheduledAt + m.durationMinutes * 60_000 > start)) return busy;
+    if (calls.rows.some((m) => m._id !== replacing && m.scheduledAt + m.durationMinutes * 60_000 > start)) return busy;
   }
   for (const state of ["sending", "uncertain"] as const) {
     const commands = await readLiveQueryRows(ctx.db.query("bookingCommands")

@@ -195,7 +195,27 @@ export function transitionIssue(
       (type === "booking.prospect_joined" && who === "prospect") ||
       (type === "booking.outcome_recorded" && who === "attendance service"))
     return attendanceIssue(event, fields, previous, before);
-  if (type === "booking.rescheduled" || type === "booking.brought_forward" || type === "booking.host_changed")
+  if (type === "booking.rescheduled") {
+    const old = prior!.event.booking;
+    const keys = difference(before, fields);
+    const expected = previousFields(type, keys, previous);
+    if (!old.startAt || !old.endAt || !b.endAt || old.startAt === b.startAt ||
+        old.endAt - old.startAt !== b.endAt - b.startAt || old.status !== "scheduled" ||
+        old.attendance !== "upcoming" || old.free !== false || before.outcome !== null ||
+        b.updatedAt <= old.updatedAt! ||
+        keys.some((k) => !["start_at", "end_at", "updated_at", "host", "confirmation", "reschedule_count"].includes(k)) ||
+        canonical(previous) !== canonical(Object.fromEntries(expected.map((k) => [k, before[k]]))))
+      return "The move does not match the preceding time, host and invitation.";
+    if (timestamp >= Math.min(old.startAt, b.startAt))
+      return "Calvana did not verify the move before both scheduled start times.";
+    const prospect = who === "prospect";
+    if ((!prospect && !member) || fields.reschedule_count !== Number(before.reschedule_count) + (prospect ? 1 : 0) ||
+        (keys.includes("host") && (!prospect || !old.host || !b.host || old.host.id === b.host.id)) ||
+        (keys.includes("confirmation") && (!old.confirmation?.confirmed || b.confirmation?.confirmed !== false)))
+      return "Check who moved the invitation, the prior confirmation and the move count.";
+    return;
+  }
+  if (type === "booking.brought_forward" || type === "booking.host_changed")
     return "Review the move and host history before changing the CRM slot.";
   return "Check the event type and who made this change in Calvana.";
 }

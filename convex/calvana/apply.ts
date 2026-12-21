@@ -10,7 +10,7 @@ import { missedMeetingLoss, transitionOpportunity } from "../lib/opportunityActi
 import { systemLossReasonOf } from "../opportunities/stages";
 import { requestMeetingProjection } from "../operations/meetingStats";
 import { positionOf } from "../pipeline/bookingTargets";
-import { book, evidence, hold, mappedHost, safeTags, type OriginalTarget } from "./bookings";
+import { book, evidence, hold, mappedHost, safeTags, type OriginalTarget, type ReviewedMove } from "./bookings";
 import { carriedReview } from "./trackedCredit";
 import { contact, parseCalvanaEvent, type CalvanaEvent } from "./events";
 import { resolveExistingLeadIdentity } from "../leads/identityResolution";
@@ -92,10 +92,13 @@ export async function applySlot(
   event: BookingEvent,
   staffCreate?: Doc<"bookingCommands">,
   importUpcoming = false,
-  target?: OriginalTarget,
+  target?: OriginalTarget | ReviewedMove,
 ): Promise<Applied> {
   const { tenantId } = conn;
   const { type, booking: b, timestamp: at } = event;
+  const approvedMove = target && "storedAnswers" in target ? target : undefined;
+  if (approvedMove && (type !== "booking.rescheduled" || !object.meetingId || row.baseline))
+    hold("Review the move against the original invitation.");
   if (
     !row.baseline &&
     object.baselineAt !== undefined &&
@@ -204,7 +207,7 @@ export async function applySlot(
       });
     }
     if (move) {
-      const replacement = await book(ctx, conn, row, replacementBooking, m);
+      const replacement = await book(ctx, conn, row, replacementBooking, m, undefined, false, approvedMove);
       await requestMeetingProjection(ctx, tenantId, m._id);
       return replacement;
     }
