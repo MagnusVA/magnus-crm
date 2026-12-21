@@ -164,7 +164,7 @@ async function harness({ direct = false, singleHost = false } = {}) {
         analytics: false,
       },
     });
-    return { connectionId, programId, adminId, firstId: first._id, secondId };
+    return { connectionId, programId, adminId, firstId: first._id, secondId, teamId };
   });
   async function receive(raw: string, { signed = false } = {}) {
     const e = parseCalvanaEvent(JSON.parse(raw));
@@ -237,7 +237,7 @@ async function harness({ direct = false, singleHost = false } = {}) {
 type Change = Omit<Doc<"bookingProviderChanges">, "_id" | "_creationTime">;
 
 async function originalAssignment(
-  edit: (history: Change[], current: Doc<"calvanaConnections">) => void,
+  edit: (history: Change[], current: Doc<"calvanaConnections">, team: Id<"attributionTeams">) => void,
   setupVersion?: number,
 ) {
   const h = await harness();
@@ -249,12 +249,12 @@ async function originalAssignment(
       routes: approvedRoutes(conn, conn.mappings!),
     };
     const history = [structuredClone(setup), { ...structuredClone(setup), changedAt: now - 500, version: 2 }];
-    edit(history, conn);
+    edit(history, conn, h.teamId);
     for (const entry of history) await ctx.db.insert("bookingProviderChanges", entry);
     const version = history.at(-1)?.version ?? 0;
     const route = { hostId: host.id, calendarId: "cal_blue", formId: "frm_strategy" };
-    const receipt = { receivedAt: now - 2_000, proposal: { setupVersion, requiresOwner: false } };
-    const reviewed = await reviewedOriginalRoute(ctx, conn, route, now - 5_000, receipt, version);
+    const receipt = { receivedAt: now - 2_000, fromLog: false, proposal: { setupVersion, requiresOwner: false } };
+    const reviewed = await reviewedOriginalRoute(ctx, conn, route, now - 5_000, receipt, version, { hasTracking: false });
     const strict = await routeStillMatches(ctx, conn, route, now - 5_000);
     return { reviewed, strict };
   });
@@ -314,6 +314,32 @@ it("distinguishes a missing Instagram question from a changed one and reports si
     expect(reviewed).toMatch(/sharing settings/i);
     expect(reviewed).toMatch(/booked calendar/i);
     expect(reviewed).not.toMatch(/qst_/);
+  }
+});
+
+it.each(["sharing", "team list", "both", "missing routes", "duplicate team", "duplicate live form",
+  "duplicate calendar", "repeated destination", "host excluded"] as const)("checks the form audience and route together for %s", async (change) => {
+  const result = await originalAssignment(([setup], current, team) => {
+    const old = setup.mappings!.forms[0];
+    const live = current.mappings!.forms[0];
+    live.handleQuestion = old.handleQuestion = "qst_handle";
+    old.shared = change === "team list";
+    old.teamIds = [team];
+    if (change === "sharing") live.teamIds = [team];
+    if (change === "missing routes") setup.routes = undefined;
+    if (change === "duplicate team") old.teamIds.push(team);
+    if (change === "duplicate live form") current.catalog.forms.push(current.catalog.forms[0]);
+    if (change === "duplicate calendar") current.catalog.calendars.push({ ...current.catalog.calendars[0], hosts: [] });
+    if (change === "repeated destination") setup.routes!.forms[0].calendars.push("cal_blue");
+    if (change === "host excluded") setup.routes!.calendars[0].hosts.shift();
+  });
+  expect(result.strict).toBe(false);
+  if (change === "sharing" || change === "team list" || change === "both") {
+    expect(result.reviewed).toMatchObject({
+      assignmentNotes: expect.arrayContaining([expect.stringMatching(/no .*tracking/i)]),
+    });
+  } else {
+    expect(result.reviewed).toEqual(expect.any(String));
   }
 });
 

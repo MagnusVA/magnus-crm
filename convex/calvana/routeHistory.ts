@@ -2,6 +2,7 @@ import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { issuedWhileSelected } from "../lib/bookingProvider";
 import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
+import type { OriginalProof } from "./bookingHistory";
 import type { Mappings } from "./schema";
 
 type Connection = Doc<"calvanaConnections">;
@@ -166,7 +167,8 @@ async function assignmentHistory(
 // over the labels in an old Inbox proposal.
 export async function reviewedOriginalRoute(
   ctx: Reader, conn: Connection, { hostId, calendarId, formId }: Route, bookedAt: number,
-  receipt: Pick<Doc<"calvanaReceipts">, "receivedAt" | "proposal">, version: number,
+  receipt: Pick<Doc<"calvanaReceipts">, "receivedAt" | "proposal" | "fromLog">, version: number,
+  source: Pick<OriginalProof, "hasTracking">,
 ) {
   const current = conn.mappings;
   const closer = current?.hosts.find((h) => h.memberId === hostId);
@@ -221,17 +223,31 @@ export async function reviewedOriginalRoute(
         else if (!form.handleQuestion) issues.push(noInstagramQuestion);
         else issues.push("The original setup used a different Instagram question for this form.");
       }
-      if (old.shared !== form.shared) issues.push("The form’s sharing settings changed.");
-      if (new Set(old.teamIds).size !== old.teamIds.length)
-        issues.push("The original setup lists a team more than once for this form.");
-      else if (!sameIds(old.teamIds, form.teamIds)) issues.push("The teams assigned to this form changed.");
-      if (edges) {
-        const routes = edges.forms.filter((f) => f.id === formId);
+      const audience = [];
+      if (old.shared !== form.shared) audience.push("The form’s sharing settings changed.");
+      if (new Set(old.teamIds).size !== old.teamIds.length || new Set(form.teamIds).size !== form.teamIds.length)
+        issues.push("A saved setup lists a team more than once for this form.");
+      else if (!sameIds(old.teamIds, form.teamIds)) audience.push("The teams assigned to this form changed.");
+      const routes = edges?.forms.filter((f) => f.id === formId);
+      if (routes) {
         if (routes.length > 1) issues.push("The original setup lists multiple routes for this form.");
         else if (!routes.length || !routes[0].calendars.includes(calendarId))
           issues.push("The original setup doesn’t show this form leading to the booked calendar.");
       }
-      if (issues.length) return issues.join(" ");
+      if (issues.length) return [...issues, ...audience].join(" ");
+      if (audience.length) {
+        // Team settings control tracked links. Only a signed original with
+        // no recorded tracking and a proven destination can use this review.
+        const change = audience.join(" ");
+        if (receipt.fromLog !== false) return change + " Check the original signed booking before importing.";
+        if (source.hasTracking) return change + " Check the booking source and team credit before importing.";
+        const catalog = conn.catalog.forms.filter((f) => f.id === formId);
+        if (!form.handleQuestion || form.purpose === "return" || !routes || catalog.length !== 1 ||
+            conn.catalog.calendars.filter((c) => c.id === calendarId).length !== 1 ||
+            [routes[0], catalog[0]].some((f) => f.calendars.filter((id) => id === calendarId).length !== 1))
+          return change + " Check the original form and its route to this calendar.";
+        notes.push(change + " The invitation has no recorded tracking. Importing it leaves access to the form unchanged.");
+      }
     }
     if (!edges) {
       notes.push("The earlier setup didn’t record which hosts and forms used this calendar.");
