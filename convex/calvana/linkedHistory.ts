@@ -269,26 +269,39 @@ function describeChange({ event, fields, complete }: Entry, actor: unknown, prev
   return labels.join(" · ");
 }
 
+export async function linkedPage(ctx: ActionCtx, conn: Connection, id: string, cursor?: string) {
+  return page.parse(await request(ctx, conn, "/events", {
+    history: true, maxResponseBytes: maxBytes, query: { object_id: id, limit: limit + 1, cursor },
+  }));
+}
+
+export function linkedReadIssue(error: unknown) {
+  if (error instanceof ConvexError) throw error;
+  if (error instanceof CalvanaResponseTooLarge) return historyIssue("large");
+  if (error instanceof CalvanaError && error.status === 429) return historyIssue("busy");
+  if (error instanceof CalvanaError && [401, 403].includes(error.status)) return historyIssue("denied");
+  return historyIssue("unavailable");
+}
+
 // Keep raw log events inside the action. Only bounded fingerprints and
 // allowlisted descriptions travel back to the authorized comparison query.
 export async function readLinkedHistory(
   ctx: ActionCtx, conn: Connection, id: string, stamp: string, currentBooking: () => Promise<unknown>,
-  review = false,
-): Promise<{ log: LinkedLog; raw?: string }> {
+  review = false, deadline?: number,
+): Promise<{ log: LinkedLog; raw?: string; cursor?: string }> {
   const events: Fact[] = [];
   const fail = (message: string) => ({ log: { stamp, endpoint: message } });
   const large = () => fail(historyIssue("large"));
   const incomplete = () => fail(historyIssue("unavailable"));
-  const read = async (cursor?: string) => page.parse(await request(ctx, conn, "/events", {
-    history: true, maxResponseBytes: maxBytes, query: { object_id: id, limit: limit + 1, cursor },
-  }));
+  const expired = () => deadline !== undefined && Date.now() >= deadline;
   let cursor: string | undefined;
   const seen = new Set<string>();
   let prior: Entry | undefined;
   let total = 0;
   try {
     for (let i = 0; i < 3; i++) {
-      const response = await read(cursor);
+      if (expired()) return incomplete();
+      const response = await linkedPage(ctx, conn, id, cursor);
       if (events.length + response.data.length > limit) return large();
       for (const item of response.data) {
         total += bytes(JSON.stringify(item));
@@ -321,13 +334,15 @@ export async function readLinkedHistory(
       if (!validCursor(cursor) || seen.has(cursor)) return incomplete();
       seen.add(cursor);
       if (response.has_more) continue;
+      if (expired()) return incomplete();
       const latest = await currentBooking();
       const b = parseCalvanaBooking(latest);
       if (!isRecord(latest) || b.id !== id || (latest.workspace_id !== undefined && latest.workspace_id !== conn.workspaceId))
         return incomplete();
       const raw = JSON.stringify(latest);
       if (bytes(raw) > 768 * 1024) return large();
-      const tail = await read(cursor);
+      if (expired()) return incomplete();
+      const tail = await linkedPage(ctx, conn, id, cursor);
       if (!validCursor(tail.next_cursor)) return incomplete();
       if (tail.has_more || tail.data.length) return fail(historyIssue("changed"));
       const delta = prior && difference(prior.fields, bookingFields(latest));
@@ -337,13 +352,12 @@ export async function readLinkedHistory(
       const log = { stamp, events, endpoint,
         ...(review && delta?.length === 0 ? { terminal: await digest(prior!.fields) } : {}) };
       if (bytes(JSON.stringify(log)) > 64 * 1024) return large();
-      return { log, raw };
+      // Only the action needs the cursor to recheck overlapping reads.
+      // It can rotate between requests and is never part of consent.
+      return { log, raw, cursor };
     }
   } catch (error) {
-    if (error instanceof ConvexError) throw error;
-    if (error instanceof CalvanaResponseTooLarge) return large();
-    if (error instanceof CalvanaError && error.status === 429) return fail(historyIssue("busy"));
-    if (error instanceof CalvanaError && [401, 403].includes(error.status)) return fail(historyIssue("denied"));
+    return fail(linkedReadIssue(error));
   }
   return incomplete();
 }

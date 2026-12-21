@@ -24,7 +24,8 @@ import { objectState, recordApplied, resumeQueue } from "./inbox";
 import { originalImport, reviewPerson } from "./inboxQueue";
 import { legacyProof, type LegacyProof } from "./legacyCancellation";
 import { checkLegacyRoute } from "./legacyRoute";
-import { compareLinkedHistory, linkedLog, linkedState, readLinkedHistory } from "./linkedHistory";
+import { compareLinkedHistory, linkedLog, linkedState } from "./linkedHistory";
+import { expiredReview, readLinkedReview, siblingProof, siblingSource } from "./linkedSibling";
 import { applyLinked, changedReview, linkedPlan, linkedReadback, type LinkedPlan } from "./linkedReview";
 import { noInstagramQuestion } from "./routeHistory";
 import { sameSlot } from "./sync";
@@ -509,31 +510,34 @@ async function readCase(ctx: QueryCtx, args: ComparisonInput & {
 // Only an already linked schedule copy with an outstanding change needs
 // the private receipt scan. Capture its state before any provider reads.
 export const lookupSource = internalQuery({
-  args: { id: v.string(), reviewLinkedHistory: v.optional(v.boolean()) },
-  handler: async (ctx, { id, reviewLinkedHistory }) => {
+  args: { id: v.string(), reviewLinkedHistory: v.optional(v.boolean()), reviewLinkedCancellations: v.optional(v.boolean()) },
+  handler: async (ctx, { id, reviewLinkedHistory, reviewLinkedCancellations }) => {
     const { conn, actor, version } = await scope(ctx);
     const state = reviewLinkedHistory ? await linkedState(ctx, conn, id) : undefined;
-    return { conn, actor, version, stamp: state?.stamp, capped: state?.capped };
+    const sibling = reviewLinkedCancellations ? await siblingSource(ctx, state) : undefined;
+    return { conn, actor, version, stamp: state?.stamp, capped: state?.capped, sibling };
   },
 });
 
 export const verify = internalQuery({
   args: { ...comparison, others: v.optional(schedule), log: v.optional(historyLog),
-    linkedLog: v.optional(linkedLog),
+    linkedLog: v.optional(linkedLog), sibling: v.optional(siblingProof),
     reviewLinkedChanges: v.optional(v.boolean()),
-    reviewLinkedMoves: v.optional(v.boolean()),
+    reviewLinkedMoves: v.optional(v.boolean()), reviewLinkedCancellations: v.optional(v.boolean()),
     reviewReceiptId: v.optional(v.id("calvanaReceipts")),
     legacy: v.optional(v.union(v.literal("inspect"), legacyProof)) },
   handler: async (ctx, args) => {
     const { s, b, details, forms, needsLog, invitation } = await readCase(ctx, args);
-    if (!args.reviewLinkedMoves && details.history.reconciled?.effect === "move")
+    if ((!args.reviewLinkedMoves && details.history.reconciled?.effect === "move") ||
+        (!args.reviewLinkedCancellations && details.history.reconciled?.effect === "cancelOnly"))
       details.history.reconciled = undefined;
     if (args.linkedLog) {
       if (!details.linked || details.recovery || details.cancellation || needsLog) throw changed();
       const state = await linkedState(ctx, s.conn, b.id);
       details.history.eventCheck = await compareLinkedHistory(s.conn, b, args.linkedLog, state);
       if (args.reviewLinkedChanges && args.linkedLog.events) {
-        const result = await linkedPlan(ctx, s, state, JSON.parse(args.raw), b, args.linkedLog);
+        const result = await linkedPlan(ctx, s, state, JSON.parse(args.raw), b, args.linkedLog,
+          args.reviewLinkedCancellations ? args.sibling : undefined);
         if (typeof result === "string") details.reconciliationIssue = result;
         else if (result.plan.effect === "move" && !args.reviewLinkedMoves)
           details.reconciliationIssue = "Refresh Magnus to review the new time and host.";
@@ -582,16 +586,17 @@ export const lookup = action({
     reviewLegacyCancellation: v.optional(v.boolean()), reviewTrackedOriginals: v.optional(v.boolean()),
     reviewElapsedOriginals: v.optional(v.boolean()), reviewCancellations: v.optional(v.boolean()),
     reviewLinkedHistory: v.optional(v.boolean()), reviewLinkedChanges: v.optional(v.boolean()),
-    reviewLinkedMoves: v.optional(v.boolean()),
+    reviewLinkedMoves: v.optional(v.boolean()), reviewLinkedCancellations: v.optional(v.boolean()),
     reviewReceiptId: v.optional(v.id("calvanaReceipts")) },
   handler: async (ctx, { id: idText, reviewOriginals, reviewRouteGaps, reviewLegacyCancellation,
     reviewTrackedOriginals, reviewElapsedOriginals, reviewCancellations, reviewLinkedHistory,
-    reviewLinkedChanges, reviewLinkedMoves, reviewReceiptId }): Promise<Comparison> => {
+    reviewLinkedChanges, reviewLinkedMoves, reviewLinkedCancellations, reviewReceiptId }): Promise<Comparison> => {
     await requireIdentity(ctx);
     const id = idText.trim();
     if (!/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id)) throw new ConvexError("Enter a Calvana booking ID.");
-    const { conn, actor, version, stamp, capped } = await ctx.runQuery(
-      internal.calvana.bookingCheck.lookupSource, { id, reviewLinkedHistory });
+    const { conn, actor, version, stamp, capped, sibling } = await ctx.runQuery(
+      internal.calvana.bookingCheck.lookupSource, { id, reviewLinkedHistory,
+        reviewLinkedCancellations: reviewLinkedChanges && reviewLinkedCancellations });
     const path = "/bookings/" + encodeURIComponent(id);
     const currentBooking = (refresh = false) => request(ctx, conn, path, {
       history: true, maxResponseBytes: stamp ? 1024 * 1024 : undefined,
@@ -603,8 +608,10 @@ export const lookup = action({
       if (refresh && error instanceof CalvanaError && [401, 403, 429].includes(error.status)) throw error;
       throw providerError(error);
     });
+    const started = Date.now();
     const item = await currentBooking();
-    const input = { ...actor, id, version, approvedAt: conn.approvedAt, raw: JSON.stringify(item), reviewReceiptId, reviewLinkedMoves };
+    const input = { ...actor, id, version, approvedAt: conn.approvedAt, raw: JSON.stringify(item), reviewReceiptId,
+      reviewLinkedMoves, reviewLinkedCancellations };
     if (stamp && new TextEncoder().encode(input.raw).length > 768 * 1024) {
       await recheckAccess(ctx, { actor, conn, version });
       throw new ConvexError(historyIssue("large"));
@@ -618,13 +625,14 @@ export const lookup = action({
         checked.details.history.eventCheck = { verified: false, message: historyIssue("large"), changes: [] };
         return checked.details;
       }
-      const linked = await readLinkedHistory(ctx, conn, id, stamp, () => currentBooking(true), reviewLinkedChanges)
+      const linked = await readLinkedReview(ctx, conn, id, stamp, () => currentBooking(true),
+        reviewLinkedChanges, sibling, started)
         .catch(async (error: unknown) => {
           await recheckAccess(ctx, { actor, conn, version });
           throw error;
         });
       const final = await ctx.runQuery(internal.calvana.bookingCheck.verify, {
-        ...input, raw: linked.raw ?? input.raw, linkedLog: linked.log, reviewLinkedChanges,
+        ...input, raw: linked.raw ?? input.raw, linkedLog: linked.log, reviewLinkedChanges, sibling: linked.sibling,
       });
       return final.details;
     }
@@ -968,11 +976,12 @@ async function localReview(ctx: QueryCtx, id: string, { tenant, userId }: Awaite
 // Losing the action response or the provider connection must not require
 // repeating a change just to find out whether its transaction committed.
 export const linkedResult = query({
-  args: { id: v.string(), reviewLinkedMoves: v.optional(v.boolean()) },
-  handler: async (ctx, { id, reviewLinkedMoves }) => {
+  args: { id: v.string(), reviewLinkedMoves: v.optional(v.boolean()), reviewLinkedCancellations: v.optional(v.boolean()) },
+  handler: async (ctx, { id, reviewLinkedMoves, reviewLinkedCancellations }) => {
     const admin = await requireBookingAdmin(ctx);
     const local = await localReview(ctx, id, admin);
-    if (!reviewLinkedMoves && local?.audit.effect === "move") return null;
+    if ((!reviewLinkedMoves && local?.audit.effect === "move") ||
+        (!reviewLinkedCancellations && local?.audit.effect === "cancelOnly")) return null;
     return local ? await linkedReadback(local.obj) ?? null : null;
   },
 });
@@ -989,12 +998,13 @@ export const linkedApprovalSource = internalQuery({
     const { conn, actor, version } = await scope(ctx, afterRead);
     if (afterRead && (version !== afterRead.version || conn.approvedAt !== afterRead.approvedAt)) throw changed();
     const state = afterRead ? undefined : await linkedState(ctx, conn, id);
-    return { conn, actor, version, stamp: state?.stamp, capped: state?.capped };
+    return { conn, actor, version, stamp: state?.stamp, capped: state?.capped,
+      sibling: await siblingSource(ctx, state) };
   },
 });
 
 export const commitLinked = internalMutation({
-  args: { ...comparison, key: v.string(), log: linkedLog },
+  args: { ...comparison, key: v.string(), log: linkedLog, sibling: v.optional(siblingProof) },
   handler: async (ctx, args): Promise<LinkedResult> => {
     const s = await scope(ctx, args);
     const { id, key, log } = args;
@@ -1007,9 +1017,10 @@ export const commitLinked = internalMutation({
     if (b.id !== id || (raw.workspace_id !== undefined && raw.workspace_id !== s.conn.workspaceId)) throw changed();
     const state = await linkedState(ctx, s.conn, id);
     if (!state) return { applied: false, issue: changedReview };
-    const approved = await linkedPlan(ctx, s, state, raw, b, log);
+    const approved = await linkedPlan(ctx, s, state, raw, b, log, args.sibling);
     if (typeof approved === "string") return { applied: false, issue: approved };
     if (approved.plan.key !== key) return { applied: false, issue: changedReview };
+    if (approved.sibling && Date.now() >= approved.sibling.expiresAt) return { applied: false, issue: expiredReview };
     await applyLinked(ctx, s, b, log, approved);
     return { applied: true };
   },
@@ -1031,8 +1042,9 @@ export const reconcileLinked = action({
     const completed = async () => (await ctx.runQuery(api.linkedApprovalSource, {
       id, key, afterRead: { ...actor, version, approvedAt: conn.approvedAt },
     })) === null;
-    const fresh = await readLinkedHistory(ctx, conn, id, stamp, () =>
-      request(ctx, conn, "/bookings/" + encodeURIComponent(id), { history: true, maxResponseBytes: 1024 * 1024 }), true)
+    const fresh = await readLinkedReview(ctx, conn, id, stamp, () =>
+      request(ctx, conn, "/bookings/" + encodeURIComponent(id), { history: true, maxResponseBytes: 1024 * 1024 }),
+      true, source.sibling)
       .catch(async (error: unknown) => {
         if (await completed()) return null;
         throw providerError(error);
@@ -1044,7 +1056,7 @@ export const reconcileLinked = action({
     }
     try {
       return await ctx.runMutation(api.commitLinked, {
-        ...actor, id, key, version, approvedAt: conn.approvedAt, raw: fresh.raw, log: fresh.log,
+        ...actor, id, key, version, approvedAt: conn.approvedAt, raw: fresh.raw, log: fresh.log, sibling: fresh.sibling,
       });
     } catch (error) {
       if (await completed()) return { applied: true };

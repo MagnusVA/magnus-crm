@@ -63,14 +63,18 @@ const MOVE_SAME = "Each replacement records its phone closer. Existing credit an
 const HANDOFF = "The new host takes the call in Calvana. The deal owner stays the same. The call stays in admin review in Magnus until an authorized handoff.";
 const effectPlan = (effect: Reconciliation["effect"]) => effect === "cancel"
   ? "Magnus will mark this call canceled, close the deal as lost and update the person’s activity history."
-  : effect === "move"
-    ? "Magnus will mark each earlier slot as moved and add the replacement on the same deal. The deal stays open."
-    : "Magnus will save Calvana’s attendance evidence. The closer still needs to record the result.";
+  : effect === "cancelOnly"
+    ? "Magnus will cancel only this call. The other call stays scheduled and the deal stays open."
+    : effect === "move"
+      ? "Magnus will mark each earlier slot as moved and add the replacement on the same deal. The deal stays open."
+      : "Magnus will save Calvana’s attendance evidence. The closer still needs to record the result.";
 const effectDone = (effect: Reconciled["effect"]) => effect === "cancel"
   ? "Call canceled · deal closed as lost"
-  : effect === "move"
-    ? "Call moved · deal stayed open"
-    : "Calvana attendance saved · no CRM result added";
+  : effect === "cancelOnly"
+    ? "Call canceled · other call kept · deal stayed open"
+    : effect === "move"
+      ? "Call moved · deal stayed open"
+      : "Calvana attendance saved · no CRM result added";
 // One move is the call time; two are labeled in order.
 const moveLabel = (index: number, count: number) =>
   count === 1 ? "Call time" : ["First move", "Second move"][index] ?? `Move ${index + 1}`;
@@ -185,7 +189,8 @@ function Result({ id, zone, receiptId, retry, busy, lock }: {
     let active = true;
     void Promise.resolve().then(() => active ? lookup({
       id, reviewOriginals: true, reviewRouteGaps: true, reviewLegacyCancellation: true,
-      reviewTrackedOriginals: true, reviewElapsedOriginals: true, reviewCancellations: true, reviewLinkedHistory: true, reviewLinkedChanges: true, reviewLinkedMoves: true, reviewReceiptId: receiptId,
+      reviewTrackedOriginals: true, reviewElapsedOriginals: true, reviewCancellations: true, reviewLinkedHistory: true,
+      reviewLinkedChanges: true, reviewLinkedMoves: true, reviewLinkedCancellations: true, reviewReceiptId: receiptId,
     }) : undefined).then((value) => {
       if (active && value) setInfo(value);
     }, (e) => {
@@ -196,7 +201,7 @@ function Result({ id, zone, receiptId, retry, busy, lock }: {
   useEffect(() => {
     if (!error) return;
     let active = true;
-    convex.query(api.calvana.bookingCheck.linkedResult, { id, reviewLinkedMoves: true }).then((value) => {
+    convex.query(api.calvana.bookingCheck.linkedResult, { id, reviewLinkedMoves: true, reviewLinkedCancellations: true }).then((value) => {
       if (active) setSaved(value ?? null);
     }, () => undefined);
     return () => { active = false; };
@@ -719,7 +724,10 @@ function LinkedChanges({ info, plan, zone, busy, run }: {
             <dt>{moveLabel(i, moves.length)}</dt><dd>{when(move.from, zone)} → {when(move.to, zone)}</dd>
           </Fragment>
         )) : (
-          <><dt>{plan.effect === "cancel" ? "Canceled" : "Attendance reported"}</dt><dd>{when(plan.at, zone)}</dd></>
+          <>
+            <dt>{plan.effect === "cancel" || plan.effect === "cancelOnly" ? "Canceled" : "Attendance reported"}</dt><dd>{when(plan.at, zone)}</dd>
+            {plan.effect === "cancelOnly" && <><dt>Call kept</dt><dd>{when(plan.siblingAt, zone)}</dd></>}
+          </>
         )}
       </dl>
       {plan.decisions.length > 0 && (
@@ -768,6 +776,7 @@ function ReconciledReadback({ reconciled, zone }: { reconciled: Reconciled; zone
         <dt>Through</dt><dd>{revision(reconciled.through)}</dd>
         <dt>Reviewed</dt><dd>{when(reconciled.reviewedAt, zone)}</dd>
         <dt>Effect</dt><dd>{effectDone(reconciled.effect)}</dd>
+        {reconciled.effect === "cancelOnly" && <><dt>Kept at review</dt><dd>{when(reconciled.siblingAt, zone)}</dd></>}
       </dl>
       {reconciled.changed && <p className="text-warning-ink">The invitation changed again. Check the latest details.</p>}
     </section>

@@ -3513,7 +3513,7 @@ const linkedReconciliationRevisions = {
   "prospect move": 1,
 };
 
-async function linkedReconciliationFixture(scenario: keyof typeof linkedReconciliationRevisions) {
+async function linkedReconciliationFixture(scenario: keyof typeof linkedReconciliationRevisions, withForm = false) {
   const cancel = scenario.endsWith("cancellation");
   const future = scenario === "future cancellation";
   const prospectMove = scenario === "prospect move";
@@ -3528,7 +3528,7 @@ async function linkedReconciliationFixture(scenario: keyof typeof linkedReconcil
   const endAt = startAt + hour;
   vi.setSystemTime(bookedAt - hour);
   const h = await fixture();
-  const intake = scenario === "confirmed attendance" || prospectMove ? await withInstagramForm(h) : undefined;
+  const intake = withForm || scenario === "confirmed attendance" || prospectMove ? await withInstagramForm(h) : undefined;
   const connection = (await h.connection())!;
   const otherMember = { id: "mem_operator", email: "operator@example.com", name: "Operator",
     active: true, takesCalls: false, pickable: false };
@@ -3707,6 +3707,440 @@ async function linkedReconciliationFixture(scenario: keyof typeof linkedReconcil
   return { h, id, at, startAt, reviewedAt, anchorRevision, last, prefix, suffix, before, meeting, deal, lead, terminal,
     respond, lookup, reconcile, readResult, queue, driftId, secondCloserId, middle };
 }
+
+async function linkedCancellationWithSibling(scenario: "future cancellation" | "elapsed cancellation" = "elapsed cancellation") {
+  const f = await linkedReconciliationFixture(scenario, scenario === "future cancellation");
+  const { h, id, terminal, startAt, reviewedAt } = f;
+  const host = {
+    id: "mem_sibling_closer", email: "sibling-closer@example.com", name: "Sibling closer",
+    active: true, takesCalls: true, pickable: true,
+  };
+  vi.setSystemTime(now + 5 * 60_000);
+  const intake = await withInstagramForm(h);
+  const { catalog, mappings } = (await h.connection())!;
+  const { closerId, sourceTeamId, dmCloserId } = await h.t.run(async (ctx) => {
+    const { db } = ctx;
+    const closerId = await db.insert("users", {
+      tenantId: h.tenantId, workosUserId: "user_sibling_closer", email: host.email,
+      fullName: host.name, role: "closer", isActive: true,
+    });
+    await ensureUserTeamMember(ctx, closerId);
+    const sourceTeamId = await testLeadGenTeam(ctx, h.tenantId, reviewedCampaignParams.utm_source);
+    const dmCloserId = await db.insert("dmClosers", {
+      tenantId: h.tenantId, teamId: sourceTeamId, slug: "sibling-dm", displayName: "Sibling DM",
+      utmMedium: reviewedCampaignParams.utm_medium, normalizedUtmMedium: reviewedCampaignParams.utm_medium,
+      isActive: true, createdAt: Date.now(), updatedAt: Date.now(),
+    });
+    await db.patch("calvanaConnections", h.connectionId, {
+      catalog: {
+        ...catalog, members: [...catalog.members, host],
+        calendars: catalog.calendars.map((calendar) => ({ ...calendar, hosts: [...calendar.hosts, host.id] })),
+      },
+    });
+    return { closerId, sourceTeamId, dmCloserId };
+  });
+  await saveHistorySetup(h, {
+    ...mappings!, hosts: [...mappings!.hosts, { memberId: host.id, userId: closerId }],
+    forms: mappings!.forms.map((form) => ({ ...form, shared: false, teamIds: [sourceTeamId] })),
+  }, 2);
+  const bookedAt = now + 10 * 60_000;
+  const siblingAt = startAt + 2 * day;
+  const original = {
+    ...linkedHistoryBooking(), id: `${id}_sibling`,
+    booked_at: iso(bookedAt), created_at: iso(bookedAt), updated_at: iso(bookedAt),
+    start_at: iso(siblingAt), end_at: iso(siblingAt + hour), prospect: terminal.prospect,
+    host: { id: host.id, email: host.email, name: host.name },
+    form: { ...intake.form, name: "Intake" }, submission_id: "sub_sibling",
+    url_params: reviewedCampaignParams,
+    answers: intake.answers.map((answer) => ({ ...answer, text: answer.value, truncated: false })),
+  };
+  const sibling = { ...original, updated_at: iso(bookedAt + 60_000), conferencing: { provider: "zoom", status: "ready" } };
+  const created = { ...bookingHistoryEvent(1, "booking.created", original, null), id: "evt_sibling_created" };
+  const video = {
+    ...bookingHistoryEvent(2, "booking.updated", sibling, { conferencing: original.conferencing }, "conferencing"),
+    id: "evt_sibling_video",
+  };
+  vi.setSystemTime(reviewedAt);
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { checkedAt: reviewedAt }));
+  stubCalvana((url) => {
+    if (url.pathname === "/v1/bookings") return page();
+    expect(url.pathname).toBe("/v1/events");
+    expect(url.searchParams.has("object_id")).toBe(false);
+    return page([created, video], "workspace-log-end");
+  });
+  await h.pull();
+  const connection = await h.connection();
+  expect(connection).toMatchObject({ checkedAt: reviewedAt, syncCursor: "workspace-log-end" });
+  expect(connection?.syncError).toBeUndefined();
+  const rows = (await h.state()).receipts.filter(({ subjectId }) => subjectId === sibling.id);
+  expect(rows).toMatchObject([created, video].map((item) => ({ eventId: item.id, fromLog: true, state: "pending" })));
+  for (const row of rows) await h.process(row._id);
+
+  const before = await recoveryState(h);
+  const siblingMeeting = before.meetings.find(({ calvanaBookingId }) => calvanaBookingId === sibling.id)!;
+  const siblingObject = before.objects.find(({ subjectId }) => subjectId === sibling.id)!;
+  const siblingRows = before.receipts.filter(({ subjectId }) => subjectId === sibling.id);
+  expect(siblingMeeting, JSON.stringify(siblingRows.map(({ state, reason }) => ({ state, reason })))).toMatchObject({
+    opportunityId: f.deal._id, bookingProvider: "calvana", bookingProgramId: h.programId,
+    assignedCloserId: closerId, calvanaHostId: host.id, calvanaProspectId: terminal.prospect.id,
+    scheduledAt: siblingAt, createdAt: bookedAt, status: "scheduled", calvanaConfirmed: false, calvanaFree: false,
+    calvanaEvidence: { attendance: "upcoming" }, attributionResolution: "mapped", utmParams: reviewedCampaignParams,
+  });
+  expect(siblingMeeting.rescheduledFromMeetingId).toBeUndefined();
+  expect(before.deals).toMatchObject([{ _id: f.deal._id, leadId: f.lead._id, firstMeetingId: f.meeting._id,
+    assignedCloserId: h.closerId, stage: "booked", outcome: "open", nextMeetingId: f.meeting._id,
+    latestMeetingId: siblingMeeting._id }]);
+  expect(siblingObject).toMatchObject({ workspaceId, meetingId: siblingMeeting._id, leadId: f.lead._id,
+    applied: video.revision, observed: video.revision, lastType: video.type, lastEventAt: Date.parse(video.timestamp) });
+  expect(siblingObject.baselineAt).toBeUndefined();
+  expect(siblingRows).toMatchObject([created, video].map((item) => ({ eventId: item.id, fromLog: true, state: "applied",
+    meetingId: siblingMeeting._id, revision: item.revision })));
+  expect(siblingRows.every(({ body }) => body === undefined)).toBe(true);
+  const credits = () => h.t.run(async ({ db }) => {
+    const forMeeting = (meetingId: Id<"meetings">) => db.query("dealAttributions")
+      .withIndex("by_tenantId_and_meetingId", (q) => q.eq("tenantId", h.tenantId).eq("meetingId", meetingId)).take(10);
+    return {
+      deal: await db.query("dealAttributions").withIndex("by_tenantId_and_opportunityId_and_role", (q) =>
+        q.eq("tenantId", h.tenantId).eq("opportunityId", f.deal._id)).take(10),
+      primary: await forMeeting(f.meeting._id),
+      sibling: await forMeeting(siblingMeeting._id),
+    };
+  });
+  const credit = await credits();
+  expect(credit.deal).toHaveLength(4);
+  expect(credit.primary).toEqual(f.before.credits);
+  expect(credit.sibling).toMatchObject([
+    { role: "dm_team", teamId: sourceTeamId, source: { kind: "booking_utm" } },
+    { role: "dm_closer", teamMemberId: expect.any(String), source: { kind: "booking_utm", dmCloserId } },
+    { role: "closer", teamMemberId: expect.any(String), source: { kind: "booking_closer", userId: closerId } },
+  ]);
+  expect(before.responses).toMatchObject([...f.before.responses, { meetingId: siblingMeeting._id, leadId: f.lead._id,
+    opportunityId: f.deal._id, questionLabelSnapshot: "Instagram" }]);
+
+  const primaryCursor = "primary-history-end";
+  const siblingCursor = "sibling-history-end";
+  const primaryEvents = [...f.prefix, ...f.suffix];
+  const respond = (url: URL) => {
+    if (url.pathname === `/v1/bookings/${id}`) return Response.json(terminal);
+    if (url.pathname === `/v1/bookings/${sibling.id}`) return Response.json(sibling);
+    expect(url.pathname).toBe("/v1/events");
+    const objectId = url.searchParams.get("object_id");
+    expect([id, sibling.id]).toContain(objectId);
+    const cursor = objectId === id ? primaryCursor : siblingCursor;
+    const events = objectId === id ? primaryEvents : [created, video];
+    if (!url.searchParams.has("cursor")) return page(events, cursor);
+    expect(url.searchParams.get("cursor")).toBe(cursor);
+    return page([], cursor);
+  };
+  const check = () => h.admin.action(api.calvana.bookingCheck.lookup, {
+    id, reviewLinkedHistory: true, reviewLinkedChanges: true, reviewLinkedCancellations: true,
+  });
+  const read = () => h.admin.query(api.calvana.bookingCheck.linkedResult, { id, reviewLinkedCancellations: true });
+  const expectReads = (fetch: ReturnType<typeof stubCalvana>) => {
+    const calls = fetch.mock.calls.map(([input]) => new URL(input));
+    const subject = (url: URL) => url.searchParams.get("object_id");
+    const cursor = (url: URL) => url.searchParams.get("cursor");
+    const primaryTail = calls.findIndex((url) => subject(url) === id && cursor(url) === primaryCursor);
+    const siblingLog = calls.findIndex((url) => subject(url) === sibling.id && !cursor(url));
+    const siblingGet = calls.findIndex((url, index) => index > siblingLog && url.pathname === `/v1/bookings/${sibling.id}`);
+    const siblingTail = calls.findIndex((url) => subject(url) === sibling.id && cursor(url) === siblingCursor);
+    const primaryGet = calls.findLastIndex((url) => url.pathname === `/v1/bookings/${id}`);
+    expect(calls.findIndex((url) => subject(url) === id && !cursor(url))).toBeGreaterThanOrEqual(0);
+    expect(siblingLog).toBeGreaterThanOrEqual(0);
+    expect(siblingGet).toBeGreaterThan(siblingLog);
+    expect(siblingTail).toBeGreaterThan(siblingGet);
+    expect(primaryGet).toBeGreaterThan(siblingTail);
+    expect(primaryTail).toBeGreaterThan(primaryGet);
+    expect(calls.slice(primaryTail + 1).map(({ pathname, searchParams }) => [pathname, searchParams.get("cursor")]))
+      .toEqual([[`/v1/bookings/${sibling.id}`, null], ["/v1/events", siblingCursor]]);
+  };
+  return { ...f, before, sibling, siblingAt, siblingMeeting, siblingObject, siblingRows, primaryCursor, siblingCursor,
+    respond, check, read, credits, credit, expectReads, created, video };
+}
+
+it.each(["future cancellation", "elapsed cancellation"] as const)(
+  "applies only the linked %s with an independently booked sibling", async (scenario) => {
+    const f = await linkedCancellationWithSibling(scenario);
+    const { h, before, meeting, siblingMeeting, siblingAt, deal, id } = f;
+    const legacyFetch = stubCalvana(f.respond);
+    expect((await f.lookup()).reconciliation).toBeUndefined();
+    expect(legacyFetch.mock.calls.map(([url]) => url).some((url) => url.includes(f.sibling.id))).toBe(false);
+    const fetch = stubCalvana(f.respond);
+    await expect(h.closer.action(api.calvana.bookingCheck.lookup, {
+      id, reviewLinkedHistory: true, reviewLinkedChanges: true, reviewLinkedCancellations: true,
+    })).rejects.toThrow();
+    expect(fetch).not.toHaveBeenCalled();
+
+    const checked = await f.check();
+    expect(checked.reconciliation, checked.reconciliationIssue).toMatchObject({
+      key: expect.any(String), anchor: f.anchorRevision, through: f.last.revision, effect: "cancelOnly", at: f.at, siblingAt,
+    });
+    expect(checked.reconciliation!.decisions).toContainEqual(expect.stringMatching(
+      new RegExp(`^Revision ${f.last.revision} · .*only this call.*leave the deal open`, "i"),
+    ));
+    expect(checked.reconciliation!.decisions.join(" ")).not.toMatch(/lost|close the deal/i);
+    expect(JSON.stringify(checked)).not.toMatch(new RegExp(`${f.sibling.id}|${f.sibling.host.id}|${f.video.id}|${f.sibling.submission_id}|${reviewedCampaignParams.utm_source}`));
+    f.expectReads(fetch);
+    expect(await recoveryState(h)).toEqual(before);
+    const key = checked.reconciliation!.key;
+    fetch.mockClear();
+    await expect(h.closer.action(api.calvana.bookingCheck.reconcileLinked, { id, key })).rejects.toThrow();
+    expect(fetch).not.toHaveBeenCalled();
+    const result = await f.reconcile(key);
+    expect(result, result.issue).toMatchObject({ applied: true });
+    f.expectReads(fetch);
+
+    const after = await recoveryState(h);
+    expect(after.meetings).toMatchObject([{ _id: meeting._id, assignedCloserId: h.closerId,
+      opportunityId: deal._id, scheduledAt: f.startAt, canceledAt: f.at, calvanaCancellationLoss: false,
+      status: "canceled", calvanaEvidence: { attendance: "cancelled", outcome: "cancelled", outcomeRecordedAt: f.at },
+    }, { _id: siblingMeeting._id }]);
+    expect(after.meetings[1]).toEqual(siblingMeeting);
+    expect(after.deals).toMatchObject([{ _id: deal._id, leadId: f.lead._id, firstMeetingId: meeting._id,
+      assignedCloserId: h.closerId, stage: "booked", outcome: "open", nextMeetingId: siblingMeeting._id,
+      latestMeetingId: siblingMeeting._id, nextMeetingAt: siblingAt, latestMeetingAt: siblingAt,
+    }]);
+    expect(after.deals[0].lostAt).toBeUndefined();
+    expect(after.deals[0].lostReason).toBeUndefined();
+    expect(after.deals).toEqual([{ ...before.deals[0], nextMeetingId: siblingMeeting._id, nextMeetingAt: siblingAt }]);
+    expect(after.events).toEqual([...before.events,
+      expect.objectContaining({ eventType: "meeting.canceled", entityId: meeting._id, occurredAt: f.at }),
+    ]);
+    expect(after.leads).toEqual([{ ...before.leads[0],
+      lastTouch: { eventId: after.events.at(-1)!._id, eventType: "meeting.canceled", occurredAt: f.at },
+    }]);
+    expect(after).toMatchObject({ identifiers: before.identifiers, credits: before.credits,
+      commands: before.commands, responses: before.responses, outgoingJobs: before.outgoingJobs });
+    expect(await f.credits()).toEqual(f.credit);
+    expect(after.objects.find(({ subjectId }) => subjectId === f.sibling.id)).toEqual(f.siblingObject);
+    expect(after.receipts.filter(({ subjectId }) => subjectId === f.sibling.id)).toEqual(f.siblingRows);
+    const primaryObject = after.objects.find(({ subjectId }) => subjectId === id);
+    expect(primaryObject).toMatchObject({ observed: f.last.revision, applied: f.last.revision,
+      linkedReview: { effect: "cancelOnly", through: f.last.revision } });
+    expect(primaryObject?.cancellationReviewId).toBeUndefined();
+    expect(primaryObject?.driftReceiptId).toBeUndefined();
+    if (f.driftId) expect(after.receipts.find(({ _id }) => _id === f.driftId)).toMatchObject({ state: "ignored" });
+    expect(after.receipts.find(({ eventId }) => eventId === f.last.id)).toMatchObject({
+      state: "applied", meetingId: meeting._id, protectedDelivery: { kind: "reviewed" },
+    });
+    const final = { effect: "cancelOnly", siblingAt, through: f.last.revision, reviewedAt: f.reviewedAt, changed: false };
+    expect((await f.check()).history.reconciled).toMatchObject(final);
+    expect((await f.lookup()).history.reconciled).toBeUndefined();
+    expect(await h.admin.action(api.calvana.bookingCheck.lookup, { id: f.sibling.id })).toMatchObject({
+      current: { at: siblingAt, status: "scheduled", attendance: "upcoming" },
+      linked: { id: siblingMeeting._id, stage: "booked", outcome: "open" },
+      history: { applied: 2, held: 0, pending: 0, appliedRevision: f.video.revision, observedRevision: f.video.revision },
+    });
+    const offline = stubCalvana(() => new Response(null, { status: 503 }));
+    await expect(f.read()).resolves.toMatchObject(final);
+    await expect(f.readResult()).resolves.toBeNull();
+    await expect(f.reconcile(key)).resolves.toMatchObject({ applied: true });
+    expect(offline).not.toHaveBeenCalled();
+    expect(await recoveryState(h)).toEqual(after);
+  },
+);
+
+it.each(["unavailable", "missing creation", "wrong event ID", "unexpected actor", "wrong workspace"] as const)(
+  "holds the earlier cancellation if the sibling history is %s", async (scenario) => {
+    const f = await linkedCancellationWithSibling();
+    stubCalvana((url) => {
+      if (url.searchParams.get("object_id") !== f.sibling.id || url.searchParams.has("cursor")) return f.respond(url);
+      if (scenario === "unavailable") return new Response(null, { status: 503 });
+      if (scenario === "missing creation") return page([f.video], f.siblingCursor);
+      const video = scenario === "wrong event ID" ? { ...f.video, id: "evt_another_video" }
+        : scenario === "unexpected actor" ? { ...f.video, actor: f.created.actor }
+          : { ...f.video, workspace_id: "ws_somewhere_else" };
+      return page([f.created, video], f.siblingCursor);
+    });
+    const checked = await f.check();
+    expect(checked.reconciliation).toBeUndefined();
+    expect(checked.reconciliationIssue).toMatch(/other call/i);
+    expect(await recoveryState(f.h)).toEqual(f.before);
+  },
+);
+
+it("blocks the sibling cancellation when the original submission is awaiting deletion before preview", async () => {
+  const f = await linkedCancellationWithSibling("future cancellation");
+  stubCalvana(f.respond);
+  expect((await f.check()).reconciliation?.effect).toBe("cancelOnly");
+  expect(f.meeting.calvanaSubmissionId).toBeTruthy();
+  await f.h.receive(event(47, "submission.deleted", {
+    object: "submission", id: f.meeting.calvanaSubmissionId, deleted: true,
+  }));
+  const before = await recoveryState(f.h);
+  expect(before.receipts).toContainEqual(expect.objectContaining({
+    subjectId: f.meeting.calvanaSubmissionId, type: "submission.deleted", state: "pending",
+  }));
+  const checked = await f.check();
+  expect(checked.reconciliation).toBeUndefined();
+  expect(checked.reconciliationIssue).toMatch(/original person.*answers/i);
+  expect(await recoveryState(f.h)).toEqual(before);
+});
+
+it.each([
+  ["forbidden", 403, /denied access/i], ["busy", 429, /busy/i], ["too large", 200, /too large/i],
+] as const)("explains why the final sibling invitation read failed when %s", async (_, status, issue) => {
+  const f = await linkedCancellationWithSibling();
+  let reads = 0;
+  stubCalvana((url) => {
+    if (url.pathname === `/v1/bookings/${f.sibling.id}` && ++reads === 2)
+      return Response.json({ detail: "private".repeat(status === 200 ? 120_000 : 1) }, { status });
+    return f.respond(url);
+  });
+  const checked = await f.check();
+  expect(reads).toBe(2);
+  expect(checked.reconciliation).toBeUndefined();
+  expect(checked.reconciliationIssue).toMatch(issue);
+  expect(checked.reconciliationIssue).not.toContain("private");
+  expect(await recoveryState(f.h)).toEqual(f.before);
+});
+
+it.each(["fresh invitation changes", "fresh event tail changes", "proof expires"] as const)(
+  "refuses a linked cancellation with an independently booked sibling when its %s during confirmation", async (scenario) => {
+    const f = await linkedCancellationWithSibling();
+    stubCalvana(f.respond);
+    const checked = await f.check();
+    expect(checked.reconciliation, checked.reconciliationIssue).toMatchObject({ effect: "cancelOnly" });
+    const confirmedAt = iso(f.reviewedAt);
+    const changed = { ...f.sibling, updated_at: confirmedAt,
+      confirmation: { confirmed: true, confirmed_at: confirmedAt, source: "email" } };
+    const confirmation = { ...bookingHistoryEvent(f.video.revision + 1, "booking.confirmed", changed,
+      { confirmation: f.sibling.confirmation }), id: "evt_sibling_confirmation" };
+    let primaryTailRead = false;
+    let changedRead = false;
+    stubCalvana((url) => {
+      const cursor = url.searchParams.get("cursor");
+      const subject = url.searchParams.get("object_id");
+      if (subject === f.id && cursor === f.primaryCursor) primaryTailRead = true;
+      if (!primaryTailRead) return f.respond(url);
+      if (scenario === "fresh invitation changes" && url.pathname === `/v1/bookings/${f.sibling.id}`) {
+        changedRead = true;
+        return Response.json(changed);
+      }
+      if (subject === f.sibling.id && cursor === f.siblingCursor) {
+        changedRead = true;
+        if (scenario === "fresh event tail changes") return page([confirmation], "sibling-confirmed");
+        if (scenario === "proof expires") vi.setSystemTime(f.reviewedAt + 61_000);
+      }
+      return f.respond(url);
+    });
+    const result = await f.reconcile(checked.reconciliation!.key);
+    expect(result, result.issue).toMatchObject({ applied: false, issue: expect.any(String) });
+    expect(changedRead).toBe(true);
+    expect(await f.read()).toBeNull();
+    expect(await recoveryState(f.h)).toEqual(f.before);
+  },
+);
+
+it.each(["a historical credit row changes", "a new sibling delivery arrives", "the original slot starts"] as const)(
+  "keeps linked cancellation with an independently booked sibling atomic when %s", async (scenario) => {
+    const f = await linkedCancellationWithSibling(scenario === "the original slot starts" ? "future cancellation" : undefined);
+    if (scenario === "the original slot starts") vi.setSystemTime(f.startAt - 1_000);
+    stubCalvana(f.respond);
+    const checked = await f.check();
+    expect(checked.reconciliation, checked.reconciliationIssue).toMatchObject({ effect: "cancelOnly" });
+    let during = f.before;
+    let primaryTailRead = false;
+    stubCalvana(async (url) => {
+      if (!primaryTailRead && url.searchParams.get("object_id") === f.id && url.searchParams.get("cursor") === f.primaryCursor) {
+        primaryTailRead = true;
+        if (scenario === "the original slot starts") vi.setSystemTime(f.startAt);
+        if (scenario === "a historical credit row changes") {
+          const row = f.credit.sibling.find(({ role }) => role === "dm_team")!;
+          await f.h.t.run(({ db }) => db.patch("dealAttributions", row._id, { createdAt: row.createdAt + 1 }));
+        }
+        if (scenario === "a new sibling delivery arrives") {
+          const timestamp = iso(f.reviewedAt);
+          const changed = { ...f.sibling, updated_at: timestamp,
+            confirmation: { confirmed: true, confirmed_at: timestamp, source: "email" } };
+          await f.h.receive({ ...bookingHistoryEvent(f.video.revision + 1, "booking.confirmed", changed,
+            { confirmation: f.sibling.confirmation }), id: "evt_sibling_signed_confirmation" });
+        }
+        during = await recoveryState(f.h);
+      }
+      return f.respond(url);
+    });
+    const result = await f.reconcile(checked.reconciliation!.key);
+    expect(result, result.issue).toMatchObject({ applied: false, issue: expect.any(String) });
+    expect(primaryTailRead).toBe(true);
+    expect(await f.read()).toBeNull();
+    expect(await recoveryState(f.h)).toEqual(during);
+  },
+);
+
+it.each([
+  ["the next call has started", /other call.*scheduled/i],
+  ["there is a third call", /another call/i],
+  ["the deal has a payment", /payments/i],
+  ["the sibling closer is inactive", /other calendar.*active mapped closer/i],
+  ["a Calendly request holds the deal lock", /outstanding scheduling requests/i],
+] as const)(
+  "does not offer linked cancellation with an independently booked sibling when %s", async (scenario, issue) => {
+    const f = await linkedCancellationWithSibling();
+    const { h, sibling, deal } = f;
+    if (scenario === "the next call has started") {
+      vi.setSystemTime(f.siblingAt);
+      await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { checkedAt: f.siblingAt }));
+    } else if (scenario === "there is a third call") {
+      const at = iso(f.reviewedAt - 1);
+      const extra = { ...sibling, id: `${sibling.id}_extra`, submission_id: `${sibling.submission_id}_extra`,
+        booked_at: at, created_at: at, updated_at: at, start_at: iso(f.siblingAt + day), end_at: iso(f.siblingAt + day + hour) };
+      const delivery = { ...bookingHistoryEvent(1, "booking.created", extra, null), id: "evt_sibling_extra" };
+      await h.receive(delivery);
+      const row = (await h.state()).receipts.find(({ eventId }) => eventId === delivery.id)!;
+      await h.process(row._id);
+      expect((await h.state()).meetings).toMatchObject([f.meeting, f.siblingMeeting,
+        { calvanaBookingId: extra.id, opportunityId: deal._id, status: "scheduled" },
+      ]);
+    } else if (scenario === "the deal has a payment") {
+      await h.t.run(({ db }) => db.insert("paymentRecords", {
+        tenantId: h.tenantId, opportunityId: deal._id, meetingId: f.meeting._id,
+        amountMinor: 10_000, currency: "USD", recordedByUserId: h.adminId, programId: h.programId, programName: "Sales",
+        paymentType: "deposit", status: "recorded", recordedAt: f.reviewedAt, origin: "admin_meeting",
+      }));
+    } else if (scenario === "the sibling closer is inactive") {
+      await h.t.run(({ db }) => db.patch("users", f.siblingMeeting.assignedCloserId, { isActive: false }));
+    } else {
+      const lock = `single-use:${deal._id}`;
+      await h.t.run(({ db }) => db.insert("bookingCommands", {
+        tenantId: h.tenantId, userId: h.closerId, provider: "calendly", requestId: "pending-scheduling-link",
+        key: "pending-scheduling-link", lock, fingerprint: lock, opportunityId: deal._id,
+        operation: "scheduling_link", version: 1, generation: 0, state: "sending",
+        createdAt: f.reviewedAt, updatedAt: f.reviewedAt,
+      }));
+    }
+    const before = await recoveryState(h);
+    stubCalvana(f.respond);
+    const checked = await f.check();
+    expect(checked.reconciliation).toBeUndefined();
+    expect(checked.reconciliationIssue).toMatch(issue);
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+it("rolls back a linked cancellation if the independently booked sibling changes in the cancellation writer", async () => {
+  const f = await linkedCancellationWithSibling();
+  stubCalvana(f.respond);
+  const checked = await f.check();
+  expect(checked.reconciliation, checked.reconciliationIssue).toMatchObject({ effect: "cancelOnly" });
+  const writer = await import("./apply");
+  const apply = writer.applySlot;
+  const spy = vi.spyOn(writer, "applySlot").mockImplementation(async (...args) => {
+    const result = await apply(...args);
+    const { db } = args[0];
+    expect(await db.get("meetings", f.meeting._id)).toMatchObject({ status: "canceled", calvanaCancellationLoss: false });
+    await db.patch("meetings", f.siblingMeeting._id, { calvanaConfirmed: true });
+    return result;
+  });
+  try {
+    await expect(f.reconcile(checked.reconciliation!.key)).resolves.toMatchObject({ applied: false });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(await recoveryState(f.h)).toEqual(f.before);
+    expect(await f.read()).toBeNull();
+  } finally {
+    spy.mockRestore();
+  }
+});
 
 it.each(["elapsed cancellation", "future cancellation", "attendance", "confirmed attendance"] as const)(
   "applies linked reconciliation for %s through a fresh admin approval", async (scenario) => {
