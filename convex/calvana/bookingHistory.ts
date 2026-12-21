@@ -3,9 +3,11 @@ import { z } from "zod";
 import { normalizeInstagramHandle } from "../../lib/lead-gen/instagram-handle";
 import type { Doc } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
+import { isInternalUtm } from "../lib/attribution/resolveAttribution";
 import { isRecord } from "../lib/payloadExtraction";
 import { sha256Hex } from "../lib/secretBox";
 import { open, request } from "./api";
+import { safeTags } from "./bookings";
 import { CalvanaError } from "./client";
 import { answerTypes, maxAnswerLabelLength, parseCalvanaEvent, type CalvanaEvent } from "./events";
 import { optionalImport } from "./inboxQueue";
@@ -218,6 +220,42 @@ export function historyIssue(failure: Exclude<Log, string[]>) {
   }
 }
 
+// Describe only fields on the verified invitation. Neither parameter names
+// nor their values are safe to echo. Normalization here is for display only.
+function recordedSource(fields: Fields, booking: BookingEvent["booking"]) {
+  const labels: string[] = [];
+  if (fields.setter !== null) labels.push("a setter");
+  if (fields.booked_by !== null) labels.push("a staff booker");
+  if (fields.channel !== null) labels.push("a channel");
+
+  const keys = isRecord(fields.url_params) ? Object.keys(fields.url_params) : [];
+  const normalized = keys.map((key) => key.trim().toLowerCase());
+  const tags = safeTags(booking);
+  for (const name of ["utm_source", "utm_medium"] as const) {
+    const count = normalized.filter((key) => key === name).length;
+    if (!count) continue;
+    const status = !tags?.[name] ? "filtered out" : count > 1 ? "some filtered out" : "passes Magnus filters";
+    labels.push((name === "utm_source" ? "UTM source" : "UTM medium") + " (" + status + ")");
+  }
+  if (isInternalUtm(tags)) labels.push("a Magnus internal source marker");
+  if (normalized.includes("utm_campaign")) labels.push("UTM campaign");
+  if (normalized.includes("utm_content")) labels.push("UTM content");
+  if (normalized.includes("utm_term")) labels.push("UTM term");
+  if (normalized.some((key) => key.startsWith("utm_") && !/^utm_(source|medium|campaign|content|term)$/.test(key)))
+    labels.push("other UTM parameters");
+  if (keys.includes("visitor_id")) labels.push("a visitor ID parameter");
+  const click = ["gclid", "fbclid", "msclkid", "ttclid"];
+  if (keys.some((key) => click.includes(key))) labels.push("an ad click ID parameter");
+  if (keys.some((key, i) => !normalized[i].startsWith("utm_") && key !== "visitor_id" && !click.includes(key)))
+    labels.push("other URL parameters");
+
+  if (!labels.length) return "";
+  const list = labels.length > 1 ? labels.slice(0, -1).join(", ") + " and " + labels.at(-1) : labels[0];
+  return " Calvana recorded " + list + " on this invitation." +
+    (keys.length ? " Calvana can carry URL parameters over from an earlier booking." : "") +
+    " These fields alone don’t establish team credit.";
+}
+
 export async function compareHistory(
   conn: Connection, rawBooking: unknown, rows: Receipt[], tracking: Doc<"calvanaObjects"> | null,
   log: Log,
@@ -296,7 +334,11 @@ export async function compareHistory(
       !isRecord(url_params) || Object.keys(url_params).length > 0;
     const digest = await sha256Hex(canonical([tracking, rows.map((r) => ({ ...r, body: undefined })), log]));
     return {
-      check: { verified: true, changes, message: "The saved events match Calvana’s event log and the current invitation." },
+      check: {
+        verified: true, changes,
+        message: "The saved events match Calvana’s event log and the current invitation." +
+          recordedSource(last.fields, last.event.booking),
+      },
       proof: { tracking, rows, events, hasTracking, digest },
     };
   } catch {
