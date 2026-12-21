@@ -142,6 +142,26 @@ function actorName(actor: unknown, b: CalvanaBooking) {
 
 type Entry = { event: BookingEvent; fields: Fields; complete: boolean };
 
+// The prior slot can itself be a replacement. An event's recording time
+// and the booking's update time can differ. Neither is the delivery time.
+function moveTimingIssue(prior: BookingEvent, move: BookingEvent) {
+  const { startAt: start, endAt: end } = prior.booking;
+  const { startAt: next, endAt: nextEnd, updatedAt: updated } = move.booking;
+  const message = "Calvana did not verify the move before both scheduled start times.";
+  if (!start || !end || !next || !nextEnd || !updated) return message;
+  const relative = (at: number) => {
+    const oldSlot = at < start ? "before the prior slot started" : at === start ? "at the prior start" :
+      at < end ? "during the prior slot" : at === end ? "at the prior end" : "after the prior slot ended";
+    const newSlot = at < next ? "before the new start" : at === next ? "at the new start" :
+      at < nextEnd ? "during the new slot" : at === nextEnd ? "at the new end" : "after the new slot ended";
+    return oldSlot + ", " + newSlot;
+  };
+  const joined = prior.type === "booking.host_joined";
+  const order = updated < prior.timestamp ? "before" : updated === prior.timestamp ? "at the same time as" : "after";
+  return message + " Move recorded " + relative(move.timestamp) + ". Booking updated " + relative(updated) +
+    (joined ? ", " + order + " the host join. Host join recorded " + relative(prior.timestamp) : "") + ".";
+}
+
 // Approval depends on the actual envelope, never the diagnostic text. The
 // first receipt has usually lost its body. Check its transition to the first
 // retained event here, while the complete provider creation is available.
@@ -157,7 +177,9 @@ export function transitionIssue(
       b.updatedAt < b.bookedAt || b.updatedAt > timestamp ||
       (prior && (timestamp < prior.event.timestamp || b.updatedAt < prior.event.booking.updatedAt! ||
         event.revision !== prior.event.revision + 1)))
-    return "Check event order, update times and the 30-day history.";
+    return type === "booking.rescheduled" && b.updatedAt && b.updatedAt > timestamp
+      ? "The booking update is dated after Calvana recorded the move."
+      : "Check event order, update times and the 30-day history.";
   if (type === "booking.cancelled") {
     const result = canceled.safeParse(fields.outcome).data;
     if (!before || !member || !result || result.recorded_by !== "host" ||
@@ -207,7 +229,7 @@ export function transitionIssue(
         canonical(previous) !== canonical(Object.fromEntries(expected.map((k) => [k, before[k]]))))
       return "The move does not match the preceding time, host and invitation.";
     if (timestamp >= Math.min(old.startAt, b.startAt))
-      return "Calvana did not verify the move before both scheduled start times.";
+      return moveTimingIssue(prior!.event, event);
     const prospect = who === "prospect";
     if ((!prospect && !member) || fields.reschedule_count !== Number(before.reschedule_count) + (prospect ? 1 : 0) ||
         (keys.includes("host") && (!prospect || !old.host || !b.host || old.host.id === b.host.id)) ||
@@ -285,10 +307,11 @@ export async function readLinkedHistory(
         events.push({
           id: event.id, type: event.type, revision: event.revision, hash, at: event.timestamp,
           occurredAt: event.type === "booking.created" ? b.bookedAt ?? event.timestamp : event.timestamp,
-          snapshot: await snapshotHash(b), slot: await slot(b), description,
+          snapshot: await snapshotHash(b), slot: await slot(b),
+          description: review && issue?.answer ? description + " · " + issue.message : description,
           ...(review ? { review: {
             delivery: await deliveryDigest(item),
-            issue: issue ?? (missingMember ? "Verify this member in the connected workspace." :
+            issue: issue?.message ?? (missingMember ? "Verify this member in the connected workspace." :
               transitionIssue(event, item.actor, fields, previous, prior)),
           } } : {}),
         });

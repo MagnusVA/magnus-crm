@@ -151,21 +151,53 @@ export function sameHandle(value: unknown, text: unknown) {
     normalizeInstagramHandle(value) === normalizeInstagramHandle(text);
 }
 
-function completeAnswers(raw: unknown, booking: BookingEvent["booking"], handleQuestion?: string) {
-  const fields = answers.safeParse(raw).data;
-  if (!fields || booking.truncated || new Set(fields.map((a) => a.question_id)).size !== fields.length) return false;
+// Only fixed descriptions may leave the comparison. In particular, never
+// include a parser error, question label, submitted value or handle.
+function answerIssue(raw: unknown, booking: BookingEvent["booking"], handleQuestion?: string) {
+  const parsed = answers.safeParse(raw);
+  if (!parsed.success) {
+    const [index, field] = parsed.error.issues[0]?.path ?? [];
+    switch (field) {
+      case "question_id": return "A form question has a missing or invalid identifier.";
+      case "question_text": return "A form question has a missing, blank or oversized label.";
+      case "type": return "A form answer has an unsupported question type.";
+      case "truncated":
+        return Array.isArray(raw) && typeof index === "number" && raw[index]?.truncated === true
+          ? "Calvana shortened a form answer in this event."
+          : "A form answer is missing a valid truncation flag.";
+      case "value": return "A form answer has a missing or unsupported value.";
+      case "text": return "A form answer is missing its display text.";
+      default: return "The form answers are missing or malformed.";
+    }
+  }
+  const fields = parsed.data;
+  if (booking.truncated) return "The answer list exceeds the booking review limit.";
+  if (new Set(fields.map((a) => a.question_id)).size !== fields.length)
+    return "The same question appears more than once in the form answers.";
   // The display parser intentionally skips unanswered questions. Their exact
   // JSON is still checked against every event and the live invitation.
-  const parsed = new Set(booking.answers?.map((a) => a.id));
-  return fields.every((a) => {
-    if (a.value === null) return a.text === "";
-    if (!parsed.has(a.question_id)) return false;
-    if (a.question_id !== handleQuestion) return true;
-    return a.type === "text" && !!normalizeInstagramHandle(a.text) && sameHandle(a.value, a.text);
-  });
+  const displayed = new Set(booking.answers?.map((a) => a.id));
+  for (const a of fields) {
+    if (a.value === null) {
+      if (a.text !== "") return "An unanswered question has display text.";
+      continue;
+    }
+    const handle = a.question_id === handleQuestion;
+    if (!displayed.has(a.question_id)) {
+      if (typeof a.value === "string" && !a.value.trim() && !a.text.trim())
+        return handle ? "The Instagram answer contains only blank text." : "A blank text answer was skipped.";
+      if (Array.isArray(a.value) && !a.value.length && !a.text.trim()) return "An empty selection was skipped.";
+      return "Magnus could not display an answer in full.";
+    }
+    if (!handle) continue;
+    if (a.type !== "text" || typeof a.value !== "string") return "The Instagram answer is not a text response.";
+    if (!normalizeInstagramHandle(a.text)) return "The displayed Instagram answer is not a valid handle.";
+    if (!normalizeInstagramHandle(a.value)) return "The submitted Instagram answer is not a valid handle.";
+    if (!sameHandle(a.value, a.text)) return "The submitted and displayed Instagram handles do not match.";
+  }
 }
 
-export function bookingFieldIssue(fields: Fields, b: BookingEvent["booking"], handleQuestion?: string) {
+function bookingDetailsIssue(fields: Fields, b: BookingEvent["booking"]) {
   if (!b.bookedAt || !b.startAt || !b.endAt || !b.updatedAt || b.endAt <= b.startAt)
     return "Check the booking, update and appointment times.";
   if (!b.calendar || !b.host || !b.prospect) return "Check the calendar, host and prospect identifiers.";
@@ -182,7 +214,13 @@ export function bookingFieldIssue(fields: Fields, b: BookingEvent["booking"], ha
     }
   }
   if (!source.safeParse(fields).success) return "Check the booking source, creator and campaign details.";
-  if (!completeAnswers(fields.answers, b, handleQuestion)) return "Verify the original form answers and Instagram handle.";
+}
+
+export function bookingFieldIssue(fields: Fields, b: BookingEvent["booking"], handleQuestion?: string) {
+  const details = bookingDetailsIssue(fields, b);
+  if (details) return { message: details, answer: false };
+  const answer = answerIssue(fields.answers, b, handleQuestion);
+  if (answer) return { message: answer, answer: true };
 }
 
 export function completeBookingFields(fields: Fields, b: BookingEvent["booking"], handleQuestion?: string) {
@@ -407,7 +445,7 @@ export async function compareHistory(
       if (!source.safeParse(fields).success)
         return hold("Magnus couldn’t verify the booking source or credit details. Check the original booking.");
       const handleQuestion = conn.mappings?.forms.find((f) => f.formId === b.form?.id)?.handleQuestion;
-      if (!completeAnswers(fields.answers, b, handleQuestion))
+      if (answerIssue(fields.answers, b, handleQuestion))
         return hold("Magnus couldn’t read every original form answer. Compare the submission in Calvana.");
       if (!b.bookedAt || !b.startAt || !b.endAt || !b.updatedAt || b.endAt <= b.startAt ||
           !b.calendar || !b.host || !b.prospect || !metadata.safeParse(fields).success) return hold(incomplete);
