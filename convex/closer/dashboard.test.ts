@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { getConvexSize } from "convex/values";
 import { api } from "../_generated/api";
-import { readCloserMeetingDeals } from "./dashboard";
+import { fitsOutcomeQueue, readCloserMeetingDeals } from "./dashboard";
 import { closerBoundedReadFixture } from "../../tests/closerBoundedReadFixtures";
 import {
   closerPipelineHarness,
@@ -208,6 +208,28 @@ describe("getNextMeeting", () => {
 });
 
 describe("getMeetingsNeedingOutcome", () => {
+  it.each([
+    ["eligible calls", 30, true],
+    ["scanned calls", 50, false],
+  ] as const)("checks a historical slot against newer %s in the real queue", async (_, limit, eligible) => {
+    const { t, tenantId, closerId, otherCloserId } = await closerPipelineHarness();
+    const slot = Date.now() - 2 * DAY;
+    await t.run(async (ctx) => {
+      const opportunityId = await insertCloserDeal(ctx, {
+        tenantId, closerId: eligible ? closerId : otherCloserId, status: "scheduled", createdAt: slot - DAY,
+      });
+      const insert = (scheduledAt: number) =>
+        insertCloserMeeting(ctx, { tenantId, closerId, opportunityId, scheduledAt, status: "scheduled" });
+      // The queue is already full, but an older meeting would be displaced.
+      await insert(slot - HOUR);
+      for (let i = 1; i < limit; i++) await insert(slot + i * 60_000);
+      await insert(slot + 5 * DAY);
+      expect(await fitsOutcomeQueue(ctx, tenantId, closerId, slot)).toBe(true);
+      await insert(slot + HOUR);
+      expect(await fitsOutcomeQueue(ctx, tenantId, closerId, slot)).toBe(false);
+    });
+  });
+
   it("lists the closer's calls with no result before `before`, newest first, on deals still awaiting one", async () => {
     const harness = await closerPipelineHarness();
     const now = Date.now();
