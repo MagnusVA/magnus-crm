@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CalvanaError, calvanaRequest } from "./client";
+import { CalvanaError, CalvanaResponseTooLarge, calvanaRequest } from "./client";
 
 const KEY = "test_key";
 const fetchStub = vi.fn<typeof fetch>();
@@ -215,10 +215,12 @@ describe("calvanaRequest", () => {
     expect(onRateLimit).toHaveBeenCalledExactlyOnceWith({ remaining: 2, resetAfterMs: 37_000 });
   });
 
-  it("rejects invalid success JSON with a safe error", async () => {
+  it.each([undefined, 256])("rejects invalid success JSON with a safe error at limit %s", async (maxResponseBytes) => {
     fetchStub.mockResolvedValueOnce(new Response(`HTML containing ${KEY}`));
-    const error = await calvanaRequest(KEY, "/workspace").catch((error: unknown) => error);
+    const error = await calvanaRequest(KEY, "/workspace", { maxResponseBytes }).catch((error: unknown) => error);
 
+    expect(error).toBeInstanceOf(CalvanaError);
+    expect(error).not.toBeInstanceOf(CalvanaResponseTooLarge);
     expect(error).toMatchObject({ status: 200, code: "invalid_response" });
     expect(String(error)).not.toContain(KEY);
   });
@@ -272,12 +274,29 @@ describe("calvanaRequest", () => {
     }).catch((error: unknown) => error);
 
     expect(error).toBeInstanceOf(CalvanaError);
+    expect(error instanceof CalvanaResponseTooLarge).toBe(status === 200);
     expect(error).toMatchObject({ status, code, retryAfterMs });
     expect(String(error) + JSON.stringify(error)).not.toContain(privateDetail);
     expect(onRateLimit).toHaveBeenCalledExactlyOnceWith({ remaining: 0, resetAfterMs: 9_000 });
     expect(pull).toHaveBeenCalledTimes(2);
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(fetchStub).toHaveBeenCalledTimes(1);
+  });
+
+  it("classifies an oversized success body as a timeout when the request has aborted", async () => {
+    const timeout = new AbortController();
+    vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeout.signal);
+    fetchStub.mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+      pull(controller) {
+        timeout.abort();
+        controller.enqueue(new TextEncoder().encode("{}"));
+      },
+    }, { highWaterMark: 0 })));
+
+    await expect(calvanaRequest(KEY, "/workspace", { maxResponseBytes: 1 })).rejects.toMatchObject({
+      status: 0,
+      code: "request_timeout",
+    });
   });
 
   it("preserves scope denial for an in-bounds problem document", async () => {

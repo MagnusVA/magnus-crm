@@ -19,10 +19,10 @@ import { reconcileBookingFact, recordBookingFact } from "../pipeline/bookingFact
 import { recordInsertedBooking, syncLeadFromBooking } from "../pipeline/inviteeCreated";
 import { expireStaleSlackOpportunity } from "../slack/staleExpiry";
 import { CatalogReservations, request, seal } from "./api";
-import type { CalvanaEventType } from "./events";
+import { parseCalvanaBooking, type CalvanaEventType } from "./events";
 import { reviewPerson } from "./inboxQueue";
 import type { Mappings } from "./schema";
-import { pullPage } from "./sync";
+import { pullPage, snapshotHash } from "./sync";
 
 const day = 86_400_000;
 const hour = 3_600_000;
@@ -3454,6 +3454,323 @@ function historyResponses(
 function stubHistoryCheck(terminal: { id: string }, created: object, later: object[]) {
   return stubCalvana(historyResponses(terminal, [created, ...later]));
 }
+
+// A schedule copy arrived before the event cursor caught up. The worker
+// ignores the creation on the linked slot and holds the old video update.
+async function linkedHistoryFixture() {
+  const h = await fixture();
+  const original = {
+    ...booking, created_at: booking.booked_at, timezone: "UTC",
+    start_at: iso(now + hour), end_at: iso(now + 2 * hour),
+    calendar: { ...booking.calendar, name: "Sales", duration_minutes: 60 },
+    host: { ...booking.host, name: "Closer", email: "host@example.com" },
+    prospect: { ...booking.prospect, first_name: "Ada", last_name: "Guest", phone: "+12025550000" },
+    answers: [], free: false, guest_emails: [], reschedule_count: 0, outcome: null,
+    form: null, submission_id: null, setter: null, booked_by: null, channel: null,
+    url_params: { utm_source: "private-tag" }, links: null,
+    confirmation: { confirmed: false, confirmed_at: null, source: null },
+    conferencing: { provider: "zoom", status: "pending" },
+  };
+  const ready = { ...original, updated_at: iso(now - 22 * day), conferencing: { provider: "zoom", status: "ready" } };
+  await observeBooking(h, ready);
+  const [copy] = (await h.state()).receipts;
+  stubCalvana(() => Response.json(ready));
+  await h.admin.mutation(api.calvana.inbox.review, { id: copy._id, decision: "retry" });
+  await h.process(copy._id);
+  const created = { ...bookingHistoryEvent(2, "booking.created", original, null), timestamp: iso(now - 23 * day) };
+  const video = bookingHistoryEvent(3, "booking.updated", ready, { conferencing: original.conferencing }, "conferencing");
+  await h.receive(created);
+  await h.receive({ ...video, data: { ...video.data, object: { ...ready, links: { join_url: "private-join" } } } });
+  const [, first, next] = (await h.state()).receipts;
+  await h.process(first._id);
+  stubHistoryCheck(ready, created, [video]);
+  await h.process(next._id);
+  const state = await h.state();
+  expect(state.receipts.map((r) => r.state)).toEqual(["applied", "ignored", "held"]);
+  expect(state.receipts[1].body).toBeUndefined();
+  expect(state.receipts[2].reason).toContain("predates a reviewed import");
+  const lookup = (reviewLinkedHistory = true) => h.admin.action(api.calvana.bookingCheck.lookup,
+    { id: ready.id, reviewLinkedHistory });
+  return { h, lookup, original, ready, created, video, state };
+}
+
+it("compares linked history across two moves and an intervening join without changing any records", async () => {
+  const { h, lookup, created, ready, video } = await linkedHistoryFixture();
+  const middle = { ...ready, reschedule_count: 1, updated_at: iso(now + 60_000),
+    start_at: iso(now + 3 * hour), end_at: iso(now + 4 * hour) };
+  const final = { ...middle, reschedule_count: 2, updated_at: iso(now + 4 * hour),
+    host: { ...middle.host, id: "mem_second" }, start_at: iso(now + day), end_at: iso(now + day + hour) };
+  const beforeMove = ({ start_at, end_at }: typeof ready) => ({ start_at, end_at });
+  const join = bookingHistoryEvent(5, "booking.host_joined", middle, null);
+  const later = [
+    bookingHistoryEvent(4, "booking.rescheduled", middle, beforeMove(ready)),
+    { ...join, timestamp: middle.start_at, actor: { ...join.actor, type: "member", member_id: middle.host.id } },
+    bookingHistoryEvent(6, "booking.rescheduled", final, { ...beforeMove(middle), host: middle.host }),
+  ];
+  vi.setSystemTime(now + 5 * hour);
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { checkedAt: Date.now() }));
+  for (const item of later) await h.receive(item);
+  const before = await recoveryState(h);
+  const fetch = stubHistoryCheck(final, created, [video, ...later]);
+  const legacy = await lookup(false);
+  expect(legacy.history.eventCheck).toBeUndefined();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  fetch.mockClear();
+  const checked = await lookup();
+  expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+    "/v1/bookings/bkg_sync", "/v1/events", "/v1/bookings/bkg_sync", "/v1/events",
+  ]);
+  expect(checked.linked?.sameSlot).toBe(false);
+  expect(checked.recovery).toBeUndefined();
+  expect(checked.cancellation).toBeUndefined();
+  expect(checked.history.eventCheck?.verified).toBe(false);
+  const changes = checked.history.eventCheck!.changes;
+  expect(changes).toContainEqual(expect.stringMatching(/Revision 3.*original CRM slot and host/));
+  expect(changes.join(" ")).not.toContain("previous values differ");
+  expect(changes).toEqual(expect.arrayContaining([
+    expect.stringMatching(/Revision 2.*metadata only/i), expect.stringMatching(/Revision 3.*video.*ready.*matches/i),
+    expect.stringMatching(/Revision 4.*time/i), expect.stringMatching(/Revision 5.*host joined/i),
+    expect.stringMatching(/Revision 6.*time.*host/i), expect.stringMatching(/Applied copy.*revision 3/i),
+  ]));
+  expect(JSON.stringify(checked.history.eventCheck)).not.toMatch(/private-|evt_|mem_|@example|bkg_|[a-f0-9]{64}/);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it("compares six linked history events and distinguishes an ambiguous copy from a recorded CRM result", async () => {
+  const { h, lookup, created, ready, video } = await linkedHistoryFixture();
+  const confirmed = { ...ready, confirmation: { confirmed: true, source: "email", confirmed_at: iso(now) },
+    updated_at: iso(now) };
+  const host = bookingHistoryEvent(5, "booking.host_joined", confirmed, null);
+  const terminal = { ...confirmed, updated_at: iso(now + 3 * hour), attendance: "conducted",
+    outcome: { status: "conducted", recorded_at: iso(now + 3 * hour), recorded_by: "system", cancel_reasons: [] } };
+  const later = [
+    bookingHistoryEvent(4, "booking.confirmed", confirmed, { confirmation: ready.confirmation }),
+    { ...host, timestamp: ready.start_at, actor: { ...host.actor, type: "member", member_id: ready.host.id } },
+    { ...bookingHistoryEvent(6, "booking.prospect_joined", confirmed, null), timestamp: ready.start_at },
+    bookingHistoryEvent(7, "booking.outcome_recorded", terminal, { attendance: "unknown", outcome: null }, "attendance"),
+  ];
+  vi.setSystemTime(now + 3 * hour);
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { checkedAt: Date.now() }));
+  for (const item of later) await h.receive(item);
+  // Take a second, owner-only schedule copy of the confirmed slot. The
+  // subsequent joins have identical booking projections.
+  const [copy] = (await h.state()).receipts;
+  const hash = await snapshotHash(parseCalvanaBooking(confirmed));
+  await h.t.run(async ({ db }) => {
+    const id = await db.insert("calvanaReceipts", {
+      tenantId: h.tenantId, workspaceId, subjectId: ready.id, revision: -1, eventId: "snapshot:private",
+      type: "booking.snapshot", baseline: true, state: "held", occurredAt: now, receivedAt: now,
+      proposal: { requiresOwner: true, fromId: copy.meetingId }, snapshotHash: hash,
+    });
+    const obj = (await db.query("calvanaObjects").first())!;
+    await db.patch("calvanaObjects", obj._id, { driftReceiptId: id });
+  });
+  const before = await recoveryState(h);
+  const events = [created, video, ...later];
+  stubCalvana((url) => {
+    if (!url.pathname.endsWith("/events")) return Response.json(terminal);
+    expect(url.searchParams.get("object_id")).toBe(ready.id);
+    const cursor = url.searchParams.get("cursor");
+    if (!cursor) return page(events.slice(0, 3), "next", true);
+    return page(cursor === "next" ? events.slice(3) : [], "end");
+  });
+  const { history, linked, recovery } = await lookup();
+  expect(history.eventCheck?.changes).toEqual(expect.arrayContaining([
+    expect.stringMatching(/Owner review copy.*ambiguous.*4, 5, 6.*current change proposal/),
+    expect.stringMatching(/Revision 4.*Confirmed.*matches/),
+    expect.stringMatching(/Revision 7.*Provider outcome.*clock.*matches/),
+  ]));
+  expect(linked?.status).toBe("scheduled");
+  expect(recovery).toBeUndefined();
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it("keeps later linked history findings when earlier fields, receipts or provider events disagree", async () => {
+  const { h, lookup, created, ready, video, state } = await linkedHistoryFixture();
+  const canceled = { ...ready, status: "cancelled", free: true, attendance: "cancelled",
+    updated_at: iso(now), outcome: { status: "cancelled", cancel_reasons: ["private-reason"] } };
+  const last = bookingHistoryEvent(5, "booking.cancelled", canceled,
+    { status: "scheduled", attendance: "upcoming", outcome: null });
+  await h.receive(last);
+  await h.t.run(async ({ db }) => {
+    const receipt = (await db.query("calvanaReceipts")
+      .withIndex("by_tenantId_and_eventId", (q) => q.eq("tenantId", h.tenantId).eq("eventId", last.id)).unique())!;
+    await db.patch("calvanaReceipts", receipt._id, { state: "held", reason: "Processing failed. Check the connection and retry." });
+  });
+  const altered = { ...video, data: { previous: { conferencing: null }, object: {
+    ...ready, answers: [{ text: "private-answer", truncated: true }], guest_emails: ["private-guest@example.org"],
+    url_params: { private_key: "private-answer" }, private_field: "private-value",
+  } } };
+  const absent = bookingHistoryEvent(4, "booking.host_joined", ready, null);
+  const before = await recoveryState(h);
+  const current = { ...canceled, prospect: { ...canceled.prospect, last_name: "New" } };
+  stubHistoryCheck(current, created, [altered, absent, last]);
+  const result = await lookup();
+  expect(result.history.eventCheck?.message).toContain("differs from the last event in contact");
+  expect(result.history.eventCheck?.changes).toEqual(expect.arrayContaining([
+    expect.stringMatching(/Revision 3.*incomplete.*previous values differ.*guests.*answers.*source.*other fields.*saved event differs/i),
+    expect.stringMatching(/Revision 4.*missing in Magnus/), expect.stringMatching(/Revision 5.*Canceled.*saved event matches.*processing failed/),
+  ]));
+  expect(JSON.stringify(result.history.eventCheck)).not.toMatch(/private|video became ready|snapshot:|evt_|@example/i);
+  expect(result.cancellation).toBeUndefined();
+  expect(result.recovery).toBeUndefined();
+  expect(await recoveryState(h)).toEqual(before);
+  stubHistoryCheck(canceled, created, [last]);
+  const changes = (await lookup()).history.eventCheck!.changes;
+  expect(changes).toContainEqual(expect.stringMatching(/Revision 3.*missing from Calvana/));
+  expect(changes).toContainEqual(expect.stringMatching(/Revision 5.*numbers skip/));
+  expect(JSON.stringify(changes)).not.toContain(state.receipts[2]._id);
+});
+
+it.each(["admin", "receipt", "slot", "setup"] as const)(
+  "rechecks linked history when the %s changes during the final provider read", async (which) => {
+    const { h, lookup, created, ready, video, state } = await linkedHistoryFixture();
+    const serve = historyResponses(ready, [created, video]);
+    let changed = false;
+    stubCalvana(async (url) => {
+      if (url.searchParams.has("cursor")) {
+        changed = true;
+        await h.t.run(async ({ db }) => {
+          if (which === "admin") await db.patch("users", h.adminId, { isActive: false });
+          if (which === "receipt") await db.patch("calvanaReceipts", state.receipts[2]._id, {
+            body: await seal({ tenantId: h.tenantId, workspaceId }, "event:" + video.id, JSON.stringify(video)),
+          });
+          if (which === "slot") await db.patch("meetings", state.meetings[0]._id, { calvanaConfirmed: true });
+          if (which === "setup") await db.patch("calvanaConnections", h.connectionId, { generation: 2 });
+        });
+        if (which === "admin") return new Response("private", { status: 403 });
+      }
+      return serve(url);
+    });
+    if (which === "admin" || which === "setup") {
+      await expect(lookup()).rejects.toThrow(/active|change|permission/i);
+    } else {
+      expect((await lookup()).history.eventCheck).toMatchObject({
+        verified: false, message: expect.stringMatching(/changed during/), changes: [],
+      });
+    }
+    expect(changed).toBe(true);
+  },
+);
+
+it.each(["workspace", "event count", "bytes", "cursor", "pages", "tail", "denied", "busy"] as const)(
+  "leaves incomplete linked history on hold for %s", async (which) => {
+    const { h, lookup, created, ready, video } = await linkedHistoryFixture();
+    const before = await recoveryState(h);
+    let count = 0;
+    stubCalvana((url) => {
+      if (!url.pathname.endsWith("/events")) return Response.json(ready);
+      count++;
+      switch (which) {
+        case "workspace": return page([{ ...created, workspace_id: "wsp_wrong" }], "end");
+        case "event count": return page(Array(13).fill(video), "end");
+        case "bytes": return page([{ ...created, data: { private: "x".repeat(2 * 1024 * 1024) } }], "end");
+        case "cursor": return page([created], null);
+        case "pages": return page([], "more" + count, true);
+        case "tail": return page(count === 1 ? [created, video] : [video], "end");
+        case "denied": return new Response("private", { status: 403 });
+        case "busy": return new Response("private", { status: 429 });
+      }
+    });
+    const res = await lookup();
+    const issue = which === "busy" ? /busy/ : which === "denied" ? /denied/ : which === "tail" ? /Another event/
+      : which === "event count" || which === "bytes" ? /too large/ : /unavailable/;
+    expect(res.history.eventCheck).toMatchObject({ verified: false, message: expect.stringMatching(issue), changes: [] });
+    expect(res.recovery).toBeUndefined();
+    expect(count).toBe(which === "pages" ? 3 : which === "tail" ? 2 : 1);
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+it("keeps the linked history byte allowance separate from the ordinary receipt projection", async () => {
+  const { h, lookup, created, ready, video } = await linkedHistoryFixture();
+  const large = { ...ready, guest_emails: ["x".repeat(235_000)] };
+  const later = [4, 5, 6].map((n) => bookingHistoryEvent(n, "booking.prospect_joined", large, null));
+  for (const e of later) await h.receive(e);
+  stubHistoryCheck(ready, created, [video, ...later]);
+  const ordinary = await lookup(false);
+  expect(ordinary.history.truncated).toBe(true);
+  const checked = await lookup();
+  expect(checked.history.receipts).toEqual(ordinary.history.receipts);
+  expect(checked.history.eventCheck?.changes).toContainEqual(expect.stringMatching(/Revision 6.*saved event matches/));
+  expect(JSON.stringify(checked.history.eventCheck)).not.toContain("xxxxxxxx");
+});
+
+it("preserves ordinary large booking reads with the linked history flag", async () => {
+  const h = await fixture();
+  const fetch = stubCalvana(() => Response.json({ ...booking, other: "x".repeat(800 * 1024) }));
+  const check = await h.admin.action(api.calvana.bookingCheck.lookup, { id: booking.id, reviewLinkedHistory: true });
+  expect(check.history.eventCheck).toBeUndefined();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it.each(["oversized", "busy"] as const)("handles a linked history booking read safely (%s)", async (scenario) => {
+  const { h, lookup, ready, created, video } = await linkedHistoryFixture();
+  const before = await recoveryState(h);
+  let reads = 0;
+  stubCalvana((url) => {
+    if (url.pathname.endsWith("/events")) return page([created, video], "end");
+    reads++;
+    if (scenario === "oversized") return Response.json({ ...ready, other: "x".repeat(1024 * 1024) });
+    return reads > 1 ? new Response("private", { status: 429 }) : Response.json(ready);
+  });
+  if (scenario === "oversized") await expect(lookup()).rejects.toThrow(/too large/);
+  else expect((await lookup()).history.eventCheck?.message).toContain("busy");
+  expect(reads).toBe(scenario === "oversized" ? 1 : 2);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it.each(["actor", "truncated", "previous", "status", "outcome", "attendance", "free"] as const)(
+  "does not infer automatic video setup from incomplete linked history (%s)", async (which) => {
+    const { lookup, ready, created, video } = await linkedHistoryFixture();
+    const common = which === "truncated" ? { answers: [{ text: "private-answer", truncated: true }] }
+      : which === "actor" || which === "previous" ? {} : { [which]: undefined };
+    const start = { ...created, data: { ...created.data, object: { ...created.data.object, ...common } } };
+    const update = {
+      ...video, actor: which === "actor" ? { ...video.actor, app: "private-app" } : video.actor,
+      data: { object: { ...ready, ...common }, previous: which === "previous" ? null : video.data.previous },
+    };
+    stubHistoryCheck(ready, start, [update]);
+    const check = (await lookup()).history.eventCheck!;
+    expect(check.changes).toContainEqual(expect.stringMatching(/Revision 3.*video.*saved event differs/i));
+    expect(JSON.stringify(check)).not.toMatch(/private|video became ready/i);
+  },
+);
+
+it("bounds the private linked history read and preserves the earlier receipt list on overflow", async () => {
+  const { h, lookup, ready, created, video } = await linkedHistoryFixture();
+  await h.t.run(async ({ db }) => {
+    for (let revision = 4; revision <= 50; revision++) {
+      await db.insert("calvanaReceipts", {
+        tenantId: h.tenantId, workspaceId, subjectId: ready.id, type: "booking.updated", eventId: "evt_more_" + revision,
+        revision, occurredAt: now, receivedAt: now, state: "pending", body: "x".repeat(80_000),
+      });
+    }
+  });
+  const fetch = stubHistoryCheck(ready, created, [video]);
+  const prior = await lookup(false);
+  const checked = await lookup();
+  expect(checked.history.truncated).toBe(true);
+  expect(checked.history.receipts).toEqual(prior.history.receipts);
+  expect(checked.history.eventCheck?.changes).toContainEqual(expect.stringMatching(/Revision 50.*missing/));
+  await h.receive(bookingHistoryEvent(51, "booking.updated", ready, null));
+  fetch.mockClear();
+  const capped = await lookup();
+  expect(capped.history.eventCheck?.message).toContain("too large");
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("keeps linked history private when a closer requests it or the connection has changed", async () => {
+  const { h, lookup, ready, state } = await linkedHistoryFixture();
+  const fetch = stubCalvana(() => Response.json(ready));
+  await expect(h.closer.action(api.calvana.bookingCheck.lookup, {
+    id: ready.id, reviewLinkedHistory: true,
+  })).rejects.toThrow(/permission/i);
+  expect(fetch).not.toHaveBeenCalled();
+  await h.t.run(({ db }) => db.patch("calvanaObjects", state.objects[0]._id, { workspaceId: "wsp_other" }));
+  await expect(lookup()).rejects.toThrow(/changed/i);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
 
 async function canceledBeforeImportHistory({
   copy = true, retainVideo = false, fields = {} as Record<string, unknown>, invalid = "", deferCreation = false,

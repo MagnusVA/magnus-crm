@@ -161,7 +161,7 @@ function Result({ id, zone, receiptId, retry, busy, lock }: {
     let active = true;
     void Promise.resolve().then(() => active ? lookup({
       id, reviewOriginals: true, reviewRouteGaps: true, reviewLegacyCancellation: true,
-      reviewTrackedOriginals: true, reviewElapsedOriginals: true, reviewCancellations: true, reviewReceiptId: receiptId,
+      reviewTrackedOriginals: true, reviewElapsedOriginals: true, reviewCancellations: true, reviewLinkedHistory: true, reviewReceiptId: receiptId,
     }) : undefined).then((value) => {
       if (active && value) setInfo(value);
     }, (e) => {

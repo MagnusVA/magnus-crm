@@ -18,12 +18,13 @@ import { bookingInputs, CHANGED_ROUTE, LATE_BOOKING, OUTSIDE_BOOKING_WINDOW } fr
 import { compareHistory, historyIssue, historyLog, readHistory, retention, sameInvitation, type CancellationProof, type EventCheck, type OriginalProof } from "./bookingHistory";
 import { bookingFields, canonical, checkChange, matchesCancellation } from "./cancellation";
 import { sha256Hex } from "../lib/secretBox";
-import { CalvanaError } from "./client";
+import { CalvanaError, CalvanaResponseTooLarge } from "./client";
 import { CALVANA_EVENT_TYPES, parseCalvanaBooking, type CalvanaBooking } from "./events";
 import { objectState, recordApplied, resumeQueue } from "./inbox";
 import { originalImport, reviewPerson } from "./inboxQueue";
 import { legacyProof, type LegacyProof } from "./legacyCancellation";
 import { checkLegacyRoute } from "./legacyRoute";
+import { compareLinkedHistory, linkedLog, linkedState, readLinkedHistory } from "./linkedHistory";
 import { noInstagramQuestion } from "./routeHistory";
 import { sameSlot } from "./sync";
 import type { BookingTimeExclusion } from "./trackedCredit";
@@ -498,12 +499,28 @@ async function readCase(ctx: QueryCtx, args: ComparisonInput & {
   return { s, b, ...await compare(ctx, s, b, data, args.others, args.log, args.legacy, args.reviewReceiptId) };
 }
 
+// Only an already linked schedule copy with an outstanding change needs
+// the private receipt scan. Capture its state before any provider reads.
+export const lookupSource = internalQuery({
+  args: { id: v.string(), reviewLinkedHistory: v.optional(v.boolean()) },
+  handler: async (ctx, { id, reviewLinkedHistory }) => {
+    const { conn, actor, version } = await scope(ctx);
+    const state = reviewLinkedHistory ? await linkedState(ctx, conn, id) : undefined;
+    return { conn, actor, version, stamp: state?.stamp, capped: state?.capped };
+  },
+});
+
 export const verify = internalQuery({
   args: { ...comparison, others: v.optional(schedule), log: v.optional(historyLog),
+    linkedLog: v.optional(linkedLog),
     reviewReceiptId: v.optional(v.id("calvanaReceipts")),
     legacy: v.optional(v.union(v.literal("inspect"), legacyProof)) },
   handler: async (ctx, args) => {
-    const { details, forms, needsLog, invitation } = await readCase(ctx, args);
+    const { s, b, details, forms, needsLog, invitation } = await readCase(ctx, args);
+    if (args.linkedLog) {
+      if (!details.linked || details.recovery || details.cancellation || needsLog) throw changed();
+      details.history.eventCheck = await compareLinkedHistory(ctx, s.conn, b, args.linkedLog);
+    }
     // Only the first internal check needs sealed copies for enrichment.
     return { details, needsLog, invitation, forms: args.others === undefined ? forms : [] };
   },
@@ -541,16 +558,21 @@ export const lookup = action({
   args: { id: v.string(), reviewOriginals: v.optional(v.boolean()), reviewRouteGaps: v.optional(v.boolean()),
     reviewLegacyCancellation: v.optional(v.boolean()), reviewTrackedOriginals: v.optional(v.boolean()),
     reviewElapsedOriginals: v.optional(v.boolean()), reviewCancellations: v.optional(v.boolean()),
+    reviewLinkedHistory: v.optional(v.boolean()),
     reviewReceiptId: v.optional(v.id("calvanaReceipts")) },
   handler: async (ctx, { id: idText, reviewOriginals, reviewRouteGaps, reviewLegacyCancellation,
-    reviewTrackedOriginals, reviewElapsedOriginals, reviewCancellations, reviewReceiptId }): Promise<Comparison> => {
+    reviewTrackedOriginals, reviewElapsedOriginals, reviewCancellations, reviewLinkedHistory, reviewReceiptId }): Promise<Comparison> => {
     await requireIdentity(ctx);
     const id = idText.trim();
     if (!/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id)) throw new ConvexError("Enter a Calvana booking ID.");
-    const { conn, actor, version } = await ctx.runQuery(internal.calvana.upcoming.source, {});
+    const { conn, actor, version, stamp, capped } = await ctx.runQuery(
+      internal.calvana.bookingCheck.lookupSource, { id, reviewLinkedHistory });
     const path = "/bookings/" + encodeURIComponent(id);
-    const currentBooking = (refresh = false) => request(ctx, conn, path, { history: true }).catch(async (error: unknown) => {
+    const currentBooking = (refresh = false) => request(ctx, conn, path, {
+      history: true, maxResponseBytes: stamp ? 1024 * 1024 : undefined,
+    }).catch(async (error: unknown) => {
       await recheckAccess(ctx, { actor, conn, version });
+      if (error instanceof CalvanaResponseTooLarge) throw new ConvexError(historyIssue("large"));
       if (error instanceof CalvanaError && error.status === 404)
         throw new ConvexError("Calvana could not find that booking in this workspace.");
       if (refresh && error instanceof CalvanaError && [401, 403, 429].includes(error.status)) throw error;
@@ -558,9 +580,29 @@ export const lookup = action({
     });
     const item = await currentBooking();
     const input = { ...actor, id, version, approvedAt: conn.approvedAt, raw: JSON.stringify(item), reviewReceiptId };
+    if (stamp && new TextEncoder().encode(input.raw).length > 768 * 1024) {
+      await recheckAccess(ctx, { actor, conn, version });
+      throw new ConvexError(historyIssue("large"));
+    }
     let log: typeof historyLog.type | undefined;
     const initial = await firstCheck(ctx, input, !!reviewLegacyCancellation);
     let checked = initial.checked;
+    if (stamp) {
+      if (!checked.details.linked || checked.needsLog || checked.details.cancellation || checked.details.recovery) throw changed();
+      if (capped) {
+        checked.details.history.eventCheck = { verified: false, message: historyIssue("large"), changes: [] };
+        return checked.details;
+      }
+      const linked = await readLinkedHistory(ctx, conn, id, stamp, () => currentBooking(true))
+        .catch(async (error: unknown) => {
+          await recheckAccess(ctx, { actor, conn, version });
+          throw error;
+        });
+      const final = await ctx.runQuery(internal.calvana.bookingCheck.verify, {
+        ...input, raw: linked.raw ?? input.raw, linkedLog: linked.log,
+      });
+      return final.details;
+    }
     if (checked.needsLog) {
       const history = await readHistory(ctx, conn, id, () => currentBooking(true));
       log = history.log;
