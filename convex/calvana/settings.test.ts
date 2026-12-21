@@ -1,14 +1,18 @@
 import { registerComponents } from "../../tests/bookingHarness";
 import { createHmac } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
+import { getFunctionName } from "convex/server";
 import { convexTest } from "convex-test";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api, internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
+import type { ActionCtx } from "../_generated/server";
 import { requireNewBooking } from "../lib/bookingProvider";
 import { SYSTEM_ADMIN_ORG_ID } from "../lib/constants";
 import schema from "../schema";
 import { convexTestModules } from "../test.setup";
 import { open } from "./api";
+import { inspectCatalog } from "./connections";
 import type { BookingProvider, Mappings } from "./schema";
 
 const NOW = Date.parse("2026-12-11T12:00:00Z");
@@ -942,6 +946,245 @@ it("detects loss of submissions scope and replays retained events after access i
     { eventId: retained.id, type: retained.type, subjectId: "sub_retained", fromLog: true },
   ]);
   expect((await f.connection())?.syncCursor).toBe("replayed");
+});
+
+const refreshCheckpoint = {
+  syncCursor: "event-tail",
+  syncSince: NOW - 5,
+  snapshotCursor: "snapshot-tail",
+  snapshotSince: NOW - 4,
+  snapshotStartedAt: NOW - 3,
+};
+const reserveName = getFunctionName(internal.calvana.api.reserve);
+const updateCatalogName = getFunctionName(internal.calvana.connections.updateCatalog);
+const cooldownName = getFunctionName(internal.calvana.api.waitUntilReset);
+
+async function refreshFixture() {
+  const f = await fixture();
+  const remote = fakeCalvana();
+  await f.connect();
+  expect(await deliver(f.t, remote.endpoints[0])).toBe(204);
+  await f.activateCloser();
+  await f.save();
+  const conn = (await f.connection())!;
+  await f.t.run(({ db }) => db.patch("calvanaConnections", conn._id, refreshCheckpoint));
+  vi.setSystemTime(NOW + 1000);
+  remote.fetch.mockClear();
+  return { f, remote, conn: { ...conn, ...refreshCheckpoint } };
+}
+
+function runInspection(
+  f: Fixture,
+  conn: Doc<"calvanaConnections">,
+  wrapMutation: (runMutation: ActionCtx["runMutation"]) => ActionCtx["runMutation"],
+) {
+  return f.t.action((ctx) =>
+    inspectCatalog({ ...ctx, runMutation: wrapMutation(ctx.runMutation) }, conn),
+  );
+}
+
+async function expectUnchangedRefresh(f: Fixture) {
+  const {
+    checkedAt, lastGoodCatalogAt, error, approvedAt, syncCursor, syncSince,
+    snapshotCursor, snapshotSince, snapshotStartedAt,
+  } = (await f.connection())!;
+  expect({ checkedAt, lastGoodCatalogAt, error, approvedAt, syncCursor, syncSince,
+    snapshotCursor, snapshotSince, snapshotStartedAt }).toEqual({
+    checkedAt: NOW, lastGoodCatalogAt: NOW, error: undefined, approvedAt: NOW, ...refreshCheckpoint,
+  });
+  expect((await f.status()).calvana?.ready).toBe(true);
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => { resolve = settle; });
+  return { promise, resolve };
+}
+
+it("reports a denied catalog read during initial setup without waiting for slow siblings", async () => {
+  const f = await fixture();
+  const remote = fakeCalvana();
+  const read = remote.fetch.getMockImplementation()!;
+  const slow = deferred<Response>();
+  remote.fetch.mockImplementation((input, init) => {
+    if (input.includes("/v1/members")) return slow.promise;
+    if (input.includes("/v1/forms")) return Promise.resolve(Response.json({ code: "insufficient_scope" }, { status: 403 }));
+    return read(input, init);
+  });
+  try {
+    await expect(f.connect()).rejects.toThrow("insufficient_scope");
+  } finally {
+    slow.resolve(Response.json({ code: "unavailable" }, { status: 503 }));
+  }
+  expect(await f.connection()).toBeNull();
+});
+
+it("serializes refresh reservations while GETs and catalog paging overlap", async () => {
+  const { f, remote, conn } = await refreshFixture();
+  const providerFetch = remote.fetch.getMockImplementation()!;
+  const workspace = deferred<Response>();
+  const formsPages: (string | null)[] = [];
+  remote.fetch.mockImplementation((input, init) => {
+    const url = new URL(input);
+    if (url.pathname === "/v1/workspace") return workspace.promise;
+    if (url.pathname !== "/v1/forms") return providerFetch(input, init);
+    const cursor = url.searchParams.get("cursor");
+    formsPages.push(cursor);
+    return Promise.resolve(Response.json({
+      data: [cursor ? { ...remote.form, id: "frm_page_two" } : remote.form],
+      has_more: !cursor,
+      next_cursor: cursor ? null : "next-form",
+    }));
+  });
+  let active = 0;
+  let peak = 0;
+  let reservations = 0;
+  const result = runInspection(f, conn, (runMutation) => async (ref, ...args) => {
+    if (getFunctionName(ref) !== reserveName) return runMutation(ref, ...args);
+    reservations++;
+    peak = Math.max(peak, ++active);
+    try {
+      return await runMutation(ref, ...args);
+    } finally {
+      active--;
+    }
+  }).then(() => null, (error: unknown) => error);
+  try {
+    await vi.waitFor(() => {
+      expect(remote.fetch.mock.calls.some(([url]) => new URL(url).pathname === "/v1/workspace")).toBe(true);
+      expect(formsPages).toEqual([null, "next-form"]);
+    });
+  } finally {
+    workspace.resolve(Response.json(remote.workspace));
+    await result;
+  }
+  expect(await result).toBeNull();
+  expect(peak).toBe(1);
+  expect(reservations).toBe(remote.fetch.mock.calls.length);
+  expect((await f.connection())?.catalog.forms.map(({ id }) => id)).toEqual(["frm_strategy", "frm_page_two"]);
+});
+
+it.each([reserveName, updateCatalogName, cooldownName])(
+  "keeps the verified connection and checkpoints when %s fails during refresh",
+  async (failure) => {
+    const { f, remote, conn } = await refreshFixture();
+    const cooldown = failure === cooldownName;
+    if (cooldown) {
+      const providerFetch = remote.fetch.getMockImplementation()!;
+      remote.fetch.mockImplementation(async (input, init) =>
+        new URL(input).pathname === "/v1/bookings"
+          ? Response.json({ code: "rate_limited" }, { status: 429, headers: { "Retry-After": "3" } })
+          : providerFetch(input, init),
+      );
+    }
+    let injected = 0;
+    const writes: ("catalog" | "error")[] = [];
+    const result = runInspection(f, conn, (runMutation) => async (ref, ...args) => {
+      const name = getFunctionName(ref);
+      const savesCatalog = args[0] && "catalog" in args[0];
+      if (name === updateCatalogName) writes.push(savesCatalog ? "catalog" : "error");
+      if (name === failure && (name !== updateCatalogName || savesCatalog)) {
+        injected++;
+        throw new Error("Refresh mutation failed");
+      }
+      return runMutation(ref, ...args);
+    });
+    if (cooldown) await expect(result).rejects.toThrow("Calvana is busy. Try again in 3s.");
+    else await expect(result).rejects.toThrow();
+    expect(injected).toBeGreaterThan(0);
+    expect(writes).toEqual(failure === updateCatalogName ? ["catalog"] : []);
+    await expectUnchangedRefresh(f);
+  },
+);
+
+it.each([
+  { problem: "disabled endpoint", transientFirst: true },
+  { problem: "disabled endpoint", transientFirst: false },
+  { problem: "403", transientFirst: true },
+  { problem: "403", transientFirst: false },
+])("persists $problem with concurrent 503 (503 first $transientFirst)", async ({
+  problem, transientFirst,
+}) => {
+  const { f, remote, conn } = await refreshFixture();
+  const transient = deferred<void>();
+  const configuration = deferred<void>();
+  const endpoint = problem === "disabled endpoint";
+  if (endpoint) remote.endpoints[0].enabled = false;
+  const target = endpoint ? "/v1/webhook_endpoints/" + conn.endpointId : "/v1/submissions";
+  const providerFetch = remote.fetch.getMockImplementation()!;
+  const dispatched = new Set<string>();
+  remote.fetch.mockImplementation(async (input, init) => {
+    const path = new URL(input).pathname;
+    dispatched.add(path);
+    if (path === "/v1/bookings") {
+      await transient.promise;
+      return Response.json({ code: "unavailable" }, { status: 503 });
+    }
+    if (path === target) {
+      await configuration.promise;
+      if (!endpoint) return Response.json({ code: "insufficient_scope" }, { status: 403 });
+    }
+    return providerFetch(input, init);
+  });
+  const result = f.admin.action(connections.refresh).then(() => null, (error: unknown) => error);
+  try {
+    await vi.waitFor(() => {
+      expect(dispatched.has("/v1/bookings")).toBe(true);
+      expect(dispatched.has(target)).toBe(true);
+    });
+    (transientFirst ? transient : configuration).resolve();
+    await setImmediate();
+  } finally {
+    transient.resolve();
+    configuration.resolve();
+    await result;
+  }
+  expect(await result).toMatchObject({
+    message: expect.stringContaining(endpoint ? "Restore the Calvana endpoint" : "insufficient_scope"),
+  });
+  expect((await f.connection())?.error).toBe(endpoint ? "configuration_changed" : "insufficient_scope");
+  expect((await f.status()).calvana?.ready).toBe(false);
+});
+
+it.each(["503", "network"])("checks remaining permissions after an early %s", async (failure) => {
+  const { f, remote, conn } = await refreshFixture();
+  remote.scopes.submissionsRead = false;
+  const providerFetch = remote.fetch.getMockImplementation()!;
+  const first = deferred<void>();
+  remote.fetch.mockImplementation(async (input, init) => {
+    if (new URL(input).pathname !== "/v1/workspace") return providerFetch(input, init);
+    first.resolve();
+    if (failure === "network") throw new TypeError("Network unavailable");
+    return Response.json({ code: "unavailable" }, { status: 503 });
+  });
+  let reservations = 0;
+  const result = runInspection(f, conn, (runMutation) => async (ref, ...args) => {
+    if (getFunctionName(ref) === reserveName && ++reservations === 2) {
+      await first.promise;
+      await setImmediate();
+    }
+    return runMutation(ref, ...args);
+  });
+  await expect(result).rejects.toThrow("insufficient_scope");
+  expect((await f.connection())?.error).toBe("insufficient_scope");
+  expect(remote.fetch.mock.calls.filter(([url]) => url.includes("/v1/workspace"))).toHaveLength(1);
+});
+
+it.each(["catalog", "credentials"])("fails closed on malformed Calvana %s", async (malformed) => {
+  const { f, remote, conn } = await refreshFixture();
+  if (malformed === "catalog") {
+    const providerFetch = remote.fetch.getMockImplementation()!;
+    remote.fetch.mockImplementation(async (input, init) =>
+      new URL(input).pathname === "/v1/forms"
+        ? Response.json({ data: [null], has_more: false, next_cursor: null })
+        : providerFetch(input, init),
+    );
+  } else {
+    await f.t.run(({ db }) => db.patch("calvanaConnections", conn._id, { key: "malformed-fixture" }));
+  }
+  await expect(f.admin.action(connections.refresh)).rejects.toThrow();
+  expect((await f.connection())?.error).toBe("configuration_changed");
+  expect((await f.status()).calvana?.ready).toBe(false);
 });
 
 it("fences a pending signed callback when its tenant is suspended", async () => {

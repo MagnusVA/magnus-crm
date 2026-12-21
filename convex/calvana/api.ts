@@ -4,6 +4,7 @@ import { internal } from "../_generated/api";
 import { env, internalMutation, type ActionCtx } from "../_generated/server";
 import { openSecret, sealSecret } from "../lib/secretBox";
 import { getCalvana } from "../lib/bookingProvider";
+import { log } from "../lib/observability/log";
 import { CalvanaError, calvanaRequest } from "./client";
 
 type Scope = { tenantId: Id<"tenants">; workspaceId: string };
@@ -57,16 +58,21 @@ export const reserve = internalMutation({
       throw new ConvexError("Booking connection changed. Refresh and try again.");
     }
     const now = Date.now();
+    const find = (name: string) => ctx.db.query("calvanaBudgets")
+      .withIndex("by_tenantId_and_name", (q) => q.eq("tenantId", args.tenantId).eq("name", name))
+      .unique();
     const all = await Promise.all(
       limits(args.bucket).map(async ([name, max, window]) => {
-        const row = await ctx.db
-          .query("calvanaBudgets")
-          .withIndex("by_tenantId_and_name", (q) => q.eq("tenantId", args.tenantId).eq("name", name))
-          .unique();
+        // Provider resets and our per-request counters have independent
+        // clocks. An early reset must not refill an existing local window.
+        const [row, cooldown] = await Promise.all([
+          find(name), name.includes("/") ? null : find(name + "/cooldown"),
+        ]);
         const current = row && row.resetAt > now ? row : null;
         return {
           row,
           name,
+          cooldown: cooldown?.resetAt ?? 0,
           count: (current?.count ?? 0) + 1,
           // Optional booking comparisons share these exact counters with sync
           // and scheduling. Leave the last 10% of both read windows for live work.
@@ -75,8 +81,8 @@ export const reserve = internalMutation({
         };
       }),
     );
-    const blocked = all.find((r) => r.count > r.max);
-    if (blocked) return blocked.resetAt - now;
+    const blockedUntil = Math.max(...all.map((r) => Math.max(r.cooldown, r.count > r.max ? r.resetAt : 0)));
+    if (blockedUntil > now) return blockedUntil - now;
     for (const { row, name, count, resetAt } of all) {
       if (row) await ctx.db.patch("calvanaBudgets", row._id, { count, resetAt });
       else await ctx.db.insert("calvanaBudgets", { tenantId: args.tenantId, name, count, resetAt });
@@ -86,26 +92,72 @@ export const reserve = internalMutation({
 });
 
 export const waitUntilReset = internalMutation({
-  args: { ...budgetArgs, delayMs: v.number() },
-  handler: async (ctx, { tenantId, bucket, generation, delayMs }) => {
+  args: { ...budgetArgs, delayMs: v.number(), observedAt: v.optional(v.number()) },
+  handler: async (ctx, { tenantId, bucket, generation, delayMs, observedAt }) => {
     if ((await getCalvana(ctx, tenantId))?.generation !== generation) return;
+    const name = bucket + "/cooldown";
     const row = await ctx.db
       .query("calvanaBudgets")
-      .withIndex("by_tenantId_and_name", (q) => q.eq("tenantId", tenantId).eq("name", bucket))
+      .withIndex("by_tenantId_and_name", (q) => q.eq("tenantId", tenantId).eq("name", name))
       .unique();
-    if (row)
-      await ctx.db.patch("calvanaBudgets", row._id, {
-        count: Number.MAX_SAFE_INTEGER,
-        resetAt: Date.now() + Math.max(1000, delayMs),
-      });
+    const resetAt = (observedAt ?? Date.now()) + Math.max(1000, delayMs);
+    if (resetAt <= Date.now() || (row && row.resetAt >= resetAt)) return;
+    if (row) await ctx.db.patch("calvanaBudgets", row._id, { resetAt });
+    else await ctx.db.insert("calvanaBudgets", { tenantId, name, count: 0, resetAt });
   },
 });
+
+// Each inspection owns one queue. Only the budget mutations share a turn;
+// the provider reads can run together, including later pages of a catalog.
+export class CatalogReservations {
+  private tail = Promise.resolve();
+  private stopped = false;
+  private readonly deadline = Date.now() + 60_000;
+  retries = 0;
+
+  stop() {
+    this.stopped = true;
+  }
+
+  take(reserve: () => Promise<number>) {
+    const result = this.tail.then(async () => {
+      for (let attempt = 0; ; attempt++) {
+        if (this.stopped || Date.now() >= this.deadline) throw new ReservationError();
+        try {
+          const delay = await reserve();
+          if (delay) this.stop();
+          return delay;
+        } catch (error) {
+          // Convex exposes exhausted write conflicts as plain errors. An
+          // unrecognized failure waits for the next refresh. No GET has run.
+          if (attempt >= 2 || error instanceof ConvexError || !(error instanceof Error) ||
+              !error.message.includes("changed while this mutation was being run")) {
+            throw new ReservationError(error);
+          }
+          this.retries++;
+          await new Promise((resolve) => setTimeout(resolve, (attempt + 1) * 50 + Math.random() * 50));
+        }
+      }
+    });
+    this.tail = result.then(() => undefined, () => this.stop());
+    return result;
+  }
+}
+
+export class ReservationError extends Error {
+  constructor(readonly original?: unknown) {
+    super("Catalog read reservation interrupted");
+  }
+}
 
 export async function request(
   ctx: ActionCtx,
   conn: Doc<"calvanaConnections">,
   path: string,
-  { history, ...options }: NonNullable<Parameters<typeof calvanaRequest>[2]> & { history?: boolean } = {},
+  { history, catalog, ...options }: NonNullable<Parameters<typeof calvanaRequest>[2]> & {
+    history?: boolean;
+    catalog?: CatalogReservations;
+  } = {},
 ): Promise<unknown> {
   const bucket: Bucket =
     path.endsWith("/availability") || path.endsWith("/route")
@@ -118,22 +170,43 @@ export async function request(
             ? "book"
             : "write";
   const args = { tenantId: conn.tenantId, generation: conn.generation, bucket };
-  const delay = await ctx.runMutation(internal.calvana.api.reserve, { ...args, history });
+  const take = () => ctx.runMutation(internal.calvana.api.reserve, { ...args, history });
+  const delay = catalog && bucket === "read" ? await catalog.take(take) : await take();
   if (delay) throw new CalvanaError(429, "rate_limited", delay);
-  const block = (delayMs: number) =>
-    ctx.runMutation(internal.calvana.api.waitUntilReset, { ...args, delayMs });
+  let cooldown = 0;
   try {
     return await calvanaRequest(await open(conn, "key", conn.key), path, {
       ...options,
-      onRateLimit: async ({ remaining, resetAfterMs }) => {
-        if (remaining === 0) await block(resetAfterMs);
+      onRateLimit: ({ remaining, resetAfterMs }) => {
+        if (remaining === 0) {
+          catalog?.stop();
+          cooldown = Math.max(1000, resetAfterMs);
+        }
       },
     });
   } catch (error) {
     if (error instanceof CalvanaError && error.status === 429) {
-      await block(error.retryAfterMs ?? 1000 + Math.floor(1000 * Math.random()));
+      catalog?.stop();
+      cooldown = Math.max(cooldown, error.retryAfterMs ?? 1000 + Math.floor(1000 * Math.random()), 1000);
+      throw new CalvanaError(429, error.code, cooldown);
     }
     throw error;
+  } finally {
+    // RateLimit and Retry-After can describe the same response. Save the
+    // longer delay once. A bookkeeping failure must never replay an HTTP write.
+    if (cooldown) {
+      const limit = { ...args, delayMs: cooldown, observedAt: Date.now() };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await ctx.runMutation(internal.calvana.api.waitUntilReset, limit);
+          break;
+        } catch (error) {
+          if (attempt === 0 && !(error instanceof ConvexError)) continue;
+          log.warn("calvana.cooldown", { tenantId: conn.tenantId, bucket, reason: "save_failed" });
+          break;
+        }
+      }
+    }
   }
 }
 

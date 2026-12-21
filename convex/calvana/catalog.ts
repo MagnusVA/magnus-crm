@@ -46,12 +46,12 @@ const form = z.object({
   ),
 });
 
-async function pages(read: Read, path: string) {
-  const rows: unknown[] = [];
+async function pages<T>(read: Read, path: string, schema: z.ZodType<T>) {
+  const rows: T[] = [];
   let cursor: string | undefined;
   for (let i = 0; i < 20; i++) {
     const page = list.parse(await read(path, { cursor, limit: 100 }));
-    rows.push(...page.data);
+    for (const row of page.data) rows.push(schema.parse(row));
     if (!page.has_more) return rows;
     if (!page.next_cursor || page.next_cursor === cursor) break;
     cursor = page.next_cursor;
@@ -84,35 +84,48 @@ export function hostedLink(value: string, prefills: ReadonlySet<string> = new Se
   return url.origin + url.pathname + url.search;
 }
 
-export async function readCatalog(read: Read): Promise<Catalog> {
-  const [members, calendars, forms] = await Promise.all(
-    ["/members", "/calendars", "/forms"].map((path) => pages(read, path)),
-  );
+async function lists(read: Read, onFailure?: (error: unknown) => void) {
+  const requests = [
+    pages(read, "/members", member),
+    pages(read, "/calendars", calendar),
+    pages(read, "/forms", form),
+  ] as const;
+  if (!onFailure) return Promise.all(requests);
+  // Report each failure to the refresh as it happens. Let the other lists
+  // settle so a timeout cannot hide a provider denial.
+  const report = (error: unknown): never => {
+    onFailure(error);
+    throw error;
+  };
+  const [members, calendars, forms] = await Promise.allSettled([
+    requests[0].catch(report), requests[1].catch(report), requests[2].catch(report),
+  ]);
+  if (members.status === "rejected") throw members.reason;
+  if (calendars.status === "rejected") throw calendars.reason;
+  if (forms.status === "rejected") throw forms.reason;
+  return [members.value, calendars.value, forms.value] as const;
+}
+
+export async function readCatalog(read: Read, onFailure?: (error: unknown) => void): Promise<Catalog> {
+  const [members, calendars, forms] = await lists(read, onFailure);
   const snapshot: Catalog = {
-    members: members.map((row) => {
-      const m = member.parse(row);
-      return {
-        id: m.id,
-        name: m.name,
-        email: m.email,
-        active: m.active,
-        takesCalls: m.takes_calls,
-        pickable: m.pickable,
-      };
-    }),
-    calendars: calendars.map((row) => {
-      const c = calendar.parse(row);
-      return {
-        id: c.id,
-        name: c.name,
-        active: c.active,
-        health: c.health?.state,
-        duration: c.duration_minutes,
-        hosts: c.hosts.map((h) => h.member.id).sort(),
-      };
-    }),
-    forms: forms.map((row) => {
-      const f = form.parse(row);
+    members: members.map((m) => ({
+      id: m.id,
+      name: m.name,
+      email: m.email,
+      active: m.active,
+      takesCalls: m.takes_calls,
+      pickable: m.pickable,
+    })),
+    calendars: calendars.map((c) => ({
+      id: c.id,
+      name: c.name,
+      active: c.active,
+      health: c.health?.state,
+      duration: c.duration_minutes,
+      hosts: c.hosts.map((h) => h.member.id).sort(),
+    })),
+    forms: forms.map((f) => {
       const prefills = new Set(
         f.questions.flatMap((q) => (q.prefill_key ? [q.prefill_key.toLowerCase()] : [])),
       );
@@ -312,6 +325,7 @@ export function needsApproval(old: Doc<"calvanaConnections">, next: Catalog) {
   );
 }
 
+export const CATALOG_REFRESH_INTERVAL = 10 * 60_000;
 export const CATALOG_TTL = 20 * 60_000;
 export function approved(conn: Doc<"calvanaConnections"> | null, now = Date.now()) {
   return (
