@@ -11,9 +11,9 @@ import {
 } from "./bookingHistory";
 import { bookingFields, canonical, deliveryDigest } from "./cancellation";
 import { CalvanaError, CalvanaResponseTooLarge } from "./client";
-import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking, type CalvanaEvent } from "./events";
+import { parseCalvanaBooking, parseCalvanaEvent, repeatedContactEmail, type CalvanaBooking, type CalvanaEvent } from "./events";
 import { objectState } from "./inbox";
-import { contactFormDigest, contactFormIssue, repeatedContactEmail } from "./linkedContact";
+import { contactFormDigest, contactFormIssue } from "./linkedContact";
 import { page, snapshotHash } from "./sync";
 
 type Connection = Doc<"calvanaConnections">;
