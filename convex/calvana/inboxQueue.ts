@@ -10,6 +10,7 @@ type Receipt = Doc<"calvanaReceipts">;
 type Tenant = Id<"tenants">;
 export const historyAge = 24 * 60 * 60_000;
 export const originalImport = "Untracked call. Retry to verify and import the current booking without sending invitations.";
+export const reviewPerson = "Check this booking against the existing person before importing.";
 const attention = ["events", "owner", "recent", "reviewed", "unknown", "incomplete", "waiting"] as const;
 type Group = (typeof attention)[number] | "history";
 const group = v.union(...[...attention, "history" as const].map((key) => v.literal(key)));
@@ -117,12 +118,17 @@ export async function inboxSummary(ctx: QueryCtx, tenantId: Tenant, owner: boole
   };
 }
 
-export function optionalImport(row: Receipt, cutoff: number) {
+export function optionalImport(row: Receipt, cutoff: number, individual = false) {
+  // A generic retry from an old tab may have discovered the person first.
+  // Preserve that review trail. Only a new, individual approval may use it.
+  const handedOff = individual && row.reason === reviewPerson && !!row.reviewedBy && row.reviewedAt !== undefined;
+  const untouched = row.reason === originalImport && !row.reviewedBy && row.reviewedAt === undefined && !row.attempts;
   const p = row.proposal;
   return row.state === "held" && row.baseline && row.type === "booking.snapshot" &&
-    row.revision === -1 && row.reason === originalImport && !!row.snapshotHash && !!row.bindingHash &&
+    row.revision === -1 && (handedOff || untouched) &&
+    !!row.snapshotHash && !!row.bindingHash &&
     !row.body && !row.identityKey && !row.waitingFor && !row.meetingId && !row.coveredBy &&
-    !row.reviewedBy && row.reviewedAt === undefined && !row.attempts && p?.requiresOwner === false &&
+    p?.requiresOwner === false &&
     !p.fromId && p.status === "scheduled" && p.after !== undefined && p.after > 0 && p.after < cutoff;
 }
 

@@ -1,7 +1,7 @@
 import { ConvexError, v, type ObjectType } from "convex/values";
 import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
-import { action, internalMutation, internalQuery, type ActionCtx, type QueryCtx } from "../_generated/server";
+import { action, internalMutation, internalQuery, type ActionCtx, type MutationCtx, type QueryCtx } from "../_generated/server";
 import { isInternalUtm } from "../lib/attribution/resolveAttribution";
 import { getCalvana, requireBookingAdmin, selectedProvider } from "../lib/bookingProvider";
 import { readLiveQueryRows } from "../lib/liveQueryBounds";
@@ -12,14 +12,14 @@ import { requireIdentity } from "../requireIdentity";
 import { open, providerError, request } from "./api";
 import { inspectBookingIdentity } from "../leads/identityResolution";
 import { blockedReason } from "../pipeline/blocked";
-import { bookingInputs, OUTSIDE_BOOKING_WINDOW, safeTags } from "./bookings";
+import { bookingInputs, OUTSIDE_BOOKING_WINDOW, safeTags, type ReviewedTarget } from "./bookings";
 import { approved, roster, routeIssue } from "./catalog";
 import { CalvanaError } from "./client";
 import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking } from "./events";
 import { objectState } from "./inbox";
 import { optionalImport, outstandingCreate } from "./inboxQueue";
-import { routeStillMatches, setupAt } from "./routeHistory";
-import { page } from "./sync";
+import { firstCalvanaActivation, routeStillMatches, setupAt } from "./routeHistory";
+import { adoptSnapshot, page } from "./sync";
 
 type Row = {
   id: string;
@@ -57,22 +57,7 @@ export async function scope(ctx: QueryCtx, expected?: ObjectType<typeof connecti
       expected.workspaceId !== conn.workspaceId || expected.generation !== conn.generation)) {
     throw new ConvexError("The Calvana connection changed. Check upcoming calls again.");
   }
-  // A switch *back* to Calvana must never bring ordinary live calls into this import.
-  const first = await ctx.db.query("bookingProviderChanges")
-    .withIndex("by_tenantId_and_reason_and_changedAt", (q) =>
-      q.eq("tenantId", tenant._id).eq("reason", "switch")).first();
-  let cutover = conn.connectedAt;
-  if (first?.previous === "calendly" && first.selected === "calvana") {
-    cutover = first.changedAt;
-  } else {
-    // Onboarding selects Calvana when the webhook verifies, after setup started.
-    // A later key replacement leaves the selection unchanged.
-    const initial = await ctx.db.query("bookingProviderChanges")
-      .withIndex("by_tenantId_and_reason_and_changedAt", (q) =>
-        q.eq("tenantId", tenant._id).eq("reason", "connection")).first();
-    if (initial?.previous === "calendly" && initial.selected === "calvana" &&
-        (!first || initial.changedAt <= first.changedAt)) cutover = initial.changedAt;
-  }
+  const cutover = await firstCalvanaActivation(ctx, conn);
   return {
     conn, setup, version: tenant.bookingProviderVersion ?? 0, cutover,
     actor: { tenantId: tenant._id, userId, workspaceId: conn.workspaceId, generation: conn.generation },
@@ -88,9 +73,9 @@ export const source = internalQuery({
   },
 });
 
-async function queued(ctx: QueryCtx, tenantId: Id<"tenants">, b: CalvanaBooking) {
-  const emailKey = await holdKeyFor(tenantId, b.prospect?.email);
-  const phone = b.prospect?.phone && normalizePhone(b.prospect.phone);
+export async function queued(ctx: QueryCtx, tenantId: Id<"tenants">, email?: string, rawPhone?: string) {
+  const emailKey = await holdKeyFor(tenantId, email);
+  const phone = rawPhone && normalizePhone(rawPhone);
   const key = emailKey ?? (phone && await sha256Hex(tenantId + ":" + phone));
   if (!key) return true;
   if (emailKey && await ctx.db.query("webhookDeliveries")
@@ -164,7 +149,8 @@ export function rejectedBooking(error: unknown) {
     return workerIssue(error.data.slice(6));
 }
 
-async function personIssue(ctx: QueryCtx, conn: Scope["conn"], b: CalvanaBooking, route: Scope["setup"]["forms"][number] | undefined) {
+async function personIssue(ctx: QueryCtx, conn: Scope["conn"], b: CalvanaBooking,
+  route: Scope["setup"]["forms"][number] | undefined, reviewedLead?: Id<"leads">) {
   const { tenantId } = conn;
   const prospectId = b.prospect!.id;
   try {
@@ -174,7 +160,9 @@ async function personIssue(ctx: QueryCtx, conn: Scope["conn"], b: CalvanaBooking
     const { match, conflicts, withholdPhone, potentialDuplicateLeadId } = await inspectBookingIdentity(ctx, identity);
     if (conflicts?.length) return issues.conflict;
     if (withholdPhone) return issues.withheld;
-    if (match) return match.via === "social_handle" ? issues.instagram : issues[match.via];
+    if (reviewedLead) {
+      if (match?.lead._id !== reviewedLead) return issues.conflict;
+    } else if (match) return match.via === "social_handle" ? issues.instagram : issues[match.via];
     if (potentialDuplicateLeadId) return issues.similar;
   } catch (error) {
     const issue = rejectedBooking(error);
@@ -196,7 +184,8 @@ async function personIssue(ctx: QueryCtx, conn: Scope["conn"], b: CalvanaBooking
   if (related.rows.some((r) => r.leadId || r.meetingId)) return issues.prospect;
 }
 
-async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking): Promise<Candidate | null> {
+export async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking,
+  reviewedLead?: Id<"leads">): Promise<Candidate | null> {
   const { conn, setup, version, cutover, actor } = s;
   const { tenantId } = conn;
   const { id, startAt, bookedAt, prospect } = b;
@@ -243,8 +232,10 @@ async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking): Promise<Candi
   // Older times can already have passed after a move. Eligibility depends
   // on the live slot. Only untouched copies may be covered by its import.
   if (capped || receipts.some((r) => r.workspaceId !== conn.workspaceId) ||
-      copies.some((r) => !optionalImport(r, Infinity)))
+      copies.some((r) => !optionalImport(r, Infinity, !!reviewedLead)))
     return review("Check the existing Inbox reviews for this booking.");
+  if (reviewedLead && (obj || events.length || !copies.length))
+    return review("Only an unlinked schedule copy can be imported here.");
   const signed = events.length === 1 ? await original(conn, events[0], b) : undefined;
   if (obj || events.length) {
     if (!signed || !obj || obj.workspaceId !== conn.workspaceId || obj.applied !== -1 ||
@@ -255,10 +246,10 @@ async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking): Promise<Candi
     .withIndex("by_tenantId_and_providerBookingId", (q) =>
       q.eq("tenantId", tenantId).eq("providerBookingId", id)).first())
     return review("Resolve the outstanding staff booking request first.");
-  if (await queued(ctx, tenantId, b)) return review("Check the contact details or pending bookings for this person.");
-  const person = await personIssue(ctx, conn, b, route);
+  if (await queued(ctx, tenantId, prospect.email, prospect.phone)) return review("Check the contact details or pending bookings for this person.");
+  const person = await personIssue(ctx, conn, b, route, reviewedLead);
   if (person) return review(person);
-  if (await ctx.db.query("meetings").withIndex("by_tenantId_and_assignedCloserId_and_scheduledAt",
+  if (!reviewedLead && await ctx.db.query("meetings").withIndex("by_tenantId_and_assignedCloserId_and_scheduledAt",
     (q) => q.eq("tenantId", tenantId).eq("assignedCloserId", closer.id).eq("scheduledAt", startAt)).first())
     return review("This closer already has a call at the same time.");
 
@@ -363,6 +354,37 @@ function rollback(issue: (typeof issues)[keyof typeof issues]): never {
   throw new ConvexError({ kind: "upcoming_rejected", issue });
 }
 
+export async function commitCandidate(
+  ctx: MutationCtx, current: Scope, raw: string, checked: Candidate, target?: ReviewedTarget,
+): Promise<Id<"meetings">> {
+  const { generation, tenantId, userId } = current.actor;
+  const { copies, signed, row } = checked;
+  if (target && signed) rollback(issues.changed);
+  const at = Date.now();
+  const id: Id<"calvanaReceipts"> | null = signed?.receipt._id ??
+    await ctx.runMutation(internal.calvana.sync.observe, { tenantId, generation, raw, at });
+  if (!id) rollback(issues.changed);
+  await ctx.db.patch("calvanaReceipts", id, {
+    state: "pending", reviewedBy: userId, reviewedAt: at, reason: undefined,
+    ...(signed && { proposal: {
+      ...signed.receipt.proposal!, afterCloser: row.closer, program: row.program, setupVersion: current.version,
+    } }),
+  });
+  if (signed) {
+    await ctx.runMutation(internal.calvana.inbox.commit, { id, generation, raw: signed.raw, importUpcoming: true });
+  } else {
+    await adoptSnapshot(ctx, { id, generation, raw, importUpcoming: !target }, target);
+  }
+  // Both workers can return after holding an item. Throw to roll back the
+  // entire invitation, including a freshly observed snapshot and CRM writes.
+  const applied = await ctx.db.get("calvanaReceipts", id);
+  if (applied?.state !== "applied" || !applied.meetingId) rollback(workerIssue(applied?.reason));
+  for (const copy of copies) {
+    if (copy._id !== id) await ctx.db.patch("calvanaReceipts", copy._id, { state: "ignored", coveredBy: id });
+  }
+  return applied.meetingId;
+}
+
 export const commitOne = internalMutation({
   args: { ...read, ...approval },
   handler: async (ctx, args): Promise<Result> => {
@@ -372,30 +394,7 @@ export const commitOne = internalMutation({
     if (!checked || checked.row.key !== args.key)
       return { imported: false, issue: checked?.row.issue ?? stale };
 
-    const { generation, raw, tenantId, userId } = args;
-    const { copies, signed, row } = checked;
-    const at = Date.now();
-    const id: Id<"calvanaReceipts"> | null = signed?.receipt._id ??
-      await ctx.runMutation(internal.calvana.sync.observe, { tenantId, generation, raw, at });
-    if (!id) rollback(issues.changed);
-    await ctx.db.patch("calvanaReceipts", id, {
-      state: "pending", reviewedBy: userId, reviewedAt: at, reason: undefined,
-      ...(signed && { proposal: {
-        ...signed.receipt.proposal!, afterCloser: row.closer, program: row.program, setupVersion: current.version,
-      } }),
-    });
-    if (signed) {
-      await ctx.runMutation(internal.calvana.inbox.commit, { id, generation, raw: signed.raw, importUpcoming: true });
-    } else {
-      await ctx.runMutation(internal.calvana.sync.adopt, { id, generation, raw, importUpcoming: true });
-    }
-    // Both workers can return after holding an item. Throw to roll back the
-    // entire invitation, including a freshly observed snapshot and CRM writes.
-    const applied = await ctx.db.get("calvanaReceipts", id);
-    if (applied?.state !== "applied" || !applied.meetingId) rollback(workerIssue(applied?.reason));
-    for (const copy of copies) {
-      if (copy._id !== id) await ctx.db.patch("calvanaReceipts", copy._id, { state: "ignored", coveredBy: id });
-    }
+    await commitCandidate(ctx, current, args.raw, checked);
     return { imported: true };
   },
 });

@@ -7,6 +7,26 @@ type Change = Doc<"bookingProviderChanges">;
 type Reader = Pick<QueryCtx, "db">;
 type Route = { calendarId: string; formId?: string; hostId?: string };
 
+export async function firstCalvanaActivation(ctx: Reader, conn: Connection) {
+  // A switch *back* to Calvana must never bring ordinary live calls into this import.
+  const first = await ctx.db.query("bookingProviderChanges")
+    .withIndex("by_tenantId_and_reason_and_changedAt", (q) =>
+      q.eq("tenantId", conn.tenantId).eq("reason", "switch")).first();
+  let cutover = conn.connectedAt;
+  if (first?.previous === "calendly" && first.selected === "calvana") {
+    cutover = first.changedAt;
+  } else {
+    // Onboarding selects Calvana when the webhook verifies, after setup started.
+    // A later key replacement leaves the selection unchanged.
+    const initial = await ctx.db.query("bookingProviderChanges")
+      .withIndex("by_tenantId_and_reason_and_changedAt", (q) =>
+        q.eq("tenantId", conn.tenantId).eq("reason", "connection")).first();
+    if (initial?.previous === "calendly" && initial.selected === "calvana" &&
+        (!first || initial.changedAt <= first.changedAt)) cutover = initial.changedAt;
+  }
+  return cutover;
+}
+
 // A setting can change after someone books, or after a staff create is
 // reserved, but before its first webhook arrives. Keep just the approved
 // edges alongside the existing versioned mapping, never the catalog itself.

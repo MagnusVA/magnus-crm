@@ -2,7 +2,7 @@ import { ConvexError, v } from "convex/values";
 import { normalizeInstagramHandle } from "../../lib/lead-gen/instagram-handle";
 import { internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
-import { action, internalQuery, query, type QueryCtx } from "../_generated/server";
+import { action, internalMutation, internalQuery, query, type QueryCtx } from "../_generated/server";
 import { inspectBookingIdentity, isPlaceholderPollutedLead } from "../leads/identityResolution";
 import { issuedWhileSelected, requireBookingAdmin } from "../lib/bookingProvider";
 import { readLiveQueryRows } from "../lib/liveQueryBounds";
@@ -14,9 +14,10 @@ import { bookingInputs, CHANGED_ROUTE, LATE_BOOKING, OUTSIDE_BOOKING_WINDOW } fr
 import { CalvanaError } from "./client";
 import { parseCalvanaBooking, type CalvanaBooking } from "./events";
 import { objectState } from "./inbox";
-import { originalImport } from "./inboxQueue";
+import { originalImport, reviewPerson } from "./inboxQueue";
 import { sameSlot } from "./sync";
-import { activeSetup, connection, rejectedBooking, scope, workerIssue } from "./upcoming";
+import { otherAppointments, reviewCopy } from "./reviewed";
+import { activeSetup, commitCandidate, connection, rejectedBooking, scope, workerIssue } from "./upcoming";
 
 type Scope = Awaited<ReturnType<typeof scope>>;
 type Lead = Doc<"leads">;
@@ -114,6 +115,7 @@ async function personHistory(ctx: QueryCtx, lead: Lead, b: CalvanaBooking, warni
 async function corroboration(ctx: QueryCtx, lead: Lead, b: CalvanaBooking, handle: string | undefined,
   warnings: Set<string>) {
   const evidence: string[] = [];
+  let priorCapture;
   const { tenantId } = lead;
   if (await isPlaceholderPollutedLead(ctx, lead._id)) warnings.add("Verify the identifiers on this person in Magnus.");
   const email = b.prospect?.email && normalizeEmail(b.prospect.email);
@@ -130,6 +132,7 @@ async function corroboration(ctx: QueryCtx, lead: Lead, b: CalvanaBooking, handl
     const capture = await captureFor(ctx, lead, handle, b.bookedAt);
     if (capture.conflict) warnings.add("The Instagram capture does not identify the same person.");
     if (capture.capped) warnings.add(incomplete);
+    priorCapture = capture.submission;
     if (capture.submission) evidence.push("Instagram captured by Lead Gen before booking");
     const qualifications = await readLiveQueryRows(ctx.db.query("slackQualificationEvents")
       .withIndex("by_tenantId_and_leadId_and_submittedAt", (q) =>
@@ -154,7 +157,7 @@ async function corroboration(ctx: QueryCtx, lead: Lead, b: CalvanaBooking, handl
       }
     }
   }
-  return evidence;
+  return { evidence, priorCapture };
 }
 
 async function identify(ctx: QueryCtx, s: Scope, b: CalvanaBooking, warnings: Set<string>) {
@@ -260,6 +263,7 @@ function heldReason(row: Doc<"calvanaReceipts">) {
   if (row.waitingFor) return "Match this invitation to its pending request in the Inbox.";
   // Never return arbitrary provider or worker error text.
   switch (row.reason) {
+    case reviewPerson: return reviewPerson;
     case originalImport: return "Magnus found an unlinked schedule copy. Check the person and their existing calls.";
     case WAITING_FOR_EARLIER_BOOKING: return "Waiting for an earlier booking for the same person. Magnus will retry automatically.";
     case OUTSIDE_BOOKING_WINDOW: return "The booking arrived outside Calvana’s active window. Verify the original invitation.";
@@ -291,7 +295,7 @@ function heldReason(row: Doc<"calvanaReceipts">) {
   }
 }
 
-async function compare(ctx: QueryCtx, s: Scope, b: CalvanaBooking) {
+async function compare(ctx: QueryCtx, s: Scope, b: CalvanaBooking, others?: string[] | null) {
   const { tenantId, workspaceId, catalog } = s.conn;
   const warnings = new Set<string>();
   const { rows, capped } = await readLiveQueryRows(ctx.db.query("calvanaReceipts")
@@ -321,10 +325,11 @@ async function compare(ctx: QueryCtx, s: Scope, b: CalvanaBooking) {
     warnings.add("Today's contact details point to someone other than the linked person.");
   const lead = link?.lead ?? match?.lead;
   if (lead && lead.tenantId !== tenantId) throw changed();
+  const proof = lead && await corroboration(ctx, lead, b, instagram, warnings);
   const person = lead && {
     id: lead._id, name: lead.fullName, email: lead.email, phone: lead.phone,
     via: link ? "Linked meeting" : match?.via === "social_handle" ? "Instagram" : match?.via === "email" ? "Email" : "Phone",
-    evidence: await corroboration(ctx, lead, b, instagram, warnings),
+    evidence: proof?.evidence ?? [],
     deals: await personHistory(ctx, lead, b, warnings),
   };
   if (b.prospect) {
@@ -351,29 +356,49 @@ async function compare(ctx: QueryCtx, s: Scope, b: CalvanaBooking) {
       q.eq("tenantId", tenantId).eq("assignedCloserId", closerId).eq("status", "scheduled")
         .eq("scheduledAt", b.startAt!)).first())
     warnings.add("This closer has a scheduled CRM meeting at the same time. Check both invitations.");
-  return { id: b.id, checkedAt: Date.now(), current, history, linked: link?.linked, previous, person, warnings: [...warnings] };
+  const decision = !link && !warnings.size && lead && instagram && history.origin === "Schedule copy" &&
+    b.status === "scheduled" && b.startAt && b.startAt > Date.now() && b.bookedAt && b.bookedAt < s.cutover
+    ? await reviewCopy(ctx, s, b, lead, instagram, proof?.priorCapture, others) : undefined;
+  const recovery = decision && "consent" in decision ? decision.consent : undefined;
+  return {
+    details: {
+      id: b.id, checkedAt: Date.now(), current, history, linked: link?.linked, previous, person, warnings: [...warnings],
+      recovery, recoveryIssue: decision && "issue" in decision ? decision.issue : undefined,
+    },
+    candidate: decision && "candidate" in decision ? decision.candidate : undefined,
+  };
 }
 
-type Comparison = Awaited<ReturnType<typeof compare>>;
+const comparison = {
+  ...connection, version: v.number(), approvedAt: v.optional(v.number()), id: v.string(), raw: v.string(),
+};
+const schedule = v.union(v.array(v.string()), v.null());
+type Comparison = Awaited<ReturnType<typeof compare>>["details"];
+
+async function readCase(ctx: QueryCtx, args: {
+  tenantId: Id<"tenants">; userId: Id<"users">; workspaceId: string; generation: number;
+  version: number; approvedAt?: number; id: string; raw: string; others?: string[] | null;
+}) {
+  const s = await scope(ctx, args);
+  if (s.version !== args.version || s.conn.approvedAt !== args.approvedAt) throw changed();
+  const data = JSON.parse(args.raw);
+  const b = parseCalvanaBooking(data);
+  if (b.id !== args.id || (data.workspace_id !== undefined && data.workspace_id !== args.workspaceId)) throw changed();
+  return { s, b, ...await compare(ctx, s, b, args.others) };
+}
+
 export const verify = internalQuery({
-  args: { ...connection, version: v.number(), approvedAt: v.optional(v.number()), id: v.string(), raw: v.string() },
-  handler: async (ctx, args): Promise<Comparison> => {
-    const s = await scope(ctx, args);
-    if (s.version !== args.version || s.conn.approvedAt !== args.approvedAt) throw changed();
-    const data = JSON.parse(args.raw);
-    const b = parseCalvanaBooking(data);
-    if (b.id !== args.id || (data.workspace_id !== undefined && data.workspace_id !== args.workspaceId)) throw changed();
-    return compare(ctx, s, b);
-  },
+  args: { ...comparison, others: v.optional(schedule) },
+  handler: async (ctx, args): Promise<Comparison> => (await readCase(ctx, args)).details,
 });
 
 // Details are requested for one appointment at a time, never in the batch
 // preview. Recheck the active admin and workspace after the provider read.
 export const lookup = action({
   args: { id: v.string() },
-  handler: async (ctx, { id: input }): Promise<Comparison> => {
+  handler: async (ctx, { id: idText }): Promise<Comparison> => {
     await requireIdentity(ctx);
-    const id = input.trim();
+    const id = idText.trim();
     if (!/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id)) throw new ConvexError("Enter a Calvana booking ID.");
     const { conn, actor, version } = await ctx.runQuery(internal.calvana.upcoming.source, {});
     const item = await request(ctx, conn, "/bookings/" + encodeURIComponent(id)).catch(async (error: unknown) => {
@@ -386,8 +411,80 @@ export const lookup = action({
         throw new ConvexError("Calvana could not find that booking in this workspace.");
       throw providerError(error);
     });
-    return ctx.runQuery(internal.calvana.bookingCheck.verify, {
-      ...actor, id, version, approvedAt: conn.approvedAt, raw: JSON.stringify(item),
+    const input = { ...actor, id, version, approvedAt: conn.approvedAt, raw: JSON.stringify(item) };
+    const result = await ctx.runQuery(internal.calvana.bookingCheck.verify, input);
+    if (!result.recovery) return result;
+    // Only read the schedule for a locally eligible match. A partial response
+    // still permits comparison, but can never produce consent.
+    const others = await otherAppointments(ctx, conn, parseCalvanaBooking(item)).catch((error: unknown) => {
+      if (error instanceof CalvanaError || error instanceof ConvexError) throw providerError(error);
+      return null;
     });
+    return ctx.runQuery(internal.calvana.bookingCheck.verify, { ...input, others });
+  },
+});
+
+type ReviewedResult = { imported: boolean; meetingId?: Id<"meetings">; issue?: string };
+const stale = "The booking, person or deal changed. Check this booking again before importing.";
+
+export const commitReviewed = internalMutation({
+  args: { ...comparison, others: schedule, key: v.string() },
+  handler: async (ctx, args): Promise<ReviewedResult> => {
+    const { s, b, details, candidate } = await readCase(ctx, args);
+    const { recovery, person } = details;
+    if (!candidate || !recovery || recovery.key !== args.key || !person) {
+      return { imported: false, issue: details.recoveryIssue ?? stale };
+    }
+    const target = { leadId: person.id, dealId: recovery.dealId };
+    const meetingId = await commitCandidate(ctx, s, args.raw, candidate, target);
+    // An unexpected result must roll back even the receipt and its siblings.
+    const call = await meetingFor(ctx, args.tenantId, b.id, meetingId);
+    const deal = call && await ctx.db.get("opportunities", call.opportunityId);
+    const obj = await objectState(ctx, args.tenantId, b.id);
+    const closer = s.setup.hosts.find((h) => h.memberId === b.host?.id)?.userId;
+    const program = s.setup.calendars.find((c) => c.calendarId === b.calendar?.id)?.programId;
+    if (!call || !deal || !sameSlot(call, b) || call.assignedCloserId !== closer || call.createdAt !== b.bookedAt ||
+        call.utmParams || (call.bookingProgramId ?? null) !== program ||
+        call.bookingProgramMappingStatus !== (program === null ? "direct" : "mapped") ||
+        deal.tenantId !== args.tenantId || deal.leadId !== person.id || deal.assignedCloserId !== closer ||
+        deal.stage !== "booked" || deal.outcome !== "open" || deal.firstMeetingId !== meetingId ||
+        (target.dealId ? target.dealId !== deal._id : deal.source !== "calvana") ||
+        obj?.meetingId !== meetingId || obj.leadId !== person.id || obj.workspaceId !== args.workspaceId)
+      throw new ConvexError({ kind: "reviewed_changed" });
+    return { imported: true, meetingId };
+  },
+});
+
+export const applyReviewed = action({
+  args: { id: v.string(), key: v.string() },
+  handler: async (ctx, { id, key }): Promise<ReviewedResult> => {
+    await requireIdentity(ctx);
+    if (!/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id) || !/^[a-f0-9]{64}$/.test(key))
+      throw new ConvexError("Check this booking before importing.");
+    const { conn, actor, version } = await ctx.runQuery(internal.calvana.upcoming.source, {});
+    let item: unknown;
+    let others: string[] | null;
+    try {
+      item = await request(ctx, conn, "/bookings/" + encodeURIComponent(id));
+      const b = parseCalvanaBooking(item);
+      if (b.id !== id || b.status !== "scheduled" || !b.startAt || b.startAt <= Date.now())
+        return { imported: false, issue: stale };
+      others = await otherAppointments(ctx, conn, b);
+      if (!others) return { imported: false, issue: "Calvana’s schedule could not be confirmed. Check again." };
+    } catch (error) {
+      if (item === undefined && error instanceof CalvanaError && error.status === 404)
+        return { imported: false, issue: "Calvana could not find this booking. Check the original invitation." };
+      return { imported: false, issue: providerError(error).data };
+    }
+    try {
+      return await ctx.runMutation(internal.calvana.bookingCheck.commitReviewed, {
+        ...actor, version, approvedAt: conn.approvedAt, id, key, others, raw: JSON.stringify(item),
+      });
+    } catch (error) {
+      if (rejectedBooking(error) || (error instanceof ConvexError &&
+          (error.data === changed().data || error.data?.kind === "upcoming_rejected" || error.data?.kind === "reviewed_changed")))
+        return { imported: false, issue: stale };
+      throw providerError(error);
+    }
   },
 });

@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import dynamic from "next/dynamic";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useAction, useMutation, type PaginatedQueryItem } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
@@ -12,6 +13,8 @@ import { Spinner } from "@/components/ui/spinner";
 import { TranslatableText } from "@/components/translatable-text";
 import { LABEL } from "@/app/workspace/team/_components/team-ui";
 import { getErrorMessage } from "@/lib/errors";
+
+const BookingCheckDialog = dynamic(() => import("./booking-check-dialog"));
 
 export type InboxRow = PaginatedQueryItem<typeof api.calvana.inboxQueue.list>;
 type Details = FunctionReturnType<typeof api.calvana.appointmentReview.details>;
@@ -82,6 +85,8 @@ export default function AppointmentDialog({ row, zone, version, close, match }: 
   const [info, setInfo] = useState<Details>();
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
+  const [compare, setCompare] = useState(false);
+  const compareButton = useRef<HTMLButtonElement>(null);
   const p = row.proposal;
   const outdated = !row.snapshot && !!p?.program && p.setupVersion !== version;
   const repair = row.snapshot && !!(info ? info.meetingId : p?.fromId);
@@ -128,6 +133,8 @@ export default function AppointmentDialog({ row, zone, version, close, match }: 
             <p>Confirm that the person, time, calendar and host match the request. Magnus will process this invitation once. No new invitation will be sent.</p>
           ) : outdated ? (
             <p className="text-warning-ink">Booking setup changed. Refresh the proposal, then open it again to confirm the closer and program. Refreshing won’t import anything.</p>
+          ) : info?.reviewPerson ? (
+            <p>There’s a possible match in Magnus. Compare the person and deal before importing this appointment.</p>
           ) : info?.stale ? (
             <p className="text-warning-ink">{info.stale} Resolve any pending updates, then use Check booking history for a range that includes this call. Review the latest entry.</p>
           ) : (
@@ -147,11 +154,14 @@ export default function AppointmentDialog({ row, zone, version, close, match }: 
           <Button variant="outline" disabled={busy} onClick={close}>Close</Button>
           {match ? <Button onClick={match.confirm} disabled={busy || !info}>
             {busy && <Spinner />}<TranslatableText>Confirm match</TranslatableText>
-          </Button> : row.mayReview && !row.waitingFor && <Button onClick={apply} disabled={busy || (!outdated && (!info || !!info.stale))}>
+          </Button> : info?.reviewPerson && row.mayReview && !row.waitingFor ?
+            <Button ref={compareButton} onClick={() => setCompare(true)}>Compare person and deal</Button> :
+            row.mayReview && !row.waitingFor && <Button onClick={apply} disabled={busy || (!outdated && (!info || !!info.stale))}>
             {busy && <Spinner />}<TranslatableText>{label}</TranslatableText>
           </Button>}
         </DialogFooter>
       </DialogContent>
+      {compare && <BookingCheckDialog id={row.subjectId} zone={zone} trigger={compareButton} close={close} />}
     </Dialog>
   );
 }

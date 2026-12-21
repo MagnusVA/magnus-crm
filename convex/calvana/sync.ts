@@ -1,4 +1,4 @@
-import { ConvexError, v } from "convex/values";
+import { ConvexError, v, type ObjectType } from "convex/values";
 import { z } from "zod";
 import { internal } from "../_generated/api";
 import type { Doc } from "../_generated/dataModel";
@@ -7,17 +7,20 @@ import {
   internalMutation,
   mutation,
   type ActionCtx,
+  type MutationCtx,
   type QueryCtx,
 } from "../_generated/server";
 import { sha256Hex } from "../lib/secretBox";
 import { getCalvana, requireBookingAdmin } from "../lib/bookingProvider";
 import { request } from "./api";
-import { book, evidence, hold } from "./bookings";
+import { book, bookingInputs, evidence, hold, type ReviewedTarget } from "./bookings";
 import { applySlot } from "./apply";
 import { CalvanaError } from "./client";
 import { discardSetup } from "./connections";
 import { parseCalvanaBooking, type CalvanaBooking } from "./events";
-import { originalImport } from "./inboxQueue";
+import { originalImport, reviewPerson } from "./inboxQueue";
+import { inspectBookingIdentity } from "../leads/identityResolution";
+import { firstCalvanaActivation } from "./routeHistory";
 import { ingest, objectState } from "./inbox";
 
 const minute = 60_000;
@@ -358,133 +361,157 @@ export const observe = internalMutation({
 
 // An operator can adopt a missing original after the event log expires. Re-read
 // the booking on retry. Never infer moves, results or a provider revision.
+const adoption = {
+  id: v.id("calvanaReceipts"), raw: v.string(), generation: v.number(), importUpcoming: v.optional(v.boolean()),
+};
+
 export const adopt = internalMutation({
-  args: { id: v.id("calvanaReceipts"), raw: v.string(), generation: v.number(), importUpcoming: v.optional(v.boolean()) },
-  handler: async (ctx, args) => {
-    const row = await ctx.db.get("calvanaReceipts", args.id);
-    if (!row?.baseline || row.state !== "pending" || !row.reviewedBy) return;
-    const conn = await getCalvana(ctx, row.tenantId);
-    const user = await ctx.db.get("users", row.reviewedBy);
-    const b = parseCalvanaBooking(JSON.parse(args.raw));
-    if (
-      (await ctx.db.get("tenants", row.tenantId))?.status !== "active" ||
-      !conn ||
-      conn.generation !== args.generation ||
-      conn.workspaceId !== row.workspaceId ||
-      b.id !== row.subjectId ||
-      !user?.isActive ||
-      user.tenantId !== row.tenantId ||
-      (user.role !== "tenant_master" && user.role !== "tenant_admin")
-    )
-      hold("Check booking import permissions.");
-    if (row.snapshotHash !== (await snapshotHash(b))) {
-      await ctx.db.patch("calvanaReceipts", row._id, {
-        state: "held",
-        reason: "The booking changed. Refresh the booking history and review the new slot.",
-      });
-      return;
-    }
-    const state = await objectState(ctx, conn.tenantId, b.id);
-    const { meeting, held, blocked, binding } = await repairContext(ctx, conn, b, state);
-    if (state && meeting && sameSlot(meeting, b) && state.applied === state.observed) {
-      await ctx.db.patch("calvanaReceipts", row._id, { state: "ignored" });
-      if (state.driftReceiptId === row._id)
-        await ctx.db.patch("calvanaObjects", state._id, { driftReceiptId: undefined });
-      return;
-    }
-    if (
-      blocked ||
-      row.bindingHash !== binding ||
-      (state &&
-        (state.driftReceiptId !== row._id || !row.proposal?.requiresOwner || user.role !== "tenant_master"))
-    ) {
-      await ctx.db.patch("calvanaReceipts", row._id, {
-        state: "held",
-        reason: "The local history changed. Check bookings again before applying a repair.",
-      });
-      return;
-    }
-    const now = Date.now();
-    let result;
-    if (meeting && state) {
-      // The snapshot verifies the endpoints of a change only. Preserve the
-      // original slot and never reconstruct unobserved intermediate moves.
-      const moved =
-        b.startAt !== meeting.scheduledAt ||
-        b.endAt !== meeting.scheduledAt + meeting.durationMinutes * 60_000;
-      const transfer = b.host?.id !== meeting.calvanaHostId;
-      if (
-        (b.status === "cancelled" && (moved || transfer)) ||
-        !meeting.calvanaHostId ||
-        !["canceled", "scheduled"].includes(meeting.status)
-      ) {
-        hold("Review this call's result or intervening moves.");
-      }
-      const type =
-        b.status === "cancelled"
-          ? "booking.cancelled"
-          : meeting.status === "canceled"
-            ? "booking.restored"
-            : moved
-              ? "booking.rescheduled"
-              : transfer
-                ? "booking.host_changed"
-                : "booking.updated";
-      result = await applySlot(
-        ctx,
-        conn,
-        state,
-        row,
-        {
-          type,
-          booking: b,
-          timestamp: now,
-          previous: {
-            startAt: meeting.scheduledAt,
-            endAt: meeting.scheduledAt + meeting.durationMinutes * 60_000,
-            host: { id: meeting.calvanaHostId },
-            status: meeting.status === "canceled" ? "cancelled" : "scheduled",
-          },
-        },
-      );
-    } else {
-      if (b.status !== "scheduled") hold("Only a scheduled appointment can be imported.");
-      result = await book(ctx, conn, row, b, undefined, undefined, args.importUpcoming);
-    }
-    const applied = {
-      meetingId: result.meetingId,
-      leadId: result.leadId,
-      prospectId: b.prospect?.id,
-      formId: b.form?.id,
-      checkedAt: now,
-      baselineAt: now,
-    };
-    if (state) {
-      await ctx.db.patch("calvanaObjects", state._id, {
-        ...applied,
-        driftReceiptId: undefined,
-        reviewedThrough: state.observed,
-      });
-      for (const prior of held) {
-        await ctx.db.patch("calvanaReceipts", prior._id, {
-          state: "ignored",
-          coveredBy: row._id,
-          body: undefined,
-        });
-      }
-    } else {
-      await ctx.db.insert("calvanaObjects", {
-        tenantId: conn.tenantId,
-        workspaceId: conn.workspaceId,
-        subjectId: b.id,
-        applied: -1,
-        observed: -1,
-        ...applied,
-      });
-    }
-    await ctx.db.patch("calvanaReceipts", row._id, { state: "applied", meetingId: result.meetingId });
-  },
+  args: adoption,
+  handler: (ctx, args) => adoptSnapshot(ctx, args),
 });
+
+// The reviewed target can only come from the evidence checked in this same
+// transaction. The ordinary worker has no argument for selecting a person.
+export async function adoptSnapshot(ctx: MutationCtx, args: ObjectType<typeof adoption>, target?: ReviewedTarget) {
+  const row = await ctx.db.get("calvanaReceipts", args.id);
+  if (!row?.baseline || row.state !== "pending" || !row.reviewedBy) return;
+  const conn = await getCalvana(ctx, row.tenantId);
+  const user = await ctx.db.get("users", row.reviewedBy);
+  const b = parseCalvanaBooking(JSON.parse(args.raw));
+  const tenant = await ctx.db.get("tenants", row.tenantId);
+  if (
+    tenant?.status !== "active" ||
+    !conn ||
+    conn.generation !== args.generation ||
+    conn.workspaceId !== row.workspaceId ||
+    b.id !== row.subjectId ||
+    !user?.isActive ||
+    user.tenantId !== row.tenantId ||
+    (user.role !== "tenant_master" && user.role !== "tenant_admin")
+  )
+    hold("Check booking import permissions.");
+  if (row.snapshotHash !== (await snapshotHash(b))) {
+    await ctx.db.patch("calvanaReceipts", row._id, {
+      state: "held",
+      reason: "The booking changed. Refresh the booking history and review the new slot.",
+    });
+    return;
+  }
+  const state = await objectState(ctx, conn.tenantId, b.id);
+  if (target && state) hold("The reviewed booking changed.");
+  const { meeting, held, blocked, binding } = await repairContext(ctx, conn, b, state);
+  if (state && meeting && sameSlot(meeting, b) && state.applied === state.observed) {
+    await ctx.db.patch("calvanaReceipts", row._id, { state: "ignored" });
+    if (state.driftReceiptId === row._id)
+      await ctx.db.patch("calvanaObjects", state._id, { driftReceiptId: undefined });
+    return;
+  }
+  if (
+    blocked ||
+    row.bindingHash !== binding ||
+    (state &&
+      (state.driftReceiptId !== row._id || !row.proposal?.requiresOwner || user.role !== "tenant_master"))
+  ) {
+    await ctx.db.patch("calvanaReceipts", row._id, {
+      state: "held",
+      reason: "The local history changed. Check bookings again before applying a repair.",
+    });
+    return;
+  }
+  const now = Date.now();
+  let result;
+  if (meeting && state) {
+    // The snapshot verifies the endpoints of a change only. Preserve the
+    // original slot and never reconstruct unobserved intermediate moves.
+    const moved =
+      b.startAt !== meeting.scheduledAt ||
+      b.endAt !== meeting.scheduledAt + meeting.durationMinutes * 60_000;
+    const transfer = b.host?.id !== meeting.calvanaHostId;
+    if (
+      (b.status === "cancelled" && (moved || transfer)) ||
+      !meeting.calvanaHostId ||
+      !["canceled", "scheduled"].includes(meeting.status)
+    ) {
+      hold("Review this call's result or intervening moves.");
+    }
+    const type =
+      b.status === "cancelled"
+        ? "booking.cancelled"
+        : meeting.status === "canceled"
+          ? "booking.restored"
+          : moved
+            ? "booking.rescheduled"
+            : transfer
+              ? "booking.host_changed"
+              : "booking.updated";
+    result = await applySlot(
+      ctx,
+      conn,
+      state,
+      row,
+      {
+        type,
+        booking: b,
+        timestamp: now,
+        previous: {
+          startAt: meeting.scheduledAt,
+          endAt: meeting.scheduledAt + meeting.durationMinutes * 60_000,
+          host: { id: meeting.calvanaHostId },
+          status: meeting.status === "canceled" ? "cancelled" : "scheduled",
+        },
+      },
+    );
+  } else {
+    if (b.status !== "scheduled") hold("Only a scheduled appointment can be imported.");
+    // A generic Retry only approved the slot. A person found during the
+    // reread needs the same explicit deal decision as a fresh comparison.
+    // Changing providers or passing the start time while the worker waits
+    // cannot turn slot approval into consent to update an existing person.
+    if (!state && !target && !args.importUpcoming &&
+        b.startAt && b.startAt > (row.reviewedAt ?? now) && b.bookedAt &&
+        b.bookedAt < await firstCalvanaActivation(ctx, conn)) {
+      const route = conn.mappings?.forms.find((f) => f.formId === b.form?.id);
+      const { identity } = await bookingInputs(ctx, conn, b, route);
+      if ((await inspectBookingIdentity(ctx, identity)).match) {
+        await ctx.db.patch("calvanaReceipts", row._id, { state: "held", reason: reviewPerson });
+        return;
+      }
+    }
+    result = await book(ctx, conn, row, b, undefined, undefined, args.importUpcoming, target);
+  }
+  const applied = {
+    meetingId: result.meetingId,
+    leadId: result.leadId,
+    prospectId: b.prospect?.id,
+    formId: b.form?.id,
+    checkedAt: now,
+    baselineAt: now,
+  };
+  if (state) {
+    await ctx.db.patch("calvanaObjects", state._id, {
+      ...applied,
+      driftReceiptId: undefined,
+      reviewedThrough: state.observed,
+    });
+    for (const prior of held) {
+      await ctx.db.patch("calvanaReceipts", prior._id, {
+        state: "ignored",
+        coveredBy: row._id,
+        body: undefined,
+      });
+    }
+  } else {
+    await ctx.db.insert("calvanaObjects", {
+      tenantId: conn.tenantId,
+      workspaceId: conn.workspaceId,
+      subjectId: b.id,
+      applied: -1,
+      observed: -1,
+      ...applied,
+    });
+  }
+  await ctx.db.patch("calvanaReceipts", row._id, { state: "applied", meetingId: result.meetingId });
+}
 
 async function pullPage(ctx: ActionCtx, c: Connection, which: "events" | "snapshot" | "scan") {
   const at = Date.now();
