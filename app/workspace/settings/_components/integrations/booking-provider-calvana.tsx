@@ -1,13 +1,12 @@
 "use client";
 
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import { useAction, useMutation } from "convex/react";
 import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
-import { routeIssue } from "@/convex/calvana/catalog";
-import type { Mappings } from "@/convex/calvana/schema";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -19,12 +18,10 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Spinner } from "@/components/ui/spinner";
-import { Switch } from "@/components/ui/switch";
 import { TranslatableText } from "@/components/translatable-text";
 import { CARD, CardHead, Code, LABEL, plural } from "@/app/workspace/team/_components/team-ui";
 import { useNow } from "@/hooks/use-now";
@@ -36,7 +33,6 @@ import {
   FACT_FIGURE,
   Fact,
   Facts,
-  FormFooter,
   NoteLine,
   StatusWord,
   type Tone,
@@ -44,10 +40,7 @@ import {
 import type { ProviderStatus } from "./booking-provider-card";
 import { UnfinishedForms } from "./calvana-recovery";
 
-type Calvana = NonNullable<ProviderStatus["calvana"]>;
-type People = ProviderStatus["people"];
-type Route = Mappings["forms"][number];
-type Purpose = Route["purpose"];
+const CalvanaSetupDialog = dynamic(() => import("./calvana-setup-dialog"));
 
 // Calvana deletes the pending setup once the signed test arrives, or lets it
 // expire after five minutes. A little slack covers clock drift.
@@ -243,6 +236,7 @@ export function CalvanaConnection({ status }: { status: ProviderStatus }) {
   const refresh = useAction(api.calvana.connections.refresh);
   const [showKey, setShowKey] = useState(false);
   const [editing, setEditing] = useState(false);
+  const editButton = useRef<HTMLButtonElement>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [test, setTest] = useState<CalvanaTest>(null);
   const now = useNow();
@@ -265,6 +259,7 @@ export function CalvanaConnection({ status }: { status: ProviderStatus }) {
   const keyForm = (
     <CalvanaKeyForm
       status={status}
+      primary
       submitLabel={conn ? "Replace key and test" : "Connect and test"}
       onStarted={(started) => {
         setTest(started);
@@ -276,7 +271,7 @@ export function CalvanaConnection({ status }: { status: ProviderStatus }) {
 
   return (
     <section aria-label="Calvana" className={CARD}>
-      <CardHead title="Calvana" meta={conn ? conn.name : undefined}>
+      <CardHead title="Calvana">
         <StatusWord tone={state.tone}>{state.word}</StatusWord>
       </CardHead>
 
@@ -290,8 +285,8 @@ export function CalvanaConnection({ status }: { status: ProviderStatus }) {
         <>
           <div className="border-b border-border px-4 py-3 last:border-b-0">
             <NoteLine>
-              Connect a Calvana workspace to prepare it. Setup doesn’t change where new bookings go; choose
-              that in Booking provider once Calvana is ready.
+              Connect your workspace, then choose the forms, programs and hosts to use.
+              New bookings stay with your current provider until you switch.
             </NoteLine>
           </div>
           {phase ? (
@@ -303,6 +298,38 @@ export function CalvanaConnection({ status }: { status: ProviderStatus }) {
         </>
       ) : (
         <>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-4">
+            <div className="grid min-w-0 flex-[1_1_16rem] gap-1">
+              <h3 className="text-sm font-semibold">Forms and hosts</h3>
+              {conn.mappings ? (
+                <NoteLine>
+                  {plural(conn.mappings.forms.length, "form")} · {plural(conn.mappings.calendars.length, "calendar")} · {plural(conn.mappings.hosts.length, "host")}
+                  {conn.analytics ? " · Reports enabled" : ""}
+                </NoteLine>
+              ) : null}
+              {conn.ready ? <NoteLine>Ready for new bookings</NoteLine> : <NoteLine tone="warning">{conn.issue}</NoteLine>}
+            </div>
+            <Button
+              ref={editButton}
+              aria-haspopup="dialog"
+              size="sm"
+              variant={conn.ready ? "outline" : "default"}
+              onClick={() => setEditing(true)}
+              disabled={!conn.verified || refreshing}
+            >
+              {conn.mappings ? "Edit setup" : "Set up Calvana"}
+            </Button>
+          </div>
+          {editing && (
+            <CalvanaSetupDialog
+              conn={conn}
+              people={status.people}
+              version={status.version}
+              trigger={editButton}
+              onDone={() => setEditing(false)}
+            />
+          )}
+          <h3 className={cn(LABEL, "px-4 pt-3 pb-1")}>Connection</h3>
           <Facts>
             <Fact label="Workspace">
               <span className="flex flex-wrap items-baseline gap-x-2">
@@ -341,13 +368,6 @@ export function CalvanaConnection({ status }: { status: ProviderStatus }) {
                 ) : null}
               </Fact>
             ) : null}
-            <Fact label="Setup">
-              {conn.ready ? (
-                <span>Ready for new bookings{conn.analytics ? " · analytics shared" : ""}</span>
-              ) : (
-                <span className="text-warning-ink">{conn.issue}</span>
-              )}
-            </Fact>
           </Facts>
           {phase ? (
             <div className="border-b border-border px-4 py-2.5">
@@ -355,21 +375,6 @@ export function CalvanaConnection({ status }: { status: ProviderStatus }) {
             </div>
           ) : null}
           {showKey ? <div className="border-b border-border">{keyForm}</div> : null}
-          {editing ? (
-            <CalvanaSetup
-              key={conn.approvedAt ?? 0}
-              conn={conn}
-              people={status.people}
-              version={status.version}
-              onDone={() => setEditing(false)}
-            />
-          ) : null}
-          {conn.approvedAt ? <BookingRecovery status={status} now={now} /> : null}
-          {status.cancellations.length > 0 ? (
-            <CancellationReviews rows={status.cancellations} now={now} />
-          ) : null}
-          {status.held.length > 0 ? <HeldDeliveries status={status} now={now} /> : null}
-          {status.selected === "calvana" ? <UnfinishedForms now={now} /> : null}
         </>
       )}
 
@@ -377,17 +382,6 @@ export function CalvanaConnection({ status }: { status: ProviderStatus }) {
         <ActionRow>
           {conn ? (
             <>
-              {editing ? null : (
-                <Button
-                  size="sm"
-                  variant={conn.ready ? "outline" : "default"}
-                  className={cn(!conn.ready && "font-semibold")}
-                  onClick={() => setEditing(true)}
-                  disabled={!conn.verified}
-                >
-                  {conn.mappings ? "Edit setup" : "Set up Calvana"}
-                </Button>
-              )}
               <Button variant="outline" size="sm" onClick={handleRefresh} disabled={refreshing}>
                 {refreshing ? <Spinner data-icon="inline-start" /> : null}
                 <TranslatableText>{refreshing ? "Refreshing…" : "Refresh"}</TranslatableText>
@@ -400,7 +394,6 @@ export function CalvanaConnection({ status }: { status: ProviderStatus }) {
             </>
           ) : showKey || phase === "timeout" ? null : (
             <Button
-              variant="outline"
               size="sm"
               onClick={() => setShowKey(true)}
               disabled={phase === "waiting"}
@@ -410,445 +403,17 @@ export function CalvanaConnection({ status }: { status: ProviderStatus }) {
           )}
         </ActionRow>
       ) : null}
+      {conn && (
+        <div className="border-t empty:hidden">
+          {conn.approvedAt ? <BookingRecovery status={status} now={now} /> : null}
+          {status.cancellations.length > 0 ? (
+            <CancellationReviews rows={status.cancellations} now={now} />
+          ) : null}
+          {status.held.length > 0 ? <HeldDeliveries status={status} now={now} /> : null}
+          {status.selected === "calvana" ? <UnfinishedForms now={now} /> : null}
+        </div>
+      )}
     </section>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Setup: hosts, calendars, forms and analytics
-// ---------------------------------------------------------------------------
-
-const PURPOSES: Record<Purpose, { label: string; help: string }> = {
-  routing: { label: "Booking portal", help: "Calvana routes each prospect to one of this form’s calendars." },
-  program: { label: "One program", help: "Every booking from this form lands in one program." },
-  personal: { label: "Personal link", help: "Always books the same closer, for their own link." },
-  return: { label: "Return after a no-show", help: "Rebooks the same closer. Never offered in the portal." },
-};
-
-const EMPTY: Mappings = { hosts: [], calendars: [], forms: [], analytics: false };
-
-function normalizedEmail(email: string) {
-  return email.trim().toLowerCase();
-}
-
-function Section({ title, meta, children }: { title: string; meta?: ReactNode; children: ReactNode }) {
-  return (
-    <section className="border-b border-border py-2">
-      <div className="flex flex-wrap items-baseline gap-x-2 px-4 pb-1">
-        <h3 className={LABEL}>{title}</h3>
-        {meta ? <span className="text-[13px] text-muted-foreground">{meta}</span> : null}
-      </div>
-      {children}
-    </section>
-  );
-}
-
-const ROW =
-  "grid gap-1.5 px-4 py-2 @lg:grid-cols-[minmax(0,13rem)_minmax(0,17rem)_minmax(0,1fr)] @lg:items-center @lg:gap-x-3";
-
-function CalvanaSetup({
-  conn,
-  people,
-  version,
-  onDone,
-}: {
-  conn: Calvana;
-  people: People;
-  version: number;
-  onDone: () => void;
-}) {
-  const save = useMutation(api.calvana.settings.saveMappings);
-  const [draft, setDraft] = useState<Mappings>(() => conn.mappings ?? EMPTY);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const { catalog } = conn;
-
-  const members = catalog.members.filter((m) => m.active && m.takesCalls);
-  const calendars = catalog.calendars.filter((c) => c.active);
-  const hostOf = (memberId: string) => draft.hosts.find((h) => h.memberId === memberId)?.userId;
-  const programOf = (calendarId: string) =>
-    draft.calendars.find((c) => c.calendarId === calendarId)?.programId;
-  const routeOf = (formId: string) => draft.forms.find((f) => f.formId === formId);
-
-  const setHost = (memberId: string, value: string) => {
-    const userId = people.closers.find((c) => c.id === value)?.id;
-    setDraft((d) => ({
-      ...d,
-      hosts: [...d.hosts.filter((h) => h.memberId !== memberId), ...(userId ? [{ memberId, userId }] : [])],
-    }));
-  };
-  const setProgram = (calendarId: string, value: string) => {
-    const programId = people.programs.find((p) => p.id === value)?.id;
-    setDraft((d) => ({
-      ...d,
-      calendars: [
-        ...d.calendars.filter((c) => c.calendarId !== calendarId),
-        ...(programId ? [{ calendarId, programId }] : []),
-      ],
-    }));
-  };
-  const setRoute = (formId: string, route: Route | null) => {
-    setDraft((d) => {
-      const forms = d.forms.filter((f) => f.formId !== formId);
-      return { ...d, forms: route ? [...forms, route] : forms };
-    });
-  };
-
-  const usedMembers = members.filter((m) =>
-    catalog.forms.some(
-      (f) =>
-        routeOf(f.id) &&
-        f.calendars.some((id) => catalog.calendars.find((c) => c.id === id)?.hosts.includes(m.id)),
-    ),
-  );
-  const hostsReady = usedMembers.filter((m) => hostOf(m.id)).length;
-  const formsUsed = draft.forms.length;
-  const issues = draft.forms.map((route) => routeIssue(catalog, draft, people, route)).filter(Boolean);
-
-  const submit = async () => {
-    setSaving(true);
-    setError(null);
-    try {
-      await save({ expectedVersion: version, checkedAt: conn.checkedAt, mappings: draft });
-      toast.success("Calvana setup confirmed.");
-      onDone();
-    } catch (caught) {
-      setError(getErrorMessage(caught, "The setup wasn’t saved."));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return (
-    <div className="border-b border-border bg-background/40">
-      <div className="border-b border-border px-4 py-2.5">
-        <NoteLine>
-          Connect each Calvana host to their closer, each calendar to a program and choose what each form is
-          for. Magnus only books through forms you use here.
-        </NoteLine>
-      </div>
-
-      <Section
-        title="Hosts"
-        meta={
-          usedMembers.length ? `${hostsReady} of ${usedMembers.length} on used forms connected` : undefined
-        }
-      >
-        {members.length === 0 ? (
-          <NoteLine className="px-4 py-1.5">No Calvana members take calls yet.</NoteLine>
-        ) : (
-          members.map((member) => {
-            const userId = hostOf(member.id);
-            const closer = people.closers.find((c) => c.id === userId);
-            const suggestion = userId
-              ? undefined
-              : people.closers.find(
-                  (c) =>
-                    normalizedEmail(c.email) === normalizedEmail(member.email) &&
-                    !draft.hosts.some((h) => h.userId === c.id),
-                );
-            const id = `calvana-host-${member.id}`;
-            return (
-              <div key={member.id} className={ROW}>
-                <label htmlFor={id} className="min-w-0">
-                  <span className="block truncate text-sm font-medium">{member.name}</span>
-                  <span className="block truncate text-[13px] text-muted-foreground">{member.email}</span>
-                </label>
-                <NativeSelect
-                  size="sm"
-                  id={id}
-                  className="w-full"
-                  value={userId ?? ""}
-                  onChange={(e) => setHost(member.id, e.target.value)}
-                >
-                  <NativeSelectOption value="">Not connected</NativeSelectOption>
-                  {people.closers.map((c) => {
-                    const taken = c.id !== userId && draft.hosts.some((h) => h.userId === c.id);
-                    return (
-                      <NativeSelectOption key={c.id} value={c.id} disabled={taken}>
-                        {c.name}
-                        {c.pending ? " · invite pending" : ""}
-                        {taken ? " · already connected" : ""}
-                      </NativeSelectOption>
-                    );
-                  })}
-                </NativeSelect>
-                <div className="min-w-0 text-[13px]">
-                  {suggestion ? (
-                    <span className="flex flex-wrap items-center gap-x-2">
-                      <span className="text-muted-foreground">Same email as {suggestion.name}</span>
-                      <Button
-                        type="button"
-                        variant="link"
-                        size="sm"
-                        className="h-auto p-0"
-                        onClick={() => setHost(member.id, suggestion.id)}
-                      >
-                        Use
-                      </Button>
-                    </span>
-                  ) : closer?.pending ? (
-                    <span className="text-warning-ink">
-                      Can’t take bookings until the invite is accepted.
-                    </span>
-                  ) : !member.pickable ? (
-                    <span className="text-warning-ink">Not open for new bookings in Calvana.</span>
-                  ) : !userId && usedMembers.includes(member) ? (
-                    <span className="text-warning-ink">Hosts a calendar on a used form.</span>
-                  ) : null}
-                </div>
-              </div>
-            );
-          })
-        )}
-      </Section>
-
-      <Section title="Calendars" meta={`${draft.calendars.length} of ${calendars.length} have a program`}>
-        {calendars.length === 0 ? (
-          <NoteLine className="px-4 py-1.5">No active calendars in Calvana yet.</NoteLine>
-        ) : (
-          calendars.map((cal) => {
-            const id = `calvana-calendar-${cal.id}`;
-            const healthy = !cal.health || cal.health === "operational" || cal.health === "no_availability";
-            return (
-              <div key={cal.id} className={ROW}>
-                <label htmlFor={id} className="min-w-0">
-                  <span className="block truncate text-sm font-medium">{cal.name}</span>
-                  <span className="block text-[13px] text-muted-foreground">
-                    {cal.duration} min · {plural(cal.hosts.length, "host")}
-                  </span>
-                </label>
-                <NativeSelect
-                  size="sm"
-                  id={id}
-                  className="w-full"
-                  value={programOf(cal.id) ?? ""}
-                  onChange={(e) => setProgram(cal.id, e.target.value)}
-                >
-                  <NativeSelectOption value="">No program</NativeSelectOption>
-                  {people.programs.map((p) => (
-                    <NativeSelectOption key={p.id} value={p.id}>
-                      {p.name}
-                    </NativeSelectOption>
-                  ))}
-                </NativeSelect>
-                <div className="text-[13px]">
-                  {!healthy ? (
-                    <span className="text-warning-ink">
-                      Calendar health: {cal.health?.replace(/_/g, " ")}
-                    </span>
-                  ) : cal.hosts.length === 0 ? (
-                    <span className="text-warning-ink">No hosts in Calvana.</span>
-                  ) : null}
-                </div>
-              </div>
-            );
-          })
-        )}
-      </Section>
-
-      <Section title="Forms" meta={`${formsUsed} of ${catalog.forms.length} used`}>
-        {catalog.forms.length === 0 ? (
-          <NoteLine className="px-4 py-1.5">
-            No forms in Calvana yet. Build and publish one there first.
-          </NoteLine>
-        ) : (
-          catalog.forms.map((form) => (
-            <FormRoute
-              key={form.id}
-              form={form}
-              route={routeOf(form.id)}
-              issue={(route) => routeIssue(catalog, draft, people, route)}
-              teams={people.teams}
-              onChange={(route) => setRoute(form.id, route)}
-            />
-          ))
-        )}
-      </Section>
-
-      <Section title="Analytics">
-        <div className="flex items-start gap-3 px-4 py-2">
-          <Switch
-            id="calvana-analytics"
-            checked={draft.analytics}
-            onCheckedChange={(analytics) => setDraft((d) => ({ ...d, analytics }))}
-            className="mt-0.5"
-          />
-          <label htmlFor="calvana-analytics" className="grid gap-0.5">
-            <span className="text-sm font-medium">Show Calvana analytics in Reports</span>
-            <span className="text-[13px] leading-[1.45] text-muted-foreground">
-              Covers the whole Calvana workspace, every form and calendar, not only the ones used here.
-              Reports keeps these figures apart from CRM and billing totals.
-            </span>
-          </label>
-        </div>
-      </Section>
-
-      {error ? (
-        <div className="border-b border-border px-4 py-2.5">
-          <NoteLine tone="danger" role="alert">
-            {error}
-          </NoteLine>
-        </div>
-      ) : null}
-      <FormFooter
-        aside={
-          issues.length
-            ? `${plural(issues.length, "form")} not ready yet. You can still save and finish in Calvana.`
-            : "Confirming pins this catalog. Changes in Calvana need a refresh and another confirmation."
-        }
-      >
-        <Button variant="ghost" size="sm" onClick={onDone} disabled={saving}>
-          Cancel
-        </Button>
-        <Button size="sm" className="font-semibold" onClick={submit} disabled={saving || formsUsed === 0}>
-          {saving ? <Spinner data-icon="inline-start" /> : null}
-          <TranslatableText>{saving ? "Saving…" : "Confirm setup"}</TranslatableText>
-        </Button>
-      </FormFooter>
-    </div>
-  );
-}
-
-function FormRoute({
-  form,
-  route,
-  issue,
-  teams,
-  onChange,
-}: {
-  form: Calvana["catalog"]["forms"][number];
-  route: Route | undefined;
-  issue: (route: Route) => string | null;
-  teams: People["teams"];
-  onChange: (route: Route | null) => void;
-}) {
-  const id = `calvana-form-${form.id}`;
-  const problem = route ? issue(route) : null;
-  const textQuestions = form.questions.filter((q) => q.type === "text");
-  const update = (patch: Partial<Route>) => route && onChange({ ...route, ...patch });
-
-  return (
-    <div className="border-t border-border/60 first:border-t-0">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2">
-        <Checkbox
-          id={id}
-          checked={!!route}
-          onCheckedChange={(checked) =>
-            onChange(
-              checked === true
-                ? {
-                    formId: form.id,
-                    teamIds: [],
-                    shared: true,
-                    purpose: form.calendars.length > 1 ? "routing" : "program",
-                  }
-                : null,
-            )
-          }
-        />
-        <label htmlFor={id} className="min-w-0 flex-1">
-          <span className="block truncate text-sm font-medium">{form.name}</span>
-          <span className="block text-[13px] text-muted-foreground">
-            {form.live ? "Published" : "Not published"} · {plural(form.calendars.length, "calendar")}
-          </span>
-        </label>
-        {route ? (
-          <StatusWord tone={problem ? "warning" : "ok"}>{problem ? "Not ready" : "Ready"}</StatusWord>
-        ) : (
-          <StatusWord tone="muted">Not used</StatusWord>
-        )}
-      </div>
-      {route ? (
-        <div className="grid gap-2.5 px-4 pb-3 @lg:pl-11">
-          {problem ? <NoteLine tone="warning">{problem}</NoteLine> : null}
-          <div className="grid gap-1 @lg:grid-cols-[9rem_minmax(0,17rem)_minmax(0,1fr)] @lg:items-center @lg:gap-x-3">
-            <label htmlFor={`${id}-purpose`} className="text-[13px] text-muted-foreground">
-              Used for
-            </label>
-            <NativeSelect
-              size="sm"
-              id={`${id}-purpose`}
-              className="w-full"
-              value={route.purpose}
-              onChange={(e) => {
-                const purpose = (Object.keys(PURPOSES) as Purpose[]).find((p) => p === e.target.value);
-                if (purpose) update({ purpose });
-              }}
-            >
-              {(Object.keys(PURPOSES) as Purpose[]).map((p) => (
-                <NativeSelectOption key={p} value={p}>
-                  {PURPOSES[p].label}
-                </NativeSelectOption>
-              ))}
-            </NativeSelect>
-            <span className="text-[13px] text-muted-foreground">{PURPOSES[route.purpose].help}</span>
-          </div>
-
-          {route.purpose === "return" ? null : (
-            <fieldset className="grid gap-1 @lg:grid-cols-[9rem_minmax(0,1fr)] @lg:gap-x-3">
-              <legend className="sr-only">Teams that get this form</legend>
-              <span aria-hidden="true" className="text-[13px] text-muted-foreground @lg:pt-1">
-                Teams
-              </span>
-              <div className="flex flex-wrap gap-x-4 gap-y-1.5">
-                <label className="flex items-center gap-2 text-sm">
-                  <Checkbox
-                    checked={route.shared}
-                    onCheckedChange={(checked) =>
-                      update({ shared: checked === true, teamIds: checked === true ? [] : route.teamIds })
-                    }
-                  />
-                  Shared with teams on shared links
-                </label>
-                {route.shared
-                  ? null
-                  : teams.map((team) => (
-                      <label key={team.id} className="flex items-center gap-2 text-sm">
-                        <Checkbox
-                          checked={route.teamIds.includes(team.id)}
-                          onCheckedChange={(checked) =>
-                            update({
-                              teamIds:
-                                checked === true
-                                  ? [...route.teamIds, team.id]
-                                  : route.teamIds.filter((t) => t !== team.id),
-                            })
-                          }
-                        />
-                        {team.name}
-                      </label>
-                    ))}
-              </div>
-            </fieldset>
-          )}
-
-          <div className="grid gap-1 @lg:grid-cols-[9rem_minmax(0,17rem)_minmax(0,1fr)] @lg:items-center @lg:gap-x-3">
-            <label htmlFor={`${id}-handle`} className="text-[13px] text-muted-foreground">
-              Handle question
-            </label>
-            <NativeSelect
-              size="sm"
-              id={`${id}-handle`}
-              className="w-full"
-              value={route.handleQuestion ?? ""}
-              disabled={textQuestions.length === 0}
-              onChange={(e) => update({ handleQuestion: e.target.value || undefined })}
-            >
-              <NativeSelectOption value="">None</NativeSelectOption>
-              {textQuestions.map((q) => (
-                <NativeSelectOption key={q.id} value={q.id}>
-                  {q.text}
-                </NativeSelectOption>
-              ))}
-            </NativeSelect>
-            <span className="text-[13px] text-muted-foreground">
-              Optional. The text question where prospects type the DM handle that sent them.
-            </span>
-          </div>
-        </div>
-      ) : null}
-    </div>
   );
 }
 

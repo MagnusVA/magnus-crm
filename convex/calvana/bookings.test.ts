@@ -380,7 +380,7 @@ it("keeps a stale public link for review without delaying the next live booking"
   expect(url).toBe("https://slack.com/api/chat.postMessage");
   const alert = JSON.parse(String(init.body));
   expect(alert.channel).toBe("C_REVIEW");
-  expect(alert.text).toContain("/workspace/settings?tab=integrations");
+  expect(alert.text).toContain("/workspace/settings?tab=booking&provider=calvana");
   expect(alert.text).not.toContain(booking.prospect.email);
   const { meetings, receipts } = await h.state();
   expect(receipts[0]).toMatchObject({ state: "held", reason: expect.stringContaining("earlier link") });

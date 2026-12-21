@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { useAction, useMutation, useQuery } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
+import { CalendarCheck2Icon, ChevronRightIcon, PauseIcon, PlayIcon } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
 import {
@@ -19,12 +20,17 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { TranslatableText } from "@/components/translatable-text";
-import { CARD, CardHead, plural } from "@/app/workspace/team/_components/team-ui";
+import { CARD, LABEL, plural } from "@/app/workspace/team/_components/team-ui";
 import { useNow } from "@/hooks/use-now";
 import { formatCalendlyLastRefresh } from "@/lib/calendly-connection-status";
 import { getErrorMessage } from "@/lib/errors";
 import { cn } from "@/lib/utils";
-import { ActionRow, FACT_FIGURE, Fact, Facts, NoteLine, StatusWord } from "../settings-ui";
+import { SectionErrorBoundary } from "@/app/workspace/_components/section-error-boundary";
+import { IntegrationCardSkeleton } from "../settings-skeleton";
+import { FACT_FIGURE, NoteLine } from "../settings-ui";
+import { CalendlyConnection } from "./calendly-connection";
+import { CalvanaConnection } from "./booking-provider-calvana";
+import type { CalendlyStatus } from "./integration-status";
 
 export type ProviderStatus = FunctionReturnType<typeof api.calvana.settings.status>;
 export type Provider = "calendly" | "calvana";
@@ -50,12 +56,107 @@ function upcoming(status: ProviderStatus, provider: Provider) {
   return `${count}${status.upcoming.more ? "+" : ""} upcoming ${count === 1 && !status.upcoming.more ? "call" : "calls"}`;
 }
 
-/**
- * Where Magnus sends new bookings: one choice for the whole workspace, with
- * both connections and their upcoming calls beside it. Existing calls stay on
- * the provider that booked them, so switching never moves an invitation.
- */
-export function BookingProviderCard({ status }: { status: ProviderStatus }) {
+function navigationState(status: ProviderStatus, provider: Provider) {
+  if (provider === "calvana") {
+    if (status.calvana?.syncError) return { text: "Needs repair", color: "text-danger-ink" };
+    if (status.held.length || status.cancellations.length)
+      return { text: "Review needed", color: "text-warning-ink" };
+    if (status.pending) return { text: "Testing" };
+  }
+  const connected = provider === "calendly" ? status.calendly.connected : !!status.calvana;
+  if (!connected) return { text: "Not connected" };
+  return status[provider]?.ready ? { text: "Ready" } : { text: "Setup needed", color: "text-warning-ink" };
+}
+
+/** Browsing a provider is local navigation. Only the reviewed switch changes routing. */
+export function BookingProviderCard({
+  status,
+  calendlyStatus,
+  provider,
+  onBrowse,
+}: {
+  status: ProviderStatus;
+  calendlyStatus: CalendlyStatus | null | undefined;
+  provider: Provider | null;
+  onBrowse: (provider: Provider) => void;
+}) {
+  // A switch in another tab must not close an editor or discard a draft.
+  const [initialProvider] = useState(status.selected ?? "calendly");
+  const focused = provider ?? initialProvider;
+  return (
+    <div className="grid gap-3.5">
+      {status.selected ? (
+        <BookingRouting status={status} selected={status.selected} focused={focused} />
+      ) : null}
+      <div className="grid items-start gap-3.5 @4xl:grid-cols-[14rem_minmax(0,1fr)]">
+        <nav
+          aria-label="Manage booking providers"
+          className={cn(CARD, "grid grid-cols-2 divide-x @4xl:grid-cols-1 @4xl:divide-x-0 @4xl:divide-y")}
+        >
+          {(["calendly", "calvana"] as const).map((provider) => {
+            const current = focused === provider;
+            const state = navigationState(status, provider);
+            return (
+              <a
+                key={provider}
+                href={`?tab=booking&provider=${provider}`}
+                aria-current={current ? "page" : undefined}
+                className={cn(
+                  "relative grid min-w-0 gap-1 px-4 py-3.5 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+                  current
+                    ? "bg-primary/10 after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:bg-primary @4xl:after:inset-y-0 @4xl:after:h-auto @4xl:after:w-[3px]"
+                    : "hover:bg-muted/60",
+                )}
+                onClick={(event) => {
+                  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)
+                    return;
+                  event.preventDefault();
+                  onBrowse(provider);
+                }}
+              >
+                <span className="flex items-center justify-between text-[15px] font-semibold">
+                  {PROVIDER_NAME[provider]}
+                  <ChevronRightIcon
+                    aria-hidden
+                    className={cn("hidden size-4 @4xl:block", !current && "text-muted-foreground/60")}
+                  />
+                </span>
+                <span className={cn("text-[13px] text-muted-foreground", state.color)}>{state.text}</span>
+                <span className="text-[13px] text-muted-foreground tabular-nums">
+                  {upcoming(status, provider)}
+                </span>
+              </a>
+            );
+          })}
+        </nav>
+        <div className="min-w-0 @container">
+          <SectionErrorBoundary key={focused} sectionName={PROVIDER_NAME[focused] + " connection"}>
+            {focused === "calvana" ? (
+              <CalvanaConnection status={status} />
+            ) : calendlyStatus === undefined ? (
+              <IntegrationCardSkeleton label="Loading Calendly connection" />
+            ) : (
+              <CalendlyConnection
+                connectionStatus={calendlyStatus}
+                optional={status.selected === "calvana"}
+              />
+            )}
+          </SectionErrorBoundary>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function BookingRouting({
+  status,
+  selected,
+  focused,
+}: {
+  status: ProviderStatus;
+  selected: Provider;
+  focused: Provider;
+}) {
   const verifyCalendly = useAction(api.calendly.healthCheck.verifyForSwitch);
   const verifyCalvana = useAction(api.calvana.connections.refresh);
   const reviewGap = useMutation(api.calvana.settings.reviewCalendlyGap);
@@ -74,22 +175,10 @@ export function BookingProviderCard({ status }: { status: ProviderStatus }) {
     (!review.confirmation || review.confirmation.key === preview?.confirmed);
   const [busy, setBusy] = useState<"select" | "pause" | "review" | null>(null);
   const now = useNow();
-  const selected = status.selected;
-
-  if (!selected) {
-    return (
-      <section aria-label="Booking provider" className={CARD}>
-        <CardHead title="Booking provider" />
-        <div className="px-4 py-3">
-          <NoteLine>Finish connecting a scheduler to choose where new bookings go.</NoteLine>
-        </div>
-      </section>
-    );
-  }
-
   const current = readiness(status, selected);
   const other: Provider = selected === "calendly" ? "calvana" : "calendly";
-  const otherReady = readiness(status, other).ready;
+  const { ready: otherReady, line: nextStep } = readiness(status, other);
+  const otherConnected = other === "calendly" ? status.calendly.connected : !!status.calvana;
 
   const confirmSwitch = async () => {
     if (!preview || !reviewed) return;
@@ -98,7 +187,11 @@ export function BookingProviderCard({ status }: { status: ProviderStatus }) {
     try {
       await (target === "calendly" ? verifyCalendly({}) : verifyCalvana({}));
       await select({ provider: target, expectedVersion: preview.version, confirmation: review.confirmation });
-      toast.success(`New bookings now go to ${PROVIDER_NAME[target]}.`);
+      toast.success(
+        status.paused
+          ? `${PROVIDER_NAME[target]} selected. New bookings are still paused.`
+          : `New bookings now go to ${PROVIDER_NAME[target]}.`,
+      );
       setPreview(null);
     } catch (error) {
       toast.error(getErrorMessage(error, "Booking settings didn’t change."));
@@ -135,76 +228,61 @@ export function BookingProviderCard({ status }: { status: ProviderStatus }) {
 
   return (
     <section aria-label="Booking provider" className={CARD}>
-      <CardHead title="Booking provider" meta="Where Magnus sends new bookings">
-        <StatusWord tone={status.paused ? "warning" : current.ready ? "ok" : "danger"}>
-          {status.paused ? "Paused" : current.ready ? PROVIDER_NAME[selected] : "Needs repair"}
-        </StatusWord>
-      </CardHead>
-
-      <ul aria-label="New bookings go to" className="border-b border-border py-1">
-        {(["calendly", "calvana"] as const).map((provider) => {
-          const state = readiness(status, provider);
-          const isSelected = provider === selected;
-          return (
-            <li
-              key={provider}
-              aria-current={isSelected ? "true" : undefined}
-              className="grid min-h-11 grid-cols-[1.25rem_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-0.5 px-4 py-1.5 @lg:grid-cols-[1.25rem_7rem_minmax(0,1fr)_auto]"
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+        <div className="flex min-w-0 items-center gap-3">
+          <CalendarCheck2Icon
+            aria-hidden
+            className="hidden size-5 shrink-0 text-muted-foreground @md:block"
+          />
+          <div>
+            <div className={LABEL}>New bookings</div>
+            <h2 className="mt-1 text-base font-semibold">
+              {status.paused ? `Paused · ${PROVIDER_NAME[selected]}` : PROVIDER_NAME[selected]}
+              {status.changedAt ? (
+                <span className="ml-2 text-[13px] font-normal text-muted-foreground">
+                  Updated {formatCalendlyLastRefresh(status.changedAt, now)}
+                </span>
+              ) : null}
+            </h2>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={togglePause}
+            disabled={busy !== null || (status.paused && !current.ready)}
+          >
+            {busy === "pause" ? (
+              <Spinner data-icon="inline-start" />
+            ) : status.paused ? (
+              <PlayIcon aria-hidden />
+            ) : (
+              <PauseIcon aria-hidden />
+            )}
+            <TranslatableText>
+              {status.paused ? "Resume new bookings" : "Pause new bookings"}
+            </TranslatableText>
+          </Button>
+          {otherReady || (focused === other && otherConnected) ? (
+            <Button
+              size="sm"
+              variant={focused === other && otherReady ? "default" : "outline"}
+              disabled={!otherReady || busy !== null}
+              onClick={() => setPreview({ target: other, version: status.version })}
             >
-              <span
-                aria-hidden="true"
-                className={cn(
-                  "flex size-4 items-center justify-center rounded-full border",
-                  isSelected ? "border-foreground" : "border-border",
-                )}
-              >
-                {isSelected ? <span className="size-2 rounded-full bg-foreground" /> : null}
-              </span>
-              <span className="text-sm font-medium">{PROVIDER_NAME[provider]}</span>
-              <span
-                className={cn(
-                  "col-start-2 col-end-4 row-start-2 min-w-0 text-[13px] @lg:col-start-3 @lg:col-end-4 @lg:row-start-1",
-                  state.ready ? "text-muted-foreground" : "text-warning-ink",
-                )}
-              >
-                {state.line} · {upcoming(status, provider)}
-              </span>
-              <span className="col-start-3 row-start-1 justify-self-end @lg:col-start-4">
-                {isSelected ? (
-                  <StatusWord tone="muted">New bookings</StatusWord>
-                ) : (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={!state.ready || busy !== null}
-                    aria-label={`Use ${PROVIDER_NAME[provider]} for new bookings`}
-                    onClick={() => setPreview({ target: provider, version: status.version })}
-                  >
-                    Use {PROVIDER_NAME[provider]}
-                  </Button>
-                )}
-              </span>
-            </li>
-          );
-        })}
-      </ul>
-
-      <Facts>
-        <Fact
-          label="Existing calls"
-          tip="A call stays with the provider that booked it. Its invitation, host, reminders and history don't move when you switch."
-        >
-          Stay on their original provider and invitation
-        </Fact>
-        {status.changedAt ? (
-          <Fact label="Last change">
-            <span className={FACT_FIGURE}>{formatCalendlyLastRefresh(status.changedAt, now)}</span>
-          </Fact>
-        ) : null}
-      </Facts>
-
+              Use {PROVIDER_NAME[other]} for new bookings
+            </Button>
+          ) : null}
+        </div>
+      </div>
+      {focused === "calendly" && other === focused && otherConnected && !otherReady ? (
+        <NoteLine tone="warning" className="border-t px-4 py-2.5">
+          {nextStep}
+        </NoteLine>
+      ) : null}
       {status.calendly.deliveryGapAt ? (
-        <div className="grid gap-2 border-b border-border px-4 py-2.5">
+        <div className="grid gap-2 border-t border-border px-4 py-2.5">
           <NoteLine tone="warning" role="alert">
             Calendly may have missed updates. The issue was detected{" "}
             {formatCalendlyLastRefresh(status.calendly.deliveryGapAt, now)}. Restoring the connection only
@@ -223,7 +301,7 @@ export function BookingProviderCard({ status }: { status: ProviderStatus }) {
         </div>
       ) : null}
       {status.paused ? (
-        <div className="border-b border-border px-4 py-2.5">
+        <div className="border-t border-border px-4 py-2.5">
           <NoteLine tone="warning" role="status">
             Magnus issues no new links or bookings while paused. Existing calls, their invitations and signed
             updates keep working.
@@ -233,7 +311,7 @@ export function BookingProviderCard({ status }: { status: ProviderStatus }) {
           </NoteLine>
         </div>
       ) : !current.ready ? (
-        <div className="border-b border-border px-4 py-2.5">
+        <div className="border-t border-border px-4 py-2.5">
           <NoteLine tone="danger" role="alert">
             {PROVIDER_NAME[selected]} can’t take new bookings: {current.line}
             {otherReady
@@ -242,18 +320,6 @@ export function BookingProviderCard({ status }: { status: ProviderStatus }) {
           </NoteLine>
         </div>
       ) : null}
-
-      <ActionRow>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={togglePause}
-          disabled={busy !== null || (status.paused && !current.ready)}
-        >
-          {busy === "pause" ? <Spinner data-icon="inline-start" /> : null}
-          <TranslatableText>{status.paused ? "Resume new bookings" : "Pause new bookings"}</TranslatableText>
-        </Button>
-      </ActionRow>
 
       <AlertDialog open={target !== null} onOpenChange={(open) => (open ? null : setPreview(null))}>
         <AlertDialogContent className="max-h-[90dvh] overflow-y-auto">

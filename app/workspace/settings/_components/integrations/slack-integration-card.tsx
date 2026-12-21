@@ -32,8 +32,6 @@ const SlackChannelPickerDialog = dynamic(() =>
 
 type Props = {
   preloadedStatus: Preloaded<typeof api.slack.channels.getInstallationStatus>;
-  /** Calendly isn't connected yet: its button is the page's lime action, so Slack's is outline. */
-  calendlyFirst?: boolean;
 };
 
 type ChannelKind = "notify" | "stale" | "lead_gen" | "booking_review" | "eod_report";
@@ -44,7 +42,7 @@ type ChannelError = SlackConnected["notifyChannelError"];
  * posts to as ruled rows with the picker in their heading row. Lime only on
  * Connect or Reconnect while Slack can't post.
  */
-export function SlackIntegrationCard({ preloadedStatus, calendlyFirst = false }: Props) {
+export function SlackIntegrationCard({ preloadedStatus }: Props) {
   const status = usePreloadedQuery(preloadedStatus);
   const searchParams = useSearchParams();
   const { role } = useRole();
@@ -119,7 +117,7 @@ export function SlackIntegrationCard({ preloadedStatus, calendlyFirst = false }:
           ) : null}
         </div>
         <ActionRow>
-          <Button asChild size="sm" variant={calendlyFirst ? "outline" : "default"} className="font-semibold">
+          <Button asChild size="sm" className="font-semibold">
             <a href="/api/slack/start">Connect Slack</a>
           </Button>
         </ActionRow>
@@ -223,7 +221,7 @@ export function SlackIntegrationCard({ preloadedStatus, calendlyFirst = false }:
         {!active || canDisconnect ? (
           <ActionRow>
             {!active ? (
-              <Button asChild size="sm" variant={calendlyFirst ? "outline" : "default"} className="font-semibold">
+              <Button asChild size="sm" className="font-semibold">
                 <a href="/api/slack/start">Reconnect Slack</a>
               </Button>
             ) : null}

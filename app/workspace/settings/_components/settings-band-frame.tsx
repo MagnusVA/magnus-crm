@@ -8,6 +8,7 @@ import { PageBand } from "@/app/workspace/_components/page-band";
 
 export const SETTINGS_TABS = [
   { value: "integrations", label: "Integrations" },
+  { value: "booking", label: "Booking" },
   { value: "business-day", label: "Business day" },
   { value: "lead-gen", label: "Lead gen" },
   { value: "respark", label: "Respark" },
@@ -32,7 +33,7 @@ export function SettingsBandFrame({ tabs }: { tabs: ReactNode }) {
           <Link href="/workspace/booking" className={BOARD_LINK}>
             Booking setup
           </Link>
-          ; members, teams and goals are in{" "}
+          . Manage members, teams and goals in{" "}
           <Link href="/workspace/team" className={BOARD_LINK}>
             Team
           </Link>

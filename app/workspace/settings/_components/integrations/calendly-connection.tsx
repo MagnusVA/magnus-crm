@@ -1,12 +1,15 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
+import Link from "next/link";
 import { useAction } from "convex/react";
+import { ArrowRightIcon } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { CARD, CardHead } from "@/app/workspace/team/_components/team-ui";
+import { TranslatableText } from "@/components/translatable-text";
+import { CARD, CardHead, HelpTip, LABEL } from "@/app/workspace/team/_components/team-ui";
 import { useNow } from "@/hooks/use-now";
 import {
   formatCalendlyLastRefresh,
@@ -19,19 +22,55 @@ import posthog from "@/lib/posthog-browser";
 import { ActionRow, FACT_FIGURE, Fact, Facts, NoteLine, StatusWord, type Tone } from "../settings-ui";
 import { calendlyState, calendlyWebhookReady, type CalendlyStatus } from "./integration-status";
 
-const SYNC_RESULT: Record<NonNullable<CalendlyStatus["lastEventTypeSyncStatus"]>, { word: string; tone: Tone }> = {
+const SYNC_RESULT: Record<
+  NonNullable<CalendlyStatus["lastEventTypeSyncStatus"]>,
+  { word: string; tone: Tone }
+> = {
   success: { word: "Synced", tone: "muted" },
   failed: { word: "Failed", tone: "danger" },
   skipped: { word: "Skipped", tone: "muted" },
 };
 
-/**
- * The Calendly connection: one status word in the title row, the token,
- * webhook and event type sync as dense facts, and the card's actions in the
- * footer. Lime only on Reconnect while Calendly isn't connected and takes
- * new bookings; `optional` while Calvana does, since Calendly then only keeps
- * its earlier invitations in sync and stays ready to switch back.
- */
+// Event types are set up on the booking page. `setup=calendly` opens the
+// Calendly setup there even while Calvana takes new bookings.
+const EVENT_TYPES_HREF = "/workspace/booking?setup=calendly";
+const TEAM_HREF = "/workspace/team";
+const RETURN_TO = "/workspace/settings?tab=booking&provider=calendly";
+
+function FocusRow({
+  title,
+  tip,
+  actions,
+  children,
+}: {
+  title: string;
+  tip?: ReactNode;
+  actions: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <div className="grid gap-x-6 gap-y-2.5 border-b border-border px-4 py-3.5 @2xl:grid-cols-[minmax(0,1fr)_auto] @2xl:items-start">
+      <div className="grid min-w-0 gap-1">
+        <h3 className="text-sm font-semibold">{tip ? <HelpTip tip={tip}>{title}</HelpTip> : title}</h3>
+        {children}
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5 @2xl:justify-end">{actions}</div>
+    </div>
+  );
+}
+
+function OpenLink({ href, children }: { href: string; children: string }) {
+  return (
+    <Button asChild variant="ghost" size="sm">
+      <Link href={href}>
+        {children}
+        <ArrowRightIcon data-icon="inline-end" aria-hidden />
+      </Link>
+    </Button>
+  );
+}
+
+/** Calendly stays manageable while Calvana handles new bookings. */
 export function CalendlyConnection({
   connectionStatus,
   optional = false,
@@ -124,7 +163,7 @@ export function CalendlyConnection({
     const params = new URLSearchParams({
       tenantId: connectionStatus.tenantId,
       mode: "reconnect",
-      returnTo: "/workspace/settings",
+      returnTo: RETURN_TO,
     });
     // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- /api/calendly/start is a route handler and needs a full page load
     window.location.href = `/api/calendly/start?${params.toString()}`;
@@ -136,6 +175,7 @@ export function CalendlyConnection({
     ? SYNC_RESULT[connectionStatus.lastEventTypeSyncStatus]
     : null;
   const webhookReady = calendlyWebhookReady(connectionStatus);
+  const connectionNeedsWork = !webhookReady || isExpired;
 
   return (
     <section aria-label="Calendly" className={CARD}>
@@ -144,131 +184,168 @@ export function CalendlyConnection({
       </CardHead>
 
       {!isConnected ? (
-        <div className="px-4 py-3">
-          <NoteLine>
-            {connectionStatus.needsReconnect
-              ? optional
-                ? "Magnus lost access to your Calendly account. Reconnect it to keep earlier Calendly invitations in sync or to switch back."
-                : "Magnus lost access to your Calendly account. Reconnect it to keep receiving bookings, members and event types."
-              : optional
-                ? "Calvana takes new bookings. Connect Calendly to keep earlier Calendly invitations in sync or to switch back later."
-                : "Bookings, members and event types come from Calendly. Connect it to start receiving meetings."}
-          </NoteLine>
-        </div>
+        <>
+          <div className="px-4 py-3">
+            <NoteLine>
+              {connectionStatus.needsReconnect
+                ? optional
+                  ? "Magnus lost access to your Calendly account. Reconnect it to keep earlier Calendly invitations in sync or to switch back."
+                  : "Magnus lost access to your Calendly account. Reconnect it to keep receiving bookings, members and event types."
+                : optional
+                  ? "Calvana takes new bookings. Connect Calendly to keep earlier Calendly invitations in sync or to switch back later."
+                  : "Bookings, members and event types come from Calendly. Connect it to start receiving meetings."}
+            </NoteLine>
+          </div>
+          <ActionRow>
+            <Button
+              size="sm"
+              variant={optional ? "outline" : "default"}
+              className={optional ? undefined : "font-semibold"}
+              onClick={handleReconnect}
+            >
+              {connectionStatus.needsReconnect ? "Reconnect Calendly" : "Connect Calendly"}
+            </Button>
+          </ActionRow>
+        </>
       ) : (
         <>
-          {connectionStatus.tokenExpiresAt !== null ? (
-            <Facts>
-              <Fact
-                label="Token expires"
-                tip="Magnus refreshes the Calendly token on its own before it expires. Refresh token does it now."
-              >
-                <span className="flex flex-wrap items-baseline gap-x-2">
-                  <span className={FACT_FIGURE}>
-                    {formatCalendlyTokenExpiry(connectionStatus.tokenExpiresAt, now)}
-                  </span>
-                  {isExpired ? <StatusWord tone="danger">Expired</StatusWord> : null}
-                  {isExpiringSoon ? <StatusWord tone="warning">Expiring soon</StatusWord> : null}
-                </span>
-              </Fact>
-              {connectionStatus.lastTokenRefresh !== null ? (
-                <Fact label="Last refresh">
-                  <span className={FACT_FIGURE}>{formatCalendlyLastRefresh(connectionStatus.lastTokenRefresh, now)}</span>
-                </Fact>
-              ) : null}
-            </Facts>
-          ) : null}
-          <Facts>
-            <Fact
-              label="Webhook"
-              tip="Calendly tells Magnus about each booking and cancellation through this webhook. Reconnecting sets it up again."
-            >
-              {webhookReady ? (
-                <span>Receiving bookings</span>
-              ) : (
-                <span className="text-warning-ink">Not set up. Reconnect Calendly to receive bookings.</span>
-              )}
-            </Fact>
-          </Facts>
-          <Facts>
-            <Fact label="Event types" tip="When Magnus last read your Calendly event types, and what it found.">
-              <span className="flex flex-wrap items-baseline gap-x-2">
-                {connectionStatus.lastEventTypeSyncCompletedAt ? (
+          <FocusRow
+            title="Event types"
+            tip="When Magnus last read your Calendly event types, and what it found. Programs and hosts for each event type are set on the booking page."
+            actions={
+              <>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleSyncEventTypes}
+                  disabled={isEventTypeSyncing}
+                >
+                  {isEventTypeSyncing ? <Spinner data-icon="inline-start" /> : null}
+                  <TranslatableText>
+                    {isEventTypeSyncing ? "Syncing event types…" : "Sync event types"}
+                  </TranslatableText>
+                </Button>
+                <OpenLink href={EVENT_TYPES_HREF}>Event types and programs</OpenLink>
+              </>
+            }
+          >
+            <p className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-sm">
+              {connectionStatus.lastEventTypeSyncCompletedAt ? (
+                <span>
+                  <span className="text-[13px] text-muted-foreground">Last sync </span>
                   <span className={FACT_FIGURE}>
                     {formatCalendlyLastRefresh(connectionStatus.lastEventTypeSyncCompletedAt, now)}
                   </span>
-                ) : (
-                  <span className="text-muted-foreground">Never synced</span>
-                )}
-                {isEventTypeSyncing ? (
-                  <StatusWord tone="muted">Syncing</StatusWord>
-                ) : syncResult ? (
-                  <StatusWord tone={syncResult.tone}>{syncResult.word}</StatusWord>
-                ) : null}
-                {connectionStatus.lastEventTypeSyncCount !== null ? (
-                  <span className="text-[13px] text-muted-foreground">
-                    <span className="font-condensed text-[14px] tabular-nums">
-                      {connectionStatus.lastEventTypeSyncCount}
-                    </span>{" "}
-                    event types
-                  </span>
-                ) : null}
-              </span>
-            </Fact>
+                </span>
+              ) : (
+                <span className="text-[13px] text-muted-foreground">Never synced</span>
+              )}
+              {isEventTypeSyncing ? (
+                <StatusWord tone="muted">Syncing</StatusWord>
+              ) : syncResult ? (
+                <StatusWord tone={syncResult.tone}>{syncResult.word}</StatusWord>
+              ) : null}
+              {connectionStatus.lastEventTypeSyncCount !== null ? (
+                <span className="text-[13px] text-muted-foreground">
+                  <span className="font-condensed text-[14px] text-foreground tabular-nums">
+                    {connectionStatus.lastEventTypeSyncCount}
+                  </span>{" "}
+                  event types
+                </span>
+              ) : null}
+            </p>
             {syncSummary ? (
-              <Fact
-                label="Last changes"
-                tip="What the last sync changed. Not returned: event types Calendly no longer lists for your organization."
-              >
-                <span className="font-condensed text-[14px] tabular-nums">
+              <NoteLine>
+                <HelpTip tip="What the last sync changed. Not returned: event types Calendly no longer lists for your organization.">
+                  Last changes
+                </HelpTip>{" "}
+                <span className="font-condensed text-[14px] text-foreground tabular-nums">
                   {syncSummary.created} new · {syncSummary.updated} updated
-                </span>
-                <span className="block text-[13px] text-muted-foreground">
-                  {syncSummary.inactive} inactive, {syncSummary.deleted} deleted, {syncSummary.notReturned} not returned
-                </span>
-              </Fact>
+                </span>{" "}
+                · {syncSummary.inactive} inactive, {syncSummary.deleted} deleted, {syncSummary.notReturned}{" "}
+                not returned
+              </NoteLine>
             ) : null}
             {connectionStatus.lastEventTypeSyncError ? (
-              <div className="px-4 pt-0.5 pb-1.5">
-                <NoteLine tone="danger" role="alert">
-                  {connectionStatus.lastEventTypeSyncError}
-                </NoteLine>
-              </div>
+              <NoteLine tone="danger" role="alert">
+                {connectionStatus.lastEventTypeSyncError}
+              </NoteLine>
             ) : null}
-          </Facts>
+          </FocusRow>
+
+          <FocusRow
+            title="Team"
+            tip="Magnus reads your Calendly organization members so each closer can be linked to their Calendly host."
+            actions={
+              <>
+                <Button variant="outline" size="sm" onClick={handleSyncMembers} disabled={isSyncing}>
+                  {isSyncing ? <Spinner data-icon="inline-start" /> : null}
+                  <TranslatableText>{isSyncing ? "Syncing members…" : "Sync members"}</TranslatableText>
+                </Button>
+                <OpenLink href={TEAM_HREF}>Team</OpenLink>
+              </>
+            }
+          >
+            <NoteLine>
+              Sync members after someone joins or leaves your Calendly organization, then link closers to
+              their Calendly host on the Team page.
+            </NoteLine>
+          </FocusRow>
+
+          <div className="bg-background/60">
+            <h3 className={`${LABEL} px-4 pt-3 pb-1`}>Connection</h3>
+            <Facts>
+              {connectionStatus.tokenExpiresAt !== null ? (
+                <Fact
+                  label="Token expires"
+                  tip="Magnus refreshes the Calendly token on its own before it expires. Refresh token does it now."
+                >
+                  <span className="flex flex-wrap items-baseline gap-x-2">
+                    <span className={FACT_FIGURE}>
+                      {formatCalendlyTokenExpiry(connectionStatus.tokenExpiresAt, now)}
+                    </span>
+                    {isExpired ? <StatusWord tone="danger">Expired</StatusWord> : null}
+                    {isExpiringSoon ? <StatusWord tone="warning">Expiring soon</StatusWord> : null}
+                  </span>
+                </Fact>
+              ) : null}
+              {connectionStatus.tokenExpiresAt !== null && connectionStatus.lastTokenRefresh !== null ? (
+                <Fact label="Last refresh">
+                  <span className={FACT_FIGURE}>
+                    {formatCalendlyLastRefresh(connectionStatus.lastTokenRefresh, now)}
+                  </span>
+                </Fact>
+              ) : null}
+              <Fact
+                label="Webhook"
+                tip="Calendly tells Magnus about each booking and cancellation through this webhook. Reconnecting sets it up again."
+              >
+                {webhookReady ? (
+                  <span>Receiving bookings</span>
+                ) : (
+                  <span className="text-warning-ink">
+                    Not set up. Reconnect Calendly to receive bookings.
+                  </span>
+                )}
+              </Fact>
+            </Facts>
+            <ActionRow>
+              <Button variant="outline" size="sm" onClick={handleRefreshToken} disabled={isRefreshing}>
+                {isRefreshing ? <Spinner data-icon="inline-start" /> : null}
+                <TranslatableText>{isRefreshing ? "Refreshing…" : "Refresh token"}</TranslatableText>
+              </Button>
+              <Button
+                variant={connectionNeedsWork ? "outline" : "ghost"}
+                size="sm"
+                className="ml-auto"
+                onClick={handleReconnect}
+              >
+                Reconnect
+              </Button>
+            </ActionRow>
+          </div>
         </>
       )}
-
-      <ActionRow>
-        {isConnected ? (
-          <>
-            <Button variant="outline" size="sm" onClick={handleSyncEventTypes} disabled={isEventTypeSyncing}>
-              {isEventTypeSyncing ? <Spinner data-icon="inline-start" /> : null}
-              {isEventTypeSyncing ? "Syncing event types…" : "Sync event types"}
-            </Button>
-            <Button variant="outline" size="sm" onClick={handleSyncMembers} disabled={isSyncing}>
-              {isSyncing ? <Spinner data-icon="inline-start" /> : null}
-              {isSyncing ? "Syncing members…" : "Sync members"}
-            </Button>
-            <Button variant="outline" size="sm" onClick={handleRefreshToken} disabled={isRefreshing}>
-              {isRefreshing ? <Spinner data-icon="inline-start" /> : null}
-              {isRefreshing ? "Refreshing…" : "Refresh token"}
-            </Button>
-            <Button variant="ghost" size="sm" className="ml-auto" onClick={handleReconnect}>
-              Reconnect
-            </Button>
-          </>
-        ) : (
-          <Button
-            size="sm"
-            variant={optional ? "outline" : "default"}
-            className={optional ? undefined : "font-semibold"}
-            onClick={handleReconnect}
-          >
-            {connectionStatus.needsReconnect ? "Reconnect Calendly" : "Connect Calendly"}
-          </Button>
-        )}
-      </ActionRow>
     </section>
   );
 }

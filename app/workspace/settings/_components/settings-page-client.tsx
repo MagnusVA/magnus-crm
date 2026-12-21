@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect } from "react";
 import { type Preloaded, usePreloadedQuery, useQuery } from "convex/react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { api } from "@/convex/_generated/api";
@@ -10,12 +10,13 @@ import { usePageTitle } from "@/hooks/use-page-title";
 import { useNow } from "@/hooks/use-now";
 import { cn } from "@/lib/utils";
 import { BusinessDayCard } from "./business-day-card";
+import { BookingProviderCard, type Provider } from "./integrations/booking-provider-card";
 import { IntegrationsTab } from "./integrations/integrations-tab";
 import { calendlyState, slackState } from "./integrations/integration-status";
 import { LeadGenRulesCard } from "./lead-gen-rules-card";
 import { ResparkSettingsCard } from "./respark-settings-card";
 import { SETTINGS_TABS, SettingsBandFrame, TAB_CLASS, type SettingsTab } from "./settings-band-frame";
-import { SettingsPageSkeleton } from "./settings-skeleton";
+import { IntegrationCardSkeleton, SettingsPageSkeleton } from "./settings-skeleton";
 import { SETTINGS_ROOT } from "./settings-ui";
 
 type SettingsPageClientProps = {
@@ -24,20 +25,21 @@ type SettingsPageClientProps = {
 
 const LEAD_GEN_RULES_HASH = "#lead-gen-rules";
 
-// Legacy deep link: Calendly merged into Integrations. Event types, programs,
-// attribution and schedules redirect server-side in page.tsx.
+// Preserve the old Calendly settings link.
 function tabFromParam(value: string | null): SettingsTab {
-  if (value === "calendly") return "integrations";
+  if (value === "calendly") return "booking";
   return SETTINGS_TABS.some((tab) => tab.value === value) ? (value as SettingsTab) : "integrations";
 }
 
 /** Writes `?tab=` in place (no navigation), so a tab is linkable. */
-function writeTabToUrl(tab: SettingsTab) {
+function writeTabToUrl(tab: SettingsTab, provider?: Provider) {
   const url = new URL(window.location.href);
   url.searchParams.set("tab", tab);
+  if (provider) url.searchParams.set("provider", provider);
+  else url.searchParams.delete("provider");
   // The lead gen rules anchor only belongs to its tab.
   if (tab !== "lead-gen" && url.hash === LEAD_GEN_RULES_HASH) url.hash = "";
-  window.history.replaceState(window.history.state, "", url);
+  window.history.replaceState(null, "", url);
 }
 
 export function SettingsPageClient({ preloadedSlackStatus }: SettingsPageClientProps) {
@@ -55,28 +57,31 @@ function SettingsContent({ preloadedSlackStatus }: SettingsPageClientProps) {
   const { isAdmin, hasPermission } = useRole();
   const canManageSettings = hasPermission("settings:manage");
   const tabParam = searchParams.get("tab");
-  const [tab, setTab] = useState<SettingsTab>(() => tabFromParam(tabParam));
-  // A link to another ?tab= while the page is open moves the tab too.
-  const [seenParam, setSeenParam] = useState(tabParam);
-  if (tabParam !== seenParam) {
-    setSeenParam(tabParam);
-    setTab(tabFromParam(tabParam));
-  }
-  const shownTab: SettingsTab = tab === "respark" && !canManageSettings ? "integrations" : tab;
+  const tab = tabFromParam(tabParam);
+  const provider = tabParam === "calendly" ? "calendly" : searchParams.get("provider");
+  const shownTab = (tab === "respark" || tab === "booking") && !canManageSettings ? "integrations" : tab;
 
-  // Read once here for the Calendly card and the band's Integrations count.
   const calendlyStatus = useQuery(api.calendly.oauthQueries.getConnectionStatus, isAdmin ? {} : "skip");
   const slackStatus = usePreloadedQuery(preloadedSlackStatus);
   const now = useNow();
   const booking = useQuery(api.calvana.settings.status, canManageSettings ? {} : "skip");
-  const bookingIssue = booking?.held.length || booking?.calendly.deliveryGapAt ? { tone: "warning" }
-    : booking?.selected === "calvana"
-    ? booking.calvana?.ready && !booking.paused ? null : { tone: "warning" }
-    : calendlyStatus ? calendlyState(calendlyStatus, now) : null;
-  const owed = [bookingIssue, slackState(slackStatus)].filter(
-    (state) => state !== null && state.tone !== "ok",
-  );
-  const owedTone = owed.some((state) => state?.tone === "danger") ? "danger" : "warning";
+  const alerts = {
+    integrations: slackState(slackStatus).tone,
+    booking:
+      booking?.held.length ||
+      booking?.cancellations.length ||
+      booking?.calvana?.syncError ||
+      booking?.calendly.deliveryGapAt ||
+      booking?.paused
+        ? "warning"
+        : booking?.selected === "calvana"
+          ? booking.calvana?.ready
+            ? "ok"
+            : "warning"
+          : calendlyStatus
+            ? calendlyState(calendlyStatus, now).tone
+            : "ok",
+  } as const;
 
   useEffect(() => {
     if (!isAdmin) {
@@ -89,9 +94,10 @@ function SettingsContent({ preloadedSlackStatus }: SettingsPageClientProps) {
   useEffect(() => {
     const openFromHash = () => {
       if (window.location.hash !== LEAD_GEN_RULES_HASH) return;
-      setTab("lead-gen");
       writeTabToUrl("lead-gen");
-      requestAnimationFrame(() => document.getElementById("lead-gen-rules")?.scrollIntoView({ block: "start" }));
+      requestAnimationFrame(() =>
+        document.getElementById("lead-gen-rules")?.scrollIntoView({ block: "start" }),
+      );
     };
     openFromHash();
     window.addEventListener("hashchange", openFromHash);
@@ -102,12 +108,9 @@ function SettingsContent({ preloadedSlackStatus }: SettingsPageClientProps) {
     return <SettingsPageSkeleton />;
   }
 
-  const tabs = SETTINGS_TABS.filter((candidate) => candidate.value !== "respark" || canManageSettings);
-
-  const selectTab = (next: SettingsTab) => {
-    setTab(next);
-    writeTabToUrl(next);
-  };
+  const tabs = SETTINGS_TABS.filter(
+    ({ value }) => canManageSettings || (value !== "respark" && value !== "booking"),
+  );
 
   return (
     <div className={SETTINGS_ROOT}>
@@ -120,29 +123,42 @@ function SettingsContent({ preloadedSlackStatus }: SettingsPageClientProps) {
             className={TAB_CLASS}
             onClick={(event) => {
               // Let a modified click open the tab in a new window.
-              if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+              if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)
+                return;
               event.preventDefault();
-              selectTab(candidate.value);
+              if (candidate.value !== shownTab) writeTabToUrl(candidate.value);
             }}
           >
             {candidate.label}
-            {candidate.value === "integrations" && owed.length > 0 ? (
+            {(candidate.value === "integrations" || candidate.value === "booking") &&
+            alerts[candidate.value] !== "ok" ? (
               <span
                 className={cn(
                   "rounded-[4px] bg-board-foreground/8 px-[5px] py-[3px] font-condensed text-[12px] leading-none tracking-[0.02em] tabular-nums",
-                  owedTone === "danger" ? "text-board-danger" : "text-warning",
+                  alerts[candidate.value] === "danger" ? "text-board-danger" : "text-warning",
                 )}
               >
-                {owed.length}
-                <span className="sr-only"> {owed.length === 1 ? "integration needs" : "integrations need"} attention</span>
+                1<span className="sr-only"> item needs attention</span>
               </span>
             ) : null}
           </a>
         ))}
       />
 
-      {shownTab === "integrations" ? (
-        <IntegrationsTab preloadedSlackStatus={preloadedSlackStatus} calendlyStatus={calendlyStatus} />
+      {shownTab === "integrations" ? <IntegrationsTab preloadedSlackStatus={preloadedSlackStatus} /> : null}
+      {shownTab === "booking" ? (
+        <SectionErrorBoundary sectionName="Booking provider">
+          {booking ? (
+            <BookingProviderCard
+              status={booking}
+              calendlyStatus={calendlyStatus}
+              provider={provider === "calendly" || provider === "calvana" ? provider : null}
+              onBrowse={(next) => writeTabToUrl("booking", next)}
+            />
+          ) : (
+            <IntegrationCardSkeleton label="Loading booking provider" />
+          )}
+        </SectionErrorBoundary>
       ) : null}
       {shownTab === "business-day" ? (
         <SectionErrorBoundary sectionName="business day">
