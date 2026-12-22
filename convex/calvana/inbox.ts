@@ -48,7 +48,7 @@ type Receipt = Doc<"calvanaReceipts">;
 type Connection = Doc<"calvanaConnections">;
 const maxSize = 320 * 1024;
 
-export async function ingest(ctx: ActionCtx, scope: Scope, raw: string, fromLog: boolean): Promise<void> {
+export async function ingest(ctx: ActionCtx, scope: Scope, raw: string, fromLog: boolean, sourceSubmission?: Id<"calvanaReceipts">): Promise<void> {
   const event = parseCalvanaEvent(JSON.parse(raw));
   if (event.test || event.workspaceId !== scope.workspaceId) throw new Error("Unexpected Calvana event");
   const { tenantId, workspaceId, generation } = scope;
@@ -63,6 +63,7 @@ export async function ingest(ctx: ActionCtx, scope: Scope, raw: string, fromLog:
     workspaceId,
     generation,
     fromLog,
+    sourceSubmission,
     identityKey,
     eventId: event.id,
     type: event.type,
@@ -206,13 +207,15 @@ export const receive = internalMutation({
     body: v.string(),
     identityKey: v.optional(v.string()),
     fromLog: v.boolean(),
+    sourceSubmission: v.optional(v.id("calvanaReceipts")),
   },
-  handler: async (ctx, { generation, ...entry }) => {
+  handler: async (ctx, { generation, sourceSubmission, ...entry }) => {
     const { tenantId, workspaceId, subjectId, eventId, revision } = entry;
     const conn = await getCalvana(ctx, tenantId);
     if (!conn || conn.generation !== generation || conn.workspaceId !== workspaceId) {
       throw new Error("Calvana connection changed");
     }
+    if (sourceSubmission && !await currentSubmission(ctx, conn, sourceSubmission)) return;
     const duplicate = await ctx.db
       .query("calvanaReceipts")
       .withIndex("by_tenantId_and_eventId", (q) => q.eq("tenantId", tenantId).eq("eventId", eventId))
@@ -243,7 +246,8 @@ export const receive = internalMutation({
       return;
     }
     const obj = bookingId === subjectId ? current : await objectState(ctx, tenantId, subjectId);
-    const old = !!obj && revision <= obj.applied;
+    const deleted = obj?.workspaceId === workspaceId && obj.deleted && subjectId.startsWith("sub_");
+    const old = !!obj && (revision <= obj.applied || !!deleted);
     if (!obj) {
       await ctx.db.insert("calvanaObjects", {
         tenantId,
@@ -252,7 +256,7 @@ export const receive = internalMutation({
         observed: revision,
         applied: -1,
       });
-    } else if (revision > obj.observed) {
+    } else if (!deleted && revision > obj.observed) {
       await ctx.db.patch("calvanaObjects", obj._id, { observed: revision });
     }
     const id = await ctx.db.insert("calvanaReceipts", {
@@ -281,8 +285,9 @@ export const pending = internalQuery({
     if (tenant?.status !== "active" || !conn || conn.workspaceId !== row.workspaceId) return null;
     if (afterDiscovery && (conn._id !== afterDiscovery.connectionId ||
         conn.generation !== afterDiscovery.generation)) return null;
-    const object = row.type.startsWith("booking.")
+    const object = row.type.startsWith("booking.") || row.subjectId.startsWith("sub_")
       ? await objectState(ctx, row.tenantId, row.subjectId) : null;
+    if (row.subjectId.startsWith("sub_") && (object?.deleted || object?.workspaceId !== row.workspaceId)) return null;
     const baselineAt = object?.baselineAt;
     const linked = linkedImport(row, object);
     if (object?.linkedConflict && !linked) return null;
@@ -301,18 +306,23 @@ export const pending = internalQuery({
 
 // A worker can receive revision 8 before 3. Re-read the provider log in
 // publication order. Numbers may skip, so never wait for a literal revision 7.
-async function predecessors(ctx: ActionCtx, conn: Doc<"calvanaConnections">, row: Receipt) {
+async function predecessors(
+  ctx: ActionCtx, conn: Connection, row: Receipt,
+  discovery?: { sourceSubmission: Id<"calvanaReceipts">; beforeRead: () => Promise<boolean> },
+) {
   let cursor: string | undefined;
   let sawCreate = false;
   for (let page = 0; page < 10; page++) {
     const result = (await request(ctx, conn, "/events", {
       query: { object_id: row.subjectId, limit: 100, cursor },
-    })) as { data: unknown[]; has_more: boolean; next_cursor?: string };
+      beforeRead: discovery?.beforeRead,
+    })) as { data: unknown[]; has_more: boolean; next_cursor?: string } | undefined;
+    if (result === undefined) return;
     for (const value of result.data) {
       const event = parseCalvanaEvent(value);
       if (event.id === row.eventId || event.revision >= row.revision) return sawCreate;
       if (event.subjectId !== row.subjectId) throw new Error("Unexpected event object");
-      await ingest(ctx, conn, JSON.stringify(value), true);
+      await ingest(ctx, conn, JSON.stringify(value), true, discovery?.sourceSubmission);
       if (event.type === "booking.created") sawCreate = true;
     }
     if (!result.has_more) return sawCreate;
@@ -320,6 +330,16 @@ async function predecessors(ctx: ActionCtx, conn: Doc<"calvanaConnections">, row
     cursor = result.next_cursor;
   }
   throw new Error("Incomplete event history");
+}
+
+// A provider read can finish after the submission that requested it was
+// deleted. Recheck its authority inside each mutation that saves discovery.
+export async function currentSubmission(ctx: QueryCtx, scope: Scope, id: Id<"calvanaReceipts">) {
+  const source = await ctx.db.get("calvanaReceipts", id);
+  if (!source || source.tenantId !== scope.tenantId || source.workspaceId !== scope.workspaceId ||
+      source.state !== "pending" || source.type !== "submission.booked") return false;
+  const object = await objectState(ctx, scope.tenantId, source.subjectId);
+  return object?.workspaceId === scope.workspaceId && !object.deleted;
 }
 
 export const missingBooking = internalQuery({
@@ -350,10 +370,16 @@ async function findBooking(ctx: ActionCtx, conn: Doc<"calvanaConnections">, row:
   const { tenantId, generation } = conn;
   const bookingId = event.submission.bookingId;
   if (!(await ctx.runQuery(internal.calvana.inbox.missingBooking, { tenantId, bookingId }))) return;
-  if (await predecessors(ctx, conn, { ...row, subjectId: bookingId, revision: Number.MAX_SAFE_INTEGER }))
-    return;
+  const beforeRead = async () => !!await ctx.runQuery(internal.calvana.inbox.pending, {
+    id: row._id, afterDiscovery: { connectionId: conn._id, generation },
+  });
+  const discovered = await predecessors(ctx, conn, {
+    ...row, subjectId: bookingId, revision: Number.MAX_SAFE_INTEGER,
+  }, { sourceSubmission: row._id, beforeRead });
+  if (discovered !== false) return;
   const at = Date.now();
-  const value = await request(ctx, conn, "/bookings/" + bookingId);
+  const value = await request(ctx, conn, "/bookings/" + bookingId, { beforeRead });
+  if (value === undefined) return;
   const booking = parseCalvanaBooking(value);
   if (
     booking.id !== bookingId ||
@@ -367,6 +393,7 @@ async function findBooking(ctx: ActionCtx, conn: Doc<"calvanaConnections">, row:
     tenantId,
     generation,
     raw: JSON.stringify(value),
+    sourceSubmission: row._id,
     at,
   });
 }
@@ -541,7 +568,9 @@ export const failed = internalMutation({
   handler: async (ctx, { id, connection }) => {
     const row = await ctx.db.get("calvanaReceipts", id);
     if (row?.state !== "pending") return;
-    const object = row.subjectId.startsWith("bkg_") ? await objectState(ctx, row.tenantId, row.subjectId) : null;
+    const object = row.subjectId.startsWith("bkg_") || row.subjectId.startsWith("sub_")
+      ? await objectState(ctx, row.tenantId, row.subjectId) : null;
+    if (row.subjectId.startsWith("sub_") && (object?.deleted || object?.workspaceId !== row.workspaceId)) return;
     const linked = linkedImport(row, object);
     if (object?.linkedConflict && !linked) return;
     // A reconnect can invalidate a predecessor read mid-page. A stale
@@ -614,6 +643,35 @@ export async function resumeQueue(ctx: MutationCtx, row: Receipt) {
   if (next) await schedule(ctx, next._id);
 }
 
+// A form deletion is terminal. Clear only this submission's queued bodies,
+// preserving receipt identities and any operator audit. The answer cleanup
+// already paginates during commit, so larger queues continue in their own job.
+async function retireFormUpdates(ctx: MutationCtx, object: Doc<"calvanaObjects">, cursor?: string | null) {
+  const query = ctx.db.query("calvanaReceipts")
+    .withIndex("by_tenantId_and_subjectId_and_revision", q =>
+      q.eq("tenantId", object.tenantId).eq("subjectId", object.subjectId));
+  const limit = 6;
+  const result = cursor === undefined ? null : await query.paginate({ cursor, numItems: limit });
+  const rows = result?.page ?? await query.take(limit);
+  for (const row of rows) {
+    if (row.workspaceId !== object.workspaceId || !row.type.startsWith("submission.") ||
+        (row.state !== "pending" && row.state !== "held")) continue;
+    await ctx.db.patch("calvanaReceipts", row._id, { state: "ignored", body: undefined });
+  }
+  if (result ? !result.isDone : rows.length === limit)
+    await ctx.scheduler.runAfter(0, internal.calvana.inbox.clearDeletedFormUpdates, {
+      id: object._id, cursor: result?.continueCursor ?? null,
+    });
+}
+
+export const clearDeletedFormUpdates = internalMutation({
+  args: { id: v.id("calvanaObjects"), cursor: v.union(v.string(), v.null()) },
+  handler: async (ctx, { id, cursor }): Promise<void> => {
+    const object = await ctx.db.get("calvanaObjects", id);
+    if (object?.deleted && object.subjectId.startsWith("sub_")) await retireFormUpdates(ctx, object, cursor);
+  },
+});
+
 export const commit = internalMutation({
   args: {
     ...receiptArg,
@@ -637,7 +695,11 @@ export const commit = internalMutation({
       !object
     )
       throw new Error("Stale worker");
-    if (object.linkedConflict || (await first(ctx, row, "pending"))?._id !== id) return;
+    // A verified form deletion doesn't depend on resolving an earlier
+    // identity question. The nested apply checks the original sealed event.
+    const deletion = row.type === "submission.deleted";
+    if (row.subjectId.startsWith("sub_") && object.deleted) return;
+    if (object.linkedConflict || (!deletion && (await first(ctx, row, "pending"))?._id !== id)) return;
     if (!row.baseline && await preserveTransfer(ctx, conn, row, object)) return;
     // Mark a verified legacy mapping retry as ordinary before the shared
     // owner guard checks the unresolved transfer queue in this mutation.
@@ -654,10 +716,11 @@ export const commit = internalMutation({
     if (row.revision <= object.applied) {
       await ctx.db.patch("calvanaReceipts", id, { state: "ignored", body: undefined });
     } else {
-      if (await earlierHold(ctx, row)) return;
+      if (!deletion && await earlierHold(ctx, row)) return;
       const event = parseCalvanaEvent(JSON.parse(raw));
       if (
         event.id !== row.eventId ||
+        event.type !== row.type ||
         event.workspaceId !== row.workspaceId ||
         event.revision !== row.revision ||
         event.test ||
@@ -792,6 +855,10 @@ export const commit = internalMutation({
         return;
       }
     }
+    if (deletion && row.revision > object.applied) {
+      await retireFormUpdates(ctx, object);
+      return;
+    }
     await resumeQueue(ctx, row);
   },
 });
@@ -837,6 +904,8 @@ export const review = mutation({
     if (!row || row.tenantId !== tenant._id || row.state !== "held" || tenant.status !== "active") {
       throw new ConvexError("This item is no longer available.");
     }
+    if (row.subjectId.startsWith("sub_") && (await objectState(ctx, tenant._id, row.subjectId))?.deleted)
+      throw new ConvexError("This form submission was deleted.");
     if (row.proposal?.requiresOwner) {
       const reviewer = await ctx.db.get("users", userId);
       if (reviewer?.role !== "tenant_master")

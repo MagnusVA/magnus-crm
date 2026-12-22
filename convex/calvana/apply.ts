@@ -4,6 +4,7 @@ import { internalMutation, type MutationCtx, type QueryCtx } from "../_generated
 import type { Doc, Id } from "../_generated/dataModel";
 import { outsideHostPool } from "./transferProtection";
 import { getCalvana, issuedWhileSelected } from "../lib/bookingProvider";
+import { open } from "./api";
 import { heldWhileBooked, hasOtherScheduledCall, hasPayment, hasPendingWork } from "../lib/bookingSlots";
 import { patchMeetingLifecycle } from "../lib/meetingLifecycle";
 import { attributionsForMeeting, bookingCloserOf } from "../lib/attribution/dealAttributions";
@@ -526,6 +527,7 @@ export const event = internalMutation({
       !row ||
       e.test ||
       row.eventId !== e.id ||
+      row.type !== e.type ||
       row.workspaceId !== e.workspaceId ||
       row.revision !== e.revision ||
       row.subjectId !== (e.subjectId ?? e.id) ||
@@ -546,6 +548,11 @@ export const event = internalMutation({
       object.applied >= e.revision
     )
       throw new Error("Obsolete delivery");
+    if (e.type === "submission.deleted" && (
+      e.kind !== "submission" || !e.submission.deleted || payload.data.previous !== null ||
+      row.baseline || row.fromLog === undefined || !row.body || row.occurredAt !== e.timestamp ||
+      object.workspaceId !== row.workspaceId || await open(conn, "event:" + row.eventId, row.body) !== raw
+    )) throw new Error("Invalid submission deletion");
     if (e.kind !== "booking")
       return applyActivity(
         ctx,

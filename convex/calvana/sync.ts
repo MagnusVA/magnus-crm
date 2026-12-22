@@ -24,7 +24,7 @@ import { originalImport, reviewPerson } from "./inboxQueue";
 import { outsidePool, transferCopy, transferEvidence, transferOutstanding } from "./transferProtection";
 import { inspectBookingIdentity } from "../leads/identityResolution";
 import { outsideInitialWindow } from "./routeHistory";
-import { holdLinkedImport, ingest, objectState } from "./inbox";
+import { currentSubmission, holdLinkedImport, ingest, objectState } from "./inbox";
 import { bookingFields, canonical, checkChange, linkedHold, observeAfterCancellation, reviewOnly } from "./cancellation";
 
 const minute = 60_000;
@@ -302,7 +302,7 @@ export async function retireMatchingCopy(ctx: MutationCtx, obj: Doc<"calvanaObje
 }
 
 export const observe = internalMutation({
-  args: { ...worker, raw: v.string(), at: v.number() },
+  args: { ...worker, raw: v.string(), at: v.number(), sourceSubmission: v.optional(v.id("calvanaReceipts")) },
   handler: async (ctx, args) => {
     const conn = await getCalvana(ctx, args.tenantId);
     if (
@@ -311,6 +311,7 @@ export const observe = internalMutation({
       (await ctx.db.get("tenants", args.tenantId))?.status !== "active"
     )
       return;
+    if (args.sourceSubmission && !await currentSubmission(ctx, conn, args.sourceSubmission)) return;
     const raw = JSON.parse(args.raw);
     const b = parseCalvanaBooking(raw);
     const obj = await objectState(ctx, args.tenantId, b.id);
