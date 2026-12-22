@@ -2,7 +2,6 @@ import { ConvexError, type Infer, v } from "convex/values";
 import type { Doc } from "../_generated/dataModel";
 import type { ActionCtx, QueryCtx } from "../_generated/server";
 import { attributionsForMeeting, bookingCloserOf } from "../lib/attribution/dealAttributions";
-import { hasPayment } from "../lib/bookingSlots";
 import { readLiveQueryRows } from "../lib/liveQueryBounds";
 import { isRecord } from "../lib/payloadExtraction";
 import { sha256Hex } from "../lib/secretBox";
@@ -143,8 +142,19 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
       conn.rosterPending?.calendarIds.includes(meeting.calvanaCalendarId) ||
       conn.catalog.calendars.filter((c) => c.id === meeting.calvanaCalendarId && c.active).length !== 1) return;
   const deal = await ctx.db.get("opportunities", meeting.opportunityId);
-  if (deal?.tenantId !== tenantId || deal.leadId !== obj.leadId || positionOf(deal) !== "booked" ||
-      await hasPayment(ctx, deal._id)) return;
+  if (deal?.tenantId !== tenantId || deal.leadId !== obj.leadId) return;
+  const position = positionOf(deal);
+  if (position !== "booked" && position !== "won") return;
+  // A sale completes the paid call. It can leave another invitation on
+  // the same deal scheduled and still subject to Calvana host changes.
+  const payments = await readLiveQueryRows(ctx.db.query("paymentRecords")
+    .withIndex("by_opportunityId_and_recordedAt", (q) => q.eq("opportunityId", deal._id)), 50);
+  if (payments.capped || payments.rows.some((p) => p.tenantId !== tenantId || p.meetingId === meeting._id)) return;
+  if (position === "won") {
+    const siblingId = payments.rows.find((p) => p.meetingId)?.meetingId;
+    const sibling = siblingId && await ctx.db.get("meetings", siblingId);
+    if (sibling?.tenantId !== tenantId || sibling.opportunityId !== deal._id) return;
+  } else if (payments.rows.length) return;
   const lead = await ctx.db.get("leads", deal.leadId);
   const credits = await attributionsForMeeting(ctx, tenantId, meeting._id);
   if (lead?.tenantId !== tenantId || !bookingCloserOf(meeting, credits)) return;
@@ -181,11 +191,20 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
 
   // Repeated snapshots, transport retries and the worker's own lease must
   // not turn an unchanged failed comparison into a new candidate.
-  const retained = await Promise.all(rows.map(async ({ body, attempts: _attempts, ...r }) =>
-    [r, body && await sha256Hex(body)]));
+  // Equivalent delivery IDs are checked at commit below. They add no new
+  // assignment evidence and must not reopen an exhausted attempt budget.
+  const sources = rows.filter((r) => r.protectedDelivery?.kind !== "alias");
+  const retained = await Promise.all(sources.map(async ({
+    body, attempts: _attempts, transferCorroborated: _corroborated, ...r
+  }) => [r, body && await sha256Hex(body)]));
+  // Billing can review a sibling's sale independently. Bind only the
+  // payment links used to establish that this invitation is separate.
+  const paymentLinks = payments.rows.map(p => [p._id, p.tenantId, p.meetingId] as const)
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
   const stamp = await digest([conn._id, workspaceId, conn.generation, conn.approvedAt, conn.rosterAt, conn.keyId,
-    conn.mappings, conn.catalog, tenant.bookingProviderVersion, { ...obj, checkedAt: undefined }, meeting, deal,
-    lead._id, credits, retained, commands.rows]);
+    conn.mappings, conn.catalog, tenant.bookingProviderVersion,
+    { ...obj, checkedAt: undefined, transferAttempt: undefined }, meeting, deal,
+    lead._id, credits, paymentLinks, retained, commands.rows]);
   return { stamp, obj, meeting, deal, lead, credits, rows, queue, anchor, copy, commands: commands.rows };
 }
 
@@ -261,7 +280,11 @@ export async function verifiedTransfers(
       if (audit.terminal !== proof.invitation || row.protectedDelivery?.kind !== "reviewed" ||
           row.protectedDelivery.digest !== fact.delivery ||
           !audit.events.some((e) => e.receipt === row._id && e.action === "applied")) return;
-    } else if (row.protectedDelivery) return;
+    } else if (row.protectedDelivery) {
+      const prior = row.protectedDelivery;
+      if (prior.kind !== "transfer" || !row.transferAudit || row.type !== "booking.host_changed" ||
+          prior.providerId !== fact.id || prior.revision !== fact.revision || prior.digest !== fact.delivery) return;
+    }
   }
   const heldEvidence = {
     calvanaConfirmed: meeting.calvanaConfirmed, calvanaFree: meeting.calvanaFree,
@@ -278,6 +301,8 @@ export async function verifiedTransfers(
     const i = r.revision - obj.applied - 1;
     const fact = i === -1 ? previous : proof.changes[i];
     if (!fact || r.coveredBy !== (i === -1 ? anchor : queue[i])?._id || r.state !== "ignored" ||
+        r.type !== "booking.replay" || r.body || r.baseline || r.reviewedBy || r.reviewedAt || r.proposal ||
+        r.protectedDelivery.providerId !== r.eventId || r.eventId === fact.id || r.occurredAt !== fact.occurredAt ||
         r.protectedDelivery.digest !== fact.delivery || r.protectedDelivery.revision !== r.revision) return;
   }
 
@@ -296,13 +321,11 @@ export async function verifiedTransfers(
       if (event.type !== "booking.host_changed" || event.previous?.host?.id !== host || !event.booking.host ||
           commands.some((c) => c.eventId === event.id || matchesCommand(c, event))) return;
       if (!i) {
-        // Offboarding deactivates the outgoing member. Its assignment is
-        // already bound to the saved slot and authenticated predecessor.
-        if (event.actor?.type === "system" && event.actor.reason === "offboarding") {
-          const prior = conn.mappings!.hosts.filter((h) => h.memberId === host);
-          if (prior.length > 1 || (prior.length && prior[0].userId !== closer) ||
-              (await ctx.db.get("users", closer))?.tenantId !== conn.tenantId) return;
-        } else if (await assignment(ctx, conn, host) !== closer) return;
+        // The slot and authenticated predecessor establish who held the
+        // invitation. Deactivating that user can remove their mapping.
+        const prior = conn.mappings!.hosts.filter((h) => h.memberId === host);
+        if (prior.length > 1 || (prior.length && prior[0].userId !== closer) ||
+            (await ctx.db.get("users", closer))?.tenantId !== conn.tenantId) return;
       }
       host = event.booking.host.id;
       const next = await assignment(ctx, conn, host);

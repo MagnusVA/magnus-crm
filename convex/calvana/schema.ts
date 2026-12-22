@@ -92,6 +92,8 @@ export const deliveryState = v.union(
   v.literal("held"),
 );
 
+const transferScan = v.object({ generation: v.number(), cursor: v.string(), cutoff: v.number() });
+
 export const calvanaTables = {
   calvanaSetups: defineTable({
     tenantId: v.id("tenants"),
@@ -153,6 +155,9 @@ export const calvanaTables = {
     approvedBy: v.optional(v.id("users")),
     syncSince: v.optional(v.number()),
     syncCursor: v.optional(v.string()),
+    // Page independently past blocked host changes. A new generation starts at the front.
+    heldTransferScan: v.optional(transferScan),
+    pendingTransferScan: v.optional(transferScan),
     snapshotStartedAt: v.optional(v.number()),
     snapshotSince: v.optional(v.number()),
     snapshotCursor: v.optional(v.string()),
@@ -234,10 +239,15 @@ export const calvanaTables = {
     transferCheck: v.optional(v.boolean()),
     // The opposite delivery channel supplied an exact matching event.
     transferCorroborated: v.optional(v.literal(true)),
+    // Automatic verification never reuses an owner's approval.
+    transferAudit: v.optional(v.object({
+      verifiedAt: v.number(), anchor: v.id("calvanaReceipts"), stamp: v.string(),
+      priorState: v.union(v.literal("held"), v.literal("pending")),
+    })),
     // Keep the delivery identity separate from the local key of a conflict.
-    // Only reviewed events and equivalent redeliveries can discard the body.
+    // A verified transfer keeps its own delivery fingerprint after application.
     protectedDelivery: v.optional(v.object({
-      kind: v.union(v.literal("reviewed"), v.literal("alias"), v.literal("conflict"),
+      kind: v.union(v.literal("reviewed"), v.literal("transfer"), v.literal("alias"), v.literal("conflict"),
         v.literal("change"), v.literal("snapshot")),
       providerId: v.string(),
       revision: v.number(),
@@ -326,6 +336,10 @@ export const calvanaTables = {
     baselineAt: v.optional(v.number()),
     driftReceiptId: v.optional(v.id("calvanaReceipts")),
     transferReceiptId: v.optional(v.id("calvanaReceipts")),
+    transferThrough: v.optional(v.number()),
+    transferAttempt: v.optional(v.object({
+      stamp: v.string(), count: v.number(), deadline: v.number(), receipt: v.id("calvanaReceipts"),
+    })),
     reviewedThrough: v.optional(v.number()),
     // A reviewed event chain on an existing meeting. The schedule copy
     // remains the original import. No private provider fields are copied.

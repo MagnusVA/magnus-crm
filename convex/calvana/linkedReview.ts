@@ -56,7 +56,7 @@ export async function linkedReadback(obj: Doc<"calvanaObjects"> | null, current?
 
 // Approval and completion both need enough room for the lifecycle hooks,
 // queue read, postconditions and the audit. Reject before committing a subset.
-async function hasRoom(ctx: QueryCtx) {
+export async function hasRoom(ctx: QueryCtx) {
   const m = await ctx.meta.getTransactionMetrics();
   return m.bytesRead.remaining >= 4 * 1024 * 1024 && m.documentsRead.remaining >= 1000 &&
     m.databaseQueries.remaining >= 350 && m.bytesWritten.remaining >= 1024 * 1024 &&

@@ -188,6 +188,7 @@ import type * as calvana_trackedCredit from "../calvana/trackedCredit.js";
 import type * as calvana_transferCredit from "../calvana/transferCredit.js";
 import type * as calvana_transferHistory from "../calvana/transferHistory.js";
 import type * as calvana_transferProtection from "../calvana/transferProtection.js";
+import type * as calvana_transferRecovery from "../calvana/transferRecovery.js";
 import type * as calvana_upcoming from "../calvana/upcoming.js";
 import type * as closer_additionalPayment from "../closer/additionalPayment.js";
 import type * as closer_calendar from "../closer/calendar.js";
@@ -942,6 +943,7 @@ declare const fullApi: ApiFromModules<{
   "calvana/transferCredit": typeof calvana_transferCredit;
   "calvana/transferHistory": typeof calvana_transferHistory;
   "calvana/transferProtection": typeof calvana_transferProtection;
+  "calvana/transferRecovery": typeof calvana_transferRecovery;
   "calvana/upcoming": typeof calvana_upcoming;
   "closer/additionalPayment": typeof closer_additionalPayment;
   "closer/calendar": typeof closer_calendar;

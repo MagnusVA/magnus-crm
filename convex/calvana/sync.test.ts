@@ -18,6 +18,7 @@ import { getTenantBusinessDay } from "../lib/tenantBusinessDay";
 import { bookedProgramPatch } from "../pipeline/bookedProgram";
 import { reconcileBookingFact, recordBookingFact } from "../pipeline/bookingFacts";
 import { recordInsertedBooking, syncLeadFromBooking } from "../pipeline/inviteeCreated";
+import { insertMeetingAggregate } from "../reporting/writeHooks";
 import { expireStaleSlackOpportunity } from "../slack/staleExpiry";
 import { CatalogReservations, request, seal } from "./api";
 import { createLock } from "./commands";
@@ -10932,3 +10933,644 @@ it.each([true, false])("fingerprints the transfer proof copy of a return before 
   expect(result).toEqual(match ? { covered: 6, obsolete: false } : null);
   expect(copy.snapshotInvitation).toMatch(/^[a-f0-9]{64}$/);
 });
+
+async function earlierOwnerCopyTransferFixture(f: LocalTransferFixture) {
+  const { events, current } = f;
+  const [created, transfer] = events;
+  vi.setSystemTime(now);
+  const h = await trackedBooking(created);
+  await approveConsentHosts(h, 0);
+
+  vi.setSystemTime(Date.parse(transfer.timestamp) + 500);
+  await observeBooking(h, current);
+  const proposed = await h.state();
+  const copy = proposed.receipts.find(({ _id }) => _id === proposed.objects[0].driftReceiptId)!;
+  expect(copy).toMatchObject({
+    type: "booking.snapshot", state: "held", baseline: true, transferCheck: true,
+    proposal: {
+      requiresOwner: true, fromId: proposed.meetings[0]._id, status: "scheduled",
+      before: proposed.meetings[0].scheduledAt, after: proposed.meetings[0].scheduledAt,
+      beforeHost: "Closer", afterHost: additionalConsentHost.name,
+    },
+  });
+  expect(copy.reviewedBy).toBeUndefined();
+  expect(copy.reviewedAt).toBeUndefined();
+
+  vi.setSystemTime(Date.now() + 500);
+  await h.receive(transfer);
+  const received = await recoveryState(h);
+  const receipt = received.receipts.find(({ eventId }) => eventId === transfer.id)!;
+  expect(receipt).toMatchObject({ state: "pending", transferCheck: true, body: expect.any(String) });
+  expect(receipt.receivedAt).toBeGreaterThan(copy.receivedAt);
+  expect(received.receipts.find(({ _id }) => _id === copy._id)).toEqual(copy);
+  expect(received.objects[0]).toMatchObject({ applied: 4, observed: 5, driftReceiptId: copy._id });
+  return { h, events, current, receipt, copy };
+}
+
+it.each([
+  { name: "one held transfer", roundTrip: false, earlierCopy: false },
+  { name: "a held transfer and its pending return", roundTrip: true, earlierCopy: false },
+  { name: "a pending transfer whose owner copy arrived first", roundTrip: false, earlierCopy: true },
+])("recovers $name once through the transfer worker", async ({ roundTrip, earlierCopy }) => {
+  const f = await transferProofFixture(roundTrip);
+  const { h, events, current, receipt, copy } = earlierCopy
+    ? await earlierOwnerCopyTransferFixture(f)
+    : { ...f, copy: undefined };
+  const { deals: [deal], meetings: [meeting] } = await h.state();
+  await h.t.run(({ db }) => db.insert("meetingFormResponses", {
+    tenantId: h.tenantId, opportunityId: deal._id, leadId: deal.leadId, meetingId: meeting._id,
+    fieldKey: "booking_note", questionLabelSnapshot: "Booking note", answerText: "Saved response",
+    capturedAt: meeting.createdAt,
+  }));
+  const before = await recoveryState(h);
+  const conn = (await h.connection())!;
+  const destination = conn.mappings!.hosts.find(({ memberId }) => memberId === additionalConsentHost.id)!;
+  expect(before.credits.filter(({ source }) => source.kind === "booking_closer")).toMatchObject([{
+    meetingId: meeting._id, source: { kind: "booking_closer", userId: h.closerId },
+  }]);
+  expect(deal.assignedCloserId).toBe(h.closerId);
+
+  const proof = await readFixtureTransfers(h, events, current);
+  expect(proof?.changes.map(({ id }) => id)).toEqual(events.slice(1).map(({ id }) => id));
+  const terminal = proof!.changes.at(-1)!;
+  const terminalReceipt = before.receipts.find(({ eventId }) => eventId === terminal.id)!;
+  const fetch = stubTransferProof({ events, terminal: current, tail: [] }, roundTrip);
+  const recover = () => h.t.action(internal.calvana.transferRecovery.recover, {
+    tenantId: h.tenantId, connectionId: h.connectionId, generation: 1, id: receipt._id,
+  });
+  await recover();
+  expect(fetch).toHaveBeenCalled();
+  expect(fetch.mock.calls.every(([, init]) => init.method === "GET")).toBe(true);
+
+  const after = await recoveryState(h);
+  const closers = [h.closerId, destination.userId, ...(roundTrip ? [h.closerId] : [])];
+  expect(after.meetings).toEqual([{
+    ...meeting,
+    assignedCloserId: closers.at(-1),
+    calvanaHostId: current.host.id,
+    reassignedFromCloserId: h.closerId,
+    calvanaEvidence: { attendance: "upcoming", updatedAt: terminalReceipt.receivedAt },
+  }]);
+  for (const key of ["leads", "identifiers", "deals", "credits", "responses", "commands"] as const) {
+    expect(after[key], key).toEqual(before[key]);
+  }
+  const outboundJobs = (state: typeof before) => state.outgoingJobs
+    .filter(({ name }) => /^slack\/|notify|remind|invitation/i.test(name));
+  expect(outboundJobs(after)).toEqual(outboundJobs(before));
+
+  expect(after.events.slice(0, before.events.length)).toEqual(before.events);
+  expect(after.events.slice(before.events.length).map(({ metadata, ...entry }) => ({
+    ...entry, metadata: JSON.parse(metadata ?? "{}"),
+  }))).toMatchObject(proof!.changes.map(({ occurredAt }, i) => ({
+    eventType: "meeting.reassigned", entityType: "meeting", entityId: meeting._id,
+    fromStatus: "scheduled", toStatus: "scheduled", source: "pipeline", occurredAt,
+    metadata: {
+      source: "calvana", opportunityId: deal._id, fromCloserId: closers[i], toCloserId: closers[i + 1],
+    },
+  })));
+
+  expect(after.objects).toMatchObject([{
+    meetingId: meeting._id, applied: terminal.revision, observed: terminal.revision,
+    lastEventAt: terminal.occurredAt, lastType: terminal.type,
+  }]);
+  expect(after.objects[0].transferReceiptId).toBeUndefined();
+  expect(after.objects[0].driftReceiptId).toBeUndefined();
+  expect(after.receipts.map(({ _id }) => _id)).toEqual(before.receipts.map(({ _id }) => _id));
+  expect(after.receipts.find(({ eventId }) => eventId === events[0].id))
+    .toEqual(before.receipts.find(({ eventId }) => eventId === events[0].id));
+  for (const fact of proof!.changes) {
+    const applied = after.receipts.find(({ eventId }) => eventId === fact.id)!;
+    expect(applied).toMatchObject({
+      state: "applied", meetingId: meeting._id, fromLog: false, revision: fact.revision,
+      protectedDelivery: { providerId: fact.id, revision: fact.revision, digest: fact.delivery },
+    });
+    expect(applied.body).toBeUndefined();
+    expect(applied.reviewedBy).toBeUndefined();
+    expect(applied.reviewedAt).toBeUndefined();
+  }
+  if (copy) {
+    const covered = after.receipts.find(({ _id }) => _id === copy._id)!;
+    expect(covered).toMatchObject({ state: "ignored", coveredBy: receipt._id });
+    expect(covered.body).toBeUndefined();
+    expect(covered.reviewedBy).toBeUndefined();
+    expect(covered.reviewedAt).toBeUndefined();
+  }
+
+  fetch.mockClear();
+  for (const delivery of events.slice(1)) await h.receive(delivery);
+  await recover();
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await recoveryState(h)).toEqual(after);
+});
+
+function pauseTransferRecovery({ h, receipt, events, current }: LocalTransferFixture) {
+  const started = deferred<void>();
+  const release = deferred<void>();
+  const fetch = stubTransferProof({ events, terminal: current, tail: [] });
+  const respond = fetch.getMockImplementation()!;
+  let paused = false;
+  fetch.mockImplementation(async (input, init) => {
+    const url = new URL(input);
+    if (!paused && url.pathname === "/v1/events" && url.searchParams.get("cursor") === "transfer-end") {
+      paused = true;
+      started.resolve();
+      await release.promise;
+    }
+    return respond(input, init);
+  });
+  const recover = (id = receipt._id) => h.t.action(internal.calvana.transferRecovery.recover, {
+    tenantId: h.tenantId, connectionId: h.connectionId, generation: 1, id,
+  });
+  return { fetch, recover, started: started.promise, release: release.resolve };
+}
+
+function expectUnchangedTransferEvidence(
+  after: Awaited<ReturnType<typeof recoveryState>>,
+  before: Awaited<ReturnType<typeof recoveryState>>,
+) {
+  for (const key of ["leads", "identifiers", "meetings", "deals", "credits", "events", "responses", "commands"] as const) {
+    expect(after[key], key).toEqual(before[key]);
+  }
+  const tracking = (state: typeof before) => state.objects.map(({
+    _id, meetingId, observed, applied, lastType, lastEventAt, transferReceiptId, driftReceiptId,
+  }) => ({ _id, meetingId, observed, applied, lastType, lastEventAt, transferReceiptId, driftReceiptId }));
+  expect(tracking(after)).toEqual(tracking(before));
+  expect(after.receipts).toMatchObject(before.receipts.map(({ attempts: _attempts, ...receipt }) => receipt));
+}
+
+it.each(["disable", "meeting assignee", "deal owner", "connection generation", "new held receipt"] as const)(
+  "keeps transfer evidence and rejects the in-flight proof after a change to %s",
+  async (scenario) => {
+    vi.stubEnv("CALVANA_TRANSFER_RECOVERY_DISABLED", "0");
+    const f = await transferProofFixture(scenario !== "new held receipt");
+    const { h, before, current } = f;
+    const { fetch, recover, started, release } = pauseTransferRecovery(f);
+    const recovering = recover();
+    let changed: Awaited<ReturnType<typeof recoveryState>>;
+    try {
+      expect(await Promise.race([started.then(() => true), recovering.then(() => false)])).toBe(true);
+      expectUnchangedTransferEvidence(await recoveryState(h), before);
+      if (scenario === "disable") {
+        vi.stubEnv("CALVANA_TRANSFER_RECOVERY_DISABLED", "1");
+      } else if (scenario === "connection generation") {
+        await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { generation: 2 }));
+      } else if (scenario === "new held receipt") {
+        await observeBooking(h, current);
+        const { objects: [tracked], receipts } = await h.state();
+        expect(receipts.find(({ _id }) => _id === tracked.driftReceiptId)).toMatchObject({
+          state: "held", type: "booking.snapshot", transferCheck: true,
+          proposal: { requiresOwner: true, afterHost: additionalConsentHost.name },
+        });
+      } else {
+        const conn = (await h.connection())!;
+        const { userId } = conn.mappings!.hosts.find(({ memberId }) => memberId === additionalConsentHost.id)!;
+        if (scenario === "meeting assignee") {
+          await h.t.run((ctx) => patchMeetingLifecycle(ctx, before.meetings[0]._id, { assignedCloserId: userId }));
+        } else {
+          await h.t.run((ctx) => patchOpportunityLifecycle(ctx, before.deals[0]._id, { assignedCloserId: userId }));
+        }
+      }
+      changed = await recoveryState(h);
+    } finally {
+      release();
+      await recovering;
+    }
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expectUnchangedTransferEvidence(await recoveryState(h), changed);
+    expect((await h.connection())?.generation).toBe(scenario === "connection generation" ? 2 : 1);
+  },
+);
+
+it.each(["same receipt", "other transfer receipt"] as const)(
+  "runs only one recovery for an overlapping claim on the %s",
+  async (scenario) => {
+    vi.stubEnv("CALVANA_TRANSFER_RECOVERY_DISABLED", "0");
+    const f = await transferProofFixture(true);
+    const { h, receipt } = f;
+    const other = f.before.receipts.find(({ state }) => state === "pending")!;
+    await h.t.run(({ db }) => db.patch("calvanaReceipts", other._id, { transferCheck: true }));
+    const before = await recoveryState(h);
+    const { fetch, recover, started, release } = pauseTransferRecovery(f);
+    const recovering = recover();
+    try {
+      expect(await Promise.race([started.then(() => true), recovering.then(() => false)])).toBe(true);
+      await recover(scenario === "same receipt" ? receipt._id : other._id);
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expectUnchangedTransferEvidence(await recoveryState(h), before);
+    } finally {
+      release();
+      await recovering;
+    }
+
+    const after = await recoveryState(h);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(after.objects).toMatchObject([{ applied: 6, observed: 6 }]);
+    expect(after.receipts.map(({ state }) => state)).toEqual(["applied", "applied", "applied"]);
+    expect(after.receipts.every(({ body }) => body === undefined)).toBe(true);
+    expect(after.meetings).toMatchObject([{
+      _id: before.meetings[0]._id, assignedCloserId: h.closerId, calvanaHostId: f.current.host.id,
+      reassignedFromCloserId: h.closerId,
+    }]);
+    expect(after.events.slice(before.events.length).map(({ eventType }) => eventType))
+      .toEqual(["meeting.reassigned", "meeting.reassigned"]);
+  },
+);
+
+function transferArgs({ h, receipt }: LocalTransferFixture) {
+  return { tenantId: h.tenantId, connectionId: h.connectionId, generation: 1, id: receipt._id };
+}
+
+const recovery = internal.calvana.transferRecovery;
+
+it("limits transfer recovery attempts until the retained evidence changes", async () => {
+  const f = await transferProofFixture();
+  const { h, events, current, receipt, before } = f;
+  const args = transferArgs(f);
+  const fetch = stubTransferProof({ events, terminal: { ...current, status: "cancelled" }, tail: [] });
+  for (let i = 0; i < 5; i++) {
+    await h.t.action(recovery.recover, args);
+    const after = await recoveryState(h);
+    expectUnchangedTransferEvidence(after, before);
+    const attempt = after.objects[0].transferAttempt!;
+    expect(attempt.count).toBe(Math.min(i + 1, 3));
+    vi.setSystemTime(Date.now() + 60_000);
+    await h.t.run(async ({ db }) => {
+      await db.patch("calvanaConnections", h.connectionId, { checkedAt: Date.now() });
+      await db.patch("calvanaObjects", before.objects[0]._id, { checkedAt: Date.now() });
+      await db.patch("calvanaReceipts", receipt._id, { attempts: i + 1 });
+    });
+  }
+  expect(fetch).toHaveBeenCalledTimes(9);
+  await observeBooking(h, current);
+  const valid = stubTransferProof({ events, terminal: current, tail: [] });
+  await h.t.action(recovery.recover, args);
+  expect(valid).toHaveBeenCalledTimes(3);
+  const { objects: [obj] } = await h.state();
+  expect(obj).toMatchObject({ applied: 5, transferThrough: 5 });
+  expect(obj.transferAttempt).toBeUndefined();
+});
+
+it.each(["expired", "replaced"] as const)("rejects an %s automatic transfer claim", async (condition) => {
+  const f = await transferProofFixture();
+  const { h, current, events, before } = f;
+  const args = transferArgs(f);
+  const first = (await h.t.mutation(recovery.claim, args))!;
+  const proof = (await readFixtureTransfers(h, events, current))!;
+  vi.setSystemTime(first.deadline);
+  const next = condition === "replaced" ? await h.t.mutation(recovery.claim, args) : null;
+  const finish = (job: typeof first) => h.t.mutation(recovery.finish, {
+    ...args, stamp: job.stamp, subjectId: job.subjectId, deadline: job.deadline, proof,
+  });
+  await finish(first);
+  expectUnchangedTransferEvidence(await recoveryState(h), before);
+  if (next) {
+    await finish(next);
+    expect((await h.state()).objects[0]).toMatchObject({ applied: 5, transferThrough: 5 });
+  }
+});
+
+it.each(["provider id", "new id", "alias id"] as const)(
+  "protects a recovered transfer from a conflicting replay with a %s",
+  async (channel) => {
+    const f = await transferProofFixture(true);
+    const { h, events, current, receipt } = f;
+    stubTransferProof({ events, terminal: current, tail: [] });
+    await h.t.action(recovery.recover, transferArgs(f));
+    const applied = await recoveryState(h);
+    expect(applied.objects[0]).toMatchObject({ applied: 6, transferThrough: 6 });
+    const alias = { ...events[1], id: "evt_transfer_repeat" };
+    await h.receive(alias);
+    await h.receive(alias);
+    const after = await h.state();
+    expect(after.receipts).toHaveLength(4);
+    expect(after.receipts[3]).toMatchObject({
+      state: "ignored", coveredBy: receipt._id, protectedDelivery: { kind: "alias" },
+    });
+    const id = channel === "provider id" ? events[1].id : channel === "alias id" ? alias.id : "evt_different";
+    const conflict = { ...events[1], id, actor: { ...events[1].actor, member_id: "mem_other" } };
+    await h.receive(conflict);
+    await h.receive(conflict);
+    const final = await recoveryState(h);
+    expect(final.meetings).toEqual(applied.meetings);
+    expect(final.events).toEqual(applied.events);
+    expect(final.receipts.slice(0, 4)).toEqual(after.receipts);
+    expect(final.receipts).toHaveLength(5);
+    expect(final.receipts[4]).toMatchObject({
+      type: "booking.conflict", state: "held", body: expect.any(String),
+      protectedDelivery: { kind: "conflict", revision: 5, providerId: id },
+    });
+    expect(final.objects[0]).toMatchObject({ applied: 6, observed: 6, linkedConflict: final.receipts[4]._id });
+  },
+);
+
+it.each(["held", "pending"] as const)("resumes the %s transfer sweep beyond ineligible receipts", async (state) => {
+  const f = await transferProofFixture();
+  const { h, receipt } = f;
+  const { id, ...scope } = transferArgs(f);
+  const args = { ...scope, state };
+  await h.t.run(async ({ db }) => {
+    const { _id, _creationTime, ...prior } = receipt;
+    for (let i = 0; i < 6; i++) {
+      await db.insert("calvanaReceipts", {
+        ...prior, eventId: "earlier" + i, subjectId: "bkg_other" + i, transferCheck: false,
+        receivedAt: receipt.receivedAt - 1, state,
+      });
+    }
+    await db.patch("calvanaReceipts", id, { state, transferCheck: state === "held" ? undefined : true });
+  });
+  const jobs = async () => (await recoveryState(h)).outgoingJobs
+    .filter(({ name }) => name === "calvana/transferRecovery:recover");
+  const key = state === "held" ? "heldTransferScan" : "pendingTransferScan";
+  await h.t.mutation(recovery.sweep, { ...args, generation: 2 });
+  expect((await h.connection())![key]).toBeUndefined();
+  await h.t.mutation(recovery.sweep, args);
+  expect((await h.connection())![key]).toMatchObject({ generation: 1, cursor: expect.any(String) });
+  expect(await jobs()).toHaveLength(0);
+  await h.t.mutation(recovery.sweep, args);
+  expect(await jobs()).toMatchObject([{ args: [{ ...scope, id }] }]);
+  expect((await h.connection())![key]).toBeUndefined();
+});
+
+it("supersedes the exact terminal legacy copy without claiming approval or granting access", async () => {
+  const f = await transferProofFixture();
+  const { h, current, events, receipt } = f;
+  await observeBooking(h, current);
+  const { objects: [obj], meetings: [meeting], deals: [deal] } = await h.state();
+  const copyId = obj.driftReceiptId!;
+  await h.t.run(async ({ db }) => {
+    await db.patch("calvanaObjects", obj._id, { transferReceiptId: undefined });
+    await db.patch("calvanaReceipts", receipt._id, { transferCheck: undefined });
+    await db.patch("calvanaReceipts", copyId, { transferCheck: undefined, snapshotInvitation: undefined });
+  });
+  stubTransferProof({ events, terminal: current, tail: [] });
+  await h.t.action(recovery.recover, transferArgs(f));
+  const after = await recoveryState(h);
+  const copy = after.receipts.find((r) => r._id === copyId)!;
+  expect(copy).toMatchObject({
+    state: "ignored", reason: expect.stringContaining("superseded"),
+    transferAudit: { anchor: after.receipts[0]._id, priorState: "held", verifiedAt: Date.now() },
+  });
+  expect(copy.coveredBy).toBeUndefined();
+  expect(copy.reviewedBy).toBeUndefined();
+  expect(after.receipts[1].transferAudit).toEqual(copy.transferAudit);
+  expect(after.deals).toEqual([deal]);
+  const args = { meetingId: meeting._id };
+  const incoming = h.t.withIdentity({ subject: "user_consent_closer", org_id: "org_test" });
+  for (const actor of [h.closer, incoming]) {
+    await expect(actor.query(api.closer.meetingDetail.getMeetingDetail, args)).rejects.toThrow("Not your meeting");
+  }
+  const options = await h.admin.query(api.calvana.scheduling.options, args);
+  expect(options?.booking?.transfer).toMatchObject({
+    fromUserId: deal.assignedCloserId, toUserId: after.meetings[0].assignedCloserId,
+  });
+});
+
+it("keeps newer attendance when an automatic transfer was delivered late", async () => {
+  const f = await transferProofFixture();
+  const { h, events, current, before } = f;
+  vi.setSystemTime(Date.parse(current.end_at));
+  await h.t.run(async ({ db }) => {
+    await db.patch("calvanaConnections", h.connectionId, { checkedAt: Date.now() });
+    await db.patch("meetings", before.meetings[0]._id, {
+      calvanaEvidence: { updatedAt: Date.now(), attendance: "unknown" },
+    });
+  });
+  stubTransferProof({ events, terminal: { ...current, attendance: "unknown" }, tail: [] });
+  await h.t.action(recovery.recover, transferArgs(f));
+  const { meetings: [meeting], objects: [obj], deals } = await h.state();
+  expect(obj.applied).toBe(5);
+  expect(meeting).toMatchObject({
+    calvanaHostId: current.host.id, status: "scheduled", calvanaEvidence: { attendance: "unknown", updatedAt: Date.now() },
+  });
+  expect(deals).toEqual(before.deals);
+});
+
+it("uses an earlier recovered transfer as the verified predecessor of a later chain", async () => {
+  const f = await transferProofFixture();
+  const { h, current, events } = f;
+  stubTransferProof({ events, terminal: current, tail: [] });
+  await h.t.action(recovery.recover, transferArgs(f));
+  const { objects: [prior] } = await h.state();
+  expect(prior.applied).toBe(5);
+  const original = { ...booking.host, name: "Closer", email: "closer@example.com" };
+  vi.setSystemTime(Date.now() + 1_000);
+  const middle = { ...current, updated_at: iso(Date.now()), host: original };
+  const back = { ...bookingHistoryEvent(6, "booking.host_changed", middle, { host: current.host }),
+    actor: events[1].actor };
+  vi.setSystemTime(Date.now() + 1_000);
+  const last = { ...current, updated_at: iso(Date.now()) };
+  const outbound = { ...bookingHistoryEvent(7, "booking.host_changed", last, { host: original }),
+    actor: events[1].actor };
+  await h.receive(outbound);
+  await h.receive(back);
+  const next = (await h.state()).receipts.find((r) => r.revision === 7)!;
+  stubTransferProof({ events: [...events, back, outbound], terminal: last, tail: [] });
+  await h.t.action(recovery.recover, { ...transferArgs(f), id: next._id });
+  const after = await recoveryState(h);
+  expect(after.objects[0]).toMatchObject({ applied: 7, observed: 7, transferThrough: 7 });
+  expect(after.events.filter((e) => e.eventType === "meeting.reassigned")).toHaveLength(3);
+  expect(after.meetings[0]).toMatchObject({
+    calvanaHostId: last.host.id, reassignedFromCloserId: h.closerId,
+    calvanaEvidence: { updatedAt: next.receivedAt },
+  });
+  expect(after.credits).toEqual(f.before.credits);
+});
+
+it.each(["suspended", "workspace", "generation", "tenant", "disabled"] as const)(
+  "does no transfer recovery reads for a mismatched or disabled job (%s)",
+  async (condition) => {
+    const f = await transferProofFixture();
+    const { h, events, current } = f;
+    const args = transferArgs(f);
+    if (condition === "suspended") await h.t.run(({ db }) => db.patch("tenants", h.tenantId, { status: "suspended" }));
+    if (condition === "generation") args.generation++;
+    if (condition === "tenant") args.tenantId = await h.t.run(({ db }) => db.insert("tenants", {
+      companyName: "Other workspace", contactEmail: "other@example.com", workosOrgId: "org_other",
+      status: "active", inviteExpiresAt: 0, createdBy: "test",
+    }));
+    if (condition === "workspace") await h.t.run(({ db }) =>
+      db.patch("calvanaReceipts", args.id, { workspaceId: "wrk_elsewhere" }));
+    if (condition === "disabled") vi.stubEnv("CALVANA_TRANSFER_RECOVERY_DISABLED", "1");
+    const before = await recoveryState(h);
+    const fetch = stubTransferProof({ events, terminal: current, tail: [] });
+    await h.t.action(recovery.recover, args);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+it("quarantines a conflicting confirmation that reuses a creation id at a recovered transfer revision", async () => {
+  const f = await transferProofFixture(true);
+  const { h, events, current } = f;
+  stubTransferProof({ events, terminal: current, tail: [] });
+  await h.t.action(recovery.recover, transferArgs(f));
+  const before = await recoveryState(h);
+  expect(before.objects[0].applied).toBe(6);
+  const confirmation = { confirmed: true, confirmed_at: events[2].timestamp, source: "link" };
+  const confirmed = { ...current, confirmation };
+  const conflict = { ...bookingHistoryEvent(6, "booking.confirmed",
+    confirmed, { confirmation: current.confirmation }), id: events[0].id };
+  await h.receive(conflict);
+  await h.receive(conflict);
+  const after = await recoveryState(h);
+  expect(after.receipts).toHaveLength(4);
+  expect(after.receipts[3]).toMatchObject({
+    type: "booking.conflict", state: "held", body: expect.any(String),
+    protectedDelivery: { revision: 6, providerId: events[0].id, kind: "conflict" },
+  });
+  expect(after.objects[0]).toMatchObject({ linkedConflict: after.receipts[3]._id, applied: 6 });
+  expect(after.receipts.slice(0, 3)).toEqual(before.receipts);
+  expect(after.meetings).toEqual(before.meetings);
+});
+
+it.each([
+  { timing: "in flight", source: "webhook" }, { timing: "exhausted", source: "webhook" },
+  { timing: "in flight", source: "log" }, { timing: "exhausted", source: "log" },
+])(
+  "a matching alias does not restart automatic transfer verification ($timing, $source)",
+  async ({ timing, source }) => {
+    const f = await transferProofFixture();
+    const { h, events } = f;
+    const args = transferArgs(f);
+    const repeat = async () => {
+      const alias = { ...events[1], id: "evt_equivalent" };
+      if (source === "log") {
+        const conn = (await h.connection())!;
+        await h.t.action((ctx) => ingest(ctx, conn, JSON.stringify(alias), true));
+        expect((await h.state()).receipts[1].transferCorroborated).toBe(true);
+      } else await h.receive(alias);
+      expect((await h.state()).receipts[2].protectedDelivery?.kind).toBe("alias");
+    };
+    if (timing === "in flight") {
+      const { recover, started, release } = pauseTransferRecovery(f);
+      const running = recover();
+      try {
+        expect(await Promise.race([started.then(() => true), running.then(() => false)])).toBe(true);
+        await repeat();
+      } finally {
+        release();
+        await running;
+      }
+      expect((await h.state()).objects[0].applied).toBe(5);
+    } else {
+      for (let i = 0; i < 3; i++) {
+        const job = (await h.t.mutation(recovery.claim, args))!;
+        vi.setSystemTime(job.deadline);
+      }
+      await repeat();
+      expect(await h.t.mutation(recovery.claim, args)).toBeNull();
+    }
+  },
+);
+
+it.each(["outgoing", "incoming"] as const)("checks a departed %s closer on an automatic transfer", async (side) => {
+  const f = await transferProofFixture();
+  const { h, events, current } = f;
+  const conn = (await h.connection())!;
+  const destination = conn.mappings!.hosts.find((host) => host.memberId === current.host.id)!;
+  const userId = side === "outgoing" ? h.closerId : destination.userId;
+  await h.t.mutation(internal.workos.userMutations.removeUser, { userId });
+  expect((await h.connection())!.mappings!.hosts.some((host) => host.userId === userId)).toBe(false);
+  const before = await recoveryState(h);
+  stubTransferProof({ events, terminal: current, tail: [] });
+  await h.t.action(recovery.recover, transferArgs(f));
+  const after = await recoveryState(h);
+  if (side === "incoming") expectUnchangedTransferEvidence(after, before);
+  else {
+    expect(after.meetings[0]).toMatchObject({ assignedCloserId: destination.userId, reassignedFromCloserId: h.closerId });
+    expect(after.credits).toEqual(before.credits);
+    expect(after.deals).toEqual(before.deals);
+  }
+});
+
+it.each(["sibling", "same call", "unlinked payment", "billing review"] as const)(
+  "preserves the sale and applies an automatic transfer only to a separate call (%s)", async (target) => {
+    const f = await transferProofFixture();
+    const { h, events, current, before: { deals: [deal] } } = f;
+    if (target === "billing review")
+      await h.t.run(({ db }) => db.patch("tenants", h.tenantId, { billingOpsEnabled: true }));
+    const siblingId = await h.t.run(async (ctx) => {
+      const id = await ctx.db.insert("meetings", {
+        tenantId: h.tenantId, opportunityId: deal._id, assignedCloserId: h.closerId, status: "scheduled",
+        bookingProvider: "calendly", scheduledAt: now - hour, durationMinutes: 30, createdAt: now - day,
+      });
+      await insertMeetingAggregate(ctx, id);
+      return id;
+    });
+    await h.admin.mutation(api.closer.payments.logPayment, {
+      opportunityId: deal._id, meetingId: siblingId, programId: h.programId,
+      amount: 100, currency: "USD", paymentType: "deposit",
+    });
+    const payments = () => h.t.run(({ db }) => db.query("paymentRecords")
+      .withIndex("by_opportunityId_and_recordedAt", q => q.eq("opportunityId", deal._id)).take(2));
+    if (target === "same call" || target === "unlinked payment") {
+      // Simulate a legacy payment whose link does not prove a different appointment.
+      const [payment] = await payments();
+      await h.t.run(({ db }) => db.patch("paymentRecords", payment._id, {
+        meetingId: target === "same call" ? f.before.meetings[0]._id : undefined,
+      }));
+      const saved = await payments();
+      const before = await recoveryState(h);
+      const fetch = stubTransferProof({ events, terminal: current, tail: [] });
+      await h.t.action(recovery.recover, transferArgs(f));
+      expect(fetch).not.toHaveBeenCalled();
+      expect(await recoveryState(h)).toEqual(before);
+      expect(await payments()).toEqual(saved);
+      return;
+    }
+    const paid = await payments();
+    const before = await recoveryState(h);
+    expect(paid).toMatchObject([{ meetingId: siblingId, attributedCloserId: h.closerId, amountMinor: 10_000 }]);
+    expect(before.deals).toMatchObject([{ outcome: "won", assignedCloserId: h.closerId }]);
+    if (target === "billing review") {
+      const { recover, started, release } = pauseTransferRecovery(f);
+      const running = recover();
+      try {
+        expect(await Promise.race([started.then(() => true), running.then(() => false)])).toBe(true);
+        await h.admin.mutation(api.billing.mutations.markReviewed, { paymentRecordId: paid[0]._id });
+        expect((await payments())[0].status).toBe("verified");
+      } finally {
+        release();
+        await running;
+      }
+    } else {
+      stubTransferProof({ events, terminal: current, tail: [] });
+      await h.t.action(recovery.recover, transferArgs(f));
+    }
+    const after = await recoveryState(h);
+    expect(after.objects[0].applied).toBe(5);
+    expect(after.meetings[0]).toMatchObject({
+      status: "scheduled", calvanaHostId: current.host.id, reassignedFromCloserId: h.closerId,
+    });
+    expect(after.meetings[1]).toEqual(before.meetings[1]);
+    expect(after.deals).toEqual(before.deals);
+    expect(after.credits).toEqual(before.credits);
+    expect(await payments()).toEqual(target === "billing review" ? [{
+      ...paid[0], status: "verified", verifiedAt: Date.now(), verifiedByUserId: h.adminId, statusChangedAt: Date.now(),
+    }] : paid);
+  },
+);
+
+it.each(["assignment", "alias"] as const)(
+  "blocks the automatic transfer when the old %s conflicts with the verified history", async (problem) => {
+    const f = await transferProofFixture();
+    const { h, events, current } = f;
+    if (problem === "assignment") {
+      const conn = (await h.connection())!;
+      await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+        mappings: { ...conn.mappings!, hosts: conn.mappings!.hosts.map(m =>
+          m.memberId === booking.host.id ? { ...m, userId: h.adminId } : m) },
+      }));
+    } else {
+      await h.receive({ ...events[1], id: "evt_bad_alias" });
+      const alias = (await h.state()).receipts.find((r) => r.eventId === "evt_bad_alias")!;
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", alias._id, {
+        protectedDelivery: { ...alias.protectedDelivery!, digest: "unverified" },
+      }));
+    }
+    const before = await recoveryState(h);
+    stubTransferProof({ events, terminal: current, tail: [] });
+    await h.t.action(recovery.recover, transferArgs(f));
+    expectUnchangedTransferEvidence(await recoveryState(h), before);
+  },
+);

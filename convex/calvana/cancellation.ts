@@ -175,7 +175,14 @@ export async function protectDelivery(
   if (!obj || obj.workspaceId !== conn.workspaceId) return false;
   const { eventId: providerId, revision, tenantId, workspaceId, occurredAt, fromLog } = entry;
   const { subjectId } = obj;
-  const transfer = newTransfer || await transferOutstanding(ctx, obj);
+  // After recovery the outstanding pointer is gone. A changed delivery ID,
+  // or a different event at a verified revision, still needs the exact digest.
+  const prior = obj.transferThrough !== undefined && revision <= obj.transferThrough
+    ? await ctx.db.query("calvanaReceipts").withIndex("by_tenantId_and_subjectId_and_revision", (q) =>
+      q.eq("tenantId", tenantId).eq("subjectId", subjectId).eq("revision", revision)).first() : null;
+  const recovered = prior?.protectedDelivery?.kind === "transfer" || duplicate?.protectedDelivery?.kind === "transfer" ||
+    (obj.transferThrough !== undefined && duplicate?.protectedDelivery?.kind === "alias");
+  const transfer = newTransfer || recovered || await transferOutstanding(ctx, obj);
   const linked = transfer || !!obj.linkedReview || !!obj.linkedConflict || await linkedHold(ctx, obj);
   if (!linked && !obj.canceledBeforeImport && !await earlierCreation(ctx, conn, obj)) return false;
   // A reviewed prefix never covers a new revision. Leave the live path
@@ -194,7 +201,7 @@ export async function protectDelivery(
     // An unrecognizable replacement cannot prove an exact replay.
     digest = await sha256Hex(canonical(["invalid", raw]));
   }
-  const same = duplicate ?? await ctx.db.query("calvanaReceipts")
+  const same = duplicate ?? prior ?? await ctx.db.query("calvanaReceipts")
     .withIndex("by_tenantId_and_subjectId_and_revision", (q) =>
       q.eq("tenantId", tenantId).eq("subjectId", subjectId).eq("revision", revision)).first();
   const base = { tenantId, workspaceId, subjectId, occurredAt, receivedAt: Date.now(), fromLog };
