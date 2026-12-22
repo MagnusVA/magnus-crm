@@ -3,7 +3,7 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useAction, useConvex, useQuery } from "convex/react";
-import type { FunctionReturnType } from "convex/server";
+import type { FunctionArgs, FunctionReturnType } from "convex/server";
 import { ConvexError } from "convex/values";
 import { Controller, useForm } from "react-hook-form";
 import { standardSchemaResolver } from "@hookform/resolvers/standard-schema";
@@ -30,6 +30,8 @@ type Reconciliation = NonNullable<Check["reconciliation"]>;
 type Reconciled = NonNullable<Check["history"]["reconciled"]>;
 type Retirement = NonNullable<Check["retirement"]>;
 type RetiredImport = NonNullable<Check["history"]["retiredImport"]>;
+type InvitationAction = typeof api.calvana.legacyCalendly.checkSameTime;
+type SameTimePair = FunctionArgs<InvitationAction>;
 // Sent only to confirm a proposal on a Slack-qualified deal.
 type QualifiedConsent = { version: "qualified-v1"; expiresAt: number };
 type JoinedConsent = NonNullable<Reconciliation["joinedConsent"]>;
@@ -269,6 +271,7 @@ function Evidence({ info, zone, retry, busy, lock }: {
   // Only a linked call can resolve an earlier import proposal for the same booking.
   const retirement = linked ? info.retirement : undefined;
   const [outcome, setOutcome] = useState<Outcome>();
+  const sameTimePair = calendlyPair(info);
   // One attempt per comparison. A second import or review needs a fresh check and key.
   const sent = useRef(false);
 
@@ -514,12 +517,19 @@ function Evidence({ info, zone, retry, busy, lock }: {
                     {words(deal.source)} · Created {when(deal.createdAt, zone)}{deal.lostAt ? ` · Lost ${when(deal.lostAt, zone)}` : ""}{deal.closer ? ` · ${deal.closer}` : ""}
                   </p>
                   {deal.calls.map((call) => (
-                    <Link key={call.id} className="block text-[13px] underline underline-offset-2"
-                      href={`/workspace/pipeline/meetings/${call.id}`}>
-                      {call.provider === "calvana" ? "Calvana" : call.provider === "calendly" ? "Calendly" : call.provider} · {when(call.at, zone)} · {words(call.status)}
-                      {call.canceledAt ? ` · Canceled ${when(call.canceledAt, zone)}` : ""}
-                      {call.id === linked?.id ? " · Linked" : call.sameTime ? " · Same time" : ""}
-                    </Link>
+                    <Fragment key={call.id}>
+                      <Link className="block text-[13px] underline underline-offset-2"
+                        href={`/workspace/pipeline/meetings/${call.id}`}>
+                        {call.provider === "calvana" ? "Calvana" : call.provider === "calendly" ? "Calendly" : call.provider} · {when(call.at, zone)} · {words(call.status)}
+                        {call.canceledAt ? ` · Canceled ${when(call.canceledAt, zone)}` : ""}
+                        {call.id === linked?.id ? " · Linked" : call.sameTime ? " · Same time" : ""}
+                      </Link>
+                      {sameTimePair?.earlierId === call.id && (
+                        <CalendlyInvitationCheck
+                          key={JSON.stringify(sameTimePair)}
+                          pair={sameTimePair} zone={zone} />
+                      )}
+                    </Fragment>
                   ))}
                 </li>
               ))}
@@ -563,6 +573,64 @@ function Evidence({ info, zone, retry, busy, lock }: {
         <Button variant="outline" size="sm" onClick={retry} disabled={busy}>Check again</Button>
       </div>
     </>
+  );
+}
+
+// The visible list can rule out a pair. The server separately checks
+// uniqueness across the person's schedule before reading Calendly.
+function calendlyPair({ id, current, person, linked, history }: Check): SameTimePair | undefined {
+  if (!person || !linked?.sameSlot || linked.status !== "scheduled" || current.status !== "scheduled" ||
+      history.held || history.pending || history.truncated ||
+      !history.receipts.some(r => r.type === "booking.created" && r.state === "applied")) return;
+  const calls = person.deals.flatMap(deal => deal.calls);
+  const sameTime = calls.filter(c => c.sameTime && c.status === "scheduled" && c.at === linked.at);
+  const other = sameTime.find(c => c.id !== linked.id);
+  if (sameTime.length !== 2 || !sameTime.some(c => c.id === linked.id) ||
+      other?.provider !== "calendly" || other.canceledAt ||
+      person.deals.some(d => d.calls.some(c => c.id === linked.id) && d.calls.some(c => c.id === other.id))) return;
+  return { id, meetingId: linked.id, earlierId: other.id, leadId: person.id, at: other.at };
+}
+
+const invitationStatus = {
+  active: "Calendly shows this invitation as active.",
+  canceled: "Calendly shows this invitation as canceled.",
+  rescheduled: "Calendly shows this invitation as rescheduled.",
+  unverified: "Magnus couldn’t verify the Calendly invitation.",
+};
+
+function CalendlyInvitationCheck({ pair, zone }: { pair: SameTimePair; zone: string }) {
+  const check = useAction(api.calvana.legacyCalendly.checkSameTime);
+  const [result, setResult] = useState<FunctionReturnType<InvitationAction> | "checking" | "failed">();
+  const pending = useRef(false);
+  useEffect(() => () => { pending.current = false; }, []);
+
+  const run = async () => {
+    if (pending.current) return;
+    pending.current = true;
+    setResult("checking");
+    try {
+      const response = await check(pair);
+      if (pending.current) setResult(response);
+    } catch {
+      if (pending.current) setResult("failed");
+    } finally {
+      pending.current = false;
+    }
+  };
+
+  const checking = result === "checking";
+  return (
+    <div className="mt-1 grid justify-items-start gap-1 text-[13px]">
+      <Button type="button" variant="outline" size="sm" disabled={checking} aria-busy={checking} onClick={run}>
+        {checking && <Spinner />}
+        {checking ? "Checking Calendly…" : "Check Calendly invitation"}
+      </Button>
+      <p role="status" className="text-muted-foreground empty:hidden">
+        {typeof result === "object" ? (
+          <>{invitationStatus[result.status]} Checked {when(result.checkedAt, zone)}.</>
+        ) : result === "failed" ? "Magnus couldn’t check Calendly. Try again." : null}
+      </p>
+    </div>
   );
 }
 
