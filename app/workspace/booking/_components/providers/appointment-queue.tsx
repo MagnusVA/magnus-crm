@@ -33,6 +33,7 @@ function useRows(group: Group, cutoff: number, history: boolean) {
 }
 
 function kind(row: InboxRow) {
+  if (row.canSkipRoster) return "Host list unverified";
   if (row.checkOnly) return "Check booking history";
   if (row.waitingFor) return "Unmatched request";
   if (row.proposal?.requiresOwner) return "Owner review";
@@ -45,6 +46,7 @@ function kind(row: InboxRow) {
 }
 
 function guidance(row: InboxRow) {
+  if (row.canSkipRoster) return "Magnus couldn’t verify the host list at booking time. Check the invitation before skipping it.";
   if (row.checkOnly) return "Compare this invitation with its other changes in Check booking.";
   if (row.related) return "New activity exists for this booking. Check for a linked call before importing.";
   if (row.waitingFor) return "This booking is waiting on a request that is no longer open. Check Calvana and contact support with the booking reference.";
@@ -201,7 +203,7 @@ export function AppointmentQueue({ status, history }: { status: ProviderStatus; 
                       toast.error(getErrorMessage(error, "Couldn’t retry this update."));
                     } finally { setBusy(false); }
                   }}>Retry</Button>}
-                {!row.checkOnly && !p?.requiresOwner && !row.waitingFor && <Button size="sm" variant="ghost" disabled={busy}
+                {(!row.checkOnly || row.canSkipRoster) && !p?.requiresOwner && !row.waitingFor && <Button size="sm" variant="ghost" disabled={busy}
                   onClick={() => setConfirm({ rows: [row], bulk: false })}>{history ? "Dismiss" : "Skip"}</Button>}
               </div>
             </li>

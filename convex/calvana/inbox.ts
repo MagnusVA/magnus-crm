@@ -26,8 +26,9 @@ import {
 } from "./cancellation";
 import { blockedReason } from "../pipeline/blocked";
 import { inspectBookingIdentity } from "../leads/identityResolution";
-import { bookingInputs, CHANGED_ROUTE, LATE_BOOKING, OUTSIDE_BOOKING_WINDOW } from "./bookings";
+import { bookingInputs, CHANGED_ROUTE, LATE_BOOKING, latestProspectMeeting, OUTSIDE_BOOKING_WINDOW } from "./bookings";
 import { outsideInitialWindow } from "./routeHistory";
+import { uncertainRoster } from "./rosterHistory";
 import {
   earlierBookingWaiting,
   releaseNextHeldBooking,
@@ -131,10 +132,13 @@ export async function retainedCreation(conn: Connection, row: Receipt) {
   }
 }
 
-// A generic historical approval only covers the displayed route. It does
-// not authorize attaching a pre-activation booking to an existing person.
-async function existingPerson(ctx: QueryCtx, conn: Connection, b: ReturnType<typeof parseCalvanaBooking>) {
-  if (!b.bookedAt || !await outsideInitialWindow(ctx, conn, b.bookedAt)) return false;
+// Generic historical approval only covers the displayed route. A later
+// live booking can also create a person while a roster hold is waiting.
+async function existingPerson(
+  ctx: QueryCtx, conn: Connection, b: ReturnType<typeof parseCalvanaBooking>, rosterHold = false,
+) {
+  if (!rosterHold && (!b.bookedAt || !await outsideInitialWindow(ctx, conn, b.bookedAt))) return false;
+  if (rosterHold && (!b.prospect || await latestProspectMeeting(ctx, conn.tenantId, b.prospect.id))) return true;
   try {
     const route = conn.mappings?.forms.find((f) => f.formId === b.form?.id);
     const { identity } = await bookingInputs(ctx, conn, b, route);
@@ -166,7 +170,8 @@ export async function originalNeedsReview(
   if (row.type !== "booking.created" || !row.proposal) return false;
   if (row.reason === reviewPerson) return true;
   const original = await retainedCreation(conn, row);
-  if (!original || await existingPerson(ctx, conn, original.booking)) return true;
+  const rosterHold = row.reason === uncertainRoster;
+  if (!original || await existingPerson(ctx, conn, original.booking, rosterHold)) return true;
   // completeAnswers can replace an intact handle when a different answer
   // was shortened. Both the original and the data about to be written matter.
   const b = original.booking;
@@ -174,8 +179,8 @@ export async function originalNeedsReview(
   // Skip has no fresh submission and permanently discards the retained body.
   if (dismiss && b.bookedAt && b.submissionId &&
       conn.mappings?.forms.some((f) => f.formId === b.form?.id && f.handleQuestion))
-    return outsideInitialWindow(ctx, conn, b.bookedAt);
-  return !!completed && await existingPerson(ctx, conn, completed);
+    return rosterHold || outsideInitialWindow(ctx, conn, b.bookedAt);
+  return !!completed && await existingPerson(ctx, conn, completed, rosterHold);
 }
 
 async function schedule(ctx: MutationCtx, id: Id<"calvanaReceipts">, delay = 0) {
@@ -643,7 +648,8 @@ export const commit = internalMutation({
             ? error.data.slice(6, 206)
             : undefined);
         if (!reason) throw error;
-        const historical = reason === OUTSIDE_BOOKING_WINDOW || reason === LATE_BOOKING || reason === CHANGED_ROUTE;
+        const rosterReview = reason === uncertainRoster;
+        const historical = rosterReview || reason === OUTSIDE_BOOKING_WINDOW || reason === LATE_BOOKING || reason === CHANGED_ROUTE;
         if (historical && event.kind === "booking") {
           const b = event.booking;
           const mapped = conn.mappings?.calendars.find((c) => c.calendarId === b.calendar?.id);
@@ -667,7 +673,8 @@ export const commit = internalMutation({
           });
           // The proposal and the single opt-in alert commit together. A
           // webhook retry, replay or unsuccessful review cannot notify twice.
-          if (!canceled && !row.proposal) await ctx.scheduler.runAfter(0, internal.slack.heldBookingNotify.post, { receiptId: id });
+          if (!rosterReview && !canceled && !row.proposal)
+            await ctx.scheduler.runAfter(0, internal.slack.heldBookingNotify.post, { receiptId: id });
         }
         await ctx.db.patch("calvanaReceipts", id, {
           state: "held",
@@ -688,7 +695,7 @@ export const heldAlert = internalQuery({
   args: receiptArg,
   handler: async (ctx, { id }) => {
     const row = await ctx.db.get("calvanaReceipts", id);
-    if (!row?.proposal || row.type !== "booking.created" || row.state !== "held" || row.reviewedAt)
+    if (!row?.proposal || row.reason === uncertainRoster || row.type !== "booking.created" || row.state !== "held" || row.reviewedAt)
       return null;
     const tenant = await ctx.db.get("tenants", row.tenantId);
     if (tenant?.status !== "active") return null;
@@ -716,6 +723,9 @@ export const review = mutation({
     if (row.waitingFor) throw new ConvexError("Resolve the pending request first.");
     if (row.protectedDelivery) throw new ConvexError(checkChange);
     const retry = decision === "retry";
+    // Retry cannot establish eligibility at booking time. An explicit Skip
+    // still goes through the conflict and existing-person checks below.
+    if (retry && row.reason === uncertainRoster) throw new ConvexError(uncertainRoster);
     if (retry && row.baseline && row.reason === reviewPerson) throw new ConvexError(reviewPerson);
     const original = row.baseline || (row.type === "booking.created" && row.proposal);
     const update = !row.proposal && row.type.startsWith("booking.");
