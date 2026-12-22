@@ -983,6 +983,33 @@ export const applyReviewed = action({
 type CancellationResult = { reviewed: boolean; issue?: string };
 const staleCancellation = "The cancellation, person or deal changed. Check the booking again.";
 
+// A live conflict has no schedule copy. The same terminal evidence protects
+// both paths against replays and forces any later restore back through review.
+export async function recordReviewedCancellation(
+  ctx: MutationCtx, proof: Omit<CancellationProof, "copy" | "digest"> & { copy?: Doc<"calvanaReceipts"> },
+  reviewedBy: Id<"users">, key: string,
+) {
+  const { tracking, copy, events, canceledAt, terminal } = proof;
+  const review = { reviewedBy, reviewedAt: Date.now() };
+  const revision = tracking.observed;
+  await ctx.db.patch("calvanaObjects", tracking._id, {
+    reviewedThrough: revision,
+    canceledBeforeImport: {
+      ...review, canceledAt, revision, terminal, evidence: key,
+      receipts: [...(copy ? [copy._id] : []), ...events.map(({ row }) => row._id)],
+    },
+  });
+  for (const { row, digest } of events) {
+    await ctx.db.patch("calvanaReceipts", row._id, {
+      ...review, state: "ignored", reason: undefined, body: undefined,
+      protectedDelivery: { kind: "reviewed", providerId: row.eventId, revision: row.revision, digest },
+    });
+  }
+  if (copy) await ctx.db.patch("calvanaReceipts", copy._id, {
+    ...review, state: "ignored", reason: undefined, coveredBy: events[0].row._id,
+  });
+}
+
 // The only writes here are a reviewed prefix on the booking cursor and the
 // four receipts it covers. Never advance applied, release another person's
 // queue or call a meeting, deal or attribution writer.
@@ -992,25 +1019,7 @@ export const commitCancellation = internalMutation({
     const { s, details, cancellationProof: proof } = await readCase(ctx, args);
     if (!args.others?.cancellation || !proof || !details.cancellation || details.cancellation.key !== args.key)
       return { reviewed: false, issue: staleCancellation };
-    const { tracking, copy, events, canceledAt, terminal } = proof;
-    const review = { reviewedBy: s.actor.userId, reviewedAt: Date.now() };
-    const revision = tracking.observed;
-    await ctx.db.patch("calvanaObjects", tracking._id, {
-      reviewedThrough: revision,
-      canceledBeforeImport: {
-        ...review, canceledAt, revision, terminal, evidence: args.key,
-        receipts: [copy._id, ...events.map(({ row }) => row._id)],
-      },
-    });
-    for (const { row, digest } of events) {
-      await ctx.db.patch("calvanaReceipts", row._id, {
-        ...review, state: "ignored", reason: undefined, body: undefined,
-        protectedDelivery: { kind: "reviewed", providerId: row.eventId, revision: row.revision, digest },
-      });
-    }
-    await ctx.db.patch("calvanaReceipts", copy._id, {
-      ...review, state: "ignored", reason: undefined, coveredBy: events[0].row._id,
-    });
+    await recordReviewedCancellation(ctx, proof, s.actor.userId, args.key);
     return { reviewed: true };
   },
 });

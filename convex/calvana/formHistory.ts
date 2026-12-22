@@ -166,7 +166,9 @@ async function bookingFingerprint(raw: unknown) {
 
 // Calvana publishes each subject separately. Its list may omit events, and
 // the order in which Magnus received them does not establish application order.
-async function log(ctx: ActionCtx, conn: Connection, subject: string, rows: Receipt[], limit: number) {
+export async function subjectLog(
+  ctx: ActionCtx, conn: Connection, subject: string, rows: Receipt[], limit: number, appliedPrefix = false,
+) {
   const entries: Entry[] = [];
   const seen = new Set<string>();
   let size = 0;
@@ -188,7 +190,8 @@ async function log(ctx: ActionCtx, conn: Connection, subject: string, rows: Rece
           ? await bookingFingerprint(raw) === await bookingFingerprint(retained)
           : canonical(raw) === canonical(retained);
         if (!equal) throw incomplete();
-      } else if (event.kind === "booking" || row.state === "pending" || row.state === "held") throw incomplete();
+      } else if ((event.kind === "booking" && !(appliedPrefix && row.state === "applied")) ||
+          row.state === "pending" || row.state === "held") throw incomplete();
       entries.push({ event, raw, row });
     }
     cursor = result.next_cursor ?? undefined;
@@ -215,7 +218,9 @@ const personRead = z.object({
   last_name: z.string(), email: z.string(), phone: z.string(),
 });
 
-async function latest(ctx: ActionCtx, s: Local) {
+export async function latest(ctx: ActionCtx, s: Pick<Local, "submissionId" | "conn"> & {
+  expected: Pick<Local["expected"], "bookingId" | "prospectId">;
+}) {
   const { expected, conn } = s;
   const get = async (kind: string, id: string) => {
     const raw = await request(ctx, conn, "/" + kind + "/" + encodeURIComponent(id), {
@@ -234,7 +239,7 @@ async function latest(ctx: ActionCtx, s: Local) {
   // Portal and resume links are temporary capabilities, never evidence.
   const { resume_url: _resume, ...stable } = rawForm;
   return {
-    booking: parseCalvanaBooking(rawBooking), fields, form, prospect,
+    booking: parseCalvanaBooking(rawBooking), fields, form, prospect, stable,
     digest: await sha256Hex(canonical([fields, stable, rawProspect])),
   };
 }
@@ -363,8 +368,8 @@ async function inspect(ctx: ActionCtx, s: Local): Promise<Report> {
     if (error instanceof IncompleteHistory) return error;
     throw error;
   };
-  const calls = await log(ctx, s.conn, s.expected.bookingId, s.booking, 5).catch(partial);
-  const forms = await log(ctx, s.conn, s.submissionId, s.submission, 32).catch(partial);
+  const calls = await subjectLog(ctx, s.conn, s.expected.bookingId, s.booking, 5).catch(partial);
+  const forms = await subjectLog(ctx, s.conn, s.submissionId, s.submission, 32).catch(partial);
   const before = await latest(ctx, s);
   const after = await latest(ctx, s);
   const callQuiet = calls instanceof IncompleteHistory || await calls.tail();

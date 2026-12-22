@@ -308,6 +308,7 @@ const conducted = z.strictObject({
 });
 
 const prospectAbsent = conducted.extend({ status: z.literal("no_show_prospect") });
+const bothAbsent = conducted.extend({ status: z.literal("no_show_both") });
 
 // Only this complete history can establish attendance for a past invitation.
 // The generic event parser intentionally omits some actor and outcome fields.
@@ -338,7 +339,7 @@ function elapsedIssue(
 // Called after checking the actor, event order and invitation identity.
 export function attendanceIssue(
   event: BookingEvent, fields: Fields, previous: unknown, before: Fields,
-  expected: "conducted" | "no_show_prospect" = "conducted",
+  expected: "conducted" | "no_show_prospect" | "no_show_both" = "conducted",
 ) {
   const b = event.booking;
   const result = event.type === "booking.outcome_recorded";
@@ -347,7 +348,7 @@ export function attendanceIssue(
     if (previous !== null) return "The join event includes an unexpected booking change.";
     return changed.length ? describe(changed) : undefined;
   }
-  const schema = expected === "conducted" ? conducted : prospectAbsent;
+  const schema = expected === "conducted" ? conducted : expected === "no_show_both" ? bothAbsent : prospectAbsent;
   const outcome = schema.safeParse(fields.outcome).data;
   if (!outcome || fields.attendance !== expected || Date.parse(outcome.recorded_at) < b.endAt! ||
       Date.parse(outcome.recorded_at) > b.updatedAt! || b.updatedAt! > event.timestamp)

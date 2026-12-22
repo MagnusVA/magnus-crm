@@ -1,7 +1,8 @@
 import type { Doc } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
 import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
-import { normalizeEmail, normalizePhone, normalizeSocialHandle } from "../lib/normalization";
+import { normalizeInstagramHandle } from "../../lib/lead-gen/instagram-handle";
+import { isPlaceholderEmail, normalizeEmail, normalizePhone, normalizeSocialHandle } from "../lib/normalization";
 import { isRecord } from "../lib/payloadExtraction";
 import { sha256Hex } from "../lib/secretBox";
 import { answerIssue, bookingFieldIssue } from "./bookingHistory";
@@ -32,13 +33,32 @@ export function contactFormDigest(conn: Connection, b: CalvanaBooking) {
   return sha256Hex(canonical(conn.catalog.forms.filter((f) => f.id === b.form?.id)));
 }
 
+export function taggedContact(fields: Fields, question?: string) {
+  if (!question || !Array.isArray(fields.answers) || !isRecord(fields.prospect) ||
+      !isRecord(fields.url_params) || fields.setter !== null || fields.booked_by !== null || fields.channel !== null)
+    return false;
+  const params = fields.url_params;
+  const email = fields.prospect.email;
+  const normalized = typeof email === "string" && normalizeEmail(email);
+  const answers = fields.answers.filter(a => isRecord(a) && a.question_id === question);
+  const [answer] = answers;
+  // This only classifies the answer. Direct ownership and campaign checks are separate.
+  return typeof email === "string" && !!normalized && !isPlaceholderEmail(normalized) &&
+    email === email.trim() && !normalizeInstagramHandle(email) &&
+    answers.length === 1 && answer.type === "text" && answer.truncated === false &&
+    typeof answer.value === "string" && answer.value === answer.text && answer.value !== email &&
+    answer.value.toLowerCase() === email.toLowerCase() && !normalizeInstagramHandle(answer.value) &&
+    Object.keys(params).length === 3 && ["utm_source", "utm_medium", "utm_campaign"].every(k =>
+      typeof params[k] === "string" && params[k].trim().length > 0);
+}
+
 // The shared validator still checks every booking and answer field. Only
 // the configured Instagram interpretation has a separate proof here.
-export function contactFormIssue(conn: Connection, fields: Fields, b: CalvanaBooking) {
+export function contactFormIssue(conn: Connection, fields: Fields, b: CalvanaBooking, tagged = false) {
   const issue = bookingFieldIssue(fields, b);
   if (issue) return issue.message;
   if (fields.channel !== null || fields.booked_by !== null || fields.setter !== null ||
-      !isRecord(fields.url_params) || Object.keys(fields.url_params).length)
+      !isRecord(fields.url_params) || (!tagged && Object.keys(fields.url_params).length))
     return "Check the booking source and campaign before reviewing this cancellation.";
   const forms = conn.catalog.forms.filter((f) => f.id === b.form?.id);
   const routes = conn.mappings?.forms.filter((r) => r.formId === b.form?.id);
@@ -50,7 +70,7 @@ export function contactFormIssue(conn: Connection, fields: Fields, b: CalvanaBoo
       !form.calendars.includes(b.calendar.id) || !(Date.parse(form.updatedAt) <= started && started <= b.bookedAt) ||
       routes?.length !== 1 || !question || !Array.isArray(fields.answers) || !isRecord(fields.prospect) ||
       new Set(form.questions.map((q) => q.id)).size !== form.questions.length) return checkForm;
-  if (!repeatedContactEmail(fields, question)) return checkAnswers;
+  if (tagged ? !taggedContact(fields, question) : !repeatedContactEmail(fields, question)) return checkAnswers;
   const email = b.prospect?.email && normalizeEmail(b.prospect.email);
   const phone = b.prospect?.phone && normalizePhone(b.prospect.phone);
   if (!email || !phone) return checkAnswers;

@@ -344,6 +344,18 @@ export const calvanaTables = {
     // The meeting and contact can have different people. Keep this reference
     // through merges and form deletion, independent of the review's status.
     contactReviewReceiptId: v.optional(v.id("calvanaReceipts")),
+    // One admin decision for this live invitation. No reusable identity
+    // answer. Old rows have no decision and continue through normal intake.
+    heldReview: v.optional(v.object({
+      kind: v.union(v.literal("person"), v.literal("setter"), v.literal("transfer")),
+      key: v.string(), through: v.number(), receiptId: v.id("calvanaReceipts"),
+      reviewedAt: v.number(), reviewedBy: v.id("users"),
+    })),
+    // Only on a completed submission. Earlier partial activity stays with
+    // its original person and cannot supply the booked prospect's identity.
+    setterReview: v.optional(v.object({
+      receiptId: v.id("calvanaReceipts"), priorLeadId: v.optional(v.id("leads")),
+    })),
     // One queue entry per unfinished submission. Never retain the private URL.
     cancellationReviewId: v.optional(v.id("calvanaReceipts")),
     recoveryAt: v.optional(v.number()),

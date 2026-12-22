@@ -19,6 +19,10 @@ import { Spinner } from "@/components/ui/spinner";
 import { TranslatableText } from "@/components/translatable-text";
 import { LABEL } from "@/app/workspace/team/_components/team-ui";
 import { getErrorMessage } from "@/lib/errors";
+import HeldBookingReview from "./held-booking-review";
+
+const TRANSFER = ["transfer"] as const;
+const CANCELED_ORIGINAL = ["cancel"] as const;
 
 type Check = FunctionReturnType<typeof api.calvana.bookingCheck.lookup>;
 type Target = { id: string; run: number };
@@ -272,6 +276,15 @@ function Evidence({ info, zone, retry, busy, lock }: {
   const retirement = linked ? info.retirement : undefined;
   const [outcome, setOutcome] = useState<Outcome>();
   const sameTimePair = calendlyPair(info);
+  // A linked call with a held host change and no other action can take a reviewed transfer.
+  const transfer = !!linked && !canceledFirst && !recovery && !reconciliation && !retirement && !history.truncated &&
+    !!history.receipts?.some((receipt) => receipt.type === "booking.host_changed" && receipt.state === "held");
+  // The provider ID can identify a canceled invitation even when the
+  // contact conflict prevented Magnus from creating a meeting.
+  const originals = history.receipts?.filter(r => r.type === "booking.created") ?? [];
+  const canceledOriginal = !linked && !canceledFirst && !recovery && !history.truncated && !history.eventCheck &&
+    now.status === "cancelled" && originals.length === 1 && originals[0].state === "held" &&
+    history.receipts?.some(r => r.type === "booking.cancelled" && r.state === "pending") ? originals[0] : undefined;
   // One attempt per comparison. A second import or review needs a fresh check and key.
   const sent = useRef(false);
 
@@ -567,6 +580,10 @@ function Evidence({ info, zone, retry, busy, lock }: {
           <p className="text-muted-foreground">{info.recoveryIssue}</p>
         </section>
       ) : null}
+
+      {transfer && <HeldBookingReview key={info.checkedAt} bookingId={info.id} kinds={TRANSFER} zone={zone} onBusy={lock} />}
+      {canceledOriginal && <HeldBookingReview key={info.checkedAt} bookingId={info.id} receiptId={canceledOriginal.id}
+        kinds={CANCELED_ORIGINAL} zone={zone} onBusy={lock} />}
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-xs text-muted-foreground">
         <span>Checked {when(info.checkedAt, zone)} · <span className="font-mono">{info.id}</span></span>

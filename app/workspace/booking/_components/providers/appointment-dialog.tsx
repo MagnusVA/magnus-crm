@@ -15,6 +15,8 @@ import { LABEL } from "@/app/workspace/team/_components/team-ui";
 import { getErrorMessage } from "@/lib/errors";
 
 const BookingCheckDialog = dynamic(() => import("./booking-check-dialog"));
+const HeldBookingReview = dynamic(() => import("./held-booking-review"));
+const HELD_KINDS = ["cancel", "setter", "person"] as const;
 
 export type InboxRow = PaginatedQueryItem<typeof api.calvana.inboxQueue.list>;
 type Details = FunctionReturnType<typeof api.calvana.appointmentReview.details>;
@@ -206,7 +208,8 @@ export default function AppointmentDialog({ row, zone, version, close, match }: 
   const details = useAction(api.calvana.appointmentReview.details);
   const decide = useMutation(api.calvana.inbox.review);
   const [applying, setBusy] = useState(false);
-  const busy = applying || !!match?.busy;
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const busy = applying || reviewBusy || !!match?.busy;
   const [info, setInfo] = useState<Details>();
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -221,6 +224,8 @@ export default function AppointmentDialog({ row, zone, version, close, match }: 
   const replaced = !!info && info.proposalRosterAt !== stamp;
   const outdated = !row.snapshot && !!p?.program && (setupChanged || (!!info && info.rosterAt !== stamp));
   const repair = row.snapshot && !!(info ? info.meetingId : p?.fromId);
+  // A held creation with contact evidence and nothing linked can take a reviewed fix.
+  const held = !match && row.type === "booking.created" && !row.snapshot && !!contact && !!info && !info.meetingId && !p;
   const label = outdated ? "Refresh details" : repair ? "Verify and repair" : p ? "Verify and import" : "Retry update";
 
   const apply = async () => {
@@ -262,6 +267,8 @@ export default function AppointmentDialog({ row, zone, version, close, match }: 
             </div>
           ) : <p role="status" className="flex items-center gap-2"><Spinner /> Checking appointment and CRM matches…</p>}
           {info?.canCheckFormHistory && !match && <FormHistoryCheck key={row.id} id={row.id} status={info.formHistoryStatus} />}
+          {held && !applying && <HeldBookingReview key={row.id} bookingId={row.subjectId} receiptId={row.id}
+            kinds={HELD_KINDS} zone={zone} onBusy={setReviewBusy} />}
           {match ? (
             <p>Confirm that the person, time, calendar and host match the request. Magnus will process this invitation once. No new invitation will be sent.</p>
           ) : info?.canCheckFormHistory ? null : contact ? (

@@ -81,6 +81,7 @@ export async function appliedFormDeletion(ctx: QueryCtx, conn: Scope, m: Doc<"me
       receipt.type === row.lastType && receipt.workspaceId === conn.workspaceId &&
       receipt.occurredAt === row.lastEventAt) {
     return { formId: m.calvanaFormId, submissionId: m.calvanaSubmissionId,
+      ...(row.setterReview && { setterReceiptId: row.setterReview.receiptId }),
       receipt: receipt._id, occurredAt: receipt.occurredAt };
   }
 }
@@ -97,7 +98,17 @@ export async function slotContact(
       m.calvanaSubmissionId === (b.submissionId ?? undefined)) return "unchanged";
   const history = await prospectHistory(ctx, conn.tenantId, m.calvanaProspectId,
     b.id, m.calvanaSubmissionId, b.prospect?.id, b.submissionId);
-  if (!history.restricted) return "unchanged";
+  if (!history.restricted) {
+    // An approved setter handoff is scoped to this one submission. It
+    // doesn't restrict other invitations from the final prospect. Keep the
+    // binding here until the original form has a verified deletion.
+    const form = m.calvanaSubmissionId && await objectState(ctx, conn.tenantId, m.calvanaSubmissionId);
+    if (!form || !form.setterReview) return "unchanged";
+    const booking = await objectState(ctx, conn.tenantId, b.id);
+    if (form.workspaceId !== conn.workspaceId || booking?.workspaceId !== conn.workspaceId ||
+        booking.heldReview?.kind !== "setter" || booking.heldReview.receiptId !== form.setterReview.receiptId)
+      return "conflict";
+  }
   if (!history.capped && m.calvanaProspectId === b.prospect?.id && b.emptyForm &&
       b.form === null && b.submissionId === null && await appliedFormDeletion(ctx, conn, m)) return "deleted";
   return "conflict";
