@@ -9,6 +9,12 @@ import { repointDealAttributionTeamMember } from "./attribution/dealAttributions
 // a lead gen worker's user, a DM closer's user, a Slack user's CRM user.
 // Names never do (docs/plans/phase-1-foundations.md §6.1, D5).
 
+export const JOINING = "joining:";
+
+export function joinLockKey(args: { fromTeamMemberId: Id<"teamMembers">; intoTeamMemberId: Id<"teamMembers"> }) {
+  return `${JOINING}${args.fromTeamMemberId}:${args.intoTeamMemberId}`;
+}
+
 export async function insertTeamMember(
   ctx: MutationCtx,
   tenantId: Id<"tenants">,

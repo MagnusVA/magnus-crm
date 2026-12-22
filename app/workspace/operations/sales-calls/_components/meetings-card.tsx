@@ -149,6 +149,7 @@ function MeetingRow({
                 <span className="text-[13px] text-muted-foreground"> · {formatCount(row.durationMinutes)} min</span>
               </DetailRow>
               <DetailRow label="Phone closer">{closer}</DetailRow>
+              {row.bookedCloserName ? <DetailRow label="Booking credit">{row.bookedCloserName}</DetailRow> : null}
               <DetailRow label="Deal stage">
                 {row.dealPosition ? <StageChip position={row.dealPosition} systemLoss={row.dealSystemLoss} /> : <span className="text-muted-foreground">No deal linked</span>}
               </DetailRow>

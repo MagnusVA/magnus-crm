@@ -1,3 +1,4 @@
+import { calvanaReassignment } from "../calvana/transferCredit";
 import { meetingDetailValidator } from "./meetingDetailValidator";
 import { ConvexError, v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
@@ -210,14 +211,14 @@ export async function buildMeetingDetail(
       opportunity.assignedCloserId
         ? ctx.db.get("users", opportunity.assignedCloserId)
         : Promise.resolve(null),
-      meeting.reassignedFromCloserId
+      meeting.bookingProvider !== "calvana" && meeting.reassignedFromCloserId
         ? ctx.db
             .query("meetingReassignments")
             .withIndex("by_meetingId", (q) => q.eq("meetingId", meetingId))
             .order("desc")
             .first()
         : Promise.resolve(null),
-      meeting.reassignedFromCloserId
+      meeting.bookingProvider !== "calvana" && meeting.reassignedFromCloserId
         ? ctx.db.get("users", meeting.reassignedFromCloserId)
         : Promise.resolve(null),
       opportunity.potentialDuplicateLeadId
@@ -388,7 +389,9 @@ export async function buildMeetingDetail(
       reason: string;
     } | null = null;
 
-    if (meeting.reassignedFromCloserId) {
+    if (calvana) {
+      reassignmentInfo = await calvanaReassignment(ctx, meeting);
+    } else if (meeting.reassignedFromCloserId) {
       reassignmentInfo = {
         reassignedFromCloserName:
           reassignedFromCloser?.fullName ??
