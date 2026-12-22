@@ -2,7 +2,7 @@ import { v, type Infer } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import { internalQuery, type QueryCtx } from "../_generated/server";
 import { requireBookingAdmin } from "../lib/bookingProvider";
-import { readLiveQueryRows } from "../lib/liveQueryBounds";
+import { readLiveQueryRows, type LiveReadState } from "../lib/liveQueryBounds";
 import { isPlaceholderEmail, normalizeEmail, normalizePhone } from "../lib/normalization";
 import { isRecord } from "../lib/payloadExtraction";
 import { sha256Hex } from "../lib/secretBox";
@@ -23,6 +23,12 @@ export const legacyProof = v.object({
 });
 export type LegacyProof = Infer<typeof legacyProof>;
 
+// These are expectations about what the admin is looking at. Only a
+// server-side query can select the earlier provider invitation.
+export const sameTimePair = {
+  id: v.string(), meetingId: v.id("meetings"), earlierId: v.id("meetings"), leadId: v.id("leads"), at: v.number(),
+};
+
 const uuid = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 // Calendly also issued opaque 16-character identifiers on older accounts.
 const segment = "(?:" + uuid + "|[A-Za-z0-9]{16})";
@@ -36,6 +42,10 @@ export function sameInvitationUris(event: string, invitee: string) {
   return eventUri.test(event) && invitee.startsWith(event) && inviteeSuffix.test(invitee.slice(event.length));
 }
 
+export function canonicalInvitee(uri: unknown) {
+  return typeof uri === "string" && sameInvitationUris(uri.split("/invitees/")[0], uri);
+}
+
 export const grantIssue = "Magnus couldn’t verify the earlier Calendly connection. Check its access in Booking.";
 export const legacyIssue = "Magnus couldn’t verify the earlier Calendly cancellation. Check the original invitation.";
 const collision = "Another Calendly record may refer to the earlier call. Check the invitation and its history.";
@@ -43,7 +53,7 @@ const incomplete = "Magnus couldn’t check the full Calendly history for this e
 
 export const lookupTimeout = 12_000;
 
-async function activeGrant(ctx: QueryCtx, tenantId: Id<"tenants">) {
+export async function activeGrant(ctx: QueryCtx, tenantId: Id<"tenants">) {
   const grants = await ctx.db.query("tenantCalendlyConnections")
     .withIndex("by_tenantId", (q) => q.eq("tenantId", tenantId)).take(2);
   const grant = grants[0];
@@ -111,17 +121,26 @@ async function noPriorRecord(ctx: QueryCtx, call: Doc<"meetings">, event: string
     f._creationTime <= Math.max(call._creationTime, call.canceledAt!))) return legacyIssue;
   if (facts.rows.some((f) => f.eventUri === event || f.inviteeUri === invitee)) return collision;
 
+  return pendingReplacement(ctx, tenantId, event, invitee);
+}
+
+export async function pendingReplacement(
+  ctx: QueryCtx, tenantId: Id<"tenants">, event: string, invitee: string,
+  statusRead?: { budget: LiveReadState; byteBudget: number },
+) {
   // A replacement names this invitation in old_invitee, not in either
   // indexed URI. Read from both sides. A create without its receipt or
   // a pending receipt without a body leaves the history incomplete.
   const bodies = await readLiveQueryRows(ctx.db.query("rawWebhookEvents")
     .withIndex("by_tenantId_and_processed_and_eventType", (q) =>
-      q.eq("tenantId", tenantId).eq("processed", false).eq("eventType", "invitee.created")), 48);
+      q.eq("tenantId", tenantId).eq("processed", false).eq("eventType", "invitee.created")),
+    48, statusRead?.budget, statusRead?.byteBudget);
   if (bodies.capped) return incomplete;
   const remaining = new Map(bodies.rows.map((row) => [row._id, row]));
   for (const status of ["queued", "blocked", "failed"] as const) {
     const pending = await readLiveQueryRows(ctx.db.query("webhookDeliveries")
-      .withIndex("by_tenantId_and_status_and_receivedAt", (q) => q.eq("tenantId", tenantId).eq("status", status)), 48);
+      .withIndex("by_tenantId_and_status_and_receivedAt", (q) => q.eq("tenantId", tenantId).eq("status", status)),
+      48, statusRead?.budget, statusRead?.byteBudget);
     if (pending.capped) return incomplete;
     for (const receipt of pending.rows) {
       if (receipt.eventType !== "invitee.created") continue;
@@ -136,10 +155,31 @@ async function noPriorRecord(ctx: QueryCtx, call: Doc<"meetings">, event: string
           (isRecord(scheduled) && scheduled.uri === event)) return collision;
       if (uri !== receipt.inviteeUri || !isRecord(scheduled) || scheduled.uri !== receipt.eventUri ||
           typeof scheduled.uri !== "string" || (parent !== undefined && parent !== scheduled.uri) ||
-          (previous !== null && typeof previous !== "string")) return incomplete;
+          (previous !== null && (typeof previous !== "string" || (statusRead && !canonicalInvitee(previous)))))
+        return incomplete;
     }
   }
   if (remaining.size) return incomplete;
+}
+
+export async function invitationHost(ctx: QueryCtx, deal: Doc<"opportunities">, call: Doc<"meetings">) {
+  const { tenantId } = call;
+  const closer = await ctx.db.get("users", call.assignedCloserId);
+  const host = closer?.calendlyUserUri;
+  if (closer?.tenantId !== tenantId || !closer.isActive || closer.deletedAt || closer.invitationStatus === "pending" ||
+      !host || !memberUri.test(host) || (deal.hostCalendlyUserUri !== undefined && deal.hostCalendlyUserUri !== host))
+    return;
+  const [users, members, matches] = await Promise.all([
+    ctx.db.query("users").withIndex("by_tenantId_and_calendlyUserUri", (q) =>
+      q.eq("tenantId", tenantId).eq("calendlyUserUri", host)).take(2),
+    ctx.db.query("calendlyOrgMembers").withIndex("by_tenantId_and_calendlyUserUri", (q) =>
+      q.eq("tenantId", tenantId).eq("calendlyUserUri", host)).take(2),
+    ctx.db.query("calendlyOrgMembers").withIndex("by_tenantId_and_matchedUserId", (q) =>
+      q.eq("tenantId", tenantId).eq("matchedUserId", closer._id)).take(2),
+  ]);
+  if (users.length !== 1 || users[0]._id !== closer._id || members.length !== 1 ||
+      matches.length !== 1 || matches[0]._id !== members[0]._id) return;
+  return { host, memberId: members[0]._id };
 }
 
 export async function verifyLegacyLoss(
@@ -157,28 +197,13 @@ export async function verifyLegacyLoss(
     return legacyIssue;
   const grant = await activeGrant(ctx, tenantId);
   if (!grant) return grantIssue;
-  const closer = await ctx.db.get("users", call.assignedCloserId);
-  const host = closer?.calendlyUserUri;
-  const hostIssue = "Check the earlier closer’s Calendly account and team membership before importing.";
-  if (closer?.tenantId !== tenantId || !closer.isActive || closer.deletedAt || closer.invitationStatus === "pending" ||
-      !host || !memberUri.test(host) || (deal.hostCalendlyUserUri !== undefined && deal.hostCalendlyUserUri !== host))
-    return hostIssue;
-  const [users, members, matches] = await Promise.all([
-    ctx.db.query("users").withIndex("by_tenantId_and_calendlyUserUri", (q) =>
-      q.eq("tenantId", tenantId).eq("calendlyUserUri", host)).take(2),
-    ctx.db.query("calendlyOrgMembers").withIndex("by_tenantId_and_calendlyUserUri", (q) =>
-      q.eq("tenantId", tenantId).eq("calendlyUserUri", host)).take(2),
-    ctx.db.query("calendlyOrgMembers").withIndex("by_tenantId_and_matchedUserId", (q) =>
-      q.eq("tenantId", tenantId).eq("matchedUserId", closer._id)).take(2),
-  ]);
-  if (users.length !== 1 || users[0]._id !== closer._id || members.length !== 1 ||
-      matches.length !== 1 || matches[0]._id !== members[0]._id) return hostIssue;
-
+  const membership = await invitationHost(ctx, deal, call);
+  if (!membership) return "Check the earlier closer’s Calendly account and team membership before importing.";
   const localIssue = await noPriorRecord(ctx, call, event, invitee);
   if (localIssue) return localIssue;
   const invitation: LegacyInvitation = {
     tenantId, userId, connectionId: grant._id, organization: grant.calendlyOrganizationUri!,
-    owner: grant.calendlyUserUri!, host, memberId: members[0]._id, meetingId: call._id,
+    owner: grant.calendlyUserUri!, ...membership, meetingId: call._id,
     event, invitee, emailHash: await sha256Hex(email), recordedAt: call._creationTime, scheduledAt,
     endAt: scheduledAt + call.durationMinutes * 60_000, canceledAt,
   };

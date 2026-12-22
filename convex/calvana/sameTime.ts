@@ -1,0 +1,203 @@
+import type { ObjectType } from "convex/values";
+import type { Doc, Id } from "../_generated/dataModel";
+import { internalQuery, type QueryCtx } from "../_generated/server";
+import { issuedWhileSelected } from "../lib/bookingProvider";
+import { currentSlot } from "../lib/bookingSlots";
+import { createLiveReadState, readLiveDocuments, readLiveQueryRows } from "../lib/liveQueryBounds";
+import { isPlaceholderEmail, normalizeEmail } from "../lib/normalization";
+import { sha256Hex } from "../lib/secretBox";
+import { positionOf } from "../pipeline/bookingTargets";
+import { verifiedDelivery } from "../pipeline/deliveryMetadata";
+import {
+  activeGrant, canonicalInvitee, invitationHost, pendingReplacement, sameInvitationUris, sameTimePair,
+} from "./legacyCancellation";
+import { objectState, prospectHistory } from "./objects";
+import { scope } from "./upcoming";
+
+type Meeting = Doc<"meetings">;
+type Deal = Doc<"opportunities">;
+
+// Count the retained invitation bodies against the same budget as the
+// index scans, including when a person has calls on several other deals.
+const limit = 2 * 1024 * 1024;
+function reads() {
+  const state = createLiveReadState();
+  return {
+    state,
+    async rows<T>(query: AsyncIterable<T>, cap: number) {
+      if (state.capped) return [];
+      return (await readLiveQueryRows(query, cap, state, limit)).rows;
+    },
+    async documents<K, T>(keys: K[], load: (key: K) => Promise<T | null>) {
+      return (await readLiveDocuments(keys, load, state, limit)).rows;
+    },
+  };
+}
+type Reads = ReturnType<typeof reads>;
+
+function boundTo(call: Meeting, deal: Deal, receipt: Doc<"webhookDeliveries">) {
+  // Adoption recorded only the meeting. A normal delivery records all three.
+  return receipt.status === "applied" && receipt.eventType === "invitee.created" &&
+    receipt.tenantId === call.tenantId && receipt.inviteeUri === call.calendlyInviteeUri &&
+    receipt.eventUri === call.calendlyEventUri && receipt.meetingId === call._id &&
+    (receipt.opportunityId === deal._id || (receipt.generation === 0 && !receipt.opportunityId)) &&
+    (receipt.leadId === deal.leadId || (receipt.generation === 0 && !receipt.leadId));
+}
+
+// A replacement can have a different event, invitee and deal. Its creation
+// payload still names the original. Don't derive uniqueness from the dialog.
+async function otherCallsAgree(ctx: QueryCtx, read: Reads, earlier: Meeting, leadId: Id<"leads">, occurredAt: number) {
+  const { tenantId } = earlier;
+  const deals = await read.rows(ctx.db.query("opportunities").withIndex("by_tenantId_and_leadId", q =>
+    q.eq("tenantId", tenantId).eq("leadId", leadId)), 8);
+  for (const deal of deals) {
+    const slots = await read.rows(ctx.db.query("meetings").withIndex("by_opportunityId_and_scheduledAt", q =>
+      q.eq("opportunityId", deal._id)), 8);
+    for (const slot of slots) {
+      if (slot.tenantId !== tenantId) return false;
+      if (slot._id === earlier._id || slot.bookingProvider === "calvana" || slot.createdAt < occurredAt) continue;
+      if (!slot.calendlyEventUri || !slot.calendlyInviteeUri ||
+          !sameInvitationUris(slot.calendlyEventUri, slot.calendlyInviteeUri)) return false;
+      const created = (await read.rows(ctx.db.query("webhookDeliveries")
+        .withIndex("by_tenantId_and_eventUri", q =>
+          q.eq("tenantId", tenantId).eq("eventUri", slot.calendlyEventUri)), 8))
+        .filter(r => r.eventType === "invitee.created");
+      if (created.length !== 1 || !boundTo(slot, deal, created[0])) return false;
+      const [raw] = await read.documents([created[0].rawEventId], id => ctx.db.get("rawWebhookEvents", id));
+      const body = raw?.processed && await verifiedDelivery(raw, created[0], "invitee.created");
+      if (!body || body.old_invitee === earlier.calendlyInviteeUri ||
+          (body.old_invitee !== null && !canonicalInvitee(body.old_invitee))) return false;
+    }
+  }
+  return !read.state.capped;
+}
+
+async function originalInvitation(
+  ctx: QueryCtx, read: Reads, call: Meeting, deal: Deal, email: string, bookedAt: number,
+) {
+  const { tenantId, calendlyEventUri: event, calendlyInviteeUri: invitee } = call;
+  if (call.bookingProvider === "calvana" || call.calvanaBookingId || call.rescheduledFromMeetingId ||
+      call.reassignedFromCloserId || !event || !invitee || !sameInvitationUris(event, invitee) ||
+      deal.calendlyEventUri !== event || deal.assignedCloserId !== call.assignedCloserId) return;
+  const byEvent = await read.rows(ctx.db.query("meetings").withIndex("by_tenantId_and_calendlyEventUri", q =>
+    q.eq("tenantId", tenantId).eq("calendlyEventUri", event)), 1);
+  const byInvitee = await read.rows(ctx.db.query("meetings").withIndex("by_tenantId_and_calendlyInviteeUri", q =>
+    q.eq("tenantId", tenantId).eq("calendlyInviteeUri", invitee)), 1);
+  if (byEvent[0]?._id !== call._id || byInvitee[0]?._id !== call._id ||
+      await ctx.db.query("meetings").withIndex("by_rescheduledFromMeetingId", q =>
+        q.eq("rescheduledFromMeetingId", call._id)).first() ||
+      await ctx.db.query("calendlyBookingFacts").withIndex("by_tenantId_and_eventUri_and_inviteeUri", q =>
+        q.eq("tenantId", tenantId).eq("eventUri", event)).first()) return;
+  const [receipt] = await read.rows(ctx.db.query("webhookDeliveries").withIndex("by_tenantId_and_eventUri", q =>
+    q.eq("tenantId", tenantId).eq("eventUri", event)), 1);
+  const [recipient] = await read.rows(ctx.db.query("webhookDeliveries")
+    .withIndex("by_tenantId_and_inviteeUri_and_status", q => q.eq("tenantId", tenantId).eq("inviteeUri", invitee)), 1);
+  // Adopted meetings used processing time. Check for successors from the
+  // verified webhook's earlier timestamp, including the processing delay.
+  if (!receipt || receipt._id !== recipient?._id || !boundTo(call, deal, receipt) ||
+      !Number.isFinite(receipt.occurredAt) || receipt.occurredAt >= bookedAt || receipt.occurredAt > call.createdAt ||
+      (receipt.generation !== 0 && receipt.occurredAt !== call.createdAt)) return;
+  // Legacy payloads can be indexed by the event itself or any nested invitee.
+  const bodies = [];
+  for (const eventType of ["invitee.created", "invitee.canceled", "invitee_no_show.created", "invitee_no_show.deleted"]) {
+    bodies.push(...await read.rows(ctx.db.query("rawWebhookEvents")
+      .withIndex("by_tenantId_and_eventType_and_calendlyEventUri", q =>
+        q.eq("tenantId", tenantId).eq("eventType", eventType)
+          .gte("calendlyEventUri", event).lt("calendlyEventUri", event + "0")), 1));
+  }
+  if (read.state.capped || bodies.length !== 1 || !bodies[0].processed) return;
+  const original = await verifiedDelivery(bodies[0], receipt, "invitee.created");
+  if (!original || original.old_invitee !== null || original.new_invitee != null || original.rescheduled === true ||
+      typeof original.email !== "string" ||
+      normalizeEmail(original.email) !== email || !await otherCallsAgree(ctx, read, call, deal.leadId, receipt.occurredAt) ||
+      await pendingReplacement(ctx, tenantId, event, invitee, { budget: read.state, byteBudget: limit })) return;
+
+  // A just-arrived replacement may already be processed (even ignored) by
+  // the time of the second read. Invalidate on any new invitation in flight.
+  const [latest] = await read.documents([tenantId], id => ctx.db.query("rawWebhookEvents")
+    .withIndex("by_tenantId_and_eventType", q => q.eq("tenantId", id).eq("eventType", "invitee.created"))
+    .order("desc").first());
+  const host = await invitationHost(ctx, deal, call);
+  if (!host || !latest || read.state.capped) return;
+  return {
+    event, invitee, ...host, emailHash: await sha256Hex(email), scheduledAt: call.scheduledAt,
+    endAt: call.scheduledAt + call.durationMinutes * 60_000, recordedAt: call._creationTime,
+    evidence: [receipt, await sha256Hex(bodies[0].payload), latest._id],
+  };
+}
+
+// Called before and after Calendly. All identifiers supplied by the browser
+// must match a pair selected independently from this admin's tenant.
+async function selectPair(ctx: QueryCtx, expected: ObjectType<typeof sameTimePair>) {
+  const { actor, conn, setup, version, cutover } = await scope(ctx);
+  const { tenantId, workspaceId } = actor;
+  const { id } = expected;
+  if (!/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id)) return null;
+  const read = reads();
+  const object = await objectState(ctx, tenantId, id);
+  if (!object?.meetingId || object.workspaceId !== workspaceId || object.deleted || object.linkedReview ||
+      object.baselineAt !== undefined || object.applied !== object.observed || !currentSlot(object)) return null;
+  const [meeting] = await read.rows(ctx.db.query("meetings").withIndex("by_tenantId_and_calvanaBookingId", q =>
+    q.eq("tenantId", tenantId).eq("calvanaBookingId", id)), 1);
+  if (!meeting || meeting._id !== object.meetingId || meeting._id !== expected.meetingId ||
+      meeting.bookingProvider !== "calvana" || meeting.scheduledAt !== expected.at || meeting.status !== "scheduled" ||
+      meeting.canceledAt || meeting.rescheduledFromMeetingId || !meeting.calvanaProspectId ||
+      object.prospectId !== meeting.calvanaProspectId ||
+      (await prospectHistory(ctx, tenantId, meeting.calvanaProspectId, object, meeting.calvanaSubmissionId)).restricted)
+    return null;
+  const history = await read.rows(ctx.db.query("calvanaReceipts")
+    .withIndex("by_tenantId_and_subjectId_and_revision", q => q.eq("tenantId", tenantId).eq("subjectId", id)), 50);
+  const creations = history.filter(r => r.type === "booking.created");
+  const original = creations[0];
+  if (creations.length !== 1 || original.state !== "applied" || original.meetingId !== meeting._id ||
+      original.baseline || original.protectedDelivery || original.fromLog === undefined ||
+      original.proposal || original.importReview || original.reviewedBy ||
+      !Number.isFinite(original.occurredAt) || original.occurredAt !== meeting.createdAt || history.at(-1)?.revision !== object.applied ||
+      history.some(r => r.workspaceId !== workspaceId || r.state === "pending" || r.state === "held")) return null;
+  // A reviewed historical import can retain its original signed creation.
+  const tenant = await ctx.db.get("tenants", tenantId);
+  if (!tenant || original.occurredAt < cutover || original.occurredAt < conn.connectedAt ||
+      !await issuedWhileSelected(ctx, tenant, "calvana", original.occurredAt)) return null;
+  const lock = await sha256Hex(tenantId + ":" + id);
+  const commands = await read.rows(ctx.db.query("bookingCommands").withIndex("by_tenantId_and_lock_and_createdAt", q =>
+    q.eq("tenantId", tenantId).eq("lock", lock)), 50);
+  if (read.state.capped || commands.some(r => r.state === "sending" || r.state === "uncertain" ||
+      (r.state === "sent" && r.expectedRevision === object.applied))) return null;
+
+  const at = meeting.scheduledAt;
+  const slots = await read.rows(ctx.db.query("meetings").withIndex("by_tenantId_and_status_and_scheduledAt", q =>
+    q.eq("tenantId", tenantId).eq("status", "scheduled").eq("scheduledAt", at)), 64);
+  const ids = [...new Set(slots.map(m => m.opportunityId))];
+  const deals = await read.documents(ids, key => ctx.db.get("opportunities", key));
+  if (read.state.capped || deals.length !== ids.length || deals.some(d => d.tenantId !== tenantId)) return null;
+  const deal = deals.find(d => d._id === meeting.opportunityId);
+  if (!deal || deal.leadId !== expected.leadId || object.leadId !== deal.leadId || positionOf(deal) !== "booked")
+    return null;
+  const samePerson = new Set(deals.filter(d => d.leadId === deal.leadId).map(d => d._id));
+  const others = slots.filter(m => m._id !== meeting._id && samePerson.has(m.opportunityId));
+  const earlier = others[0];
+  if (others.length !== 1 || earlier._id !== expected.earlierId || earlier.opportunityId === deal._id ||
+      earlier.canceledAt || !Number.isFinite(earlier.createdAt)) return null;
+  const prior = deals.find(d => d._id === earlier.opportunityId);
+  const lead = await ctx.db.get("leads", deal.leadId);
+  const email = lead?.email && normalizeEmail(lead.email);
+  if (!prior || positionOf(prior) !== "booked" || !lead || lead.tenantId !== tenantId ||
+      lead.status === "merged" || lead.mergedIntoLeadId || !email || isPlaceholderEmail(email)) return null;
+  const grant = await activeGrant(ctx, tenantId);
+  if (!grant?.calendlyAccessToken || !grant.calendlyOrganizationUri ||
+      !Number.isFinite(grant.calendlyTokenExpiresAt)) return null;
+  const checked = await originalInvitation(ctx, read, earlier, prior, email, original.occurredAt);
+  if (!checked) return null;
+  const { evidence, ...fields } = checked;
+  const invitation = { ...fields, organization: grant.calendlyOrganizationUri, bookedAt: original.occurredAt };
+  const stamp = await sha256Hex(JSON.stringify([
+    actor, version, cutover, conn._id, conn.connectedAt, conn.approvedAt, conn.approvedBy, setup,
+    object._id, object.applied, history, commands,
+    meeting, deal, lead, earlier, prior, invitation, evidence, grant._id, grant.calendlyUserUri,
+    grant.calendlyAccessToken, grant.calendlyRefreshToken, grant.calendlyTokenExpiresAt, grant.lastTokenRefreshAt,
+  ]));
+  return { stamp, invitation, token: grant.calendlyAccessToken };
+}
+
+export type InvitationRead = NonNullable<Awaited<ReturnType<typeof selectPair>>>;
+export const source = internalQuery({ args: sameTimePair, handler: selectPair });
