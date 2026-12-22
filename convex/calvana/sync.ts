@@ -20,6 +20,7 @@ import { CalvanaError } from "./client";
 import { CATALOG_REFRESH_INTERVAL } from "./catalog";
 import { discardSetup } from "./connections";
 import { parseCalvanaBooking, type CalvanaBooking } from "./events";
+import { slotContact, type SlotContact } from "./objects";
 import { originalImport, reviewPerson } from "./inboxQueue";
 import { outsidePool, transferCopy, transferEvidence, transferOutstanding } from "./transferProtection";
 import { inspectBookingIdentity } from "../leads/identityResolution";
@@ -184,7 +185,7 @@ export const checkpoint = internalMutation({
   },
 });
 
-export function sameSlot(m: Doc<"meetings">, b: CalvanaBooking) {
+export function sameSlot(m: Doc<"meetings">, b: CalvanaBooking, contact: SlotContact = "unchanged") {
   return (
     m.calvanaBookingId === b.id &&
     b.startAt === m.scheduledAt &&
@@ -192,7 +193,8 @@ export function sameSlot(m: Doc<"meetings">, b: CalvanaBooking) {
     b.host?.id === m.calvanaHostId &&
     b.calendar?.id === m.calvanaCalendarId &&
     b.prospect?.id === m.calvanaProspectId &&
-    b.form?.id === m.calvanaFormId &&
+    contact !== "conflict" &&
+    (contact === "deleted" || b.form?.id === m.calvanaFormId) &&
     (m.status === "canceled" ? b.status === "cancelled" : b.status === "scheduled")
   );
 }
@@ -311,9 +313,9 @@ export const observe = internalMutation({
       (await ctx.db.get("tenants", args.tenantId))?.status !== "active"
     )
       return;
-    if (args.sourceSubmission && !await currentSubmission(ctx, conn, args.sourceSubmission)) return;
     const raw = JSON.parse(args.raw);
     const b = parseCalvanaBooking(raw);
+    if (args.sourceSubmission && !await currentSubmission(ctx, conn, args.sourceSubmission, b.id)) return;
     const obj = await objectState(ctx, args.tenantId, b.id);
     if (obj?.linkedConflict || (obj?.linkedReview && args.at <= obj.linkedReview.reviewedAt)) return;
     if (obj?.canceledBeforeImport) {
@@ -327,6 +329,7 @@ export const observe = internalMutation({
     if (obj?.transferThrough !== undefined && obj.checkedAt === args.at) return;
     const m = obj?.meetingId && (await ctx.db.get("meetings", obj.meetingId));
     const unresolved = obj && obj.applied !== obj.observed && obj.reviewedThrough !== obj.observed;
+    let contact: SlotContact = "unchanged";
     if (m && obj) {
       if (
         m.tenantId !== args.tenantId ||
@@ -339,7 +342,8 @@ export const observe = internalMutation({
       // transfers. A matching snapshot alone cannot retire that evidence.
       const prior = await transferCopy(ctx, obj);
       if (prior) return prior._id;
-      if (!unresolved && sameSlot(m, b)) {
+      contact = await slotContact(ctx, conn, m, b);
+      if (!unresolved && sameSlot(m, b, contact)) {
         // Attendance can change without updating updated_at or firing an event.
         // A snapshot has no revision and can never advance this booking's cursor.
         if (
@@ -385,9 +389,9 @@ export const observe = internalMutation({
     }
     const hostName = (id?: string) => conn.catalog.members.find((h) => h.id === id)?.name;
     const sameTime = !!m && m.status === "scheduled" &&
-      sameSlot({ ...m, calvanaHostId: b.host?.id }, b);
+      sameSlot({ ...m, calvanaHostId: b.host?.id }, b, contact);
     let snapshotInvitation: string | undefined;
-    const sameHostMove = m?.status === "scheduled" && b.status === "scheduled" &&
+    const sameHostMove = contact !== "conflict" && m?.status === "scheduled" && b.status === "scheduled" &&
       b.host?.id === m.calvanaHostId && b.startAt !== m.scheduledAt;
     if (sameTime || sameHostMove) {
       // A scan can see a move or return to the original host before its receipt.
@@ -500,7 +504,7 @@ export async function adoptSnapshot(ctx: MutationCtx, args: ObjectType<typeof ad
   }
   if (target && state) hold("The reviewed booking changed.");
   const { meeting, held, blocked, binding } = await repairContext(ctx, conn, b, state);
-  if (state && meeting && sameSlot(meeting, b) && state.applied === state.observed) {
+  if (state && meeting && sameSlot(meeting, b, await slotContact(ctx, conn, meeting, b)) && state.applied === state.observed) {
     await ctx.db.patch("calvanaReceipts", row._id, { state: "ignored", reason: undefined });
     if (state.driftReceiptId === row._id)
       await ctx.db.patch("calvanaObjects", state._id, { driftReceiptId: undefined });

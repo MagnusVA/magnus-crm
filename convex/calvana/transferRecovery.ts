@@ -91,7 +91,7 @@ export const claim = internalMutation({
     });
     return { conn, subjectId: row.subjectId, stamp, deadline,
       applied: state.imported?.through.revision ?? obj.applied, bounds: state.imported?.bounds,
-      reviewedThrough: state.through, move: state.move };
+      reviewedThrough: state.through, move: state.move, deletion: state.deletion };
   },
 });
 
@@ -104,7 +104,8 @@ export const recover = internalAction({
     const job = await ctx.runMutation(work.claim, args);
     if (!job) return;
     const { conn, subjectId, stamp, deadline, applied, reviewedThrough } = job;
-    const proof = await readTransferHistory(ctx, conn, subjectId, applied, deadline, reviewedThrough, job.bounds, job.move);
+    const proof = await readTransferHistory(ctx, conn, subjectId, applied, deadline,
+      reviewedThrough, job.bounds, job.move, job.deletion);
     if (proof && Date.now() < deadline)
       await ctx.runMutation(work.finish, { ...args, subjectId, stamp, deadline, proof });
   },

@@ -24,7 +24,8 @@ import { waitingForRoster } from "./rosterHistory";
 import { contact, parseCalvanaEvent, repeatedContactEmail, type CalvanaEvent } from "./events";
 import { findCalvanaFormLead } from "../leads/identityResolution";
 import { assertContactMatches } from "./contacts";
-import { objectState, retainedCreation } from "./inbox";
+import { retainedCreation } from "./inbox";
+import { contactReviewRequired, objectState, prospectHistory, slotContact } from "./objects";
 import { canonical, predatesImport } from "./cancellation";
 import { isRecord } from "../lib/payloadExtraction";
 
@@ -35,7 +36,7 @@ type BookingEvent = Pick<
 type ObjectState = Doc<"calvanaObjects">;
 type Applied = { meetingId?: Id<"meetings">; leadId?: Id<"leads">; ignored?: boolean; deleted?: boolean };
 
-function checkSlot(m: Doc<"meetings">, event: BookingEvent) {
+function checkSlot(m: Doc<"meetings">, event: BookingEvent, deletedForm: boolean) {
   const { booking, previous, type } = event;
   const moved = type === "booking.rescheduled" || type === "booking.brought_forward";
   const transfer = type === "booking.host_changed";
@@ -46,7 +47,7 @@ function checkSlot(m: Doc<"meetings">, event: BookingEvent) {
     !booking.endAt ||
     booking.calendar?.id !== m.calvanaCalendarId ||
     booking.prospect?.id !== m.calvanaProspectId ||
-    booking.form?.id !== m.calvanaFormId ||
+    (!deletedForm && booking.form?.id !== m.calvanaFormId) ||
     booking.endAt <= booking.startAt
   ) {
     hold("The booking details do not match the original person and calendar.");
@@ -162,12 +163,21 @@ export async function applySlot(
   if (!m || m.tenantId !== tenantId || m.calvanaBookingId !== b.id) hold("Original slot not found.");
   const deal = await ctx.db.get("opportunities", m.opportunityId);
   if (!deal || deal.tenantId !== tenantId) hold("The original deal was removed or merged.");
-  checkSlot(m, event);
+  const contactState = await slotContact(ctx, conn, m, b);
+  if (contactState === "conflict") hold(contactReviewRequired);
+  checkSlot(m, event, contactState === "deleted");
   const current = { meetingId: m._id, leadId: deal.leadId };
   const info = evidence(b, row.receivedAt);
   // Moving or restoring the same reviewed invitation cannot introduce
   // campaign data that was deliberately kept off its first meeting.
-  const replacementBooking = object.reviewedSourceDigest ? { ...b, urlParams: undefined } : b;
+  const replacementBooking = {
+    ...b,
+    ...(object.reviewedSourceDigest && { urlParams: undefined }),
+    // Keep the original references for cleanup and future slot changes.
+    ...(contactState === "deleted" && {
+      form: { id: m.calvanaFormId! }, submissionId: m.calvanaSubmissionId!, answers: [],
+    }),
+  };
   const restore = type === "booking.restored";
   const cancel = type === "booking.cancelled";
   const move = type === "booking.rescheduled" || type === "booking.brought_forward";
@@ -367,14 +377,17 @@ async function applyActivity(
   }
   const prospectId =
     e.kind === "prospect" ? e.subjectId : e.kind === "note" ? e.note.prospectId : e.submission.prospectId;
+  // A meeting can belong to someone other than the Calvana contact. Keep
+  // their existing links, and never use this meeting to attribute activity.
+  const { latest: meeting, restricted, capped } = await prospectHistory(ctx, conn.tenantId,
+    prospectId, object, object.prospectId, object.bookingId, e.kind === "submission" ? e.submission.bookingId : undefined);
+  if (restricted) {
+    if (capped || e.kind === "submission") hold(contactReviewRequired);
+    if (e.kind === "prospect" && e.prospect.spam !== undefined)
+      await ctx.db.patch("calvanaObjects", object._id, { spam: e.prospect.spam });
+    return { ignored: true };
+  }
   if (!prospectId) return { ignored: true };
-  const meeting = await ctx.db
-    .query("meetings")
-    .withIndex("by_tenantId_and_calvanaProspectId_and_createdAt", (q) =>
-      q.eq("tenantId", conn.tenantId).eq("calvanaProspectId", prospectId),
-    )
-    .order("desc")
-    .first();
   const deal = meeting && (await ctx.db.get("opportunities", meeting.opportunityId));
   let leadId = deal?.tenantId === conn.tenantId ? deal.leadId : object.leadId;
   if (e.kind === "submission") {

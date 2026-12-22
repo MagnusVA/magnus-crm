@@ -28,7 +28,7 @@ import { rosterWindow } from "./rosterHistory";
 import { routeStillMatches } from "./routeHistory";
 import { CalvanaError } from "./client";
 import { parseCalvanaBooking } from "./events";
-import { objectState } from "./inbox";
+import { objectState, slotContact } from "./objects";
 import { sameSlot } from "./sync";
 import {
   buildCalvanaAvailability,
@@ -505,7 +505,10 @@ export const preflight = internalQuery({
 });
 
 export const reserve = internalMutation({
-  args: { ...submission, key: v.string(), protectedRequest: v.string(), fingerprint: v.string() },
+  args: {
+    ...submission, key: v.string(), protectedRequest: v.string(), fingerprint: v.string(),
+    snapshot: v.optional(v.string()),
+  },
   handler: async (ctx, args) => {
     const input = parse(args.input);
     const id = input.operation === "create" ? undefined : ctx.db.normalizeId("meetings", input.meetingId);
@@ -545,6 +548,15 @@ export const reserve = internalMutation({
       calendarId,
       formId: input.operation === "create" ? input.formId : undefined,
     }, operation);
+    if (id) {
+      // Compare the fresh provider references with the current meeting and
+      // review markers in the reservation transaction, after the GET.
+      const meeting = await ctx.db.get("meetings", id);
+      if (!meeting || !args.snapshot) changed();
+      const fresh = parseCalvanaBooking(JSON.parse(args.snapshot));
+      if (!sameSlot(meeting, fresh, await slotContact(ctx, scope.conn, meeting, fresh)))
+        return { drift: true as const };
+    }
     if (
       existing &&
       existing.generation !== scope.conn.generation &&
@@ -706,34 +718,25 @@ export const submit = action({
     const protectedRequest = await seal(scope, "command:" + args.requestId, JSON.stringify(input));
     let reserved;
     try {
-      if (input.operation !== "create") {
-        const preflight = await ctx.runQuery(internal.calvana.scheduling.preflight, args);
-        if (preflight) {
-          const { meeting, conn } = preflight;
-          const at = Date.now();
-          const raw = await request(ctx, conn, "/bookings/" + meeting.calvanaBookingId);
-          const fresh = parseCalvanaBooking(raw);
-          if (!sameSlot(meeting, fresh)) {
-            if (fresh.id === meeting.calvanaBookingId) {
-              await ctx.runMutation(internal.calvana.sync.observe, {
-                tenantId: conn.tenantId,
-                generation: conn.generation,
-                at,
-                raw: JSON.stringify(raw),
-              });
-            }
-            throw new ConvexError(
-              "Calvana has a different appointment. Check the booking history before making a change.",
-            );
-          }
-        }
-      }
+      const preflight = input.operation !== "create"
+        ? await ctx.runQuery(internal.calvana.scheduling.preflight, args) : null;
+      const at = Date.now();
+      const snapshot = preflight
+        ? JSON.stringify(await request(ctx, preflight.conn, "/bookings/" + preflight.meeting.calvanaBookingId))
+        : undefined;
       reserved = await ctx.runMutation(internal.calvana.scheduling.reserve, {
-        ...args,
-        key,
-        protectedRequest,
-        fingerprint,
+        ...args, key, protectedRequest, fingerprint, snapshot,
       });
+      if ("drift" in reserved) {
+        if (preflight && snapshot && parseCalvanaBooking(JSON.parse(snapshot)).id === preflight.meeting.calvanaBookingId) {
+          await ctx.runMutation(internal.calvana.sync.observe, {
+            tenantId: preflight.conn.tenantId, generation: preflight.conn.generation, at, raw: snapshot,
+          });
+        }
+        throw new ConvexError(
+          "Calvana has a different appointment. Check the booking history before making a change.",
+        );
+      }
     } catch (error) {
       throw providerError(error);
     }

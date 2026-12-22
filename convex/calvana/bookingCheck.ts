@@ -21,6 +21,7 @@ import { bookingFields, canonical, checkChange, matchesCancellation, predatesImp
 import { sha256Hex } from "../lib/secretBox";
 import { CalvanaError, CalvanaResponseTooLarge } from "./client";
 import { contactAnswers, contactHold, originalHandleQuestion } from "./contactAnswers";
+import { slotContact } from "./objects";
 import { CALVANA_EVENT_TYPES, parseCalvanaBooking, repeatedContactEmail, type CalvanaBooking } from "./events";
 import { heldImportState } from "./heldImport";
 import { checkImport, importReadback, savedImport, type ImportPlan } from "./importReview";
@@ -289,7 +290,7 @@ async function verifiedLink(ctx: QueryCtx, s: Scope, b: CalvanaBooking, warnings
   }
   const duplicate = local.rows.some((m) => m._id !== meeting._id && m.status === "scheduled");
   if (duplicate) warnings.add("Another scheduled meeting uses this booking ID.");
-  const matches = sameSlot(meeting, b);
+  const matches = sameSlot(meeting, b, await slotContact(ctx, s.conn, meeting, b));
   if (!matches || obj?.driftReceiptId) warnings.add("Check the slot, host and status against the current invitation.");
   let original;
   if (originalId && originalId !== meeting._id) {

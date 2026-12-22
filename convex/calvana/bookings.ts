@@ -25,6 +25,7 @@ import { approved, roster, routeIssue, supportedAssignment } from "./catalog";
 import { rosterWindow, uncertainRoster } from "./rosterHistory";
 import { matchesReturnProgram, returnForm } from "./links";
 import { rosterAllowsOriginal, routeStillMatches } from "./routeHistory";
+import { contactReviewRequired, prospectHistory } from "./objects";
 import { teamAllowed } from "./trackedCredit";
 import type { BookedProgram } from "../pipeline/bookedProgram";
 import type { CalvanaBooking, CalvanaEvent } from "./events";
@@ -42,13 +43,7 @@ export function hold(reason: string): never {
   throw new ConvexError("Hold: " + reason);
 }
 
-// A previous meeting for this provider prospect is a reason to retain
-// evidence. It does not establish that two contact records are the same.
-export function latestProspectMeeting(ctx: QueryCtx, tenantId: Id<"tenants">, prospectId: string) {
-  return ctx.db.query("meetings")
-    .withIndex("by_tenantId_and_calvanaProspectId_and_createdAt", (q) =>
-      q.eq("tenantId", tenantId).eq("calvanaProspectId", prospectId)).order("desc").first();
-}
+export { latestProspectMeeting } from "./objects";
 
 export async function mappedHost(ctx: QueryCtx, conn: Connection, memberId: string, previous?: Meeting) {
   const member = conn.catalog.members.find((m) => m.id === memberId);
@@ -302,6 +297,8 @@ export async function bookingInputs(
         q.eq("tenantId", tenantId).eq("subjectId", b.submissionId!),
       )
       .unique());
+  const { restricted, capped } = await prospectHistory(ctx, tenantId, prospect.id, b.id, submission || undefined);
+  if (capped || (restricted && !move)) hold(contactReviewRequired);
   if (
     submission &&
     !submission.deleted &&
@@ -309,9 +306,9 @@ export async function bookingInputs(
   )
     hold(submission.prospectId && submission.prospectId !== prospect.id
       ? PROSPECT_MISMATCH : SUBMISSION_ROUTE_MISMATCH);
-  const answers = submission && submission.deleted ? [] : (b.answers ?? []);
+  const answers = restricted || (submission && submission.deleted) ? [] : (b.answers ?? []);
   const answer = route?.handleQuestion && answers.find((q) => q.id === route.handleQuestion);
-  if (route?.handleQuestion && b.truncated && !answer && !(submission && submission.deleted)) {
+  if (!restricted && route?.handleQuestion && b.truncated && !answer && !(submission && submission.deleted)) {
     hold("Check the complete form answers before matching this booking.");
   }
   if (!move && answer && (answer.type !== "text" || answer.value.length > 256)) {
@@ -320,7 +317,7 @@ export async function bookingInputs(
   const socialHandle = answer ? { rawValue: answer.value, platform: "instagram" as const } : undefined;
   const leadIdentifiers = { email: email || undefined, rawEmail: prospect.email, phone };
   return {
-    submission, answers, leadIdentifiers,
+    restricted, submission, answers, leadIdentifiers,
     identity: {
       tenantId, email: leadIdentifiers.email, phone, fullName: name, socialHandle,
       identifierSource: "calvana_booking" as const, createdAt: b.bookedAt,
@@ -484,7 +481,7 @@ export async function book(
   const closer = await mappedHost(ctx, conn, host.id, move);
   const meetingBookingProgram = await bookedProgram(ctx, conn, cal, move);
   const programId = meetingBookingProgram.bookingProgramId;
-  const { submission, answers, leadIdentifiers, identity } = await bookingInputs(ctx, conn, b, route, !!move);
+  const { restricted, submission, answers, leadIdentifiers, identity } = await bookingInputs(ctx, conn, b, route, !!move);
   const prior = !move && await ctx.db
     .query("meetings")
     .withIndex("by_tenantId_and_calvanaProspectId_and_createdAt", (q) =>
@@ -724,13 +721,13 @@ export async function book(
     leadIdentifiers: move || target ? {} : leadIdentifiers,
     socialHandle: move || target ? undefined : socialHandle,
     bookingQuestionsAndAnswers: stored ? [] : answers.map((q) => ({ question: q.label, answer: q.value })),
-    preserveLeadFields: !!target || !!stored,
+    preserveLeadFields: restricted || !!target || !!stored,
     createdOpportunityId,
     slackJoinEventOpportunityId,
     receivedAt: receipt.receivedAt,
     now,
   });
-  if (stored) {
+  if (stored && !restricted) {
     if (submission && submission.deleted && stored.length) hold("Check the deleted form submission.");
     for (const { _id, _creationTime, ...answer } of stored) {
       if (answer.tenantId !== tenantId || answer.leadId !== lead._id || answer.opportunityId !== deal._id)

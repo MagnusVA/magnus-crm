@@ -7,6 +7,7 @@ import { answerIssue } from "./bookingHistory";
 import { open } from "./api";
 import { CONTACT_ANSWER_CONFLICT, PROSPECT_MISMATCH } from "./bookings";
 import { parseCalvanaEvent, receiptOccurredAt, type CalvanaBooking } from "./events";
+import { contactReviewRequired } from "./objects";
 import { cutoffAt, setupAt } from "./routeHistory";
 
 function disputedIdentity(reason?: string) {
@@ -66,6 +67,7 @@ export async function contactReview(
   ctx: QueryCtx, row: Doc<"calvanaReceipts">,
 ): Promise<"phone" | "conflict" | undefined> {
   if (row.state !== "held" || row.baseline || row.proposal || row.waitingFor || row.type === "submission.deleted") return;
+  if (row.reason === contactReviewRequired) return "conflict";
   if (row.type.startsWith("booking.") || row.type.startsWith("submission.")) {
     if (row.reason === PROSPECT_MISMATCH) return "conflict";
     if (row.reason === "Submission and call do not match." && await legacyProspectConflict(ctx, row)) return "conflict";
