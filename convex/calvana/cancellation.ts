@@ -177,12 +177,19 @@ export async function protectDelivery(
   const { subjectId } = obj;
   // After recovery the outstanding pointer is gone. A changed delivery ID,
   // or a different event at a verified revision, still needs the exact digest.
-  const prior = obj.transferThrough !== undefined && revision <= obj.transferThrough
+  // A confirmation may already have applied by the time a conflicting
+  // move arrives. Compare all observed revisions after this assignment.
+  const assignedAt = obj.transferThrough ?? (obj.linkedReview?.effect === "move" ? obj.linkedReview.through : undefined);
+  const checkMove = !!obj.meetingId && assignedAt !== undefined && revision > assignedAt && revision <= obj.observed;
+  const prior = checkMove || (obj.transferThrough !== undefined && revision <= obj.transferThrough)
     ? await ctx.db.query("calvanaReceipts").withIndex("by_tenantId_and_subjectId_and_revision", (q) =>
       q.eq("tenantId", tenantId).eq("subjectId", subjectId).eq("revision", revision)).first() : null;
   const recovered = prior?.protectedDelivery?.kind === "transfer" || duplicate?.protectedDelivery?.kind === "transfer" ||
     (obj.transferThrough !== undefined && duplicate?.protectedDelivery?.kind === "alias");
-  const transfer = newTransfer || recovered || await transferOutstanding(ctx, obj);
+  const moveCollision = checkMove && prior && (prior.type === "booking.rescheduled" || entry.type === "booking.rescheduled") &&
+    ((prior.body && (prior.state === "pending" || prior.state === "held")) ||
+      (prior.state === "applied" && prior.type !== entry.type));
+  const transfer = newTransfer || recovered || moveCollision || await transferOutstanding(ctx, obj);
   const linked = transfer || !!obj.linkedReview || !!obj.linkedConflict || await linkedHold(ctx, obj);
   if (!linked && !obj.canceledBeforeImport && !await earlierCreation(ctx, conn, obj)) return false;
   // A reviewed prefix never covers a new revision. Leave the live path
@@ -239,7 +246,7 @@ export async function protectDelivery(
   if (equivalent) {
     // Keep the original channel, even if the second source used another
     // delivery ID. A collision or matching revision alone proves nothing.
-    if (transfer && exact && entry.type === "booking.host_changed") {
+    if (transfer && exact && (entry.type === "booking.host_changed" || entry.type === "booking.rescheduled")) {
       const owner = equivalent.protectedDelivery?.kind === "alias" && equivalent.coveredBy
         ? await ctx.db.get("calvanaReceipts", equivalent.coveredBy) : equivalent;
       if (owner && owner.tenantId === tenantId && owner.workspaceId === workspaceId &&

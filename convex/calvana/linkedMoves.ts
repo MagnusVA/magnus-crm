@@ -23,7 +23,10 @@ const checkHost = "Check that each host belongs to this calendar and has one act
 
 // The sequence and each raw delta have already been checked against the
 // event log. Prove the corresponding CRM slots before offering a move.
-export async function reviewedMoves(ctx: QueryCtx, s: Scope, state: LinkedState, changes: Change[]) {
+export async function reviewedMoves(
+  ctx: QueryCtx, s: Pick<Scope, "conn" | "setup">, state: Pick<LinkedState, "meeting" | "lead">,
+  changes: Change[], retainAssignment = false,
+) {
   const { meeting, lead } = state;
   if (lead.disposition === "not_a_fit" ||
       (lead.disposition === "unresponsive" && lead.dispositionSource === "system"))
@@ -52,7 +55,8 @@ export async function reviewedMoves(ctx: QueryCtx, s: Scope, state: LinkedState,
       return checkMove;
     const members = catalog.members.filter((m) => m.id === host);
     const assigned = s.setup.hosts.filter((m) => m.memberId === host);
-    if (!calendar?.active || !calendar.hosts.includes(host) || members.length !== 1 ||
+    const retained = retainAssignment && !hostChanged && changes.length === 1 && actor?.memberId === host;
+    if (!calendar?.active || (!retained && !calendar.hosts.includes(host)) || members.length !== 1 ||
         !members[0].active || !members[0].takesCalls || assigned.length !== 1) return checkHost;
     const closer = await ctx.db.get("users", assigned[0].userId);
     if (closer?.tenantId !== tenantId || !closer.isActive || closer.deletedAt || closer.role !== "closer" ||
@@ -100,14 +104,19 @@ export async function verifyReplacement(
 }
 
 // Only the activity timestamp and the denormalized meeting references move.
-export function sameMovedDeal(state: LinkedState, updated: Doc<"opportunities">, replacements: Replacement[]) {
+export function sameMovedDeal(
+  state: Pick<LinkedState, "meeting" | "deal">, updated: Doc<"opportunities">, replacements: Replacement[],
+) {
   const { deal, meeting } = state;
-  const expected = { ...deal, latestMeetingId: meeting._id, latestMeetingAt: meeting.scheduledAt };
+  // A canceled slot can still be later than the current appointment.
+  // Keep the latest reference across all statuses, as the projection does.
+  const expected = { ...deal, latestMeetingId: deal.latestMeetingId ?? meeting._id,
+    latestMeetingAt: deal.latestMeetingAt ?? meeting.scheduledAt };
   for (const { id, move } of replacements) {
     expected.updatedAt = Math.max(expected.updatedAt, move.at);
     expected.nextMeetingId = id;
     expected.nextMeetingAt = move.to;
-    if (move.to > expected.latestMeetingAt) {
+    if (move.to >= expected.latestMeetingAt) {
       expected.latestMeetingId = id;
       expected.latestMeetingAt = move.to;
     }
