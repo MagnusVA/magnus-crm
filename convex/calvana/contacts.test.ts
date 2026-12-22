@@ -1,6 +1,7 @@
+import { getFunctionName } from "convex/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { bookingHarness, qualifiedLifecycle } from "../../tests/bookingHarness";
-import { api } from "../_generated/api";
+import { api, internal } from "../_generated/api";
 import { seal } from "./api";
 
 const UPDATED_AT = "2026-12-18T15:00:00.000Z";
@@ -11,6 +12,7 @@ const REQUEST_ID = "44e2096d-03e4-42b2-9316-536ce4ba9260";
 const WORKSPACE = "wsp_fixture";
 const BOOKING = "bkg_fixture";
 const PROSPECT = "pro_fixture";
+const SUBMISSION = "sub_fixture";
 const HOST = "mem_closer";
 const OTHER_HOST = "mem_other";
 const CONTACT_PATH = `/v1/prospects/${PROSPECT}`;
@@ -40,6 +42,7 @@ const note = {
   updated_at: UPDATED_AT,
 };
 const noteChange = { type: "note", content: "Wants a demo for 12 seats." } as const;
+const contactChange = { type: "contact", firstName: "Dani", email: "dana.new@example.com" } as const;
 const fetchStub = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
 const { contacts } = api.calvana;
 
@@ -154,6 +157,7 @@ async function fixture() {
   });
   return {
     t,
+    tenantId,
     admin,
     closer,
     ...ids,
@@ -165,6 +169,55 @@ async function fixture() {
       requestId: REQUEST_ID,
     },
   };
+}
+
+async function holdContact(
+  { t, tenantId, meetingId, leadId, linkId }: Awaited<ReturnType<typeof fixture>>,
+  kind: "booking" | "prospect" | "submission",
+) {
+  const scope = { tenantId, workspaceId: WORKSPACE };
+  const source = {
+    booking: { subjectId: BOOKING, type: "booking.created", reason: "identity_conflict" },
+    prospect: {
+      subjectId: PROSPECT,
+      type: "prospect.updated",
+      reason: "Review conflicting identifiers before using this Calvana contact.",
+    },
+    submission: {
+      subjectId: SUBMISSION,
+      type: "submission.booked",
+      reason: "The form and booking identify different people.",
+    },
+  }[kind];
+  await t.run(async ({ db }) => {
+    const contactReviewReceiptId = await db.insert("calvanaReceipts", {
+      ...scope,
+      ...source,
+      eventId: "evt_contact_review",
+      revision: 3,
+      occurredAt: NOW,
+      receivedAt: NOW,
+      meetingId,
+      state: "held",
+    });
+    if (kind === "booking") {
+      await db.patch("calvanaObjects", linkId, { contactReviewReceiptId, observed: 3 });
+      return;
+    }
+    if (kind === "submission") {
+      await db.patch("meetings", meetingId, { calvanaSubmissionId: SUBMISSION });
+    }
+    await db.insert("calvanaObjects", {
+      ...scope,
+      subjectId: source.subjectId,
+      leadId,
+      prospectId: PROSPECT,
+      ...(kind === "submission" ? { bookingId: BOOKING } : {}),
+      observed: 3,
+      applied: 2,
+      contactReviewReceiptId,
+    });
+  });
 }
 
 function page(data: unknown[], next: string | null = null) {
@@ -274,6 +327,260 @@ it("rejects caller-provided prospect IDs and mismatched workspace links before f
   expect(fetchStub).not.toHaveBeenCalled();
 });
 
+it.each(["booking", "prospect", "submission"] as const)(
+  "blocks contact and note access when only the %s is held for contact review",
+  async (kind) => {
+    const h = await fixture();
+    const detail = () => h.closer.query(api.closer.meetingDetail.getMeetingDetail, { meetingId: h.meetingId });
+    expect((await detail()).meeting.calvanaProspectId).toBe(PROSPECT);
+    await holdContact(h, kind);
+    const held = await detail();
+    expect(held.meeting.calvanaProspectId).toBeUndefined();
+    expect(held.meeting.calvanaSubmissionId).toBeUndefined();
+    expect(held.bookingAnswers).toEqual([]);
+    expect(held.meetingHistory.map(m => m.calvanaProspectId)).toEqual([undefined]);
+
+    await expect(h.admin.action(contacts.read, { meetingId: h.meetingId })).rejects.toThrow();
+    await expect(h.closer.action(contacts.read, { meetingId: h.meetingId })).rejects.toThrow();
+    await expect(h.admin.action(contacts.write, { ...h.command, change: noteChange })).rejects.toThrow();
+    await expect(h.admin.action(contacts.write, { ...h.command, change: contactChange })).rejects.toThrow();
+    expect(fetchStub).not.toHaveBeenCalled();
+    expect(await h.t.run(({ db }) => db.query("bookingCommands").take(1))).toEqual([]);
+  },
+);
+
+it("withholds a sibling meeting's in-flight contact and notes when its prospect is held", async () => {
+  const h = await fixture();
+  const siblingId = await h.t.run(async ({ db }) => {
+    const { _id, _creationTime, ...original } = (await db.get("meetings", h.meetingId))!;
+    const siblingBookingId = "bkg_sibling";
+    const meetingId = await db.insert("meetings", {
+      ...original,
+      calvanaBookingId: siblingBookingId,
+      scheduledAt: original.scheduledAt + 86_400_000,
+    });
+    await db.insert("calvanaObjects", {
+      tenantId: h.tenantId,
+      workspaceId: WORKSPACE,
+      subjectId: siblingBookingId,
+      meetingId,
+      leadId: h.leadId,
+      prospectId: PROSPECT,
+      observed: 2,
+      applied: 2,
+    });
+    return meetingId;
+  });
+  let respond!: (response: Response) => void;
+  const notes = new Promise<Response>((resolve) => {
+    respond = resolve;
+  });
+  fetchStub.mockResolvedValueOnce(Response.json(prospect)).mockReturnValueOnce(notes);
+
+  const pending = h.closer.action(contacts.read, { meetingId: siblingId });
+  try {
+    await vi.waitFor(() => expect(fetchStub).toHaveBeenCalledTimes(2));
+    await holdContact(h, "prospect");
+  } finally {
+    respond(page([note]));
+  }
+  await expect(pending).rejects.toThrow();
+  expect(fetchStub.mock.calls.map(([url, init]) => [init.method, new URL(url).pathname])).toEqual([
+    ["GET", CONTACT_PATH],
+    ["GET", NOTES_PATH],
+  ]);
+  expect(await h.t.run(({ db }) => db.query("bookingCommands").take(1))).toEqual([]);
+});
+
+it.each([
+  { operation: "a note", change: noteChange },
+  { operation: "a contact edit", change: contactChange },
+])("blocks sending $operation when the prospect is held during preflight", async ({ change }) => {
+  const h = await fixture();
+  let respond!: (response: Response) => void;
+  const preflight = new Promise<Response>((resolve) => {
+    respond = resolve;
+  });
+  fetchStub.mockReturnValueOnce(preflight);
+
+  const pending = h.admin.action(contacts.write, { ...h.command, change });
+  try {
+    await vi.waitFor(() => expect(fetchStub).toHaveBeenCalledTimes(1));
+    await holdContact(h, "prospect");
+  } finally {
+    respond(Response.json(prospect));
+  }
+  await expect(pending).rejects.toThrow();
+  expect(fetchStub.mock.calls.map(([url, init]) => [init.method, new URL(url).pathname])).toEqual([
+    ["GET", CONTACT_PATH],
+  ]);
+  expect(await h.t.run(({ db }) => db.query("bookingCommands").take(1))).toEqual([]);
+});
+
+it("withholds the acknowledgement of a sent note while its prospect is held", async () => {
+  const h = await fixture();
+  fetchStub
+    .mockResolvedValueOnce(Response.json(prospect))
+    .mockResolvedValueOnce(Response.json({ ...note, content: noteChange.content }, { status: 201 }));
+  const request = { ...h.command, change: noteChange };
+  await expect(h.admin.action(contacts.write, request)).resolves.toEqual({ status: "sent" });
+  fetchStub.mockClear();
+
+  await holdContact(h, "prospect");
+  await expect(h.admin.action(contacts.write, request)).rejects.toThrow();
+  expect(fetchStub).not.toHaveBeenCalled();
+});
+
+it("does not fetch notes if a contact review starts during the prospect read", async () => {
+  const h = await fixture();
+  fetchStub.mockImplementationOnce(async () => {
+    await holdContact(h, "prospect");
+    return Response.json(prospect);
+  }).mockResolvedValueOnce(page([note]));
+  await expect(h.closer.action(contacts.read, { meetingId: h.meetingId })).rejects.toThrow();
+  expect(fetchStub.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([CONTACT_PATH]);
+});
+
+it.each(["read", "write"])("checks access after the provider wait before the %s contact GET", async operation => {
+  const h = await fixture();
+  const provider = await import("./api");
+  const send = provider.request;
+  const spy = vi.spyOn(provider, "request").mockImplementation((ctx, conn, path, options) =>
+    send({ ...ctx, runMutation: async (ref, ...args) => {
+      const result = await ctx.runMutation(ref, ...args);
+      if (getFunctionName(ref) === "calvana/api:reserve") await holdContact(h, "prospect");
+      return result;
+    } }, conn, path, options),
+  );
+  try {
+    const pending = operation === "read"
+      ? h.closer.action(contacts.read, { meetingId: h.meetingId })
+      : h.admin.action(contacts.write, { ...h.command, change: noteChange });
+    await expect(pending).rejects.toThrow();
+  } finally {
+    spy.mockRestore();
+  }
+  expect(fetchStub).not.toHaveBeenCalled();
+  expect(await h.t.run(({ db }) => db.query("bookingCommands").take(1))).toEqual([]);
+});
+
+async function interruptDispatch() {
+  const provider = await import("./api");
+  const send = provider.request;
+  return vi.spyOn(provider, "request").mockImplementation(async (ctx, conn, path, options) => {
+    if (options?.method !== "POST") return send(ctx, conn, path, options);
+    const query = vi.spyOn(ctx, "runQuery").mockRejectedValueOnce(new Error("Temporary query failure"));
+    try {
+      return await send(ctx, conn, path, options);
+    } finally {
+      query.mockRestore();
+    }
+  });
+}
+
+it.each(["retry", "new edit"])("releases an unsent contact request after a query failure for a %s", async followUp => {
+  const h = await fixture();
+  const request = { ...h.command, change: noteChange };
+  fetchStub.mockImplementation(async (_, init) => Response.json(init.method === "POST" ? note : prospect));
+  const spy = await interruptDispatch();
+  try {
+    await expect(h.admin.action(contacts.write, request)).rejects.toThrow("This attempt stopped before sending.");
+    await expect(h.admin.action(contacts.write, request)).rejects.toThrow("This attempt stopped before sending.");
+  } finally {
+    spy.mockRestore();
+  }
+  const rows = () => h.t.run(({ db }) => db.query("bookingCommands").take(3));
+  const [first] = await rows();
+  expect(first).toMatchObject({ state: "failed", error: "access_check_interrupted", contactAttempt: 2 });
+  expect(fetchStub.mock.calls.map(([, init]) => init.method)).toEqual(["GET", "GET"]);
+  const next = followUp === "retry" ? request : { ...request, requestId: REQUEST_ID + "2" };
+  await expect(h.admin.action(contacts.write, next)).resolves.toEqual({ status: "sent" });
+  expect(fetchStub.mock.calls.map(([, init]) => init.method)).toEqual(["GET", "GET", "GET", "POST"]);
+  const key = new Headers(fetchStub.mock.calls[3][1].headers).get("Idempotency-Key");
+  if (followUp === "retry") {
+    expect(key).toBe(first.key);
+    expect(await rows()).toMatchObject([{ _id: first._id, state: "sent", contactAttempt: 3 }]);
+  } else {
+    expect(key).not.toBe(first.key);
+    expect(await rows()).toMatchObject([{ _id: first._id, state: "failed" }, { state: "sent" }]);
+  }
+});
+
+it("keeps an uncertain note locked after a retry stops before dispatch", async () => {
+  const h = await fixture();
+  const request = { ...h.command, change: noteChange };
+  fetchStub.mockImplementation(async (_, init) => {
+    if (init.method === "POST") throw new Error("Lost the response");
+    return Response.json(prospect);
+  });
+  await expect(h.admin.action(contacts.write, request)).resolves.toEqual({ status: "uncertain" });
+  const spy = await interruptDispatch();
+  try {
+    await expect(h.admin.action(contacts.write, request)).resolves.toEqual({ status: "uncertain" });
+  } finally {
+    spy.mockRestore();
+  }
+  await expect(h.admin.action(contacts.write, { ...request, requestId: REQUEST_ID + "2" })).rejects.toThrow();
+  expect(await h.t.run(({ db }) => db.query("bookingCommands").take(2))).toMatchObject([
+    { state: "uncertain", contactAttempt: 2 },
+  ]);
+  expect(fetchStub.mock.calls.filter(([, init]) => init.method === "POST")).toHaveLength(1);
+});
+
+it("stops a reserved contact edit after the provider budget wait and before dispatch", async () => {
+  const h = await fixture();
+  fetchStub.mockResolvedValueOnce(Response.json(prospect));
+  const provider = await import("./api");
+  const send = provider.request;
+  const spy = vi.spyOn(provider, "request").mockImplementation((ctx, conn, path, options) => {
+    if (options?.method !== "PATCH") return send(ctx, conn, path, options);
+    return send({ ...ctx, runMutation: async (ref, ...args) => {
+      const result = await ctx.runMutation(ref, ...args);
+      if (getFunctionName(ref) === "calvana/api:reserve") await holdContact(h, "prospect");
+      return result;
+    } }, conn, path, options);
+  });
+  try {
+    await expect(h.admin.action(contacts.write, { ...h.command, change: contactChange })).rejects.toThrow(/contact/);
+  } finally {
+    spy.mockRestore();
+  }
+  expect(fetchStub.mock.calls.map(([, init]) => init.method)).toEqual(["GET"]);
+  expect(await h.t.run(({ db }) => db.query("bookingCommands").take(2))).toMatchObject([
+    { state: "failed", error: "access_changed" },
+  ]);
+});
+
+it.each([false, true])("keeps a late contact attempt from releasing a newer one (legacy %s)", async legacy => {
+  const h = await fixture();
+  const args = {
+    ...h.command, change: noteChange, prospect: PROSPECT, fingerprint: "same-edit", key: "fixture-key",
+    current: { email: prospect.email, phone: prospect.phone },
+  };
+  const reserve = async () => {
+    const r = await h.admin.mutation(internal.calvana.contacts.reserve, args);
+    if (r.sent) throw new Error("Unexpected acknowledgement");
+    return { id: r.id, attempt: r.attempt };
+  };
+  const access = (reservation: Awaited<ReturnType<typeof reserve>>) =>
+    h.admin.query(internal.calvana.contacts.access, { meetingId: h.meetingId, editing: true, reservation });
+  const older = await reserve();
+  await expect(access(older)).resolves.toMatchObject({ prospect: PROSPECT });
+  if (legacy) await h.t.run(({ db }) => db.patch("bookingCommands", older.id, { contactAttempt: undefined }));
+  vi.setSystemTime(NOW + 31_000);
+  const newer = await reserve();
+  expect(newer.id).toBe(older.id);
+  expect(newer.attempt).toBeGreaterThan(older.attempt);
+  await expect(access(older)).rejects.toThrow();
+  await h.t.mutation(internal.calvana.scheduling.finish, {
+    id: older.id, state: "failed", contactAttempt: legacy ? undefined : older.attempt,
+  });
+  await expect(access(newer)).resolves.toMatchObject({ prospect: PROSPECT });
+  await holdContact(h, "prospect");
+  await expect(access(newer)).rejects.toThrow();
+  expect(fetchStub).not.toHaveBeenCalled();
+});
+
 it("rejects a stale prospect timestamp before it can send a write", async () => {
   const { admin, command } = await fixture();
   fetchStub.mockResolvedValueOnce(Response.json({ ...prospect, updated_at: NEWER }));
@@ -285,7 +592,7 @@ it.each([
   {
     method: "PATCH",
     path: CONTACT_PATH,
-    change: { type: "contact", firstName: "Dani", email: "dana.new@example.com" } as const,
+    change: contactChange,
     body: { first_name: "Dani", email: "dana.new@example.com" },
     response: { ...prospect, first_name: "Dani", email: "dana.new@example.com", updated_at: NEWER },
     status: 200,
@@ -362,10 +669,13 @@ it("withholds a changed external contact and its notes if the current email belo
   });
   fetchStub
     .mockResolvedValueOnce(Response.json(prospect))
-    .mockResolvedValueOnce(page([note]))
     .mockResolvedValueOnce(Response.json(prospect));
-  await expect(closer.action(contacts.read, { meetingId })).rejects.toThrow();
-  await expect(admin.action(contacts.write, { ...command, change: noteChange })).rejects.toThrow();
-  expect(fetchStub.mock.calls.every(([, init]) => init.method === "GET")).toBe(true);
+  const conflict = "This contact detail belongs to another person in Magnus.";
+  await expect(closer.action(contacts.read, { meetingId })).rejects.toThrow(conflict);
+  await expect(admin.action(contacts.write, { ...command, change: noteChange })).rejects.toThrow(conflict);
+  expect(fetchStub.mock.calls.map(([url, init]) => [init.method, new URL(url).pathname])).toEqual([
+    ["GET", CONTACT_PATH],
+    ["GET", CONTACT_PATH],
+  ]);
   expect(await t.run(({ db }) => db.query("bookingCommands").take(1))).toEqual([]);
 });

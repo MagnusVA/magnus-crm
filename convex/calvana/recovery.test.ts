@@ -53,6 +53,21 @@ const submission = {
   completed_at: null,
   updated_at: answeredAt,
 };
+const laterBooking = {
+  object: "booking",
+  id: "bkg_newer",
+  status: "scheduled",
+  submission_id: "sub_newer",
+  prospect: contact,
+  booked_at: new Date(now).toISOString(),
+  updated_at: new Date(now).toISOString(),
+  start_at: new Date(now + 86_400_000).toISOString(),
+  end_at: new Date(now + 88_200_000).toISOString(),
+  calendar,
+  form: submission.form,
+  host: { id: "mem_closer" },
+  attendance: "upcoming",
+};
 const recovery = api.calvana.recovery;
 const firstPage = { paginationOpts: { cursor: null, numItems: 50 } };
 const fetchStub = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
@@ -181,6 +196,7 @@ async function fixture() {
         .unique(),
     ))!;
     await t.mutation(internal.calvana.inbox.commit, { id: receipt._id, raw, generation });
+    return receipt._id;
   }
   async function abandon() {
     await apply(delivery("submission.abandoned", 2));
@@ -188,7 +204,19 @@ async function fixture() {
     expect(items).toHaveLength(1);
     return items[0].id;
   }
-  return { t, tenantId, admin, closer, connectionId, apply, abandon };
+  async function prepareContactReview(subjectId: string) {
+    const contactReviewReceiptId = await apply(delivery("prospect.updated", 4, prospect));
+    return () =>
+      t.run(async ({ db }) => {
+        const row = await db
+          .query("calvanaObjects")
+          .withIndex("by_tenantId_and_subjectId", (q) => q.eq("tenantId", tenantId).eq("subjectId", subjectId))
+          .unique();
+        if (!row) throw new Error("Missing Calvana object");
+        await db.patch("calvanaObjects", row._id, { contactReviewReceiptId });
+      });
+  }
+  return { t, tenantId, admin, closer, connectionId, apply, abandon, prepareContactReview };
 }
 
 function providerReads({
@@ -260,6 +288,35 @@ it("lists one approved abandonment after retries and releases private details on
   ]) {
     expect(serialized).not.toContain(value);
   }
+});
+
+it.each([
+  { scope: "submission", subjectId: submission.id },
+  { scope: "prospect", subjectId: prospect.id },
+])("blocks recovery when only the $scope needs contact review", async ({ scope, subjectId }) => {
+  const { admin, apply, abandon, prepareContactReview } = await fixture();
+  const id = await abandon();
+  await apply(delivery("submission.abandoned", 3, { ...submission, id: "sub_sibling" }));
+  const markContactReview = await prepareContactReview(subjectId);
+  const items = await admin.query(recovery.list, {});
+  expect(items).toMatchObject([{ at: abandonedAt + 1000 }, { id }]);
+  const [sibling] = items;
+
+  await markContactReview();
+
+  const remaining = scope === "submission" ? [sibling] : [];
+  expect(await admin.query(recovery.list, {})).toEqual(remaining);
+  expect((await admin.query(recovery.page, firstPage)).page).toEqual(remaining);
+  const blocked = scope === "submission" ? [id] : [id, sibling.id];
+  for (const blockedId of blocked) {
+    await expect(admin.action(recovery.review, { id: blockedId })).rejects.toThrow(
+      "This unfinished form is no longer available",
+    );
+    await expect(admin.mutation(recovery.dismiss, { id: blockedId })).rejects.toThrow(
+      "This unfinished form is no longer available",
+    );
+  }
+  expect(fetchStub).not.toHaveBeenCalled();
 });
 
 it("paginates past more than 50 newer ineligible attempts", async () => {
@@ -372,6 +429,17 @@ it("withholds private details when approval is withdrawn during review", async (
   expect(await admin.query(recovery.page, firstPage)).toMatchObject({ page: [], isDone: true });
 });
 
+it("withholds provider details when the prospect needs contact review during a read", async () => {
+  const { admin, abandon, prepareContactReview } = await fixture();
+  const id = await abandon();
+  providerReads({ beforeBookingResponse: await prepareContactReview(prospect.id) });
+
+  await expect(admin.action(recovery.review, { id })).rejects.toThrow(
+    "This unfinished form is no longer available",
+  );
+  expect(fetchStub).toHaveBeenCalledTimes(3);
+});
+
 it("closes a candidate after a live read finds a resumed submission", async () => {
   const { admin, abandon } = await fixture();
   const id = await abandon();
@@ -385,25 +453,24 @@ it("closes a candidate after the prospect books through a different submission",
   const { admin, abandon } = await fixture();
   const id = await abandon();
   providerReads({
-    bookings: [
-      {
-        object: "booking",
-        id: "bkg_newer",
-        status: "scheduled",
-        submission_id: "sub_newer",
-        prospect: contact,
-        booked_at: new Date(now).toISOString(),
-        updated_at: new Date(now).toISOString(),
-        start_at: new Date(now + 86_400_000).toISOString(),
-        end_at: new Date(now + 88_200_000).toISOString(),
-        calendar,
-        form: submission.form,
-        host: { id: "mem_closer" },
-        attendance: "upcoming",
-      },
-    ],
+    bookings: [laterBooking],
   });
   await expect(admin.action(recovery.review, { id })).resolves.toBeNull();
   expect(fetchStub).toHaveBeenCalledTimes(3);
   expect(await admin.query(recovery.list, {})).toEqual([]);
+});
+
+it("preserves a candidate when its submission needs contact review during a booking check", async () => {
+  const { t, admin, abandon, prepareContactReview } = await fixture();
+  const id = await abandon();
+  providerReads({
+    bookings: [laterBooking],
+    beforeBookingResponse: await prepareContactReview(submission.id),
+  });
+
+  await expect(admin.action(recovery.review, { id })).resolves.toBeNull();
+  expect(fetchStub).toHaveBeenCalledTimes(3);
+  expect(await t.run(({ db }) => db.get("calvanaObjects", id))).toMatchObject({
+    recoveryAt: abandonedAt,
+  });
 });

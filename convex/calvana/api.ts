@@ -174,8 +174,9 @@ export async function request(
   ctx: ActionCtx,
   conn: Doc<"calvanaConnections">,
   path: string,
-  { history, catalog, beforeRead, ...options }: NonNullable<Parameters<typeof calvanaRequest>[2]> & {
+  { history, catalog, beforeRead, beforeWrite, ...options }: NonNullable<Parameters<typeof calvanaRequest>[2]> & {
     beforeRead?: () => Promise<boolean>;
+    beforeWrite?: () => Promise<void>;
     history?: boolean;
     catalog?: CatalogReservations;
   } = {},
@@ -202,6 +203,7 @@ export async function request(
     // A reservation can retry. Recheck a queued import at dispatch, after
     // the last wait. Only a canceled read returns undefined.
     if (get && beforeRead && !await beforeRead()) return;
+    if (!get && beforeWrite) await beforeWrite();
     return await calvanaRequest(key, path, {
       ...options,
       onRateLimit: ({ remaining, resetAfterMs }) => {
