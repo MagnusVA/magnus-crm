@@ -70,12 +70,20 @@ const form = z.object({
   ),
 });
 
-async function pages<T>(read: Read, path: string, schema: z.ZodType<T>) {
+async function pages<T>(
+  read: Read, path: string, schema: z.ZodType<T>, seen?: (rows: T[], complete: boolean) => void,
+) {
   const rows: T[] = [];
   let cursor: string | undefined;
   for (let i = 0; i < 20; i++) {
     const page = list.parse(await read(path, { cursor, limit: 100 }));
-    for (const row of page.data) rows.push(schema.parse(row));
+    let complete = false;
+    try {
+      for (const row of page.data) rows.push(schema.parse(row));
+      complete = !page.has_more;
+    } finally {
+      if (complete || rows.length) seen?.(rows, complete);
+    }
     if (!page.has_more) return rows;
     if (!page.next_cursor || page.next_cursor === cursor) break;
     cursor = page.next_cursor;
@@ -108,11 +116,20 @@ export function hostedLink(value: string, prefills: ReadonlySet<string> = new Se
   return url.origin + url.pathname + url.search;
 }
 
-async function lists(read: Read, onFailure?: (error: unknown) => void) {
+// These observations can only restrict access. Missing rows on a partial
+// list say nothing about removals. Only readCatalog can publish a full list.
+type CatalogProgress = {
+  calendars: (rows: Catalog["calendars"], complete: boolean) => void;
+  forms: (rows: Catalog["forms"], complete: boolean) => void;
+};
+
+async function lists(read: Read, onFailure?: (error: unknown) => void, progress?: CatalogProgress) {
   const requests = [
     pages(read, "/members", member),
-    pages(read, "/calendars", calendar),
-    pages(read, "/forms", form),
+    pages(read, "/calendars", calendar, progress &&
+      ((rows, complete) => progress.calendars(rows.map(calendarSnapshot), complete))),
+    pages(read, "/forms", form, progress &&
+      ((rows, complete) => progress.forms(rows.map(formSnapshot), complete))),
   ] as const;
   if (!onFailure) return Promise.all(requests);
   // Report each failure to the refresh as it happens. Let the other lists
@@ -161,8 +178,10 @@ export function supportedAssignment(assignment?: string) {
   return assignment === "round_robin" || assignment === "capacity_weighted" || assignment === "priority";
 }
 
-export async function readCatalog(read: Read, onFailure?: (error: unknown) => void): Promise<Catalog> {
-  const [members, calendars, forms] = await lists(read, onFailure);
+export async function readCatalog(
+  read: Read, onFailure?: (error: unknown) => void, progress?: CatalogProgress,
+): Promise<Catalog> {
+  const [members, calendars, forms] = await lists(read, onFailure, progress);
   const snapshot: Catalog = {
     members: members.map((m) => ({
       id: m.id,

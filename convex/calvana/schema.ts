@@ -138,8 +138,11 @@ export const calvanaTables = {
       previousCheckedAt: v.number(),
       observedAt: v.number(),
       attempts: v.number(),
+      requiresApproval: v.optional(v.literal(true)),
     })),
     rosterRecheckAt: v.optional(v.number()),
+    rosterQuickChecks: v.optional(v.object({ startedAt: v.number(), count: v.number() })),
+    catalogInspection: v.optional(v.object({ id: v.string(), expiresAt: v.number() })),
     error: v.optional(v.string()),
     catalog,
     mappings: v.optional(mappings),
@@ -398,6 +401,8 @@ export const calvanaTables = {
     .index("by_tenantId_and_lock_and_createdAt", ["tenantId", "lock", "createdAt"])
     .index("by_tenantId_and_providerBookingId", ["tenantId", "providerBookingId"])
     .index("by_tenantId_and_provider_and_state_and_updatedAt", ["tenantId", "provider", "state", "updatedAt"])
+    .index("by_tenantId_and_provider_and_calendarId_and_state_and_operation",
+      ["tenantId", "provider", "calendarId", "state", "operation"])
     .index("by_tenantId_and_state", ["tenantId", "state"]),
 
   // Only tenants with an incomplete page need a checkpoint. Keep these

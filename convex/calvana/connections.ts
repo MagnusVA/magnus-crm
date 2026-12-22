@@ -18,14 +18,16 @@ import {
   mayConnectScheduler,
   requireBookingAdmin,
   recordProviderChange,
+  selectedProvider,
 } from "../lib/bookingProvider";
 import { randomToken, sha256Hex } from "../lib/secretBox";
 import { log } from "../lib/observability/log";
 import { CatalogReservations, open, providerError, request, ReservationError, seal, tokenKey } from "./api";
 import { approved, CATALOG_REFRESH_INTERVAL, needsApproval, readCatalog, readCatalogForms } from "./catalog";
 import { inspectionStamp, rosterCandidates, sameForms } from "./rosterRefresh";
-import { closeApproval } from "./routeHistory";
-import { catalog } from "./schema";
+import { closeApproval, setupAt } from "./routeHistory";
+import { adoptRoster, interruptRoster, noteRoster, requestRosterCheck } from "./rosterAdoption";
+import { catalog, type Catalog } from "./schema";
 import { CalvanaError, calvanaRequest } from "./client";
 
 export const WEBHOOK_PREFIX = "/webhooks/calvana/c/";
@@ -395,7 +397,11 @@ export const verify = internalMutation({
             snapshotStartedAt: undefined,
           }
         : {}),
-      approvedAt: old && !needsApproval(old, catalog) ? old.approvedAt : undefined,
+      catalogInspection: undefined,
+      rosterQuickChecks: undefined,
+      approvedAt: old && !old.rosterPending && !needsApproval(old, catalog) ? old.approvedAt : undefined,
+      rosterPending: undefined,
+      rosterRecheckAt: undefined,
     };
     if (old?.approvedAt && !values.approvedAt) await closeApproval(ctx, old);
     if (old && old.endpointId !== setup.endpointId) await disableLater(ctx, old);
@@ -431,6 +437,8 @@ export const updateCatalog = internalMutation({
     catalog: v.optional(catalog),
     error: v.optional(v.string()),
     timezone: v.optional(v.string()),
+    inspectionId: v.optional(v.string()),
+    partial: v.optional(v.boolean()),
     inspection: v.optional(v.object({
       stamp: v.string(),
       version: v.union(v.number(), v.null()),
@@ -440,6 +448,11 @@ export const updateCatalog = internalMutation({
   handler: async (ctx, args) => {
     const conn = await getCalvana(ctx, args.tenantId);
     if (!conn || conn.generation !== args.generation) return "stale";
+    if (!args.error && args.inspectionId !== conn.catalogInspection?.id) return "stale";
+    if (args.partial) {
+      if (args.inspectionId && !args.error) await interruptRoster(ctx, conn);
+      return "interrupted";
+    }
     if (conn.checkedAt > args.checkedAt) {
       // A newer failed check cannot clear a denial that was still in flight.
       // Preserve the newer timestamp and never undo a later successful check.
@@ -451,7 +464,39 @@ export const updateCatalog = internalMutation({
       return "stale";
     }
     if (conn.checkedAt === args.checkedAt && conn.error === "insufficient_scope" && !args.error) return "stale";
-    const changed = args.catalog && needsApproval(conn, args.catalog);
+    if (args.catalog && !args.error && args.inspection && args.checkedAt === conn.checkedAt &&
+        args.inspection.stamp !== await inspectionStamp(conn)) return "stale";
+    // A switch can also make adoption ineligible. Reject the old read
+    // before the ordinary publication path can install it.
+    if (args.catalog && !args.error && args.inspection) {
+      const tenant = await ctx.db.get("tenants", conn.tenantId);
+      if (!tenant) return "stale";
+      const version = tenant.status === "active" ? tenant.bookingProviderVersion ?? 0 : null;
+      if (args.inspection.version !== version) {
+        // A single manual setup saved from the cached catalog during an
+        // ordinary read can still be invalidated by that read. Prove it
+        // was the only change. Never adopt or cross a provider switch.
+        const invalidatesSave = !args.inspectionId && conn.approvedAt && conn.approvedAt >= args.checkedAt &&
+          version !== null && args.inspection.version !== null && version === args.inspection.version + 1 &&
+          needsApproval(conn, args.catalog) &&
+          (await setupAt(ctx, conn, conn.approvedAt, version))?.version === version;
+        if (!invalidatesSave) {
+          if (version !== null) {
+            if (!args.inspectionId) await noteRoster(ctx, conn, args.catalog, args.checkedAt);
+            const latest = args.inspectionId ? conn : await ctx.db.get("calvanaConnections", conn._id);
+            if (latest?.rosterPending) await interruptRoster(ctx, latest);
+            else if (latest?.approvedAt) await requestRosterCheck(ctx, latest);
+          }
+          return "stale";
+        }
+      }
+    }
+    const changed = !!conn.rosterPending || !!(args.catalog && needsApproval(conn, args.catalog)) ||
+      (!!args.error && args.inspection?.forms === "interrupted" && args.inspection.stamp === await inspectionStamp(conn));
+    if (changed && args.catalog && !args.error) {
+      const result = await adoptRoster(ctx, conn, { ...args, catalog: args.catalog });
+      if (result !== "manual") return result;
+    }
     if (changed) await closeApproval(ctx, conn);
     await ctx.db.patch("calvanaConnections", conn._id, {
       // Only a complete successful inspection can establish that the event
@@ -471,6 +516,8 @@ export const updateCatalog = internalMutation({
           }
         : {}),
       ...(args.catalog ? { catalog: args.catalog, timezone: args.timezone ?? conn.timezone } : {}),
+      rosterPending: undefined,
+      rosterRecheckAt: undefined,
       ...(changed ? { approvedAt: undefined } : {}),
     });
     return !args.error && conn.error ? "rewound" : "updated";
@@ -483,20 +530,87 @@ function temporary(error: unknown) {
       (error.status === 0 && (error.code === "network_error" || error.code === "request_timeout"))));
 }
 
+const inspectionArgs = { tenantId: v.id("tenants"), generation: v.number(), id: v.string() };
+
+// Serialize complete reads for the active Calvana setup. Otherwise a
+// second poll can see the original hosts again and advance freshness
+// while the first is still corroborating the changed hosts.
+export const beginInspection = internalMutation({
+  args: { ...inspectionArgs, stamp: v.string() },
+  handler: async (ctx, { tenantId, generation, id, stamp }) => {
+    const conn = await getCalvana(ctx, tenantId);
+    if (!conn || conn.generation !== generation || stamp !== await inspectionStamp(conn)) return "stale";
+    const tenant = await ctx.db.get("tenants", tenantId);
+    if (!conn.approvedAt || tenant?.status !== "active" || selectedProvider(tenant) !== "calvana") return "ordinary";
+    const now = Date.now();
+    if ((conn.catalogInspection?.expiresAt ?? 0) > now) return "busy";
+    await ctx.db.patch("calvanaConnections", conn._id, { catalogInspection: { id, expiresAt: now + 120_000 } });
+    return "claimed";
+  },
+});
+
+export const observeRoster = internalMutation({
+  args: { ...inspectionArgs, checkedAt: v.number(), catalog, stamp: v.string() },
+  handler: async (ctx, { tenantId, generation, id, checkedAt, catalog, stamp }) => {
+    const current = await getCalvana(ctx, tenantId);
+    if (current?.generation !== generation || current.catalogInspection?.id !== id) return null;
+    const matches = await inspectionStamp(current) === stamp;
+    const marked = await noteRoster(ctx, current, catalog, checkedAt);
+    return matches ? marked ?? null : null;
+  },
+});
+
+export const endInspection = internalMutation({
+  args: inspectionArgs,
+  handler: async (ctx, { tenantId, generation, id }) => {
+    const conn = await getCalvana(ctx, tenantId);
+    if (conn?.generation === generation && conn.catalogInspection?.id === id)
+      await ctx.db.patch("calvanaConnections", conn._id, { catalogInspection: undefined });
+  },
+});
+
 export async function inspectCatalog(
   ctx: ActionCtx, conn: Doc<"calvanaConnections">, version: number | null, scheduled = false,
+): Promise<void> {
+  const stamp = await inspectionStamp(conn);
+  const claim = { tenantId: conn.tenantId, generation: conn.generation, id: randomToken() };
+  const state = await ctx.runMutation(internal.calvana.connections.beginInspection, { ...claim, stamp });
+  if (state === "busy" || state === "stale") {
+    if (scheduled) return;
+    throw new ConvexError(state === "busy" ? "Magnus is already checking Calvana. Try again shortly."
+      : "The Calvana setup changed. Refresh again.");
+  }
+  try {
+    const outcome = await readInspection(ctx, conn, version, scheduled, stamp, state === "claimed" ? claim.id : undefined);
+    if (!scheduled && outcome === "stale")
+      throw new ConvexError("The Calvana setup changed during the check. Refresh again.");
+  } finally {
+    if (state === "claimed") await ctx.runMutation(internal.calvana.connections.endInspection, claim);
+  }
+}
+
+function observedRows<T extends { id: string }>(prior: T[], seen: T[], complete: boolean) {
+  if (complete) return seen;
+  const known = new Set(seen.map((row) => row.id));
+  return seen.concat(prior.filter((row) => !known.has(row.id)));
+}
+
+async function readInspection(
+  ctx: ActionCtx, conn: Doc<"calvanaConnections">, version: number | null, scheduled: boolean,
+  stamp: string, inspectionId?: string,
 ) {
   const { tenantId, generation } = conn;
   const checkedAt = Date.now();
-  const stamp = await inspectionStamp(conn);
   let denial: { error: CalvanaError; at: number } | undefined;
   const holds: Promise<boolean>[] = [];
+  let confirming = false;
+  const interrupted = () => confirming ? { stamp, version, forms: "interrupted" as const } : undefined;
   const catalog = new CatalogReservations((error) => {
     // A successful inspection must have started strictly after the denial.
     // Submit each hold immediately. Retry the latest if it failed to persist.
     denial = { error, at: Date.now() };
     holds.push(ctx.runMutation(internal.calvana.connections.updateCatalog, {
-      tenantId, generation, checkedAt: denial.at, error: error.code,
+      tenantId, generation, checkedAt: denial.at, error: error.code, inspection: interrupted(),
     }).then(() => true, () => false));
   });
   const read = (path: string, query?: Record<string, string | number | undefined>) =>
@@ -511,6 +625,23 @@ export async function inspectCatalog(
     return null;
   };
   const restore = () => new ConvexError("Restore the Calvana endpoint or reconnect the workspace.");
+
+  // The lists can finish (or fail) in either order. Protect changed
+  // calendars as soon as they arrive, and retain form edits seen later.
+  // Only the successful readCatalog result can advance either clock.
+  let observed = conn.catalog;
+  let marking = Promise.resolve();
+  let writeFailure: unknown;
+  const protect = (evidence: Catalog) => {
+    if (!inspectionId || (!conn.rosterPending && !needsApproval(conn, evidence))) return;
+    const id = inspectionId;
+    marking = marking.then(async () => {
+      const next = await ctx.runMutation(internal.calvana.connections.observeRoster, {
+        tenantId, generation, id, checkedAt, catalog: evidence, stamp,
+      });
+      if (next) stamp = next;
+    }).catch((error) => { writeFailure = error; });
+  };
   // Validate each response as it arrives. A transient failure must not hide
   // a revoked permission or a changed endpoint in another in-flight read.
   const [ws, snapshot] = await Promise.all([
@@ -519,7 +650,18 @@ export async function inspectCatalog(
       if (value.id !== conn.workspaceId) throw restore();
       return value;
     }).catch(failed),
-    readCatalog(read, failed).catch(failed),
+    readCatalog(read, failed, inspectionId ? {
+      calendars: (rows, complete) => {
+        observed = { ...observed, calendars: observedRows(conn.catalog.calendars, rows, complete) };
+        protect(observed);
+      },
+      forms: (rows, complete) => {
+        const forms = observedRows(conn.catalog.forms, rows, complete);
+        const changed = conn.mappings && !sameForms(observed.forms, forms, conn.mappings);
+        observed = { ...observed, forms };
+        if (changed) protect(observed);
+      },
+    } : undefined).catch(failed),
     read("/webhook_endpoints/" + conn.endpointId).then(async (raw) => {
       const e = endpoint.parse(raw);
       const prefix = env.CONVEX_SITE_URL + WEBHOOK_PREFIX;
@@ -528,12 +670,14 @@ export async function inspectCatalog(
     }).catch(failed),
     ...["/bookings", "/submissions", "/prospects"].map((path) => read(path, { limit: 1 }).catch(failed)),
   ]);
+  await marking;
   // Catalog lists are paginated independently. A simultaneous form edit
   // may first be visible only after we have read the new calendar hosts.
   let forms: "same" | "changed" | "interrupted" | undefined;
   if (!failures.length && snapshot && conn.mappings && approved(conn, checkedAt) &&
       (conn.rosterPending || needsApproval(conn, snapshot)) &&
       rosterCandidates(conn.catalog, snapshot, conn.mappings, conn.rosterPending?.calendarIds).kind === "candidate") {
+    confirming = true;
     try {
       const repeated = await readCatalogForms(read, snapshot);
       forms = sameForms(snapshot.forms, repeated, conn.mappings) ? "same" : "changed";
@@ -549,7 +693,7 @@ export async function inspectCatalog(
       } else failed(error);
     }
   }
-  const scope = { tenantId, generation, checkedAt };
+  const scope = { tenantId, generation, checkedAt, inspectionId };
   const stats = { tenantId, scheduled, reservationRetries: catalog.retries, durationMs: Date.now() - checkedAt };
   if (failures.length || !ws || !snapshot) {
     // Sync must stop for a confirmed scope denial even when a malformed
@@ -561,9 +705,12 @@ export async function inspectCatalog(
       error instanceof CalvanaError ? error.code : "configuration_changed";
     log.warn("calvana.catalog.refresh", { ...stats, reason, outcome: transient ? "interrupted" : "invalid" });
     const held = (await Promise.all(holds)).at(-1);
+    if (transient && !held && inspectionId && (conn.rosterPending || needsApproval(conn, observed))) {
+      await ctx.runMutation(internal.calvana.connections.updateCatalog, { ...scope, partial: true });
+    }
     if (!transient && !held) {
       await ctx.runMutation(internal.calvana.connections.updateCatalog, {
-        ...scope, checkedAt: denial?.at ?? checkedAt, error: reason,
+        ...scope, checkedAt: denial?.at ?? checkedAt, error: reason, inspection: interrupted(),
       });
     }
     if (error instanceof ReservationError) {
@@ -573,10 +720,12 @@ export async function inspectCatalog(
     throw providerError(error);
   }
   // A failed database write says nothing about the validity of the provider.
+  if (writeFailure) throw writeFailure;
   const outcome = await ctx.runMutation(internal.calvana.connections.updateCatalog, {
     ...scope, catalog: snapshot, timezone: ws.timezone, inspection: { stamp, version, forms },
   });
   log.info("calvana.catalog.refresh", { ...stats, outcome });
+  return outcome;
 }
 
 export const refresh = action({
@@ -589,11 +738,35 @@ export const refresh = action({
   },
 });
 
+const recheckArgs = { tenantId: v.id("tenants"), generation: v.number(), due: v.number() };
+
+export const claimRecheck = internalMutation({
+  args: recheckArgs,
+  handler: async (ctx, { tenantId, generation, due }) => {
+    const current = await getCalvana(ctx, tenantId);
+    if (!current || current.generation !== generation || current.rosterRecheckAt !== due || due > Date.now())
+      return null;
+    await ctx.db.patch("calvanaConnections", current._id, { rosterRecheckAt: undefined });
+    const tenant = await ctx.db.get("tenants", tenantId);
+    if (tenant?.status !== "active" || current.error) return null;
+    return { current, version: tenant.bookingProviderVersion ?? 0 };
+  },
+});
+
+export const recheckRoster = internalAction({
+  args: recheckArgs,
+  handler: async (ctx, args): Promise<void> => {
+    const source = await ctx.runMutation(internal.calvana.connections.claimRecheck, args);
+    if (source) await inspectCatalog(ctx, source.current, source.version, true);
+  },
+});
+
 export const refreshScheduled = internalAction({
   args: { tenantId: v.id("tenants") },
   handler: async (ctx, { tenantId }) => {
     const source = await ctx.runQuery(internal.calvana.connections.inspectionSource, { tenantId });
-    if (!source || Date.now() - source.current.checkedAt < CATALOG_REFRESH_INTERVAL) return;
+    if (!source || Date.now() - source.current.checkedAt < CATALOG_REFRESH_INTERVAL ||
+        (source.current.rosterRecheckAt ?? 0) > Date.now()) return;
     await inspectCatalog(ctx, source.current, source.version, true);
   },
 });
