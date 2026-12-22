@@ -58,7 +58,8 @@ async function bookingLinkTarget(
 export type HeldBookingState = {
   delivery: Doc<"webhookDeliveries"> | null;
   payloadAvailable: boolean;
-  /** The earlier booking from the same email this one waits behind. */
+  /** A Calvana predecessor or an incomplete ordering check has no Calendly ID. */
+  waitingForEarlierBooking: boolean;
   waitingOn?: Id<"webhookDeliveries">;
   /** The deal the booking link names, for a booking made through a CRM link. */
   linkDealLeadId?: Id<"leads"> | "unknown";
@@ -68,7 +69,7 @@ export async function readHeldBookingState(
   ctx: QueryCtx,
   review: Doc<"bookingReviews">,
 ): Promise<HeldBookingState> {
-  if (!("deliveryId" in review)) return { delivery: null, payloadAvailable: false };
+  if (!("deliveryId" in review)) return { delivery: null, payloadAvailable: false, waitingForEarlierBooking: false };
   const delivery = await ctx.db.get("webhookDeliveries", review.deliveryId);
   const raw = delivery ? await ctx.db.get("rawWebhookEvents", delivery.rawEventId) : null;
   const waiting =
@@ -83,7 +84,8 @@ export async function readHeldBookingState(
   return {
     delivery,
     payloadAvailable: raw !== null,
-    ...(waiting && { waitingOn: waiting.waitingOn }),
+    waitingForEarlierBooking: waiting !== null,
+    waitingOn: waiting?.waitingOn,
     ...(linkDealLeadId && { linkDealLeadId }),
   };
 }
@@ -98,8 +100,8 @@ function requireActionable(state: HeldBookingState, reason?: string) {
     throw new Error("This booking isn't held anymore");
   if (!state.payloadAvailable)
     throw new Error("The booking's original data is gone, so it can't be applied from here");
-  if (state.waitingOn)
-    throw new Error("An earlier booking from this person is waiting. Decide that one first.");
+  if (state.waitingForEarlierBooking)
+    throw new Error("Check earlier bookings with this email before answering. This booking is still waiting.");
   if (reason && delivery.reason !== reason)
     throw new Error("This booking is now held for another reason. Check it in Booked Calls → Diagnostics.");
   return delivery;

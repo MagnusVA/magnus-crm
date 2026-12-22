@@ -433,6 +433,23 @@ it("a non-closer booking's early cancellation settles once the booking attaches 
   expect(await h.meetingFor(followUp)).toMatchObject({ status: "canceled" });
 });
 
+it("a different booking for the same email leaves a missing Calendly original on hold", async () => {
+  const h = await setup();
+  const { replacement } = incidentAPayloads(CLOSER);
+  await h.deliver("invitee.created", replacement, "2026-10-12T16:27:16Z");
+  const held = await h.receipt("invitee.created", replacement);
+  expect(held).toMatchObject({ status: "blocked", reason: "previous_booking_missing" });
+
+  const unrelated = inviteePayload({
+    eventId: "77777777-aaaa-4aaa-8aaa-000000000007",
+    inviteeId: "77777777-bbbb-4bbb-8bbb-000000000007",
+    ...LEAD_A, host: CLOSER, start: "2026-10-13T19:30:00Z", end: "2026-10-13T20:00:00Z",
+  });
+  await h.deliver("invitee.created", unrelated, "2026-10-09T04:27:44Z");
+  expect(await h.receipt("invitee.created", unrelated)).toMatchObject({ status: "applied" });
+  expect(await h.receipt("invitee.created", replacement)).toEqual(held);
+});
+
 // The creation receipt is keyed before the worker starts, so settling
 // the original releases an earlier-arriving replacement for this person.
 it("a replacement processed before its original is applied once the original lands", async () => {

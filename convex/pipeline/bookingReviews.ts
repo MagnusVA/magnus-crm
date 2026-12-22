@@ -82,6 +82,7 @@ export type BookingReviewDetail = {
   /** Why the booking is held now, which can differ from `reason` after a retry. */
   deliveryReason?: string;
   /** The earlier booking from the same email this one waits behind. */
+  waitingForEarlierBooking?: true;
   waitingOnDeliveryId?: Id<"webhookDeliveries">;
   /** Made through a CRM booking link, which already names a deal and its person. */
   linkBooking: boolean;
@@ -329,6 +330,7 @@ export async function loadBookingReviewDetail(
     ...("deliveryId" in review ? { deliveryId: review.deliveryId } : { calvana: true as const }),
     deliveryStatus: delivery?.status,
     deliveryReason: delivery?.reason,
+    ...(held.waitingForEarlierBooking && { waitingForEarlierBooking: true as const }),
     waitingOnDeliveryId: held.waitingOn,
     linkBooking: held.linkDealLeadId !== undefined,
     linkAllowsSamePerson:

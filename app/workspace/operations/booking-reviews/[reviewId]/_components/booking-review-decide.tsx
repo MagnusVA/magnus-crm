@@ -31,6 +31,12 @@ import { holdNextStep } from "@/convex/pipeline/holdNextStep";
 import { MATCH_LABELS, RESOLUTION_LABELS } from "../../_components/booking-review-labels";
 import { dayAndClock, personName, type Person, type Review } from "./booking-review-compare";
 
+const orderBlocker = "Check earlier bookings with this email before answering. This booking is still waiting.";
+
+function waitingForEarlierBooking(review: Review) {
+  return review.waitingForEarlierBooking || !!review.waitingOnDeliveryId;
+}
+
 // The rail: the decision in the Outcome Panel's grammar (a 2px lime border,
 // the two answers as blocks, each with one line saying what it does), or,
 // once resolved, a plain card saying what was decided, with no lime.
@@ -109,7 +115,8 @@ export function DecidePanel({
   // matched by phone only; any other mix needs a merge or a fix first.
   const bookFor = review.people.find((person) => person.leadId === review.separateBooksForLeadId);
   const phoneKeeper = review.people.filter((person) => person.leadId !== review.separateBooksForLeadId);
-  const separateLine =
+  const waiting = review.kind === "held" && waitingForEarlierBooking(review);
+  const separateLine = waiting ? orderBlocker :
     review.kind === "attached" && booked
       ? `${personName(booked)} keeps the call; ${matched.map(personName).join(" and ")} keeps the ${vias}.`
       : bookFor && retriesBooking
@@ -196,7 +203,7 @@ export function DecidePanel({
                 {pending === "separate" ? <Spinner data-icon="inline-start" /> : <SplitIcon data-icon="inline-start" />}
                 Keep separate
               </Button>
-            ) : bookFor && retriesBooking ? (
+            ) : bookFor && retriesBooking && !waiting ? (
               <Button
                 variant="outline"
                 disabled={pending !== null}
@@ -260,7 +267,7 @@ export function DecidePanel({
 /** Why "Is this the same person?" can't be answered right now, if it can't. */
 function identityCheckBlocker(review: Review) {
   if (review.deliveryStatus === "queued") return "This booking is being processed. Wait a moment.";
-  if (review.waitingOnDeliveryId) return "An earlier booking from this person is waiting. Decide that one first.";
+  if (waitingForEarlierBooking(review)) return orderBlocker;
   if (!review.booking.payloadAvailable) return "The booking's original data is gone, so it can't be added from here.";
   if (review.deliveryStatus === "blocked" && review.deliveryReason !== "phone_match_new_email")
     return `This booking is now held for another reason. ${holdNextStep(review.deliveryReason).cause}`;
