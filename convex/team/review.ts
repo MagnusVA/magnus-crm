@@ -5,7 +5,7 @@ import { internal } from "../_generated/api";
 import { query, mutation, internalMutation, type MutationCtx } from "../_generated/server";
 import { requireTenantUser } from "../requireTenantUser";
 import { expectedError, isExpectedError } from "../lib/observability/errors";
-import { mergeTeamMembers } from "../lib/teamMembers";
+import { JOINING, joinLockKey, mergeTeamMembers } from "../lib/teamMembers";
 import { normalizeDmCloserInput, getLinkedUserForWrite } from "../attribution/dmClosers";
 import { previousTeamsValidator, reviewItemValidator, type PreviousTeams } from "./contracts";
 import { RECORD_LIMIT } from "./data";
@@ -47,7 +47,6 @@ export const reopen = mutation({
   },
 });
 const joinArgs = { fromTeamMemberId: v.id("teamMembers"), intoTeamMemberId: v.id("teamMembers") };
-const JOINING = "joining:";
 
 /**
  * While a join continues in the background, its two members are locked: a link,
@@ -64,10 +63,6 @@ export async function assertNoPendingJoin(ctx: MutationCtx, tenantId: Id<"tenant
   if (pending.some(row => ids.some(id => row.key.includes(id)))) {
     throw expectedError("team.rejected", "A join for this member is still finishing. Try again in a minute.");
   }
-}
-
-function joinLockKey(args: { fromTeamMemberId: Id<"teamMembers">; intoTeamMemberId: Id<"teamMembers"> }) {
-  return `${JOINING}${args.fromTeamMemberId}:${args.intoTeamMemberId}`;
 }
 
 export async function joinAndContinue(ctx: MutationCtx, args: { tenantId: Id<"tenants">; fromTeamMemberId: Id<"teamMembers">; intoTeamMemberId: Id<"teamMembers"> }) {

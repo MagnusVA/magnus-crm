@@ -4471,3 +4471,550 @@ it("checks a different scheduled invitation's pending calendar before the handof
   await h.admin.mutation(api.calvana.scheduling.completeHandoff, input);
   expect((await h.state()).deals[0].assignedCloserId).toBe(h.secondId);
 });
+
+const thirdTransferHost = { id: "mem_kim", name: "Kim" };
+
+async function addThirdTransferHost(h: Awaited<ReturnType<typeof harness>>) {
+  return h.t.run(async ({ db }) => {
+    const closerId = await db.insert("users", {
+      tenantId: h.tenantId, workosUserId: "user_kim", email: "kim@example.com",
+      role: "closer", isActive: true,
+    });
+    const conn = (await db.get("calvanaConnections", h.connectionId))!;
+    await db.patch("calvanaConnections", conn._id, {
+      catalog: {
+        ...conn.catalog,
+        members: [...conn.catalog.members, {
+          ...thirdTransferHost, email: "kim@example.org", active: true, takesCalls: true, pickable: true,
+        }],
+        calendars: conn.catalog.calendars.map((calendar) => calendar.id === booking.calendar.id
+          ? { ...calendar, hosts: [...calendar.hosts, thirdTransferHost.id] }
+          : calendar),
+      },
+      mappings: {
+        ...conn.mappings!,
+        hosts: [...conn.mappings!.hosts, { memberId: thirdTransferHost.id, userId: closerId }],
+      },
+    });
+    return closerId;
+  });
+}
+
+async function applySignedTransferFixtureEvent(h: Awaited<ReturnType<typeof harness>>, raw: string) {
+  const receipt = (await h.receive(raw, { signed: true }))!;
+  await h.t.mutation(internal.calvana.inbox.commit, { id: receipt._id, raw, generation: 1 });
+  return h.t.run(({ db }) => db.get("calvanaReceipts", receipt._id));
+}
+
+async function applySignedHostChange(
+  h: Awaited<ReturnType<typeof harness>>,
+  invitation: typeof booking,
+  revision: number,
+  from: typeof host,
+  to: typeof host,
+) {
+  vi.setSystemTime(Date.now() + 1000);
+  const timestamp = iso(Date.now());
+  const envelope = originalEnvelope(delivery(
+    "booking.host_changed", revision, { ...invitation, host: to, updated_at: timestamp }, { host: from }, staffActor,
+  ));
+  return applySignedTransferFixtureEvent(h, JSON.stringify({ ...envelope, timestamp }));
+}
+
+function transferProjection(h: Awaited<ReturnType<typeof harness>>, meetingId: Id<"meetings">) {
+  const projection = () => h.t.run(({ db }) => db.query("meetingProjections")
+    .withIndex("by_meetingId", (q) => q.eq("meetingId", meetingId)).unique());
+  async function project() {
+    const queued = await projection();
+    expect(queued?.status).toBe("queued");
+    await h.t.mutation(internal.operations.meetingStats.project, {
+      projectionId: queued!._id, generation: queued!.generation,
+    });
+    return projection();
+  }
+  return { projection, project };
+}
+
+function transferEvents(h: Awaited<ReturnType<typeof harness>>, meetingId: Id<"meetings">) {
+  return h.t.run(async ({ db }) => (
+    await db.query("domainEvents")
+      .withIndex("by_tenantId_and_entityType_and_entityId_and_occurredAt", (q) =>
+        q.eq("tenantId", h.tenantId).eq("entityType", "meeting").eq("entityId", meetingId))
+      .take(10)
+  ).filter((event) => event.eventType === "meeting.reassigned"));
+}
+
+it("keeps the booked closer and records each leg of an on-calendar host return", async () => {
+  const h = await harness();
+  const thirdId = await addThirdTransferHost(h);
+  const upcoming = {
+    ...booking, id: "bkg_later", submission_id: "sub_later", ...slot(70), booked_at: iso(now + 1000),
+  };
+  for (const [index, invitation] of [booking, upcoming].entries()) {
+    expect(await applySignedTransferFixtureEvent(h, delivery("booking.created", index + 1, invitation)))
+      .toMatchObject({ state: "applied", fromLog: false });
+  }
+  const { deals: [deal], meetings: [sibling, meeting] } = await h.state();
+  vi.setSystemTime(sibling.scheduledAt);
+  await h.admin.mutation(api.closer.payments.logPayment, {
+    opportunityId: deal._id, meetingId: sibling._id, programId: h.programId,
+    amount: 100, currency: "USD", paymentType: "deposit",
+  });
+  const payments = () => h.t.run(({ db }) => db.query("paymentRecords")
+    .withIndex("by_opportunityId_and_recordedAt", (q) => q.eq("opportunityId", deal._id)).take(5));
+  const ledger = await payments();
+  expect(ledger).toMatchObject([{ meetingId: sibling._id, attributedCloserId: h.firstId, amountMinor: 10_000 }]);
+  const before = await h.state();
+  expect(before.deals).toMatchObject([{ _id: deal._id, assignedCloserId: h.firstId, outcome: "won" }]);
+  const bookedCredit = before.credits.filter((credit) =>
+    credit.meetingId === meeting._id && credit.source.kind === "booking_closer");
+  expect(bookedCredit).toMatchObject([{
+    role: "closer", opportunityId: deal._id, meetingScheduledAt: meeting.scheduledAt,
+    attributedAt: meeting.createdAt, source: { kind: "booking_closer", userId: h.firstId },
+  }]);
+
+  const { project } = transferProjection(h, meeting._id);
+  const verifyProjection = async (assignedCloserId: Id<"users">) => {
+    expect(await project()).toMatchObject({ status: "applied", contribution: { assignedCloserId } });
+  };
+  await verifyProjection(h.firstId);
+  const history: Array<{ at: number; fromCloserId: Id<"users">; toCloserId: Id<"users"> }> = [];
+  const changes = [
+    [host, h.firstId, nextHost, h.secondId],
+    [nextHost, h.secondId, thirdTransferHost, thirdId],
+    [thirdTransferHost, thirdId, host, h.firstId],
+  ] as const;
+  for (const [index, [from, fromCloserId, to, toCloserId]] of changes.entries()) {
+    expect(await applySignedHostChange(h, upcoming, index + 3, from, to))
+      .toMatchObject({ state: "applied", fromLog: false, meetingId: meeting._id });
+    history.push({ at: Date.now(), fromCloserId, toCloserId });
+
+    const after = await h.state();
+    expect(after.meetings).toMatchObject([before.meetings[0], {
+      _id: meeting._id, opportunityId: deal._id, calvanaBookingId: upcoming.id,
+      calvanaHostId: to.id, calvanaCalendarId: meeting.calvanaCalendarId,
+      calvanaFormId: meeting.calvanaFormId, calvanaProspectId: meeting.calvanaProspectId,
+      scheduledAt: meeting.scheduledAt, durationMinutes: meeting.durationMinutes, status: "scheduled",
+      assignedCloserId: toCloserId, reassignedFromCloserId: h.firstId,
+    }]);
+    expect(after.credits).toEqual(before.credits);
+    expect(after.deals).toEqual(before.deals);
+    expect(await payments()).toEqual(ledger);
+    await verifyProjection(toCloserId);
+    const events = await transferEvents(h, meeting._id);
+    expect(events.map((event) => ({
+      at: event.occurredAt, source: event.source, metadata: JSON.parse(event.metadata!),
+    }))).toEqual(history.map(({ at, fromCloserId, toCloserId }) => ({
+      at, source: "pipeline", metadata: { source: "calvana", opportunityId: deal._id, fromCloserId, toCloserId },
+    })));
+  }
+
+  const detail = api.closer.meetingDetail.getMeetingDetail;
+  const args = { meetingId: meeting._id };
+  expect(await h.closer.query(detail, args)).toMatchObject({ reassignmentInfo: null });
+  const formerHost = h.t.withIdentity({ subject: "user_kim", org_id: "org_test" });
+  await expect(formerHost.query(detail, args)).rejects.toThrow("Not your meeting");
+});
+
+async function expectHeldHostChange(
+  h: Awaited<ReturnType<typeof harness>>,
+  revision: number,
+  from: typeof host,
+  to: typeof host,
+) {
+  const { receipts, ...before } = await h.state();
+  const [meeting] = before.meetings;
+  const events = await transferEvents(h, meeting._id);
+  const previous = await h.t.run((ctx) => objectState(ctx, h.tenantId, booking.id));
+  const held = await applySignedHostChange(h, booking, revision, from, to);
+  expect(held).toMatchObject({ state: "held", reason: expect.any(String), fromLog: false, body: expect.any(String) });
+  const { receipts: afterReceipts, ...after } = await h.state();
+  expect(after).toEqual(before);
+  expect(afterReceipts).toEqual([...receipts, held]);
+  expect(await transferEvents(h, meeting._id)).toEqual(events);
+  expect(await h.t.run((ctx) => objectState(ctx, h.tenantId, booking.id))).toMatchObject({
+    applied: previous!.applied, meetingId: meeting._id,
+  });
+}
+
+it.each([
+  "complete history",
+  "owner snapshot only",
+  "followed by a move",
+  "move after 50 receipts",
+  "move after 50 events",
+  "missing first event",
+  "wrong event source",
+  "wrong provider metadata",
+  "wrong final destination",
+  "missing first receipt",
+  "missing final receipt",
+  "mismatched receipt timestamp",
+  "tied event times",
+  "different receipt workspace",
+  "wrong legacy marker",
+] as const)("checks Calvana host history before repairing the marker (%s)", async (scenario) => {
+  const h = await harness();
+  const thirdId = await addThirdTransferHost(h);
+  expect(await applySignedTransferFixtureEvent(h, delivery("booking.created", 1)))
+    .toMatchObject({ state: "applied" });
+  const firstReceipt = (await applySignedHostChange(h, booking, 2, host, nextHost))!;
+  const secondReceipt = (await applySignedHostChange(h, booking, 3, nextHost, thirdTransferHost))!;
+  const { meetings: [meeting], deals, credits } = await h.state();
+  expect(meeting).toMatchObject({
+    assignedCloserId: thirdId,
+    calvanaHostId: thirdTransferHost.id,
+    reassignedFromCloserId: h.firstId,
+  });
+  expect(credits.filter((credit) => credit.source.kind === "booking_closer")).toMatchObject([{
+    tenantId: h.tenantId,
+    meetingId: meeting._id,
+    opportunityId: meeting.opportunityId,
+    meetingScheduledAt: meeting.scheduledAt,
+    attributedAt: meeting.createdAt,
+    role: "closer",
+    source: { kind: "booking_closer", userId: h.firstId },
+  }]);
+
+  const [firstEvent, secondEvent] = await transferEvents(h, meeting._id);
+  for (const [event, receipt, fromCloserId, toCloserId] of [
+    [firstEvent, firstReceipt, h.firstId, h.secondId],
+    [secondEvent, secondReceipt, h.secondId, thirdId],
+  ] as const) {
+    expect(receipt).toMatchObject({
+      tenantId: h.tenantId,
+      workspaceId,
+      subjectId: booking.id,
+      meetingId: meeting._id,
+      state: "applied",
+      type: "booking.host_changed",
+      occurredAt: event.occurredAt,
+    });
+    expect(event).toMatchObject({
+      tenantId: h.tenantId, entityType: "meeting", entityId: meeting._id, source: "pipeline",
+    });
+    expect(JSON.parse(event.metadata!)).toMatchObject({
+      source: "calvana", opportunityId: meeting.opportunityId, fromCloserId, toCloserId,
+    });
+  }
+
+  const detail = () => h.admin.query(api.closer.meetingDetail.getMeetingDetail, { meetingId: meeting._id });
+  const reassignmentInfo = {
+    reassignedFromCloserName: "jo@example.com",
+    reassignedAt: secondReceipt.occurredAt,
+  };
+  if (scenario === "complete history") {
+    expect(await detail()).toMatchObject({ reassignmentInfo });
+  }
+
+  await h.t.run(async ({ db }) => {
+    // The old writer replaced the marker with the previous host on every leg.
+    await db.patch("meetings", meeting._id, {
+      reassignedFromCloserId: scenario === "wrong legacy marker" ? thirdId : h.secondId,
+    });
+    switch (scenario) {
+      case "missing first event":
+        await db.delete("domainEvents", firstEvent._id);
+        break;
+      case "wrong event source":
+        await db.patch("domainEvents", firstEvent._id, { source: "admin" });
+        break;
+      case "wrong provider metadata":
+        await db.patch("domainEvents", firstEvent._id, {
+          metadata: JSON.stringify({ ...JSON.parse(firstEvent.metadata!), source: "calendly" }),
+        });
+        break;
+      case "wrong final destination":
+        await db.patch("domainEvents", secondEvent._id, {
+          metadata: JSON.stringify({ ...JSON.parse(secondEvent.metadata!), toCloserId: h.firstId }),
+        });
+        break;
+      case "missing first receipt":
+        await db.delete("calvanaReceipts", firstReceipt._id);
+        break;
+      case "missing final receipt":
+        await db.delete("calvanaReceipts", secondReceipt._id);
+        break;
+      case "tied event times":
+        await db.patch("domainEvents", firstEvent._id, { occurredAt: secondEvent.occurredAt });
+        await db.patch("calvanaReceipts", firstReceipt._id, { occurredAt: secondEvent.occurredAt });
+        break;
+      case "different receipt workspace":
+        await db.patch("calvanaReceipts", firstReceipt._id, { workspaceId: workspaceId + "-other" });
+        break;
+      case "mismatched receipt timestamp":
+        await db.patch("calvanaReceipts", firstReceipt._id, { occurredAt: firstReceipt.occurredAt + 1 });
+        break;
+    }
+  });
+
+  if (scenario === "owner snapshot only") {
+    await h.t.run(({ db }) => db.patch("users", h.adminId, { role: "tenant_master" }));
+    const raw = JSON.stringify({ ...booking, host: nextHost, updated_at: iso(Date.now()) });
+    const copy = (await h.t.mutation(internal.calvana.sync.observe, {
+      tenantId: h.tenantId, generation: 1, at: Date.now(), raw,
+    }))!;
+    await h.admin.mutation(api.calvana.inbox.review, { id: copy, decision: "retry" });
+    const before = await h.state();
+    await expect(h.t.mutation(internal.calvana.sync.adopt, { id: copy, generation: 1, raw }))
+      .rejects.toThrow(/original booking closer/);
+    expect(await h.state()).toEqual(before);
+    return;
+  }
+  if (scenario === "followed by a move" || scenario === "move after 50 receipts" || scenario === "move after 50 events") {
+    const revision = scenario === "move after 50 receipts" ? 51 : 4;
+    await h.t.run(async (ctx) => {
+      const cursor = (await objectState(ctx, h.tenantId, booking.id))!;
+      for (let i = 4; i < revision; i++) {
+        await ctx.db.insert("calvanaReceipts", {
+          tenantId: h.tenantId, workspaceId, subjectId: booking.id, eventId: "evt_update_" + i,
+          type: "booking.updated", revision: i, state: "applied", meetingId: meeting._id,
+          occurredAt: Date.now(), receivedAt: Date.now(),
+        });
+      }
+      await ctx.db.patch("calvanaObjects", cursor._id, { applied: revision - 1, observed: revision - 1 });
+      if (scenario === "move after 50 events") {
+        const prior = await ctx.db.query("domainEvents")
+          .withIndex("by_tenantId_and_entityType_and_entityId_and_occurredAt", (q) =>
+            q.eq("tenantId", h.tenantId).eq("entityType", "meeting").eq("entityId", meeting._id)).take(50);
+        for (let i = prior.length; i < 50; i++) {
+          await ctx.db.insert("domainEvents", {
+            tenantId: h.tenantId, entityId: meeting._id, entityType: "meeting",
+            source: "pipeline", eventType: "meeting.updated", occurredAt: Date.now(),
+          });
+        }
+      }
+    });
+    expect(await detail()).toMatchObject({ reassignmentInfo });
+    const moved = { ...booking, ...slot(8), host: thirdTransferHost };
+    const move = delivery("booking.brought_forward", revision, moved, { ...slot(24), host: thirdTransferHost });
+    expect(await applySignedTransferFixtureEvent(h, move)).toMatchObject({ state: "applied" });
+    const [original, replacement] = (await h.state()).meetings;
+    expect(replacement.rescheduledFromMeetingId).toBe(original._id);
+    expect(await detail()).toMatchObject({ reassignmentInfo });
+    expect(await h.admin.query(api.closer.meetingDetail.getMeetingDetail, { meetingId: replacement._id }))
+      .toMatchObject({ reassignmentInfo: null });
+    return;
+  }
+  if (scenario !== "complete history") {
+    expect(await detail()).toMatchObject({ reassignmentInfo: null });
+    await expectHeldHostChange(h, 4, thirdTransferHost, host);
+    return;
+  }
+
+  expect(await detail()).toMatchObject({ reassignmentInfo });
+  expect(await applySignedHostChange(h, booking, 4, thirdTransferHost, host)).toMatchObject({
+    state: "applied", meetingId: meeting._id, revision: 4,
+  });
+  expect(await h.state()).toMatchObject({
+    deals,
+    credits,
+    meetings: [{
+      _id: meeting._id,
+      opportunityId: meeting.opportunityId,
+      assignedCloserId: h.firstId,
+      calvanaHostId: host.id,
+      reassignedFromCloserId: h.firstId,
+    }],
+  });
+});
+
+it.each(["another closer", "wrong team member", "wrong slot time", "missing", "duplicated"] as const)(
+  "holds a host change when the immutable booking closer row is %s",
+  async (corruption) => {
+    const h = await harness();
+    expect(await applySignedTransferFixtureEvent(h, delivery("booking.created", 1))).toMatchObject({ state: "applied" });
+    const { credits } = await h.state();
+    const [credit] = credits.filter((row) => row.source.kind === "booking_closer");
+    expect(credit).toMatchObject({ source: { kind: "booking_closer", userId: h.firstId } });
+    await h.t.run(async ({ db }) => {
+      switch (corruption) {
+        case "another closer":
+          await db.patch("dealAttributions", credit._id, {
+            source: { kind: "booking_closer", userId: h.secondId },
+          });
+          break;
+        case "wrong team member":
+          expect(credit.teamMemberId).toBeDefined();
+          await db.patch("users", h.firstId, { teamMemberId: undefined });
+          break;
+        case "wrong slot time":
+          await db.patch("dealAttributions", credit._id, { meetingScheduledAt: credit.meetingScheduledAt! + 60_000 });
+          break;
+        case "missing":
+          await db.delete("dealAttributions", credit._id);
+          break;
+        case "duplicated": {
+          const { _id, _creationTime, ...row } = credit;
+          await db.insert("dealAttributions", row);
+          break;
+        }
+      }
+    });
+
+    await expectHeldHostChange(h, 2, host, nextHost);
+  },
+);
+
+it.each(["approved join", "reversed lock", "missing lock"] as const)(
+  "checks the exact team-member pair during a transfer with %s",
+  async (scenario) => {
+    const h = await harness();
+    expect(await applySignedTransferFixtureEvent(h, delivery("booking.created", 1))).toMatchObject({ state: "applied" });
+    const { credits, deals } = await h.state();
+    const from = credits.find((c) => c.source.kind === "booking_closer")!.teamMemberId!;
+    const into = await h.t.run(async ({ db }) => {
+      const id = await db.insert("teamMembers", {
+        tenantId: h.tenantId, displayName: "Same closer", createdAt: now, updatedAt: now,
+      });
+      await db.patch("users", h.firstId, { teamMemberId: id });
+      if (scenario !== "missing lock") {
+        await db.insert("teamReviewDecisions", {
+          tenantId: h.tenantId, decidedAt: now, decidedByUserId: h.adminId,
+          key: scenario === "approved join" ? `joining:${from}:${id}` : `joining:${id}:${from}`,
+        });
+      }
+      return id;
+    });
+    if (scenario !== "approved join") {
+      await expectHeldHostChange(h, 2, host, nextHost);
+      return;
+    }
+    expect(await applySignedHostChange(h, booking, 2, host, nextHost)).toMatchObject({ state: "applied" });
+    expect(await h.state()).toMatchObject({
+      credits, deals, meetings: [{ assignedCloserId: h.secondId, reassignedFromCloserId: h.firstId }],
+    });
+    await h.t.mutation(internal.team.review.continueJoin, {
+      tenantId: h.tenantId, fromTeamMemberId: from, intoTeamMemberId: into,
+    });
+    const updated = (await h.state()).credits.filter((c) => c.source.kind === "booking_closer");
+    expect(updated).toMatchObject([{ teamMemberId: into, source: { userId: h.firstId } }]);
+    expect(await applySignedHostChange(h, booking, 3, nextHost, host)).toMatchObject({ state: "applied" });
+  },
+);
+
+it("shows original booking credit beside the current Sales Calls host only when proven", async () => {
+  const h = await harness();
+  expect(await applySignedTransferFixtureEvent(h, delivery("booking.created", 1))).toMatchObject({ state: "applied" });
+  const getPage = api.operations.phoneSales.listPhoneSalesMeetings;
+  const query = { paginationOpts: { numItems: 1, cursor: null } };
+  const [first] = (await h.admin.query(getPage, query)).page;
+  expect(first.bookedCloserName).toBeNull();
+  expect(await applySignedHostChange(h, booking, 2, host, nextHost)).toMatchObject({ state: "applied" });
+  const current = {
+    meetingId: first.meetingId, assignedCloserName: "jo@example.com", bookedCloserName: first.assignedCloserName,
+  };
+  expect((await h.admin.query(getPage, query)).page).toMatchObject([current]);
+  expect(await h.admin.query(api.operations.salesCallsDashboard.searchSalesCallsMeetings, {
+    searchTerm: "Jane", start: now, end: now + 48 * 3_600_000,
+  })).toMatchObject([current]);
+  await expect(h.closer.query(getPage, query)).rejects.toThrow("Insufficient permissions");
+  const closer = (await h.state()).credits.find((c) => c.source.kind === "booking_closer")!;
+  const { _id, _creationTime, ...row } = closer;
+  await h.t.run(({ db }) => db.insert("dealAttributions", row));
+  expect((await h.admin.query(getPage, query)).page[0].bookedCloserName).toBeNull();
+});
+
+it.each([
+  { result: "preserves booking credit", conflictingMarker: false },
+  { result: "retains the cancellation review when the marker conflicts", conflictingMarker: true },
+])("$result during a same-slot restore to a new host", async ({ conflictingMarker }) => {
+  const h = await harness();
+  const thirdId = await addThirdTransferHost(h);
+  expect(await applySignedTransferFixtureEvent(h, delivery("booking.created", 1))).toMatchObject({ state: "applied" });
+  const { meetings: [original], credits, deals: [deal] } = await h.state();
+  expect(credits.filter((credit) => credit.source.kind === "booking_closer")).toMatchObject([
+    { meetingId: original._id, source: { kind: "booking_closer", userId: h.firstId } },
+  ]);
+  expect(await applySignedHostChange(h, booking, 2, host, nextHost)).toMatchObject({ state: "applied" });
+
+  function applyChange(type: string, revision: number, fields: object, previous: object) {
+    vi.setSystemTime(Date.now() + 1000);
+    const timestamp = iso(Date.now());
+    const raw = delivery(type, revision, { ...booking, ...fields, updated_at: timestamp }, previous);
+    return applySignedTransferFixtureEvent(h, JSON.stringify({ ...originalEnvelope(raw), timestamp }));
+  }
+
+  const outcome = { status: "cancelled", recorded_at: iso(Date.now() + 1000) };
+  const canceled = await applyChange("booking.cancelled", 3, {
+    host: nextHost, status: "cancelled", attendance: "cancelled", outcome, free: true,
+  }, { status: "scheduled", attendance: "upcoming", outcome: null });
+  expect(canceled).toMatchObject({ state: "applied", meetingId: original._id });
+  const cursor = () => h.t.run((ctx) => objectState(ctx, h.tenantId, booking.id));
+  const beforeCursor = await cursor();
+  expect(beforeCursor).toMatchObject({ applied: 3, cancellationReviewId: canceled!._id });
+
+  const { project, projection } = transferProjection(h, original._id);
+  const beforeProjection = await project();
+  expect(beforeProjection).toMatchObject({
+    status: "applied", contribution: { assignedCloserId: h.secondId, meetingStatus: "canceled" },
+  });
+
+  if (conflictingMarker) {
+    await h.t.run(({ db }) => db.patch("meetings", original._id, { reassignedFromCloserId: h.secondId }));
+  }
+  const { receipts, ...before } = await h.state();
+  const events = () => h.t.run(({ db }) => db.query("domainEvents")
+    .withIndex("by_tenantId_and_entityType_and_entityId_and_occurredAt", (q) =>
+      q.eq("tenantId", h.tenantId).eq("entityType", "meeting").eq("entityId", original._id))
+    .take(10));
+  const beforeEvents = await events();
+
+  const restored = await applyChange("booking.restored", 4, { host: thirdTransferHost, outcome: null }, {
+    host: nextHost, status: "cancelled", attendance: "cancelled", outcome,
+  });
+  const { receipts: afterReceipts, ...after } = await h.state();
+  const afterEvents = await events();
+  if (conflictingMarker) {
+    expect(restored).toMatchObject({
+      state: "held", fromLog: false, body: expect.any(String), reason: expect.stringMatching(/original booking closer/),
+    });
+    expect(afterReceipts).toEqual([...receipts, restored]);
+    expect(after).toEqual(before);
+    expect(afterEvents).toEqual(beforeEvents);
+    expect(await projection()).toEqual(beforeProjection);
+    expect(await cursor()).toEqual({ ...beforeCursor, observed: 4 });
+    return;
+  }
+
+  expect(restored).toMatchObject({ state: "applied", fromLog: false, meetingId: original._id });
+  expect(after.meetings).toMatchObject([{
+    _id: original._id, scheduledAt: original.scheduledAt, durationMinutes: original.durationMinutes,
+    status: "scheduled", calvanaHostId: thirdTransferHost.id,
+    assignedCloserId: thirdId, reassignedFromCloserId: h.firstId,
+  }]);
+  expect(after.meetings[0].canceledAt).toBeUndefined();
+  expect(after.credits).toEqual(credits);
+  expect(after.deals).toMatchObject([{ _id: deal._id, assignedCloserId: h.firstId, stage: "booked", outcome: "open" }]);
+  expect(await cursor()).toMatchObject({ applied: 4, meetingId: original._id });
+  expect((await cursor())?.cancellationReviewId).toBeUndefined();
+  expect(await project()).toMatchObject({
+    status: "applied", contribution: { assignedCloserId: thirdId, meetingStatus: "scheduled" },
+  });
+  expect(afterEvents).toEqual([...beforeEvents, expect.objectContaining({
+    eventType: "meeting.restored", source: "pipeline", fromStatus: "canceled", toStatus: "scheduled",
+  })]);
+  expect(JSON.parse(afterEvents.at(-1)!.metadata!)).toMatchObject({
+    source: "calvana", opportunityId: deal._id, fromCloserId: h.secondId, toCloserId: thirdId,
+  });
+});
+
+it("uses the replacement slot's own booking credit when its host changes", async () => {
+  const h = await harness();
+  await h.apply(delivery("booking.created", 1));
+  const moved = { ...booking, ...slot(8), host: nextHost };
+  expect((await h.apply(delivery("booking.brought_forward", 2, moved, { ...slot(24), host })))?.state).toBe("applied");
+  const before = await h.state();
+  const [first, replacement] = before.meetings;
+  expect(before.credits.filter((c) => c.source.kind === "booking_closer")).toMatchObject([
+    { meetingId: first._id, source: { userId: h.firstId } },
+    { meetingId: replacement._id, source: { userId: h.secondId } },
+  ]);
+  expect(await applySignedHostChange(h, moved, 3, nextHost, host)).toMatchObject({ state: "applied" });
+  const after = await h.state();
+  expect(after.meetings).toMatchObject([first, {
+    _id: replacement._id, assignedCloserId: h.firstId, reassignedFromCloserId: h.secondId,
+  }]);
+  expect(after.deals).toEqual(before.deals);
+  expect(after.credits).toEqual(before.credits);
+});

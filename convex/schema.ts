@@ -2126,6 +2126,9 @@ export default defineSchema({
     teamMemberId: v.optional(v.id("teamMembers")),
   })
     .index("by_tenantId_and_occurredAt", ["tenantId", "occurredAt"])
+    .index("by_tenantId_and_entityType_and_entityId_and_eventType", [
+      "tenantId", "entityType", "entityId", "eventType",
+    ])
     .index("by_tenantId_and_entityType_and_entityId_and_occurredAt", [
       "tenantId",
       "entityType",

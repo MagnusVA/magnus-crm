@@ -111,6 +111,18 @@ export async function attributionsForDeal(
     .take(ROWS_PER_DEAL_LIMIT);
 }
 
+/** Only a single booking row for this exact slot proves who was credited.
+ * A full attribution page could hide a second row. */
+export function bookingCloserOf(meeting: Doc<"meetings">, rows: readonly DealAttribution[]) {
+  if (rows.length >= ROWS_PER_MEETING_LIMIT) return;
+  const [credit, duplicate] = rows.filter((row) => row.source.kind === "booking_closer");
+  if (duplicate || credit?.source.kind !== "booking_closer" || credit.role !== "closer" ||
+      credit.tenantId !== meeting.tenantId || credit.meetingId !== meeting._id ||
+      credit.opportunityId !== meeting.opportunityId || credit.meetingScheduledAt !== meeting.scheduledAt ||
+      credit.attributedAt !== meeting.createdAt || credit.teamId) return;
+  return { userId: credit.source.userId, teamMemberId: credit.teamMemberId };
+}
+
 /** The team and DM closer one booking's rows credit. */
 export function bookingCreditOf(rows: readonly DealAttribution[]): BookingCredit {
   const credit: BookingCredit = {};

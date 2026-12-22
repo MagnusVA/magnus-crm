@@ -5,6 +5,9 @@ import type { Doc, Id } from "../_generated/dataModel";
 import { getCalvana, issuedWhileSelected } from "../lib/bookingProvider";
 import { heldWhileBooked, hasOtherScheduledCall, hasPayment, hasPendingWork } from "../lib/bookingSlots";
 import { patchMeetingLifecycle } from "../lib/meetingLifecycle";
+import { attributionsForMeeting, bookingCloserOf } from "../lib/attribution/dealAttributions";
+import { lastCalvanaTransfer } from "./transferCredit";
+import { joinLockKey } from "../lib/teamMembers";
 import { emitDomainEvent } from "../lib/domainEvents";
 import { missedMeetingLoss, transitionOpportunity } from "../lib/opportunityActivity";
 import { systemLossReasonOf } from "../opportunities/stages";
@@ -84,6 +87,33 @@ export async function cancellationClosesDeal(
 ) {
   return !blockers.settled && !!m.assignedCloserId && m.assignedCloserId === deal.assignedCloserId &&
     !blockers.siblings && !blockers.tasks && positionOf(deal) === "booked" && !(await heldWhileBooked(ctx, m));
+}
+
+// Each slot, including a replacement, has its own immutable booking
+// credit. A legacy transfer chain may already have overwritten its marker.
+async function originalCloser(ctx: QueryCtx, meeting: Doc<"meetings">, row: Doc<"calvanaReceipts">) {
+  const tenantId = meeting.tenantId;
+  const credit = bookingCloserOf(meeting, await attributionsForMeeting(ctx, tenantId, meeting._id));
+  const check = "Verify the original booking closer before changing this call’s host.";
+  if (!credit) hold(check);
+  if (credit.userId !== (meeting.reassignedFromCloserId ?? meeting.assignedCloserId)) {
+    if (!meeting.reassignedFromCloserId ||
+        (await lastCalvanaTransfer(ctx, meeting, credit.userId, row))?.from !== meeting.reassignedFromCloserId) hold(check);
+  }
+  const user = await ctx.db.get("users", credit.userId);
+  if (user?.tenantId !== tenantId) hold(check);
+  const from = credit.teamMemberId;
+  if (from && (await ctx.db.get("teamMembers", from))?.tenantId !== tenantId) hold(check);
+  if (from && from !== user.teamMemberId) {
+    // An approved join moves logins before it repoints their booking rows.
+    const into = user.teamMemberId;
+    if (!into || (await ctx.db.get("teamMembers", into))?.tenantId !== tenantId) hold(check);
+    const key = joinLockKey({ fromTeamMemberId: from, intoTeamMemberId: into });
+    const locks = await ctx.db.query("teamReviewDecisions")
+      .withIndex("by_tenantId_and_key", (q) => q.eq("tenantId", tenantId).eq("key", key)).take(2);
+    if (locks.length !== 1) hold(check);
+  }
+  return credit.userId;
 }
 
 export async function applySlot(
@@ -229,11 +259,12 @@ export async function applySlot(
     hold("Review this calendar's new host.");
   }
   const closer = await mappedHost(ctx, conn, newHostId);
+  const reassigned = closer._id !== m.assignedCloserId;
   await patchMeetingLifecycle(ctx, m._id, {
     ...info,
     assignedCloserId: closer._id,
     calvanaHostId: newHostId,
-    ...(closer._id !== m.assignedCloserId ? { reassignedFromCloserId: m.assignedCloserId } : {}),
+    ...(reassigned ? { reassignedFromCloserId: await originalCloser(ctx, m, row) } : {}),
     ...(restore
       ? { status: "scheduled" as const, canceledAt: undefined, calvanaCancellationLoss: undefined }
       : {}),

@@ -4,7 +4,7 @@ import { v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import { query } from "../_generated/server";
 import type { QueryCtx } from "../_generated/server";
-import { bookingCreditForMeeting } from "../lib/attribution/dealAttributions";
+import { attributionsForMeeting, bookingCloserOf, bookingCreditOf } from "../lib/attribution/dealAttributions";
 import { leadDisplayFromShape } from "../lib/leadDisplay";
 import { LIVE_QUERY_BYTE_BUDGET } from "../lib/liveQueryBounds";
 import {
@@ -143,12 +143,19 @@ export async function enrichPhoneSalesRows(
   meetings: Doc<"meetings">[],
 ) {
   const opportunityIds = [...new Set(meetings.map((meeting) => meeting.opportunityId))];
-  const closerIds = [...new Set(meetings.map((meeting) => meeting.assignedCloserId))];
   // Each meeting is labeled from its own booking's rows, so a follow-up
   // booked through another DM closer shows that one.
   const credits = await Promise.all(
-    meetings.map((meeting) => bookingCreditForMeeting(ctx, meeting.tenantId, meeting._id)),
+    meetings.map(async (meeting) => {
+      const rows = await attributionsForMeeting(ctx, meeting.tenantId, meeting._id);
+      const booked = meeting.calvanaBookingId ? bookingCloserOf(meeting, rows) : undefined;
+      return { ...bookingCreditOf(rows), bookedCloserId: booked?.userId };
+    }),
   );
+  const closerIds = [...new Set(meetings.flatMap((meeting, i) => {
+    const booked = credits[i].bookedCloserId;
+    return booked ? [meeting.assignedCloserId, booked] : [meeting.assignedCloserId];
+  }))];
   const teamIds = [
     ...new Set(credits.map((credit) => credit.teamId).filter((id): id is Id<"attributionTeams"> => Boolean(id))),
   ];
@@ -206,6 +213,9 @@ export async function enrichPhoneSalesRows(
     const lead = opportunity ? leadById.get(opportunity.leadId) : undefined;
     const closer = closerById.get(meeting.assignedCloserId);
     const credit = credits[index];
+    const booked = credit.bookedCloserId && credit.bookedCloserId !== meeting.assignedCloserId
+      ? closerById.get(credit.bookedCloserId)
+      : undefined;
     const team = credit.teamId ? teamById.get(credit.teamId) : undefined;
     const dmCloser = credit.dmCloserId ? dmCloserById.get(credit.dmCloserId) : undefined;
     const slackUserId = opportunity?.qualifiedBy?.slackUserId;
@@ -248,6 +258,7 @@ export async function enrichPhoneSalesRows(
         null,
       soldProgramName: meeting.soldProgramName ?? opportunity?.soldProgramName ?? null,
       assignedCloserName: closer?.fullName ?? closer?.email ?? "Unknown closer",
+      bookedCloserName: booked?.tenantId === meeting.tenantId ? booked.fullName ?? booked.email ?? null : null,
       assignedCloser: closer
         ? await userMemberIdentity(ctx, closer)
         : unknownMemberIdentity("Unknown closer", "unknown"),

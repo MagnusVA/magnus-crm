@@ -105,6 +105,7 @@ const salesCallsMeetingRowValidator = v.object({
   ),
   soldProgramName: v.union(v.string(), v.null()),
   assignedCloserName: v.string(),
+  bookedCloserName: v.union(v.string(), v.null()),
   assignedCloser: memberAvatarIdentityValidator,
   attributionResolution: attributionResolutionValidator,
   attributionTeamName: v.union(v.string(), v.null()),
