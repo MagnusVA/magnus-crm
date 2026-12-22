@@ -10,6 +10,7 @@ import { getCalvana, issuedWhileSelected, requireBookingAdmin } from "../lib/boo
 import { invitationCurrent } from "../lib/bookingSlots";
 import { readLiveQueryRows } from "../lib/liveQueryBounds";
 import { isPlaceholderEmail, normalizeEmail, normalizePhone } from "../lib/normalization";
+import { blockedReason } from "../pipeline/blocked";
 import { WAITING_FOR_EARLIER_BOOKING } from "../pipeline/holdOrder";
 import { requireIdentity } from "../requireIdentity";
 import { providerError, request } from "./api";
@@ -19,11 +20,12 @@ import { compareHistory, historyIssue, historyLog, readHistory, retention, sameI
 import { bookingFields, canonical, checkChange, matchesCancellation, predatesImport } from "./cancellation";
 import { sha256Hex } from "../lib/secretBox";
 import { CalvanaError, CalvanaResponseTooLarge } from "./client";
+import { contactAnswers, contactHold, originalHandleQuestion } from "./contactAnswers";
 import { CALVANA_EVENT_TYPES, parseCalvanaBooking, repeatedContactEmail, type CalvanaBooking } from "./events";
 import { heldImportState } from "./heldImport";
 import { checkImport, importReadback, savedImport, type ImportPlan } from "./importReview";
 import { qualifiedReviewAvailable, type QualifiedConsent } from "./qualifiedImport";
-import { objectState, recordApplied, resumeQueue } from "./inbox";
+import { objectState, recordApplied, resumeQueue, retainedCreation } from "./inbox";
 import { uncertainRoster } from "./rosterHistory";
 import { originalImport, reviewPerson } from "./inboxQueue";
 import { legacyProof, type LegacyProof } from "./legacyCancellation";
@@ -183,13 +185,38 @@ async function corroboration(ctx: QueryCtx, lead: Lead, b: CalvanaBooking, handl
   return { evidence, priorCapture };
 }
 
-async function identify(ctx: QueryCtx, s: Scope, b: CalvanaBooking, warnings: Set<string>, contactCheck?: unknown) {
+async function identify(
+  ctx: QueryCtx, s: Scope, b: CalvanaBooking, warnings: Set<string>, contactCheck?: unknown,
+  held?: { row: Doc<"calvanaReceipts">; data: unknown; prospect?: Doc<"calvanaObjects"> | null },
+) {
   const route = s.setup.forms.find((f) => f.formId === b.form?.id);
+  let submitted: string | undefined;
   try {
     const { identity, submission } = await bookingInputs(ctx, s.conn, b, route);
     if (repeatedContactEmail(contactCheck, route?.handleQuestion)) identity.socialHandle = undefined;
     if (submission && submission.workspaceId !== s.conn.workspaceId) throw changed();
     const instagram = identity.socialHandle && normalizeInstagramHandle(identity.socialHandle.rawValue);
+    if (held) {
+      // A different text field can itself match a CRM identifier. Check
+      // the original question and both answers before any person lookup.
+      const original = await retainedCreation(s.conn, held.row);
+      const saved = original?.booking;
+      const answer = saved?.answers?.find(a => a.id === route?.handleQuestion);
+      const prior = held.prospect;
+      if (!instagram || !original || !saved || !answer ||
+          saved.form?.id !== b.form?.id || saved.submissionId !== b.submissionId ||
+          saved.prospect?.id !== b.prospect?.id || saved.bookedAt !== b.bookedAt ||
+          prior?.deleted || prior?.spam || prior?.observed !== prior?.applied ||
+          (submission && (submission.deleted || submission.spam || submission.applied !== submission.observed)) ||
+          !contactAnswers(s.conn, saved, JSON.parse(original.raw).data.object).instagram ||
+          !contactAnswers(s.conn, b, held.data).instagram || normalizeInstagramHandle(answer.value) !== instagram ||
+          !await originalHandleQuestion(ctx, s.conn, saved.form?.id, saved.bookedAt)) {
+        warnings.add(workerIssue(held.row.reason));
+        warnings.add("Check the original form answers and Instagram question before matching this booking.");
+        return {};
+      }
+      submitted = instagram;
+    }
     const { match, conflicts, withholdPhone, potentialDuplicateLeadId } = await inspectBookingIdentity(ctx, identity);
     if (conflicts?.length || withholdPhone || potentialDuplicateLeadId) {
       warnings.add(conflicts?.length ? "The identifiers point to different people." :
@@ -208,7 +235,9 @@ async function identify(ctx: QueryCtx, s: Scope, b: CalvanaBooking, warnings: Se
     const reason = rejectedBooking(error);
     if (!reason) throw error;
     warnings.add(reason);
-    return {};
+    // A phone-only hold can still have a submitted, unrecognized handle.
+    // Keep this separate from the evidence used for person and deal review.
+    return { displayInstagram: blockedReason(error) === "phone_match_new_email" ? submitted : undefined };
   }
 }
 
@@ -430,8 +459,12 @@ async function compare(
     history.reconciled?.effect === "moveAttendance") && !history.reconciled.changed;
   const link = await verifiedLink(ctx, s, b, warnings, tracking, reviewedAttendance, firstApplied?.meetingId);
   const previous = !link ? await previousCall(ctx, s, b, warnings) : undefined;
-  const { match, instagram } = await identify(ctx, s, b, warnings,
-    reviewLinkedContactAnswers && link && b.status === "cancelled" ? data : undefined);
+  const prior = b.prospect && await objectState(ctx, tenantId, b.prospect.id);
+  if (prior && prior.workspaceId !== workspaceId) throw changed();
+  const { match, instagram, displayInstagram } = await identify(ctx, s, b, warnings,
+    reviewLinkedContactAnswers && link && b.status === "cancelled" ? data : undefined,
+    !link && creation && creation.occurredAt >= s.cutover && contactHold(creation)
+      ? { row: creation, data, prospect: prior } : undefined);
   if (link && match && match.lead._id !== link.lead._id)
     warnings.add("Today's contact details point to someone other than the linked person.");
   const lead = link?.lead ?? match?.lead;
@@ -443,12 +476,8 @@ async function compare(
     evidence: proof?.evidence ?? [],
     deals: await personHistory(ctx, lead, b, warnings),
   };
-  if (b.prospect) {
-    const prior = await objectState(ctx, tenantId, b.prospect.id);
-    if (prior && prior.workspaceId !== workspaceId) throw changed();
-    if (prior?.spam || prior?.deleted || (prior?.leadId && prior.leadId !== lead?._id))
-      warnings.add("Check the Calvana prospect and its existing link in Magnus.");
-  }
+  if (prior?.spam || prior?.deleted || (prior?.leadId && prior.leadId !== lead?._id))
+    warnings.add("Check the Calvana prospect and its existing link in Magnus.");
   const programId = s.setup.calendars.find((c) => c.calendarId === b.calendar?.id)?.programId;
   const program = programId && await ctx.db.get("tenantPrograms", programId);
   const closerId = s.setup.hosts.find((h) => h.memberId === b.host?.id)?.userId;
@@ -460,7 +489,8 @@ async function compare(
     closer: await closerName(ctx, tenantId, closerId),
     program: programId === null ? direct : program?.tenantId === tenantId && !program.archivedAt ? program.name : undefined,
     name: b.prospect?.name || [b.prospect?.firstName, b.prospect?.lastName].filter(Boolean).join(" ") || undefined,
-    email: b.prospect?.email, phone: b.prospect?.phone, instagram,
+    email: b.prospect?.email, phone: b.prospect?.phone,
+    instagram: instagram ?? displayInstagram,
   };
   if (!link && !canceled && !audit && b.startAt && closerId && await ctx.db.query("meetings")
     .withIndex("by_tenantId_and_assignedCloserId_and_status_and_scheduledAt", (q) =>

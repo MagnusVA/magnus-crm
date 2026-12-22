@@ -34,6 +34,18 @@ function Evidence({ info, zone }: { info: Details; zone: string }) {
         <p className="font-semibold">{info.name || "Name unavailable"}</p>
         <p className="text-muted-foreground">{[info.email, info.phone, info.instagram && `Instagram @${info.instagram}`].filter(Boolean).join(" · ") || "No contact details on this booking"}</p>
       </section>
+      {info.contactEvidence && <section className="grid gap-1" aria-labelledby="original-form-answers">
+        <h3 id="original-form-answers" className={LABEL}>Original form answers</h3>
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 [&>dt]:text-muted-foreground">
+          <dt>Email</dt><dd>{info.contactEvidence.email ? "Matches" : "Unverified"}</dd>
+          <dt>Phone</dt><dd>{info.contactEvidence.phone ? "Matches" : "Unverified"}</dd>
+          <dt>Instagram</dt><dd>{info.contactEvidence.instagram ? "Matches" : "Unverified"}</dd>
+        </dl>
+        <p className="text-xs text-muted-foreground">“Matches” means the original form answer agrees with the booking. Missing or conflicting answers stay unverified. These checks alone can’t identify the person.</p>
+        {info.contactEvidence.issues.length > 0 && <ul className="list-disc pl-5 text-xs text-warning-ink">
+          {info.contactEvidence.issues.map((issue, i) => <li key={i}>{issue}</li>)}
+        </ul>}
+      </section>}
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 border-y py-3 [&>dt]:text-muted-foreground">
         <dt>Call time</dt><dd>{appointmentTime(info.start, zone)} · {info.status ?? "Status unavailable"}</dd>
         <dt>Form</dt><dd>{info.form || "No form recorded"}</dd>
@@ -53,6 +65,7 @@ function Evidence({ info, zone }: { info: Details; zone: string }) {
         {info.matches.map((person, i) => (
           <div key={i}>
             <p className="font-medium">{person.name}</p>
+            {info.contactEvidence && !!person.via?.length && <p className="text-muted-foreground">Found by {person.via.join(", ")}</p>}
             {!person.calls.length && <span className="text-muted-foreground">No calls found on recent deals</span>}
             {person.calls.map((call) => (
               <Link key={call.id} className="block underline underline-offset-2" target="_blank" rel="noopener noreferrer"
