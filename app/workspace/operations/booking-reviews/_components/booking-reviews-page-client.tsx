@@ -52,7 +52,7 @@ export function BookingReviewsPageClient() {
     <div className="@container mx-auto flex w-full max-w-[1500px] min-w-0 flex-col gap-3.5 pb-6 short:gap-3">
       <PageBand
         title="Booking Reviews"
-        description="Bookings whose email, phone or Instagram handle match more than one person."
+        description="Review bookings with conflicting contact details or a new email on a known phone number."
       />
 
       <section aria-labelledby="reviews-title" className={CARD}>
@@ -67,7 +67,7 @@ export function BookingReviewsPageClient() {
               <>
                 <Figure>{formatWholeNumber(reviews.length)}</Figure>
                 {more ? "+" : ""} open ·{" "}
-                <HelpTip tip="The CRM is holding these bookings because their details name more than one person. The call isn't in the CRM until someone decides.">
+                <HelpTip tip="Magnus needs to verify who booked these calls before adding them to the CRM.">
                   <Figure className={held > 0 ? "text-danger-ink" : undefined}>{formatWholeNumber(held)}</Figure>
                   {more && held > 0 ? "+" : ""} held
                 </HelpTip>
@@ -78,7 +78,12 @@ export function BookingReviewsPageClient() {
         </div>
 
         {reviews.length === 0 ? (
-          <SectionEmpty title="Nothing to review.">Every recent booking matched exactly one person.</SectionEmpty>
+          <SectionEmpty title="No open booking reviews.">
+            For held Calvana bookings, check the{" "}
+            <Link href="/workspace/booking/inbox?setup=calvana" className="font-medium text-foreground underline underline-offset-2">
+              Booking Inbox
+            </Link>.
+          </SectionEmpty>
         ) : (
           <>
             <div className={cn("hidden min-h-7 items-end gap-3 border-b border-border px-4 pb-1.5", COLUMNS, LABEL)}>

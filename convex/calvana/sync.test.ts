@@ -1927,13 +1927,22 @@ it("describes a later call with the same Calvana prospect without implying it ca
 
 it.each([
   { scenario: "Instagram and email match different people", reason: "The submitted identifiers match different people.", damage: "",
-    submittedEmail: true, matches: [{ name: "Email owner", via: ["Email"] }, { name: "Instagram owner", via: ["Instagram"] }] },
+    submittedEmail: true, linkedActivity: false,
+    matches: [{ name: "Email owner", via: ["Email"] }, { name: "Instagram owner", via: ["Instagram"] }] },
+  { scenario: "an earlier form touch belongs to the email owner", reason: "The submitted identifiers match different people.",
+    damage: "", submittedEmail: true, linkedActivity: true,
+    matches: [
+      { name: "Email owner", via: ["Email", "Submission link", "Prospect link"] },
+      { name: "Instagram owner", via: ["Instagram"] },
+    ],
+  },
   ...["", "disagreeing Instagram text", "duplicate Instagram", "pending submission", "deleted submission", "pending prospect",
+    "contact spam", "different form", "skipped update",
     "remapped handle", "remapped to phone owner", "same handle reapproved", "changed live answer"].map(damage => ({
     scenario: "the phone matches a person with a different email", reason: "phone_match_new_email", damage,
-    submittedEmail: false, matches: [{ name: "Phone owner", via: ["Phone"] }],
+    submittedEmail: false, linkedActivity: false, matches: [{ name: "Phone owner", via: ["Phone"] }],
   })),
-])("shows held contact evidence when $scenario ($damage)", async ({ reason, submittedEmail, matches, damage }) => {
+])("shows held contact evidence when $scenario ($damage)", async ({ reason, submittedEmail, linkedActivity, matches, damage }) => {
   const h = await fixture();
   const intake = await withInstagramForm(h);
   const conn = (await h.connection())!;
@@ -1962,8 +1971,8 @@ it.each([
     await saveHistorySetup(h, conn.mappings!, 0);
     vi.setSystemTime(now);
   }
+  const emailOwnerId = submittedEmail ? await seedPerson(h, booking.prospect.email, "Email owner") : undefined;
   if (submittedEmail) {
-    await seedPerson(h, booking.prospect.email, "Email owner");
     await seedPerson(h, "instagram-owner@example.org", "Instagram owner", handle);
   } else {
     await h.t.run((ctx) => resolveLeadIdentity(ctx, {
@@ -1974,9 +1983,11 @@ it.each([
       initialLifecycle: { stage: "qualified", at: now },
     }));
   }
+  const submittedAt = now + 1_000;
+  const bookedAt = linkedActivity ? now + 4_000 : now;
   const remote = {
     ...linkedHistoryBooking(),
-    created_at: iso(now), booked_at: iso(now), updated_at: iso(now),
+    created_at: iso(bookedAt), booked_at: iso(bookedAt), updated_at: iso(bookedAt),
     prospect: { ...booking.prospect, phone },
     form: intake.form, submission_id: "sub_held_contacts",
     answers: contactAnswers.flatMap(({ question: { id, text, type }, value }) =>
@@ -1989,9 +2000,31 @@ it.each([
     expect(url.pathname).toBe("/v1/bookings/" + remote.id);
     return Response.json(remote);
   });
-  await h.receive(bookingHistoryEvent(4, "booking.created", remote, null));
-  const id = (await h.state()).receipts[0]._id;
-  await h.process(id);
+  const receive = async (delivery: ReturnType<typeof event>) => {
+    await h.receive(delivery);
+    const receipt = (await h.state()).receipts.find(row => row.eventId === delivery.id)!;
+    await h.process(receipt._id);
+    return receipt._id;
+  };
+  const privateTracking = "private-earlier-form-tracking";
+  if (linkedActivity) {
+    const completedAt = submittedAt + 1_000;
+    vi.setSystemTime(completedAt);
+    const completed = {
+      object: "submission", id: remote.submission_id, status: "partial", booking_id: null,
+      prospect: booking.prospect, form: remote.form, routed_calendar: remote.calendar, qualified: true,
+      answers: remote.answers.filter(answer => answer.question_id === "qst_email"),
+      created_at: iso(submittedAt), completed_at: iso(completedAt), updated_at: iso(completedAt),
+      url_params: { utm_source: privateTracking },
+    };
+    await receive(bookingHistoryEvent(1, "submission.completed", completed, null));
+    const prospectUpdatedAt = completedAt + 1_000;
+    vi.setSystemTime(prospectUpdatedAt);
+    const prospect = { ...booking.prospect, object: "prospect", updated_at: iso(prospectUpdatedAt), spam: false };
+    await receive(bookingHistoryEvent(2, "prospect.updated", prospect, null));
+    vi.setSystemTime(bookedAt);
+  }
+  const id = await receive(bookingHistoryEvent(4, "booking.created", remote, null));
   if (remap) {
     vi.setSystemTime(now + 1000);
     const mappings = conn.mappings!;
@@ -2000,13 +2033,42 @@ it.each([
     } : mappings, 1);
   }
   const hidden = !!damage && damage !== "same handle reapproved" && damage !== "changed live answer";
-  const unavailable = damage === "pending submission" || damage === "deleted submission" || damage === "pending prospect";
-  if (unavailable) await h.t.run(({ db }) => db.insert("calvanaObjects", {
-    tenantId: h.tenantId, workspaceId, subjectId: damage === "pending prospect" ? remote.prospect.id : remote.submission_id,
-    bookingId: remote.id, observed: 2, applied: damage === "deleted submission" ? 2 : 1, deleted: damage === "deleted submission",
-  }));
+  const unavailable = new Map([
+    ["pending submission", /latest form update/i],
+    ["pending prospect", /latest Calvana contact update/i],
+    ["deleted submission", /submission was deleted/i],
+    ["contact spam", /contact is marked as spam/i],
+    ["different form", /different records/i],
+    ["skipped update", /form update was skipped/i],
+  ]).get(damage);
+  if (unavailable) await h.t.run(async ({ db }) => {
+    const subjectId = damage === "pending prospect" || damage === "contact spam" ? remote.prospect.id : remote.submission_id;
+    await db.insert("calvanaObjects", {
+      tenantId: h.tenantId, workspaceId, subjectId, bookingId: remote.id, observed: 2,
+      applied: damage.startsWith("pending") || damage === "skipped update" ? 1 : 2,
+      deleted: damage === "deleted submission", spam: damage === "contact spam",
+      formId: damage === "different form" ? "frm_different" : undefined,
+    });
+    if (damage === "skipped update") await db.insert("calvanaReceipts", {
+      tenantId: h.tenantId, workspaceId, subjectId, type: "submission.completed", revision: 2,
+      eventId: "evt_skipped", state: "ignored", reviewedAt: now, receivedAt: now, occurredAt: now,
+    });
+  });
   const before = await recoveryState(h);
-  const [held] = before.receipts;
+  const held = before.receipts.find(row => row._id === id)!;
+  if (linkedActivity) {
+    expect(before.receipts.slice(0, 2)).toMatchObject([
+      { type: "submission.completed", state: "applied" },
+      { type: "prospect.updated", state: "applied" },
+    ]);
+    expect(before.objects.find(row => row.subjectId === remote.submission_id)).toMatchObject({
+      leadId: emailOwnerId, submittedAt,
+    });
+    expect(before.objects.find(row => row.subjectId === remote.prospect.id)).toMatchObject({ leadId: emailOwnerId });
+    expect(before.events.filter(row => row.eventType === "lead.calvana_form")).toMatchObject([
+      { entityType: "lead", entityId: emailOwnerId, leadId: emailOwnerId, occurredAt: submittedAt },
+    ]);
+  }
   expect(held).toMatchObject({ state: "held", type: "booking.created", reason, body: expect.any(String) });
   expect(held.proposal).toBeUndefined();
   expect(held.baseline).toBeUndefined();
@@ -2022,17 +2084,40 @@ it.each([
     phone,
     contactEvidence: {
       email: submittedEmail, phone: !unavailable, instagram: !hidden,
-      issues: submittedEmail ? [] : expect.arrayContaining([expect.any(String)]),
+      issues: linkedActivity ? expect.arrayContaining([expect.stringMatching(/form activity.*submission time/i)])
+        : submittedEmail ? [] : expect.arrayContaining([expect.any(String)]),
     },
     matches: expect.arrayContaining(matches.map((match) => ({ ...match, calls: [] }))),
   });
+  if (unavailable) expect(info.contactEvidence?.issues).toEqual([expect.stringMatching(unavailable)]);
   expect(info.matches).toHaveLength(matches.length);
   expect.soft(info.instagram).toBe(hidden ? undefined : handle);
   expect(JSON.stringify(info)).not.toContain("@another_person");
+  if (linkedActivity) {
+    expect(JSON.stringify(info)).not.toContain(privateTracking);
+    const issues = info.contactEvidence?.issues.join(" ");
+    for (const value of [remote.prospect.email, phone, handle]) expect(issues).not.toContain(value);
+  }
   expect(fetch).not.toHaveBeenCalled();
   expect(await recoveryState(h)).toEqual(before);
 
-  if (!submittedEmail) {
+  if (linkedActivity && emailOwnerId) {
+    const survivor = await seedPerson(h, "survivor@example.org", "Surviving person");
+    await h.admin.mutation(api.leads.merge.mergeLead, { sourceLeadId: emailOwnerId, targetLeadId: survivor });
+    const merged = await recoveryState(h);
+    expect(merged.objects.find(row => row.subjectId === remote.submission_id)?.leadId).toBe(survivor);
+    expect(merged.objects.find(row => row.subjectId === remote.prospect.id)?.leadId).toBe(survivor);
+    expect(merged.events.find(row => row.eventType === "lead.calvana_form")?.entityId).toBe(emailOwnerId);
+    const checked = await h.admin.action(details, { id });
+    expect(checked.matches).toContainEqual({
+      name: "Surviving person", via: ["Email", "Submission link", "Prospect link"], calls: [],
+    });
+    expect(checked.contactEvidence).toEqual(info.contactEvidence);
+    expect(await recoveryState(h)).toEqual(merged);
+    expect(fetch).not.toHaveBeenCalled();
+  }
+
+  if (!submittedEmail && damage !== "different form") {
     if (damage === "changed live answer") instagram.value = instagram.text = "@unrelated";
     const checked = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
     expect.soft(checked.current.instagram).toBe(hidden || damage === "changed live answer" ? undefined : handle);
@@ -2042,6 +2127,105 @@ it.each([
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(await recoveryState(h)).toEqual(before);
   }
+});
+
+it("explains the held earlier form and waiting booked form without suggesting identity links", async () => {
+  const h = await fixture();
+  const intake = await withInstagramForm(h);
+  const conn = (await h.connection())!;
+  const [form] = conn.catalog.forms;
+  const phone = "+12025551000";
+  const contactQuestions = [
+    { id: "qst_email", text: "Email", type: "email", contact: "email", required: true, options: [] },
+    { id: "qst_phone", text: "Phone", type: "phone", contact: "none", required: true, options: [] },
+  ];
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+    catalog: { ...conn.catalog, forms: [{ ...form, questions: [...form.questions, ...contactQuestions] }] },
+  }));
+  await h.t.run((ctx) => resolveLeadIdentity(ctx, {
+    tenantId: h.tenantId, email: "phone-owner@example.org", phone, fullName: "Phone owner",
+    identifierSource: "manual_entry", createIdentifiers: true, createdAt: now - day,
+    initialLifecycle: { stage: "qualified", at: now - day },
+  }));
+
+  const prospect = { ...booking.prospect, phone };
+  const createdAt = iso(now - 60_000);
+  const completedAt = iso(now - 30_000);
+  const submissionId = "sub_waiting_contacts";
+  const answers = [
+    ...contactQuestions.map(({ id, text, type }) => {
+      const value = type === "email" ? prospect.email : phone;
+      return { question_id: id, question_text: text, type, value, text: value, truncated: false };
+    }),
+    ...intake.answers.map(answer => ({ ...answer, text: answer.value, truncated: false })),
+  ];
+  const remote = {
+    ...linkedHistoryBooking(), prospect, answers, form: intake.form, submission_id: submissionId,
+    created_at: createdAt, booked_at: iso(now), updated_at: iso(now),
+  };
+  const completed = {
+    object: "submission", id: submissionId, status: "partial", booking_id: null,
+    prospect, answers, form: remote.form, routed_calendar: remote.calendar, qualified: true,
+    created_at: createdAt, completed_at: completedAt, updated_at: completedAt,
+  };
+  const fetch = stubCalvana(() => { throw new Error("Unexpected network request"); });
+  const receive = async (delivery: ReturnType<typeof event>) => {
+    await h.receive(delivery);
+    const receipt = (await h.state()).receipts.find(row => row.eventId === delivery.id)!;
+    await h.process(receipt._id);
+    return receipt._id;
+  };
+  const started = { ...completed, completed_at: null, updated_at: createdAt };
+  await receive(bookingHistoryEvent(1, "submission.created", started, null));
+  await receive(bookingHistoryEvent(2, "submission.completed", completed, null));
+  const id = await receive(bookingHistoryEvent(3, "booking.created", remote, null));
+  const booked = { ...completed, status: "booked", booking_id: remote.id, updated_at: remote.booked_at };
+  await receive(bookingHistoryEvent(4, "submission.booked", booked, { status: "partial" }));
+
+  const before = await recoveryState(h);
+  expect(before.receipts).toMatchObject([
+    { subjectId: submissionId, type: "submission.created", state: "held", reason: "phone_match_new_email" },
+    { subjectId: submissionId, type: "submission.completed", state: "pending" },
+    { _id: id, subjectId: remote.id, type: "booking.created", state: "held", reason: "phone_match_new_email" },
+    { subjectId: submissionId, type: "submission.booked", state: "pending" },
+  ]);
+  expect(before.objects.find(row => row.subjectId === submissionId)).toMatchObject({ observed: 4, applied: -1 });
+  expect(before.meetings).toEqual([]);
+  expect(before.deals).toEqual([]);
+
+  const info = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(info.contactEvidence).toEqual({
+    email: false, phone: false, instagram: false,
+    issues: expect.arrayContaining([
+      expect.stringMatching(/earlier form.*phone/i),
+      expect.stringMatching(/booked form.*waiting/i),
+    ]),
+  });
+  expect(info.instagram).toBeUndefined();
+  expect(info.matches).toEqual([{ name: "Phone owner", via: ["Phone"], calls: [] }]);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await recoveryState(h)).toEqual(before);
+
+  const heldForm = before.receipts[0];
+  const bookedForm = before.receipts[3];
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", heldForm._id, { body: bookedForm.body }));
+  const changed = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(changed.contactEvidence?.issues).toEqual([expect.stringMatching(/latest form update/i)]);
+
+  await h.t.run(async ({ db }) => {
+    await db.patch("calvanaReceipts", heldForm._id, { body: heldForm.body });
+    await db.patch("calvanaReceipts", bookedForm._id, { workspaceId: "wsp_other" });
+  });
+  const unrelated = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(unrelated.contactEvidence?.issues).toEqual([expect.stringMatching(/earlier form.*phone/i)]);
+
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", bookedForm._id, { workspaceId }));
+  await h.receive(event(5, "submission.deleted", { id: submissionId, object: "submission", deleted: true }));
+  const deleting = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(deleting.contactEvidence).toEqual({
+    email: false, phone: false, instagram: false, issues: [expect.stringMatching(/form deletion/i)],
+  });
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 it("restricts booking comparison to admins and reads only a matching booking ID", async () => {
