@@ -50,7 +50,7 @@ export function latestProspectMeeting(ctx: QueryCtx, tenantId: Id<"tenants">, pr
       q.eq("tenantId", tenantId).eq("calvanaProspectId", prospectId)).order("desc").first();
 }
 
-export async function mappedHost(ctx: MutationCtx, conn: Connection, memberId: string, previous?: Meeting) {
+export async function mappedHost(ctx: QueryCtx, conn: Connection, memberId: string, previous?: Meeting) {
   const member = conn.catalog.members.find((m) => m.id === memberId);
   // Changing the time of an invitation is not a transfer of ownership.
   const userId = previous?.calvanaHostId === memberId

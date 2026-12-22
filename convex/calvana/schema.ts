@@ -224,6 +224,8 @@ export const calvanaTables = {
     attempts: v.optional(v.number()),
     baseline: v.optional(v.boolean()),
     snapshotHash: v.optional(v.string()),
+    // Digest of the full invitation, excluding private links, when a linked copy was saved.
+    snapshotInvitation: v.optional(v.string()),
     bindingHash: v.optional(v.string()),
     coveredBy: v.optional(v.id("calvanaReceipts")),
     replayedDigest: v.optional(v.string()),

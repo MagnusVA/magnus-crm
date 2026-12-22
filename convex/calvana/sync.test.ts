@@ -22,7 +22,9 @@ import { expireStaleSlackOpportunity } from "../slack/staleExpiry";
 import { CatalogReservations, request, seal } from "./api";
 import { createLock } from "./commands";
 import { parseCalvanaBooking, type CalvanaEventType } from "./events";
+import { ingest } from "./inbox";
 import { reviewPerson } from "./inboxQueue";
+import { readTransferHistory, transferState, verifiedTransfers } from "./transferHistory";
 import type { Mappings } from "./schema";
 import { pullPage, snapshotHash } from "./sync";
 
@@ -1425,9 +1427,9 @@ it.each([
   },
 );
 
-async function trackedBooking() {
+async function trackedBooking(created = event(4, "booking.created")) {
   const h = await fixture();
-  await h.receive(event(4, "booking.created"));
+  await h.receive(created);
   await h.process((await h.state()).receipts[0]._id);
   return h;
 }
@@ -10339,3 +10341,594 @@ it.each(["webhook first", "log first", "webhook first with alternate ID", "confl
     expect(await recoveryState(h)).toEqual(after);
   },
 );
+
+async function transferProofFixture(roundTrip = false) {
+  const originalHost = { ...booking.host, name: "Closer", email: "closer@example.com" };
+  const { id, name, email } = additionalConsentHost;
+  const destination = { id, name, email };
+  const original = {
+    ...booking,
+    host: originalHost,
+    booked_by: originalHost,
+    calendar: { ...booking.calendar, name: "Sales", duration_minutes: 60 },
+    prospect: { ...booking.prospect, first_name: "Test", last_name: "Prospect", phone: "" },
+    created_at: booking.booked_at,
+    timezone: "UTC",
+    confirmation: { confirmed: false, confirmed_at: null, source: null },
+    conferencing: null,
+    outcome: null,
+    free: false,
+    form: null,
+    submission_id: null,
+    setter: null,
+    channel: null,
+    guest_emails: [],
+    answers: [],
+    reschedule_count: 0,
+    links: null,
+    url_params: {},
+  };
+  const creation = bookingHistoryEvent(4, "booking.created", original, null);
+  const created = {
+    ...creation, actor: { ...creation.actor, type: "member", member_id: originalHost.id },
+  };
+  const h = await trackedBooking(created);
+  await approveConsentHosts(h, 0);
+
+  vi.setSystemTime(now + 1_000);
+  const change = offCalendarTransfer(original);
+  let current = { ...original, updated_at: change.timestamp, host: destination };
+  const transfer = { ...change, data: { ...change.data, object: current } };
+  const events: HistoryDelivery[] = [created, transfer];
+  await h.receive(transfer);
+  const incoming = (await h.state()).receipts.find(({ eventId }) => eventId === transfer.id)!;
+  await h.process(incoming._id);
+
+  if (roundTrip) {
+    vi.setSystemTime(now + 2_000);
+    current = { ...original, updated_at: iso(Date.now()) };
+    const back = bookingHistoryEvent(6, "booking.host_changed", current, { host: destination });
+    const returned = { ...back, actor: { ...back.actor, type: "member", member_id: originalHost.id } };
+    events.push(returned);
+    await h.receive(returned);
+  }
+
+  vi.setSystemTime(now + 3_000);
+  const before = await recoveryState(h);
+  const receipt = before.receipts.find(({ _id }) => _id === incoming._id)!;
+  expect(before.receipts[0]).toMatchObject({ eventId: created.id, state: "applied", revision: 4 });
+  expect(before.receipts[0].body).toBeUndefined();
+  expect(receipt).toMatchObject({
+    state: "held", revision: 5, fromLog: false, transferCheck: true, body: expect.any(String),
+  });
+  expect(receipt.body).toBe(incoming.body);
+  if (roundTrip) {
+    expect(before.receipts[2]).toMatchObject({
+      state: "pending", revision: 6, fromLog: false, body: expect.any(String),
+    });
+  }
+  expect(before.objects).toMatchObject([{ applied: 4, observed: roundTrip ? 6 : 5 }]);
+  return { h, events, current, receipt, before };
+}
+
+type TransferProofRemote = {
+  events: HistoryDelivery[];
+  terminal: { id: string } & Record<string, unknown>;
+  tail: HistoryDelivery[];
+  bookingStatus?: number;
+};
+
+function stubTransferProof(remote: TransferProofRemote, split = false) {
+  return stubCalvana((url) => {
+    if (url.pathname === `/v1/bookings/${remote.terminal.id}`)
+      return remote.bookingStatus ? Response.json({}, { status: remote.bookingStatus }) : Response.json(remote.terminal);
+    expect(url.pathname).toBe("/v1/events");
+    expect(url.searchParams.get("object_id")).toBe(remote.terminal.id);
+    const cursor = url.searchParams.get("cursor");
+    if (!cursor) {
+      return split ? page(remote.events.slice(0, 2), "transfer-out", true) : page(remote.events, "transfer-end");
+    }
+    if (split && cursor === "transfer-out") return page(remote.events.slice(2), "transfer-end");
+    expect(cursor).toBe("transfer-end");
+    return page(remote.tail, "transfer-end");
+  });
+}
+
+async function readProviderTransferProof(h: Fixture) {
+  const conn = (await h.connection())!;
+  return h.t.action((ctx) => readTransferHistory(ctx, conn, booking.id, 4, Date.now() + 10_000));
+}
+
+it.each([false, true])("verifies a host transfer with return leg %s", async (roundTrip) => {
+  const { h, events, current, before } = await transferProofFixture(roundTrip);
+  const fetch = stubTransferProof({ events, terminal: current, tail: [] }, roundTrip);
+  expect(await readProviderTransferProof(h)).toBeTruthy();
+  expect(fetch.mock.calls.map(([input]) => {
+    const url = new URL(input);
+    return [url.pathname, url.searchParams.get("cursor")];
+  })).toEqual([
+    ["/v1/events", null],
+    ...(roundTrip ? [["/v1/events", "transfer-out"]] : []),
+    [`/v1/bookings/${booking.id}`, null],
+    ["/v1/events", "transfer-end"],
+  ]);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+function changeTransferProofBooking(remote: TransferProofRemote, change: Record<string, unknown>) {
+  remote.terminal = { ...remote.terminal, ...change };
+  remote.events.at(-1)!.data.object = remote.terminal;
+}
+
+const transferProofRejections: { name: string; edit: (remote: TransferProofRemote) => void; reads?: number }[] = [
+  { name: "a failed current booking GET", reads: 2, edit: (remote) => { remote.bookingStatus = 404; } },
+  { name: "a new event in the tail", reads: 3, edit: ({ events, tail }) => {
+    const transfer = events[1];
+    const timestamp = iso(Date.now());
+    tail.push({ ...transfer, id: "evt_7", revision: 7, timestamp,
+      data: { ...transfer.data, object: { ...transfer.data.object, updated_at: timestamp } } });
+  } },
+  { name: "a test event", edit: ({ events }) => { events.at(-1)!.test = true; } },
+  { name: "a different event workspace", edit: ({ events }) => { events.at(-1)!.workspace_id = "wsp_other"; } },
+  { name: "a different booking workspace", edit: (remote) => {
+    remote.terminal = { ...remote.terminal, workspace_id: "wsp_other" };
+  } },
+  { name: "a missing prior host", edit: ({ events }) => { events.at(-1)!.data.previous = null; } },
+  { name: "a wrong prior host", edit: ({ events }) => {
+    events.at(-1)!.data.previous = { host: { id: "mem_other", name: "Other closer", email: "other@example.com" } };
+  } },
+  { name: "a member actor with an API key identity", edit: ({ events }) => {
+    Object.assign(events.at(-1)!.actor, { api_key_id: "key_other" });
+  } },
+  { name: "an unknown member", edit: ({ events }) => { events.at(-1)!.actor.member_id = "mem_missing"; } },
+  { name: "an empty assistant name", edit: ({ events }) => { Object.assign(events.at(-1)!.actor, { app: "" }); } },
+  { name: "an unrelated system actor", edit: ({ events }) => {
+    Object.assign(events.at(-1)!.actor, { type: "system", reason: "hubspot", member_id: null });
+  } },
+  { name: "changed form answers", edit: (remote) => {
+    changeTransferProofBooking(remote, {
+      answers: [{ question_id: "qst_transfer", question_text: "Note", type: "text",
+        value: "Different answer", text: "Different answer", truncated: false }],
+    });
+  } },
+  { name: "an additional booking field", edit: (remote) => {
+    changeTransferProofBooking(remote, { unexpected_flag: true });
+  } },
+  { name: "a gap that could hide a round trip", edit: ({ events }) => { events.at(-1)!.revision += 2; } },
+  { name: "a duplicate event ID", edit: ({ events }) => { events.at(-1)!.id = events[1].id; } },
+  { name: "publication timestamps that go backwards", edit: (remote) => {
+    const timestamp = iso(Date.parse(remote.events[1].timestamp) - 1);
+    remote.events.at(-1)!.timestamp = timestamp;
+    changeTransferProofBooking(remote, { updated_at: timestamp });
+  } },
+  { name: "a changed terminal slot", edit: (remote) => {
+    remote.terminal = { ...remote.terminal, start_at: iso(now + day + hour), end_at: iso(now + day + 2 * hour) };
+  } },
+];
+
+it.each(transferProofRejections)("rejects transfer history with $name", async ({ edit, reads }) => {
+  const { h, events, current, before } = await transferProofFixture(true);
+  const remote: TransferProofRemote = { events, terminal: current, tail: [] };
+  edit(remote);
+  const fetch = stubTransferProof(remote);
+  expect(await readProviderTransferProof(h)).toBeNull();
+  if (reads !== undefined) expect(fetch).toHaveBeenCalledTimes(reads);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+async function readFixtureTransfers(h: Fixture, events: HistoryDelivery[], current: TransferProofRemote["terminal"]) {
+  stubTransferProof({ events, terminal: current, tail: [] });
+  return readProviderTransferProof(h);
+}
+
+async function localTransferStamp(h: Fixture, bookingId: string) {
+  return h.t.run(async (ctx) => {
+    const conn = (await ctx.db.get("calvanaConnections", h.connectionId))!;
+    return (await transferState(ctx, conn, bookingId))?.stamp ?? null;
+  });
+}
+
+async function localTransferLegCount(
+  h: Fixture,
+  bookingId: string,
+  stamp: string,
+  proof: NonNullable<Awaited<ReturnType<typeof readFixtureTransfers>>>,
+) {
+  return h.t.run(async (ctx) => {
+    const conn = (await ctx.db.get("calvanaConnections", h.connectionId))!;
+    return (await verifiedTransfers(ctx, conn, bookingId, stamp, proof))?.legs.length ?? null;
+  });
+}
+
+it.each([
+  { name: "one held transfer", roundTrip: false, legs: 1 },
+  { name: "a held transfer and its pending return", roundTrip: true, legs: 2 },
+])("proves $name from the bodyless applied predecessor without changing CRM or receipts",
+  async ({ roundTrip, legs }) => {
+    const { h, current, events, before } = await transferProofFixture(roundTrip);
+    const stamp = await localTransferStamp(h, current.id);
+    expect(stamp).toEqual(expect.any(String));
+    const proof = await readFixtureTransfers(h, events, current);
+    expect(proof).toBeDefined();
+    expect(await localTransferLegCount(h, current.id, stamp!, proof!)).toBe(legs);
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+type LocalTransferFixture = Awaited<ReturnType<typeof transferProofFixture>>;
+
+it.each<{
+  change: string;
+  seed: (ctx: MutationCtx, f: LocalTransferFixture) => Promise<unknown>;
+}>([
+  {
+    change: "the tracker no longer links to a meeting",
+    seed: ({ db }, { before }) =>
+      db.patch("calvanaObjects", before.objects[0]._id, { meetingId: undefined }),
+  },
+  {
+    change: "the applied predecessor no longer links to the tracked meeting",
+    seed: ({ db }, { before }) =>
+      db.patch("calvanaReceipts", before.receipts[0]._id, { meetingId: undefined }),
+  },
+  {
+    change: "the pointed-to transfer belongs to another tenant",
+    seed: async ({ db }, { receipt }) => {
+      const tenantId = await db.insert("tenants", {
+        companyName: "Other tenant", contactEmail: "other@example.com", workosOrgId: "org_other",
+        status: "active", inviteExpiresAt: 0, createdBy: "test",
+      });
+      await db.patch("calvanaReceipts", receipt._id, { tenantId });
+    },
+  },
+  {
+    change: "the pointed-to delivery is protected as a conflict",
+    seed: async ({ db }, { receipt }) => {
+      await db.patch("calvanaReceipts", receipt._id, {
+        protectedDelivery: {
+          kind: "conflict", providerId: receipt.eventId, revision: receipt.revision,
+          digest: await sha256Hex(receipt.body!),
+        },
+      });
+    },
+  },
+  {
+    change: "the retained signed event names a different actor from the fetched log",
+    seed: async ({ db }, { events, receipt }) => {
+      const [created, transfer] = events;
+      const changed = { ...transfer, actor: { ...transfer.actor, member_id: created.actor.member_id } };
+      expect(changed.actor.member_id).not.toBe(transfer.actor.member_id);
+      const body = await seal(receipt, "event:" + receipt.eventId, JSON.stringify(changed));
+      await db.patch("calvanaReceipts", receipt._id, { body });
+    },
+  },
+  {
+    change: "the original booking credit is missing",
+    seed: ({ db }, { before }) =>
+      db.delete("dealAttributions", before.credits.find((credit) => credit.source.kind === "booking_closer")!._id),
+  },
+  {
+    change: "two booking credit rows claim the same meeting",
+    seed: ({ db }, { before }) => {
+      const { _id, _creationTime, ...credit } = before.credits.find((row) => row.source.kind === "booking_closer")!;
+      return db.insert("dealAttributions", credit);
+    },
+  },
+  {
+    change: "the CRM assignee changed after the proof started",
+    seed: async (ctx, { h, before }) => {
+      const conn = (await ctx.db.get("calvanaConnections", h.connectionId))!;
+      const dest = conn.mappings!.hosts.find(({ memberId }) => memberId === additionalConsentHost.id)!;
+      await patchMeetingLifecycle(ctx, before.meetings[0]._id, { assignedCloserId: dest.userId });
+    },
+  },
+])("preserves local state when $change", async ({ seed }) => {
+  const f = await transferProofFixture(true);
+  const { h, current, events } = f;
+  const stamp = await localTransferStamp(h, current.id);
+  expect(stamp).toEqual(expect.any(String));
+  const proof = await readFixtureTransfers(h, events, current);
+  expect(proof).toBeDefined();
+  expect(await localTransferLegCount(h, current.id, stamp!, proof!)).toBe(2);
+
+  await h.t.run((ctx) => seed(ctx, f));
+  const changed = await recoveryState(h);
+  expect(changed.receipts.map(({ _id }) => _id)).toEqual(f.before.receipts.map(({ _id }) => _id));
+  expect(changed.receipts.find(({ _id }) => _id === f.receipt._id)).toMatchObject({
+    state: "held", body: expect.any(String),
+  });
+  expect(await localTransferLegCount(h, current.id, stamp!, proof!)).toBeNull();
+  const fresh = await localTransferStamp(h, current.id);
+  if (fresh !== null) {
+    expect(await localTransferLegCount(h, current.id, fresh, proof!)).toBeNull();
+  }
+  expect(await recoveryState(h)).toEqual(changed);
+});
+
+it.each(["unchanged", "owner review", "changed proposal", "another snapshot", "temporary name", "too early"] as const)(
+  "matches a transfer proof to an untouched host-only schedule copy (%s)", async (change) => {
+    const { h, events, current, receipt } = await transferProofFixture();
+    const observed = change === "temporary name"
+      ? { ...current, prospect: { ...current.prospect, first_name: "Temporary" } } : current;
+    await observeBooking(h, observed);
+    const { receipts, objects } = await h.state();
+    const copy = receipts.find((r) => r._id === objects[0].driftReceiptId)!;
+    expect(copy).toMatchObject({ baseline: true, state: "held", transferCheck: true });
+    if (change === "owner review") {
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", copy._id, {
+        reviewedBy: h.adminId, reviewedAt: Date.now(),
+      }));
+    } else if (change === "too early") {
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", copy._id, { receivedAt: receipt.occurredAt - 1 }));
+    } else if (change === "changed proposal") {
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", copy._id, {
+        proposal: { ...copy.proposal!, attendance: "conducted" },
+      }));
+    } else if (change === "another snapshot") {
+      const { _id, _creationTime, ...other } = copy;
+      await h.t.run(({ db }) => db.insert("calvanaReceipts", { ...other, eventId: "snapshot:other" }));
+    }
+    const before = await recoveryState(h);
+    const proof = await readFixtureTransfers(h, events, current);
+    const result = await h.t.run(async (ctx) => {
+      const conn = (await ctx.db.get("calvanaConnections", h.connectionId))!;
+      const state = await transferState(ctx, conn, current.id);
+      if (state) return (await verifiedTransfers(ctx, conn, current.id, state.stamp, proof!))?.covered?._id;
+    });
+    expect(result).toBe(change === "unchanged" ? receipt._id : null);
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+it("keeps a transfer proof stable on exact aliases and routine retries but rejects a connection change", async () => {
+  const { h, events, current, receipt, before } = await transferProofFixture();
+  await h.receive({ ...events[1], id: "evt_alias" });
+  const proof = await readFixtureTransfers(h, events, current);
+  const stamp = await localTransferStamp(h, current.id);
+  expect(stamp).toBeTruthy();
+  await h.t.run(async ({ db }) => {
+    await db.patch("calvanaConnections", h.connectionId, { checkedAt: Date.now() });
+    await db.patch("calvanaObjects", before.objects[0]._id, { checkedAt: Date.now() });
+    await db.patch("calvanaReceipts", receipt._id, { attempts: 2 });
+  });
+  expect(await localTransferLegCount(h, current.id, stamp!, proof!)).toBe(1);
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { generation: 2 }));
+  expect(await localTransferLegCount(h, current.id, stamp!, proof!)).toBeNull();
+});
+
+it.each([false, true])("requires the transfer proof to match a reviewed move with later confirmation %s", async (confirmed) => {
+  const f = await linkedReconciliationFixture("member move");
+  const { h, id, last, terminal } = f;
+  stubCalvana(f.respond);
+  const checked = await f.lookup(true, true);
+  expect((await f.reconcile(checked.reconciliation!.key)).applied).toBe(true);
+  vi.setSystemTime(Date.now() + 1_000);
+  await approveConsentHosts(h, 2);
+  const { id: member_id, name, email } = additionalConsentHost;
+  const events = [...f.prefix, ...f.suffix];
+  const updated = confirmed ? { ...terminal, updated_at: iso(Date.now()),
+    confirmation: { confirmed: true, confirmed_at: iso(Date.now()), source: "email" } } : terminal;
+  if (confirmed) {
+    const confirmation = bookingHistoryEvent(last.revision + 1, "booking.confirmed", updated,
+      { confirmation: terminal.confirmation });
+    events.push(confirmation);
+    stubCalvana(historyResponses(updated, events));
+    await h.receive(confirmation);
+    const row = (await h.state()).receipts.find((r) => r.eventId === confirmation.id)!;
+    await h.process(row._id);
+    expect((await h.state()).objects.find((o) => o.subjectId === id)?.applied).toBe(confirmation.revision);
+    vi.setSystemTime(Date.now() + 1_000);
+  }
+  const applied = events.at(-1)!.revision;
+  const current = { ...updated, updated_at: iso(Date.now()), host: { id: member_id, name, email } };
+  const changed = bookingHistoryEvent(applied + 1, "booking.host_changed", current, { host: terminal.host });
+  const event = { ...changed, actor: { ...changed.actor, type: "member", member_id } };
+  await h.receive(event);
+  const before = await recoveryState(h);
+  events.push(event);
+  stubTransferProof({ events, terminal: current, tail: [] });
+  const conn = (await h.connection())!;
+  const proof = await h.t.action((ctx) => readTransferHistory(ctx, conn, id, applied, Date.now() + 10_000, last.revision));
+  const stamp = await localTransferStamp(h, id);
+  expect(proof).toBeTruthy();
+  expect(stamp).toBeTruthy();
+  expect(await localTransferLegCount(h, id, stamp!, proof!)).toBe(1);
+  expect(await localTransferLegCount(h, id, stamp!, { ...proof!, invitation: "different" })).toBeNull();
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it("permits only a clock-only transition to unknown on a transfer proof after the saved end", async () => {
+  const { h, current, events } = await transferProofFixture();
+  const after = { ...current, attendance: "unknown" };
+  expect(await readFixtureTransfers(h, events, after)).toBeNull();
+  vi.setSystemTime(Date.parse(current.end_at));
+  expect(await readFixtureTransfers(h, events, after)).toMatchObject({ elapsed: true });
+  expect(await readFixtureTransfers(h, events, { ...after, outcome: { status: "conducted" } })).toBeNull();
+});
+
+it("orders the transfer proof by revision when two off-calendar deliveries arrive backwards", async () => {
+  const { events: [created, outbound], current: middle } = await transferProofFixture();
+  const h = await trackedBooking(created);
+  await approveConsentHosts(h, 0);
+  const host = { id: "mem_final", name: "Final closer", email: "final@example.com" };
+  const conn = (await h.connection())!;
+  const userId = await h.t.run(async (ctx) => {
+    const id = await ctx.db.insert("users", {
+      tenantId: h.tenantId, workosUserId: "user_final", email: host.email,
+      fullName: host.name, role: "closer", isActive: true,
+    });
+    await ensureUserTeamMember(ctx, id);
+    await ctx.db.patch("calvanaConnections", h.connectionId, {
+      catalog: { ...conn.catalog, members: [...conn.catalog.members,
+        { ...host, active: true, takesCalls: true, pickable: true }] },
+    });
+    return id;
+  });
+  await saveHistorySetup(h, { ...conn.mappings!, hosts: [...conn.mappings!.hosts, { memberId: host.id, userId }] }, 1);
+  const current = { ...middle, updated_at: iso(Date.now()), host };
+  const final = { ...bookingHistoryEvent(6, "booking.host_changed", current, { host: middle.host }),
+    actor: outbound.actor };
+  await h.receive(final);
+  await h.receive(outbound);
+  const { receipts, objects } = await h.state();
+  expect(objects[0].transferReceiptId).toBe(receipts.find((r) => r.revision === 6)!._id);
+  const proof = await readFixtureTransfers(h, [created, outbound, final], current);
+  const stamp = await localTransferStamp(h, current.id);
+  expect(stamp).toBeTruthy();
+  expect(await localTransferLegCount(h, current.id, stamp!, proof!)).toBe(2);
+});
+
+it("verifies a transfer proof after Calvana offboards the original host", async () => {
+  const { events: [created, outbound], current } = await transferProofFixture();
+  const h = await trackedBooking(created);
+  await approveConsentHosts(h, 0);
+  const conn = (await h.connection())!;
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+    catalog: { ...conn.catalog, members: conn.catalog.members.map((m) =>
+      m.id === booking.host.id ? { ...m, active: false, takesCalls: false } : m) },
+  }));
+  const event = { ...outbound, actor: { ...outbound.actor, type: "system", member_id: null } };
+  Object.assign(event.actor, { reason: "offboarding" });
+  await h.receive(event);
+  const proof = await readFixtureTransfers(h, [created, event], current);
+  const stamp = await localTransferStamp(h, current.id);
+  expect(stamp).toBeTruthy();
+  expect(await localTransferLegCount(h, current.id, stamp!, proof!)).toBe(1);
+});
+
+it("checks a retained predecessor body against the transfer proof", async () => {
+  const { h, current, events, before } = await transferProofFixture();
+  const [created] = events;
+  const row = before.receipts[0];
+  const proof = await readFixtureTransfers(h, events, current);
+  for (const match of [true, false]) {
+    const raw = match ? created : { ...created, actor: events[1].actor };
+    const body = await seal(row, "event:" + row.eventId, JSON.stringify(raw));
+    await h.t.run(({ db }) => db.patch("calvanaReceipts", row._id, { body }));
+    const stamp = await localTransferStamp(h, current.id);
+    expect(await localTransferLegCount(h, current.id, stamp!, proof!)).toBe(match ? 1 : null);
+  }
+});
+
+it.each([false, true])("expires only an exact terminal legacy proposal without claiming transfer proof coverage, return %s",
+  async (returned) => {
+    const { h, events, current, receipt } = await transferProofFixture();
+    await observeBooking(h, current);
+    const { objects, receipts } = await h.state();
+    const copy = receipts.find((r) => r._id === objects[0].driftReceiptId)!;
+    expect(copy.snapshotInvitation).toMatch(/^[a-f0-9]{64}$/);
+    await h.t.run(async ({ db }) => {
+      await db.patch("calvanaReceipts", copy._id, { snapshotInvitation: undefined, transferCheck: undefined });
+      await db.patch("calvanaReceipts", receipt._id, { transferCheck: undefined });
+      await db.patch("calvanaObjects", objects[0]._id, { transferReceiptId: undefined });
+    });
+    if (returned) {
+      const outgoing = current.host;
+      const returnedBooking = { ...current, updated_at: iso(Date.now()),
+        host: { ...booking.host, name: "Closer", email: "closer@example.com" } };
+      const leg = bookingHistoryEvent(6, "booking.host_changed", returnedBooking, { host: outgoing });
+      const event = { ...leg, actor: events[1].actor };
+      events.push(event);
+      await h.receive(event);
+    }
+    const before = await recoveryState(h);
+    const proof = await readFixtureTransfers(h, events, events.at(-1)!.data.object as typeof current);
+    expect(proof).toBeTruthy();
+    const result = await h.t.run(async (ctx) => {
+      const conn = (await ctx.db.get("calvanaConnections", h.connectionId))!;
+      const state = await transferState(ctx, conn, current.id);
+      if (!state) return;
+      const plan = await verifiedTransfers(ctx, conn, current.id, state.stamp, proof!);
+      if (plan) return { obsolete: plan.obsolete, covered: !!plan.covered };
+    });
+    expect(result).toEqual(returned ? null : { obsolete: true, covered: false });
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+it("separates outside API assignments from Magnus requests in log-only transfer proof", async () => {
+  const { events: [created, outbound], current } = await transferProofFixture();
+  const h = await trackedBooking(created);
+  await approveConsentHosts(h, 0);
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { keyId: "key_magnus" }));
+  const conn = (await h.connection())!;
+  const event = { ...outbound, actor: { ...outbound.actor, type: "api_key", member_id: null } };
+  Object.assign(event.actor, { api_key_id: "key_magnus" });
+  expect(await readFixtureTransfers(h, [created, event], current)).toBeNull();
+  Object.assign(event.actor, { api_key_id: "key_other" });
+  await h.t.action((ctx) => ingest(ctx, conn, JSON.stringify(event), true));
+  const state = await h.state();
+  expect(state.receipts[1]).toMatchObject({ transferCheck: true, fromLog: true });
+  const proof = await readFixtureTransfers(h, [created, event], current);
+  const stamp = await localTransferStamp(h, current.id);
+  expect(await localTransferLegCount(h, current.id, stamp!, proof!)).toBe(1);
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+    mappings: { ...conn.mappings!, hosts: conn.mappings!.hosts.map((m) => ({ ...m, userId: h.closerId })) },
+  }));
+  const changed = await localTransferStamp(h, current.id);
+  expect(await localTransferLegCount(h, current.id, changed!, proof!)).toBeNull();
+});
+
+it("accepts a transfer proof when the last host arrives before an in-pool change on a reviewed move", async () => {
+  const f = await linkedReconciliationFixture("prospect move");
+  const { h, id, last, terminal } = f;
+  stubCalvana(f.respond);
+  const checked = await f.lookup(true, true);
+  expect((await f.reconcile(checked.reconciliation!.key)).applied).toBe(true);
+  vi.setSystemTime(Date.now() + 1_000);
+  await approveConsentHosts(h, 2);
+  const { id: member_id, name, email } = additionalConsentHost;
+  const middle = { ...terminal, updated_at: iso(Date.now()), host: linkedHistoryBooking().host };
+  const first = bookingHistoryEvent(last.revision + 1, "booking.host_changed", middle, { host: terminal.host });
+  const actor = { ...first.actor, type: "member", member_id };
+  const outbound = { ...first, actor };
+  vi.setSystemTime(Date.now() + 1_000);
+  const current = { ...middle, updated_at: iso(Date.now()), host: { id: member_id, name, email } };
+  const final = { ...bookingHistoryEvent(last.revision + 2, "booking.host_changed", current, { host: middle.host }), actor };
+  const events = [...f.prefix, ...f.suffix, outbound, final];
+  await h.receive(final);
+  await h.receive(outbound);
+  const earlier = (await h.state()).receipts.find((r) => r.eventId === outbound.id)!;
+  expect(earlier.transferCheck).toBe(false);
+  stubCalvana(historyResponses(current, events));
+  await h.process(earlier._id);
+  const before = await recoveryState(h);
+  expect(before.receipts.find((r) => r._id === earlier._id)).toMatchObject({
+    state: "held", reason: expect.stringContaining("after a reviewed import"), body: earlier.body,
+  });
+  expect(before.objects.find((o) => o.subjectId === id)?.transferReceiptId)
+    .toBe(before.receipts.find((r) => r.eventId === final.id)!._id);
+  const conn = (await h.connection())!;
+  const proof = await h.t.action((ctx) => readTransferHistory(ctx, conn, id, last.revision, Date.now() + 10_000));
+  expect(proof).toBeTruthy();
+  const stamp = await localTransferStamp(h, id);
+  expect(stamp).toBeTruthy();
+  expect(await localTransferLegCount(h, id, stamp!, proof!)).toBe(2);
+  expect(await recoveryState(h)).toEqual(before);
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", earlier._id, { reason: "Other hold" }));
+  expect(await localTransferStamp(h, id)).toBeNull();
+});
+
+it.each([true, false])("fingerprints the transfer proof copy of a return before delivery, full match %s", async (match) => {
+  const { h, current: middle, events } = await transferProofFixture();
+  const current = { ...middle, updated_at: iso(Date.now()), host: {
+    ...booking.host, name: "Closer", email: "closer@example.com",
+  } };
+  const back = { ...bookingHistoryEvent(6, "booking.host_changed", current, { host: middle.host }), actor: events[1].actor };
+  const observed = match ? current : { ...current, prospect: { ...current.prospect, first_name: "Temporary" } };
+  await observeBooking(h, observed);
+  await h.receive(back);
+  const { objects, receipts } = await h.state();
+  const copy = receipts.find((r) => r._id === objects[0].driftReceiptId)!;
+  const proof = await readFixtureTransfers(h, [...events, back], current);
+  expect(proof).toBeTruthy();
+  const stamp = await localTransferStamp(h, current.id);
+  expect(stamp).toBeTruthy();
+  const result = await h.t.run(async (ctx) => {
+    const conn = (await ctx.db.get("calvanaConnections", h.connectionId))!;
+    const plan = await verifiedTransfers(ctx, conn, current.id, stamp!, proof!);
+    if (plan) return { covered: plan.covered?.revision, obsolete: plan.obsolete };
+  });
+  expect(result).toEqual(match ? { covered: 6, obsolete: false } : null);
+  expect(copy.snapshotInvitation).toMatch(/^[a-f0-9]{64}$/);
+});

@@ -24,7 +24,7 @@ import { outsidePool, transferCopy, transferEvidence, transferOutstanding } from
 import { inspectBookingIdentity } from "../leads/identityResolution";
 import { outsideInitialWindow } from "./routeHistory";
 import { ingest, objectState } from "./inbox";
-import { checkChange, linkedHold, observeAfterCancellation, reviewOnly } from "./cancellation";
+import { bookingFields, canonical, checkChange, linkedHold, observeAfterCancellation, reviewOnly } from "./cancellation";
 
 const minute = 60_000;
 const day = 1440 * minute;
@@ -304,7 +304,8 @@ export const observe = internalMutation({
       (await ctx.db.get("tenants", args.tenantId))?.status !== "active"
     )
       return;
-    const b = parseCalvanaBooking(JSON.parse(args.raw));
+    const raw = JSON.parse(args.raw);
+    const b = parseCalvanaBooking(raw);
     const obj = await objectState(ctx, args.tenantId, b.id);
     if (obj?.linkedConflict || (obj?.linkedReview && args.at <= obj.linkedReview.reviewedAt)) return;
     if (obj?.canceledBeforeImport) {
@@ -372,6 +373,19 @@ export const observe = internalMutation({
       }
     }
     const hostName = (id?: string) => conn.catalog.members.find((h) => h.id === id)?.name;
+    const sameTime = !!m && m.status === "scheduled" &&
+      sameSlot({ ...m, calvanaHostId: b.host?.id }, b);
+    let snapshotInvitation: string | undefined;
+    if (sameTime) {
+      // A scan can see the return to the original host before its receipt.
+      // A malformed link must not stop the schedule scan or look like an
+      // older proposal that predates full invitation fingerprints.
+      try {
+        snapshotInvitation = await sha256Hex(canonical(bookingFields(raw)));
+      } catch {
+        snapshotInvitation = "unsupported";
+      }
+    }
     const id = await ctx.db.insert("calvanaReceipts", {
       tenantId: args.tenantId,
       workspaceId: conn.workspaceId,
@@ -380,9 +394,9 @@ export const observe = internalMutation({
       baseline: true,
       type: "booking.snapshot",
       snapshotHash: digest,
+      snapshotInvitation,
       bindingHash: binding,
-      ...(m ? { transferCheck: m.status === "scheduled" && b.host?.id !== m.calvanaHostId &&
-        outsidePool(conn, b) && sameSlot({ ...m, calvanaHostId: b.host?.id }, b) } : {}),
+      ...(m ? { transferCheck: sameTime && b.host?.id !== m.calvanaHostId && outsidePool(conn, b) } : {}),
       proposalRosterAt: conn.rosterAt,
       revision: -1,
       occurredAt: b.bookedAt ?? args.at,

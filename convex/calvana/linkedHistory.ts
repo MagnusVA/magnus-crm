@@ -144,6 +144,7 @@ function actorName(actor: unknown, b: CalvanaBooking) {
 }
 
 type Entry = { event: BookingEvent; fields: Fields; complete: boolean };
+export type HistoryEntry = Entry & { actor: unknown; previous: unknown };
 
 // The prior slot can itself be a replacement. An event's recording time
 // and the booking's update time can differ. Neither is the delivery time.
@@ -316,6 +317,7 @@ export function linkedReadIssue(error: unknown) {
 export async function readLinkedHistory(
   ctx: ActionCtx, conn: Connection, id: string, stamp: string, currentBooking: () => Promise<unknown>,
   review = false, deadline?: number, reviewContactAnswers = false,
+  inspect?: (entry: HistoryEntry) => void,
 ): Promise<{ log: LinkedLog; raw?: string; cursor?: string }> {
   const events: Fact[] = [];
   const contact: { issue?: string; description: string }[] = [];
@@ -348,6 +350,7 @@ export async function readLinkedHistory(
         const memberId = event.actor?.memberId;
         const missingMember = memberId && !conn.catalog.members.some((m) => m.id === memberId);
         const entry = { event, fields, complete: !issue };
+        inspect?.({ ...entry, actor: item.actor, previous });
         const description = describeChange(entry, item.actor, previous, prior);
         // Keep the ordinary diagnosis until the entire event sequence is
         // known. No other history gets the contact-answer interpretation.
