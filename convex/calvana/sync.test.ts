@@ -1913,6 +1913,137 @@ it("reads the signed event locally and warns of a same-time Calendly call", asyn
   expect(fetch).not.toHaveBeenCalled();
 });
 
+it("describes a later call with the same Calvana prospect without implying it came first", async () => {
+  const h = await trackedBooking();
+  const [later] = (await h.state()).meetings;
+  const other = { ...booking, id: "bkg_earlier", booked_at: iso(later.createdAt - 1000),
+    prospect: { ...booking.prospect, email: "other@example.org" } };
+  await h.receive(event(5, "booking.created", other));
+  const id = (await h.state()).receipts[1]._id;
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", id, { state: "held", reason: "phone_match_new_email" }));
+  const details = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(details.matches).toMatchObject([{ via: ["Same Calvana prospect"], calls: [{ id: later._id }] }]);
+});
+
+it.each([
+  { scenario: "Instagram and email match different people", reason: "The submitted identifiers match different people.", damage: "",
+    submittedEmail: true, matches: [{ name: "Email owner", via: ["Email"] }, { name: "Instagram owner", via: ["Instagram"] }] },
+  ...["", "disagreeing Instagram text", "duplicate Instagram", "pending submission", "deleted submission", "pending prospect",
+    "remapped handle", "remapped to phone owner", "same handle reapproved", "changed live answer"].map(damage => ({
+    scenario: "the phone matches a person with a different email", reason: "phone_match_new_email", damage,
+    submittedEmail: false, matches: [{ name: "Phone owner", via: ["Phone"] }],
+  })),
+])("shows held contact evidence when $scenario ($damage)", async ({ reason, submittedEmail, matches, damage }) => {
+  const h = await fixture();
+  const intake = await withInstagramForm(h);
+  const conn = (await h.connection())!;
+  const [form] = conn.catalog.forms;
+  const phone = "+12025551000";
+  const contactAnswers = [
+    {
+      question: { id: "qst_email", text: "Email", type: "email", contact: "email", required: true, options: [] },
+      value: submittedEmail ? booking.prospect.email : undefined,
+    },
+    {
+      question: { id: "qst_phone", text: "Phone", type: "phone", contact: "none", required: true, options: [] },
+      value: phone,
+    },
+    { question: { ...form.questions[0], contact: "none" }, value: intake.answers[0].value },
+  ];
+  const remap = damage.startsWith("remapped") || damage === "same handle reapproved";
+  if (remap) contactAnswers.push({
+    question: { ...form.questions[0], id: "qst_other", text: "Other profile", contact: "none" }, value: "@unrelated",
+  });
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+    catalog: { ...conn.catalog, forms: [{ ...form, questions: contactAnswers.map(({ question }) => question) }] },
+  }));
+  if (remap) {
+    vi.setSystemTime(now - 1000);
+    await saveHistorySetup(h, conn.mappings!, 0);
+    vi.setSystemTime(now);
+  }
+  if (submittedEmail) {
+    await seedPerson(h, booking.prospect.email, "Email owner");
+    await seedPerson(h, "instagram-owner@example.org", "Instagram owner", handle);
+  } else {
+    await h.t.run((ctx) => resolveLeadIdentity(ctx, {
+      tenantId: h.tenantId, email: "phone-owner@example.org", phone, fullName: "Phone owner",
+      socialHandle: damage === "remapped to phone owner" || damage === "changed live answer" ?
+        { platform: "instagram", handle: "unrelated" } : undefined,
+      identifierSource: "manual_entry", createIdentifiers: true, createdAt: now,
+      initialLifecycle: { stage: "qualified", at: now },
+    }));
+  }
+  const remote = {
+    ...linkedHistoryBooking(),
+    created_at: iso(now), booked_at: iso(now), updated_at: iso(now),
+    prospect: { ...booking.prospect, phone },
+    form: intake.form, submission_id: "sub_held_contacts",
+    answers: contactAnswers.flatMap(({ question: { id, text, type }, value }) =>
+      value ? [{ question_id: id, question_text: text, type, value, text: value, truncated: false }] : []),
+  };
+  const instagram = remote.answers.find(a => a.question_id === "qst_handle")!;
+  if (damage === "disagreeing Instagram text") instagram.value = "@another_person";
+  if (damage === "duplicate Instagram") remote.answers.push({ ...instagram });
+  const fetch = stubCalvana((url) => {
+    expect(url.pathname).toBe("/v1/bookings/" + remote.id);
+    return Response.json(remote);
+  });
+  await h.receive(bookingHistoryEvent(4, "booking.created", remote, null));
+  const id = (await h.state()).receipts[0]._id;
+  await h.process(id);
+  if (remap) {
+    vi.setSystemTime(now + 1000);
+    const mappings = conn.mappings!;
+    await saveHistorySetup(h, damage.startsWith("remapped") ? {
+      ...mappings, forms: [{ ...mappings.forms[0], handleQuestion: "qst_other" }],
+    } : mappings, 1);
+  }
+  const hidden = !!damage && damage !== "same handle reapproved" && damage !== "changed live answer";
+  const unavailable = damage === "pending submission" || damage === "deleted submission" || damage === "pending prospect";
+  if (unavailable) await h.t.run(({ db }) => db.insert("calvanaObjects", {
+    tenantId: h.tenantId, workspaceId, subjectId: damage === "pending prospect" ? remote.prospect.id : remote.submission_id,
+    bookingId: remote.id, observed: 2, applied: damage === "deleted submission" ? 2 : 1, deleted: damage === "deleted submission",
+  }));
+  const before = await recoveryState(h);
+  const [held] = before.receipts;
+  expect(held).toMatchObject({ state: "held", type: "booking.created", reason, body: expect.any(String) });
+  expect(held.proposal).toBeUndefined();
+  expect(held.baseline).toBeUndefined();
+  expect(before.meetings).toEqual([]);
+  expect(before.deals).toEqual([]);
+
+  const details = api.calvana.appointmentReview.details;
+  await expect(h.t.action(details, { id })).rejects.toThrow("Not authenticated");
+  await expect(h.closer.action(details, { id })).rejects.toThrow("Insufficient permissions");
+  const info = await h.admin.action(details, { id });
+  expect.soft(info).toMatchObject({
+    email: remote.prospect.email,
+    phone,
+    contactEvidence: {
+      email: submittedEmail, phone: !unavailable, instagram: !hidden,
+      issues: submittedEmail ? [] : expect.arrayContaining([expect.any(String)]),
+    },
+    matches: expect.arrayContaining(matches.map((match) => ({ ...match, calls: [] }))),
+  });
+  expect(info.matches).toHaveLength(matches.length);
+  expect.soft(info.instagram).toBe(hidden ? undefined : handle);
+  expect(JSON.stringify(info)).not.toContain("@another_person");
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await recoveryState(h)).toEqual(before);
+
+  if (!submittedEmail) {
+    if (damage === "changed live answer") instagram.value = instagram.text = "@unrelated";
+    const checked = await h.admin.action(api.calvana.bookingCheck.lookup, { id: remote.id });
+    expect.soft(checked.current.instagram).toBe(hidden || damage === "changed live answer" ? undefined : handle);
+    expect(checked.warnings).toEqual(expect.arrayContaining([expect.stringMatching(/phone.*different email/i)]));
+    expect(checked.recovery).toBeUndefined();
+    expect(checked.person).toBeUndefined();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(await recoveryState(h)).toEqual(before);
+  }
+});
+
 it("restricts booking comparison to admins and reads only a matching booking ID", async () => {
   const h = await fixture();
   const lookup = api.calvana.bookingCheck.lookup;

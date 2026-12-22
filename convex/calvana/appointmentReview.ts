@@ -7,8 +7,10 @@ import { followMergeChain } from "../leads/identityResolution";
 import { getCalvana, requireBookingAdmin, selectedProvider } from "../lib/bookingProvider";
 import { isPlaceholderEmail, normalizeEmail, normalizePhone } from "../lib/normalization";
 import { requireIdentity } from "../requireIdentity";
+import { sha256Hex } from "../lib/secretBox";
 import { open, providerError, request } from "./api";
 import { submissionMismatch } from "./bookings";
+import { contactAnswers, contactHold, originalHandleQuestion } from "./contactAnswers";
 import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking } from "./events";
 import { objectState, originalNeedsReview } from "./inbox";
 import { reviewPerson as personReviewReason } from "./inboxQueue";
@@ -33,12 +35,18 @@ export const source = internalQuery({
   handler: (ctx, { id }) => current(ctx, id),
 });
 
-// This is a read-only duplicate warning. The identity resolver also writes
-// identifiers and must only run during actual ingestion.
+type Links = { submission?: Id<"leads">; prospect?: Id<"leads"> };
+
+// Keep the lookup separate from a decision about who owns a booking.
 export async function crmMatches(ctx: QueryCtx, tenantId: Id<"tenants">, booking: {
   id: string; prospectId?: string; email?: string; phone?: string; instagram?: string; start?: number;
-}) {
-  const ids = new Set<Id<"leads">>();
+}, links?: Links) {
+  const ids = new Map<Id<"leads">, Set<string>>();
+  const add = (id: Id<"leads">, label: string) => {
+    const via = ids.get(id) ?? new Set<string>();
+    via.add(label);
+    ids.set(id, via);
+  };
   let partial = false;
   const email = booking.email && normalizeEmail(booking.email);
   const phone = booking.phone && normalizePhone(booking.phone);
@@ -49,33 +57,42 @@ export async function crmMatches(ctx: QueryCtx, tenantId: Id<"tenants">, booking
     const hits = await ctx.db.query("leadIdentifiers").withIndex("by_tenantId_and_type_and_value",
       (q) => q.eq("tenantId", tenantId).eq("type", type).eq("value", value)).take(5);
     if (hits.length === 5) partial = true;
-    for (const hit of hits) ids.add(hit.leadId);
+    const label = { email: "Email", phone: "Phone", instagram: "Instagram" }[type];
+    for (const hit of hits) add(hit.leadId, label);
     if (type === "email") {
       const legacy = await ctx.db.query("leads").withIndex("by_tenantId_and_email",
         (q) => q.eq("tenantId", tenantId).eq("email", value)).take(5);
       if (legacy.length === 5) partial = true;
-      for (const lead of legacy) ids.add(lead._id);
+      for (const lead of legacy) add(lead._id, label);
     }
   }
   if (booking.prospectId) {
     const previous = await ctx.db.query("meetings").withIndex("by_tenantId_and_calvanaProspectId_and_createdAt",
       (q) => q.eq("tenantId", tenantId).eq("calvanaProspectId", booking.prospectId)).order("desc").first();
     const deal = previous && await ctx.db.get("opportunities", previous.opportunityId);
-    if (deal?.tenantId === tenantId) ids.add(deal.leadId);
+    if (deal?.tenantId === tenantId) add(deal.leadId, "Same Calvana prospect");
   }
+  if (links?.submission) add(links.submission, "Submission link");
+  if (links?.prospect) add(links.prospect, "Prospect link");
   const matches = [];
-  const seen = new Set<Id<"leads">>();
-  for (const candidate of ids) {
+  const seen = new Map<Id<"leads">, string[]>();
+  for (const [candidate, reasons] of ids) {
     const lead = await ctx.db.get("leads", candidate);
     if (lead?.tenantId !== tenantId) continue;
     const person = await followMergeChain(ctx, lead);
-    if (!person || seen.has(person._id)) continue;
+    if (!person || person.tenantId !== tenantId) continue;
+    const known = seen.get(person._id);
+    if (known) {
+      for (const reason of reasons) if (!known.includes(reason)) known.push(reason);
+      continue;
+    }
     if (seen.size === 4) {
       partial = true;
       break;
     }
     const leadId = person._id;
-    seen.add(leadId);
+    const via = [...reasons];
+    seen.set(leadId, via);
     const deals = await ctx.db.query("opportunities").withIndex("by_tenantId_and_leadId_and_createdAt",
       (q) => q.eq("tenantId", tenantId).eq("leadId", leadId)).order("desc").take(6);
     if (deals.length === 6) partial = true;
@@ -94,7 +111,7 @@ export async function crmMatches(ctx: QueryCtx, tenantId: Id<"tenants">, booking
         sameTime: meeting.scheduledAt === at,
       });
     }
-    matches.push({ name: person.fullName || person.email || "Existing person", calls });
+    matches.push({ name: person.fullName || person.email || "Existing person", calls, via: links ? via : undefined });
   }
   return { matches, partial };
 }
@@ -108,6 +125,8 @@ const check = {
   phone: v.optional(v.string()), start: v.optional(v.number()), end: v.optional(v.number()), calendarId: v.optional(v.string()),
   hostId: v.optional(v.string()),
   submissionId: v.optional(v.string()), formId: v.optional(v.string()), instagram: v.optional(v.string()),
+  bookedAt: v.optional(v.number()),
+  submitted: v.optional(v.object({ email: v.boolean(), phone: v.boolean(), instagram: v.boolean() })),
 };
 
 async function context(ctx: QueryCtx, args: ObjectType<typeof check>) {
@@ -141,9 +160,33 @@ async function context(ctx: QueryCtx, args: ObjectType<typeof check>) {
   }
   const submission = args.submissionId ? await objectState(ctx, conn.tenantId, args.submissionId) : null;
   if (submission && submission.workspaceId !== conn.workspaceId) throw changed();
-  const instagram = submission && (submission.deleted || submissionMismatch(submission, args))
-    ? undefined : args.instagram;
-  const people = await crmMatches(ctx, conn.tenantId, { ...args, instagram, id: args.bookingId });
+  const invalid = submission && (submission.deleted || submissionMismatch(submission, args));
+  let instagram = invalid ? undefined : args.instagram;
+  let contactEvidence;
+  let links: Links | undefined;
+  if (args.submitted) {
+    if (!contactHold(row) || !row.body || args.digest !== await sha256Hex(row.body)) throw changed();
+    const prospect = args.prospectId ? await objectState(ctx, conn.tenantId, args.prospectId) : null;
+    if (prospect && prospect.workspaceId !== conn.workspaceId) throw changed();
+    const issues = [];
+    const unsettled = (submission && submission.observed !== submission.applied) ||
+      (prospect && prospect.observed !== prospect.applied);
+    const unavailable = invalid || unsettled || submission?.spam || prospect?.deleted || prospect?.spam;
+    if (unavailable) issues.push("Check the form and contact history before relying on these answers.");
+    const answers = unavailable ? { email: false, phone: false, instagram: false } : { ...args.submitted };
+    if (answers.instagram && !await originalHandleQuestion(ctx, conn, args.formId, args.bookedAt)) {
+      answers.instagram = false;
+      issues.push("Magnus couldn’t verify which Instagram question was selected when this call was booked.");
+    }
+    if (!answers.instagram) instagram = undefined;
+    if (!answers.email && args.email && !unavailable)
+      issues.push("The booking has a contact email. The original answers do not verify that it was submitted.");
+    if (submission?.leadId || prospect?.leadId)
+      issues.push("Check the existing CRM links before deciding who booked this call.");
+    contactEvidence = { ...answers, issues };
+    links = unavailable ? {} : { submission: submission?.leadId, prospect: prospect?.leadId };
+  }
+  const people = await crmMatches(ctx, conn.tenantId, { ...args, instagram, id: args.bookingId }, links);
   const needsPerson = await originalNeedsReview(ctx, conn, row) || !!(row.baseline && !obj && (row.reason === personReviewReason ||
     (args.start && args.start > Date.now() && people.matches.length &&
       await outsideInitialWindow(ctx, conn, row.occurredAt))));
@@ -151,7 +194,7 @@ async function context(ctx: QueryCtx, args: ObjectType<typeof check>) {
   else if (stale && !needsPerson)
     stale += " Resolve any pending updates, then use Check booking history for a range that includes this call. Review the latest entry.";
   return {
-    ...people, reviewPerson: active && needsPerson,
+    ...people, contactEvidence, reviewPerson: active && needsPerson,
     rosterAt: conn.rosterAt, proposalRosterAt: row.proposalRosterAt,
     instagram,
     stale, meetingId: existing?._id,
@@ -184,14 +227,20 @@ export const details = action({
     const { row, conn, userId, version } = await ctx.runQuery(internal.calvana.appointmentReview.source, { id });
     try {
       let booking: CalvanaBooking;
+      let submitted;
       if (row.baseline) {
         booking = parseCalvanaBooking(await request(ctx, conn, "/bookings/" + encodeURIComponent(row.subjectId)));
       } else {
         if (!row.body) throw changed();
-        const event = parseCalvanaEvent(JSON.parse(await open(conn, "event:" + row.eventId, row.body)));
+        const raw = JSON.parse(await open(conn, "event:" + row.eventId, row.body));
+        const event = parseCalvanaEvent(raw);
         if (event.kind !== "booking" || event.workspaceId !== conn.workspaceId ||
             event.id !== row.eventId || event.type !== row.type) throw changed();
         booking = event.booking;
+        if (contactHold(row)) {
+          if (event.test || event.revision !== row.revision || event.subjectId !== row.subjectId) throw changed();
+          submitted = contactAnswers(conn, booking, raw.data.object);
+        }
       }
       if (booking.id !== row.subjectId) throw changed();
       const question = conn.mappings?.forms.find((form) => form.formId === booking.form?.id)?.handleQuestion;
@@ -200,7 +249,8 @@ export const details = action({
         id, tenantId: conn.tenantId, userId, version, generation: conn.generation, workspaceId: conn.workspaceId,
         rosterAt: conn.rosterAt, proposalRosterAt: row.proposalRosterAt,
         eventId: row.eventId, reviewedAt: row.reviewedAt, proposalVersion: row.proposal?.setupVersion,
-        digest: row.baseline ? await snapshotHash(booking) : undefined, bookingId: booking.id,
+        digest: row.baseline ? await snapshotHash(booking) : submitted && row.body ? await sha256Hex(row.body) : undefined,
+        submitted, bookedAt: booking.bookedAt, bookingId: booking.id,
         prospectId: booking.prospect?.id, email: booking.prospect?.email, phone: booking.prospect?.phone,
         calendarId: booking.calendar?.id, hostId: booking.host?.id, start: booking.startAt, end: booking.endAt,
         submissionId: booking.submissionId ?? undefined, formId: booking.form?.id,
