@@ -949,3 +949,238 @@ it("discards an analytics response after the connection generation changes in fl
   );
   await expect(pending).rejects.toThrow("Report access changed");
 });
+
+const SPARE_CALENDAR = "cal_spare";
+const poolOperations = ["create", "reschedule", "change_host"] as const;
+
+function poolOperation(operation: (typeof poolOperations)[number], meetingId?: string) {
+  if (operation === "create") return { ...create, hostMemberId: OTHER_HOST };
+  return {
+    operation,
+    meetingId,
+    revision: REVISION,
+    hostMemberId: OTHER_HOST,
+    ...(operation === "reschedule" ? { startAt: LATER } : {}),
+  };
+}
+
+async function staffRosterFixture() {
+  const h = await fixture();
+  await h.t.run(async ({ db }) => {
+    const { catalog } = (await db.get("calvanaConnections", h.connId))!;
+    await db.patch("calvanaConnections", h.connId, {
+      catalog: {
+        ...catalog,
+        calendars: [
+          ...catalog.calendars,
+          { id: SPARE_CALENDAR, name: "Spare", active: true, duration: 60, hosts: [HOST, OTHER_HOST] },
+        ],
+      },
+    });
+  });
+  const version = await h.admin.mutation(settings.saveMappings, {
+    expectedVersion: guard.version,
+    checkedAt: NOW,
+    mappings: {
+      ...h.mappings,
+      calendars: [...h.mappings.calendars, { calendarId: SPARE_CALENDAR, programId: h.programId }],
+    },
+  });
+  const approval = (await h.t.run(({ db }) =>
+    db.query("bookingProviderChanges")
+      .withIndex("by_tenantId_and_reason_and_version", (q) =>
+        q.eq("tenantId", h.scope.tenantId).eq("reason", "setup").eq("version", version))
+      .unique(),
+  ))!;
+  const expected = { ...guard, version };
+  vi.setSystemTime(NOW + 1_000);
+
+  async function acceptRoster(hosts: string[], calendarId = CALENDAR) {
+    // A fresh unchanged observation puts the next change after the reservation
+    // and keeps the intervals disjoint when the pool is restored.
+    const previousCheckedAt = Date.now() + 1_000;
+    vi.setSystemTime(previousCheckedAt);
+    await h.t.run(({ db }) => db.patch("calvanaConnections", h.connId, {
+      checkedAt: previousCheckedAt, lastGoodCatalogAt: previousCheckedAt,
+    }));
+
+    const checkedAt = previousCheckedAt + 1_000;
+    const acceptedAt = checkedAt + 1_000;
+    vi.setSystemTime(acceptedAt);
+    await h.t.run(async ({ db }) => {
+      const conn = (await db.get("calvanaConnections", h.connId))!;
+      const previousHosts = conn.catalog.calendars.find((c) => c.id === calendarId)!.hosts;
+      await db.insert("calvanaRosterChanges", {
+        ...h.scope,
+        calendarId,
+        generation: conn.generation,
+        setupId: approval._id,
+        setupVersion: version,
+        previousCheckedAt: conn.lastGoodCatalogAt!,
+        checkedAt,
+        acceptedAt,
+        previousHosts,
+        hosts,
+      });
+      await db.patch("calvanaConnections", h.connId, {
+        checkedAt, lastGoodCatalogAt: checkedAt, rosterAt: acceptedAt,
+        catalog: {
+          ...conn.catalog,
+          calendars: conn.catalog.calendars.map((c) => c.id === calendarId ? { ...c, hosts } : c),
+        },
+      });
+    });
+    vi.setSystemTime(acceptedAt + 1_000);
+    return { ...expected, rosterAt: acceptedAt };
+  }
+
+  return { ...h, expected, acceptRoster };
+}
+
+it.each(poolOperations)("requires a fresh roster selection before staff %s", async (operation) => {
+  const { admin, commands, expected, existingMeeting, acceptRoster } = await staffRosterFixture();
+  const meetingId = operation === "create" ? undefined : await existingMeeting();
+  const optionsArgs = meetingId ? { meetingId } : {};
+  const shown = await acceptRoster([HOST], SPARE_CALENDAR);
+  expect(await admin.query(scheduling.options, optionsArgs)).toMatchObject(shown);
+  const current = await acceptRoster([OTHER_HOST]);
+  expect(await admin.query(scheduling.options, optionsArgs)).toMatchObject({
+    ...current,
+    calendars: expect.arrayContaining([{ id: CALENDAR, name: "Strategy", hosts: [OTHER_HOST] }]),
+  });
+
+  const legacy = command(poolOperation(operation, meetingId), "request_booking_1", expected);
+  for (const request of [legacy, { ...legacy, rosterAt: shown.rosterAt }]) {
+    await expect(admin.action(scheduling.submit, request)).rejects.toThrow("settings changed");
+  }
+  expect(fetchStub).not.toHaveBeenCalled();
+  expect(await commands()).toEqual([]);
+
+  if (meetingId) fetchStub.mockResolvedValueOnce(Response.json(existingBooking));
+  fetchStub.mockResolvedValueOnce(acknowledged({
+    host: OTHER_HOST,
+    startAt: operation === "reschedule" ? LATER : START,
+  }));
+  await expect(
+    admin.action(scheduling.submit, { ...legacy, rosterAt: current.rosterAt }),
+  ).resolves.toEqual({ status: "sent", bookingId: BOOKING });
+});
+
+it.each([
+  { operation: "route", legacy: true },
+  { operation: "route", legacy: false },
+  { operation: "availability", legacy: true },
+  { operation: "availability", legacy: false },
+])("discards an in-flight $operation after roster adoption (legacy=$legacy)", async ({ operation, legacy }) => {
+  const { admin, expected, acceptRoster } = await staffRosterFixture();
+  const shown = legacy ? expected : await acceptRoster([HOST], SPARE_CALENDAR);
+  const respond = holdResponse();
+  const pending = operation === "route"
+    ? admin.action(scheduling.route, { ...route, ...shown, hostMemberId: OTHER_HOST })
+    : admin.action(scheduling.availability, { ...availability, ...shown, hostMemberId: OTHER_HOST });
+  const rejected = expect(pending).rejects.toThrow("settings changed");
+
+  try {
+    await vi.waitFor(() => expect(fetchStub).toHaveBeenCalledTimes(1));
+    await acceptRoster([OTHER_HOST]);
+  } finally {
+    respond(operation === "route" ? routed() : available());
+    await rejected;
+  }
+  expect(fetchStub).toHaveBeenCalledTimes(1);
+});
+
+it("fences a roster adoption during preflight before reserving the move", async () => {
+  const { admin, commands, existingMeeting, acceptRoster } = await staffRosterFixture();
+  const meetingId = await existingMeeting();
+  const shown = await acceptRoster([HOST], SPARE_CALENDAR);
+  const respond = holdResponse();
+  const pending = admin.action(scheduling.submit, {
+    ...command(poolOperation("reschedule", meetingId), "request_booking_1", shown),
+    rosterAt: shown.rosterAt,
+  });
+  const rejected = expect(pending).rejects.toThrow("settings changed");
+
+  try {
+    await vi.waitFor(() => expect(fetchStub).toHaveBeenCalledTimes(1));
+    expect(outgoing(0).method).toBe("GET");
+    await acceptRoster([OTHER_HOST]);
+  } finally {
+    respond(Response.json(existingBooking));
+    await rejected;
+  }
+  expect(fetchStub).toHaveBeenCalledTimes(1);
+  expect(await commands()).toEqual([]);
+});
+
+it.each(poolOperations)("blocks a same-key %s retry after the reserved pool was restored", async (operation) => {
+  const { admin, commands, expected, existingMeeting, acceptRoster } = await staffRosterFixture();
+  const meetingId = operation === "create" ? undefined : await existingMeeting();
+  const request = command(poolOperation(operation, meetingId), "request_booking_1", expected);
+  if (meetingId) fetchStub.mockResolvedValueOnce(Response.json(existingBooking));
+  fetchStub.mockRejectedValueOnce(new Error("Provider response was lost"));
+  await expect(admin.action(scheduling.submit, request)).resolves.toMatchObject({ status: "uncertain" });
+  const [saved] = await commands();
+  expect(saved).toMatchObject({ state: "uncertain", calendarId: CALENDAR, operation });
+
+  await acceptRoster([OTHER_HOST]);
+  const restored = await acceptRoster([HOST, OTHER_HOST]);
+  if (meetingId) fetchStub.mockResolvedValueOnce(Response.json(existingBooking));
+  await expect(
+    admin.action(scheduling.submit, { ...request, rosterAt: restored.rosterAt }),
+  ).rejects.toThrow("settings changed");
+  expect(fetchStub.mock.calls.filter(([, init]) => init.method === "POST")).toHaveLength(1);
+  expect(await commands()).toEqual([saved]);
+});
+
+it("settles an uncertain staff request after a change on another calendar", async () => {
+  const { admin, commands, expected, acceptRoster } = await staffRosterFixture();
+  const request = command(create, "request_booking_1", expected);
+  fetchStub.mockRejectedValueOnce(new Error("Provider response was lost"));
+  await expect(admin.action(scheduling.submit, request)).resolves.toEqual({ status: "uncertain" });
+  const [saved] = await commands();
+
+  const current = await acceptRoster([HOST], SPARE_CALENDAR);
+  fetchStub.mockResolvedValueOnce(acknowledged());
+  const result = { status: "sent", bookingId: BOOKING };
+  await expect(
+    admin.action(scheduling.submit, { ...request, rosterAt: current.rosterAt }),
+  ).resolves.toEqual(result);
+  await expect(admin.action(scheduling.submit, request)).resolves.toEqual(result);
+  expect(fetchStub).toHaveBeenCalledTimes(2);
+  expect(outgoing(0).headers.get("Idempotency-Key")).toBe(saved.key);
+  expect(outgoing(1).headers.get("Idempotency-Key")).toBe(saved.key);
+  expect(outgoing(1).body).toEqual(outgoing(0).body);
+  expect(await commands()).toMatchObject([{ _id: saved._id, state: "sent", providerBookingId: BOOKING }]);
+});
+
+it.each(["cancel", "confirm"] as const)("allows staff to %s an existing slot with legacy arguments", async (operation) => {
+  const { admin, expected, existingMeeting, acceptRoster } = await staffRosterFixture();
+  const meetingId = await existingMeeting();
+  await acceptRoster([HOST]);
+  fetchStub.mockResolvedValueOnce(Response.json(existingBooking)).mockResolvedValueOnce(Response.json(
+    operation === "cancel" ? cancelledBooking : {
+      ...existingBooking,
+      confirmation: { confirmed: true, confirmed_at: new Date().toISOString(), source: "host" },
+    },
+  ));
+
+  await expect(admin.action(scheduling.submit, command(
+    { operation, meetingId, revision: REVISION }, "request_booking_1", expected,
+  ))).resolves.toEqual({ status: "sent", bookingId: BOOKING });
+  expect(fetchStub).toHaveBeenCalledTimes(2);
+  expect(outgoing(1)).toMatchObject({ method: "POST" });
+  expect(outgoing(1).url.pathname).toBe(`/v1/bookings/${BOOKING}/${operation}`);
+});
+
+it.each(["cancel", "confirm"] as const)("keeps the existing host check for %s after removal", async (operation) => {
+  const { admin, expected, existingMeeting, acceptRoster, commands } = await staffRosterFixture();
+  const meetingId = await existingMeeting();
+  const latest = await acceptRoster([OTHER_HOST]);
+  const request = command({ operation, meetingId, revision: REVISION }, "request_booking_1", expected);
+  for (const args of [request, { ...request, rosterAt: latest.rosterAt }]) {
+    await expect(admin.action(scheduling.submit, args)).rejects.toThrow("settings changed");
+  }
+  expect(fetchStub).not.toHaveBeenCalled();
+  expect(await commands()).toEqual([]);
+});

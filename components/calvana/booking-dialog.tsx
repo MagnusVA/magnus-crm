@@ -72,6 +72,7 @@ type Booking = {
 type Options = {
   version: number;
   generation: number;
+  rosterAt?: number;
   timezone: string;
   forms: { id: string; name: string; questions: Question[]; calendars: string[]; hostMemberId?: string }[];
   calendars: { id: string; name: string; hosts: string[] }[];
@@ -107,6 +108,7 @@ type Picked = { startAt: string; at: number };
 type Flow = {
   setup: Options;
   changed: boolean;
+  rosterChanged: boolean;
   restart?: () => void;
   setBusy: (busy: boolean) => void;
   close: () => void;
@@ -143,8 +145,10 @@ export function CalvanaBookingDialog({ meetingId }: { meetingId?: MeetingId }) {
     live.version !== shown.version ||
     live.generation !== shown.generation ||
     live.booking?.revision !== shown.booking?.revision;
+  const rosterChanged = !changed && live?.rosterAt !== shown?.rosterAt;
   const flow = {
     changed,
+    rosterChanged,
     restart: live
       ? () => {
           setSetup(live);
@@ -188,7 +192,7 @@ export function CalvanaBookingDialog({ meetingId }: { meetingId?: MeetingId }) {
           showCloseButton={!busy}
         >
           {shown && meetingId && shown.booking ? (
-            <ManageFlow key={run} {...flow} setup={shown} booking={shown.booking} meetingId={meetingId} />
+            <ManageFlow key={run} {...flow} setup={shown} live={live} booking={shown.booking} meetingId={meetingId} />
           ) : shown ? (
             <CreateFlow key={run} {...flow} setup={shown} />
           ) : null}
@@ -280,7 +284,7 @@ function TransferDialog({
 
 // ---------------------------------------------------------------- create
 
-function CreateFlow({ setup, changed, restart, setBusy, close }: Flow) {
+function CreateFlow({ setup, changed, rosterChanged, restart, setBusy, close }: Flow) {
   const names = useHostNames(setup);
   const route = useAction(api.calvana.scheduling.route);
   const submit = useSubmit(setup, setBusy);
@@ -344,6 +348,16 @@ function CreateFlow({ setup, changed, restart, setBusy, close }: Flow) {
     );
   }
 
+  if (rosterChanged && submit.state.phase !== "sending") {
+    return (
+      <>
+        <CreateHeader />
+        <ChangedNotice roster restart={restart} />
+        <DialogFooter showCloseButton />
+      </>
+    );
+  }
+
   const findTimes = async (values: Draft) => {
     if (routingNow.current) return;
     setDrafts((current) => ({ ...current, [form.id]: values }));
@@ -359,8 +373,7 @@ function CreateFlow({ setup, changed, restart, setBusy, close }: Flow) {
     setIncomplete(false);
     try {
       const result: Route = await route({
-        version: setup.version,
-        generation: setup.generation,
+        ...rosterStamp(setup),
         formId: form.id,
         answers,
         ...(hostMemberId ? { hostMemberId } : {}),
@@ -532,7 +545,7 @@ function CreateFlow({ setup, changed, restart, setBusy, close }: Flow) {
           submit={submit}
           command={command}
           stale={now - picked.at > FRESH_MS}
-          blocked={changed}
+          blocked={changed || rosterChanged}
           onBack={() => {
             if (submit.state.phase === "failed") cache.current.clear();
             setStep("times");
@@ -830,13 +843,15 @@ type Change = "reschedule" | "change_host" | "confirm" | "cancel";
 
 function ManageFlow({
   setup,
+  live,
   booking,
   meetingId,
   changed,
+  rosterChanged,
   restart,
   setBusy,
   close,
-}: Flow & { booking: Booking; meetingId: MeetingId }) {
+}: Flow & { live: Options | null; booking: Booking; meetingId: MeetingId }) {
   const names = useHostNames(setup);
   const submit = useSubmit(setup, setBusy);
   const win = useWindow(setup);
@@ -845,12 +860,13 @@ function ManageFlow({
   const ids = useId();
   const [change, setChange] = useState<Change | null>(null);
   const [step, setStep] = useState<"choose" | "review">("choose");
-  const [host, setHost] = useState(booking.hostMemberId);
+  const calendar = setup.calendars.find((entry) => entry.id === booking.calendarId);
+  const hosts = knownHosts(calendar?.hosts ?? [], names);
+  const currentEligible = calendar?.hosts.includes(booking.hostMemberId) ?? false;
+  const [host, setHost] = useState(currentEligible ? booking.hostMemberId : "");
   const [newHost, setNewHost] = useState("");
   const [picked, setPicked] = useState<Picked | null>(null);
 
-  const calendar = setup.calendars.find((entry) => entry.id === booking.calendarId);
-  const hosts = knownHosts(calendar?.hosts ?? [], names);
   const current = names.get(booking.hostMemberId) ?? "Current host";
   const others = hosts.filter((entry) => entry.id !== booking.hostMemberId);
   const nameOf = (id: string) => (id === booking.hostMemberId ? current : (names.get(id) ?? "Another host"));
@@ -863,6 +879,15 @@ function ManageFlow({
         : change === "confirm" || change === "cancel"
           ? { operation: change, ...base }
           : null;
+  const rosterBlocked = rosterChanged && selectsHost(change);
+  const canKeepHost = live?.calendars.some(
+    (entry) => entry.id === booking.calendarId && entry.hosts.includes(booking.hostMemberId),
+  );
+  const unavailable = !changed && !canKeepHost ? (
+    <p className="text-muted-foreground">
+      The current host is unavailable on this calendar. Check Calvana to confirm or cancel this call.
+    </p>
+  ) : null;
 
   const header = (
     <DialogHeader>
@@ -914,6 +939,8 @@ function ManageFlow({
       <>
         {header}
         {changed ? <ChangedNotice manage restart={restart} /> : null}
+        {rosterBlocked && submit.state.phase !== "sending" ? <ChangedNotice roster restart={restart} /> : null}
+        {!selectsHost(change) && submit.state.phase !== "sending" ? unavailable : null}
         <Review
           rows={rows}
           effect={EFFECT[command.operation]}
@@ -922,7 +949,7 @@ function ManageFlow({
           submit={submit}
           command={command}
           stale={command.operation === "reschedule" && picked !== null && now - picked.at > FRESH_MS}
-          blocked={changed}
+          blocked={changed || (selectsHost(change) ? rosterBlocked : !canKeepHost)}
           onBack={() => {
             if (submit.state.phase === "failed") cache.current.clear();
             setStep("choose");
@@ -937,6 +964,7 @@ function ManageFlow({
     <>
       {header}
       {changed ? <ChangedNotice manage restart={restart} /> : null}
+      {rosterChanged ? <ChangedNotice roster restart={restart} /> : null}
       <div className="flex flex-col gap-1.5 rounded-lg border p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="font-medium">{when(booking.startAt, win.timezone)}</p>
@@ -948,6 +976,7 @@ function ManageFlow({
           {current} · {calendar?.name ?? "Calvana calendar"}
         </p>
       </div>
+      {unavailable}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" role="group" aria-label="Change">
         {(["reschedule", "change_host", "confirm", "cancel"] as const)
           .filter(
@@ -959,14 +988,16 @@ function ManageFlow({
               key={entry}
               variant={change === entry ? "secondary" : entry === "cancel" ? "destructive" : "outline"}
               aria-pressed={change === entry}
-              disabled={changed}
+              disabled={
+                changed || (selectsHost(entry) ? rosterChanged || !hosts.length : !canKeepHost)
+              }
               onClick={() => choose(entry)}
             >
               {CHOICE[entry]}
             </Button>
           ))}
       </div>
-      {change === "reschedule" ? (
+      {!rosterBlocked && change === "reschedule" ? (
         <>
           <Field>
             <FieldLabel htmlFor={`${ids}-host`}>Host</FieldLabel>
@@ -976,7 +1007,11 @@ function ManageFlow({
               value={host}
               onChange={(event) => setHost(event.target.value)}
             >
-              <NativeSelectOption value={booking.hostMemberId}>{current} (current host)</NativeSelectOption>
+              {currentEligible ? (
+                <NativeSelectOption value={booking.hostMemberId}>{current} (current host)</NativeSelectOption>
+              ) : (
+                <NativeSelectOption value="">Choose a host…</NativeSelectOption>
+              )}
               {others.map((entry) => (
                 <NativeSelectOption key={entry.id} value={entry.id}>
                   {entry.name}
@@ -984,25 +1019,29 @@ function ManageFlow({
               ))}
             </NativeSelect>
             <FieldDescription>
-              Times below are this host&apos;s open times on {calendar?.name ?? "the call's calendar"}.
+              {host
+                ? <>Times below are this host&apos;s open times on {calendar?.name ?? "the call's calendar"}.</>
+                : "Select an available host to see times."}
             </FieldDescription>
           </Field>
-          <TimePicker
-            setup={setup}
-            target={{ calendarId: booking.calendarId, meetingId, hostMemberId: host }}
-            win={win}
-            zoneHint="Only changes how times show here. The call keeps the prospect's own time zone."
-            cache={cache}
-            skip={host === booking.hostMemberId ? booking.startAt : undefined}
-            onPick={(next) => {
-              setPicked(next);
-              submit.reset();
-              setStep("review");
-            }}
-          />
+          {host ? (
+            <TimePicker
+              setup={setup}
+              target={{ calendarId: booking.calendarId, meetingId, hostMemberId: host }}
+              win={win}
+              zoneHint="Only changes how times show here. The call keeps the prospect's own time zone."
+              cache={cache}
+              skip={host === booking.hostMemberId ? booking.startAt : undefined}
+              onPick={(next) => {
+                setPicked(next);
+                submit.reset();
+                setStep("review");
+              }}
+            />
+          ) : null}
         </>
       ) : null}
-      {change === "change_host" ? (
+      {!rosterBlocked && change === "change_host" ? (
         <Field>
           <FieldLabel htmlFor={`${ids}-new-host`}>New host</FieldLabel>
           <NativeSelect
@@ -1027,7 +1066,7 @@ function ManageFlow({
         <Button variant="outline" onClick={close}>
           Close
         </Button>
-        {change === "change_host" ? (
+        {!rosterBlocked && change === "change_host" ? (
           <Button disabled={!newHost || changed} onClick={() => setStep("review")}>
             Continue
           </Button>
@@ -1035,6 +1074,10 @@ function ManageFlow({
       </DialogFooter>
     </>
   );
+}
+
+function selectsHost(operation: Command["operation"] | null) {
+  return operation === "create" || operation === "reschedule" || operation === "change_host";
 }
 
 const CHOICE: Record<Change, string> = {
@@ -1085,6 +1128,15 @@ function knownHosts(ids: string[], names: Map<string, string>): Host[] {
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
+// Use the options on screen even if the live query has already changed.
+function rosterStamp(setup: Options) {
+  return {
+    version: setup.version,
+    generation: setup.generation,
+    ...(setup.rosterAt !== undefined ? { rosterAt: setup.rosterAt } : {}),
+  };
+}
+
 function useWindow(setup: Options) {
   const [timezone, setTimezone] = useState(setup.timezone);
   // null is today in the chosen time zone.
@@ -1122,8 +1174,9 @@ function useSubmit(setup: Options, setBusy: (busy: boolean) => void) {
     setBusy(true);
     try {
       const result: { status: "sent" | "uncertain"; bookingId?: string } = await action({
-        version: setup.version,
-        generation: setup.generation,
+        ...(selectsHost(command.operation)
+          ? rosterStamp(setup)
+          : { version: setup.version, generation: setup.generation }),
         requestId: intent.current.requestId,
         input,
       });
@@ -1231,17 +1284,29 @@ function Sent({
   );
 }
 
-function ChangedNotice({ manage, restart }: { manage?: boolean; restart?: () => void }) {
+function ChangedNotice({
+  manage,
+  roster,
+  restart,
+}: {
+  manage?: boolean;
+  roster?: boolean;
+  restart?: () => void;
+}) {
   return (
     <Alert>
       <CircleAlertIcon />
-      <AlertTitle>{manage ? "This booking changed" : "Booking setup changed"}</AlertTitle>
+      <AlertTitle>
+        {roster ? "Calendar hosts changed" : manage ? "This booking changed" : "Booking setup changed"}
+      </AlertTitle>
       <AlertDescription>
         {!restart
           ? "This can no longer be changed here."
-          : manage
-            ? "Calvana reported a newer version of this call. Start over to see it before you change anything."
-            : "An admin changed the Calvana forms or hosts. Start over to use the current setup."}
+          : roster
+            ? "Start over to choose from Calvana’s current host list."
+            : manage
+              ? "Calvana reported a newer version of this call. Start over to see it before you change anything."
+              : "An admin changed the Calvana forms or hosts. Start over to use the current setup."}
       </AlertDescription>
       {restart ? (
         <AlertAction>
@@ -1308,7 +1373,7 @@ function TimePicker({
     null,
   );
 
-  const { version, generation } = setup;
+  const { version, generation, rosterAt } = setup;
   const { calendarId, formId, meetingId, hostMemberId } = target;
   const { timezone } = win;
   const today = dateIn(timezone, now);
@@ -1317,6 +1382,7 @@ function TimePicker({
   const key = JSON.stringify([
     version,
     generation,
+    rosterAt ?? null,
     calendarId,
     formId,
     meetingId,
@@ -1338,6 +1404,7 @@ function TimePicker({
         const data: Availability = await availability({
           version,
           generation,
+          ...(rosterAt !== undefined ? { rosterAt } : {}),
           ...(meetingId ? { meetingId } : {}),
           ...(formId ? { formId } : {}),
           calendarId,
@@ -1370,6 +1437,7 @@ function TimePicker({
     attempt,
     version,
     generation,
+    rosterAt,
     meetingId,
     formId,
     calendarId,

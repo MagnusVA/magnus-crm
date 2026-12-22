@@ -24,6 +24,7 @@ import { sha256Hex, randomToken } from "../lib/secretBox";
 import { providerError, request, seal } from "./api";
 import { approved, roster, routeIssue } from "./catalog";
 import { createLock } from "./commands";
+import { rosterWindow } from "./rosterHistory";
 import { routeStillMatches } from "./routeHistory";
 import { CalvanaError } from "./client";
 import { parseCalvanaBooking } from "./events";
@@ -40,6 +41,7 @@ import {
 
 const meetingId = v.optional(v.id("meetings"));
 const guard = { version: v.number(), generation: v.number() };
+const selection = { ...guard, rosterAt: v.optional(v.number()) };
 const answers = v.array(
   v.object({ questionId: v.string(), value: v.union(v.string(), v.array(v.string()), v.boolean()) }),
 );
@@ -222,6 +224,7 @@ async function access(ctx: QueryCtx, actor: TenantUserResult, id?: Id<"meetings"
     view: {
       version: tenant.bookingProviderVersion ?? 0,
       generation: conn.generation,
+      rosterAt: conn.rosterAt,
       timezone: conn.timezone,
       forms,
       calendars,
@@ -242,9 +245,12 @@ export const options = query({
 type Authorized = NonNullable<Awaited<ReturnType<typeof access>>>;
 function check(
   input: Authorized | null,
-  args: { version: number; generation: number; calendarId?: string; formId?: string; hostMemberId?: string },
+  args: { version: number; generation: number; rosterAt?: number; calendarId?: string; formId?: string; hostMemberId?: string },
+  operation?: Command["operation"],
 ): asserts input is Authorized {
   if (!input || input.view.version !== args.version || input.conn.generation !== args.generation) changed();
+  // Only a new host or slot choice depends on the displayed roster.
+  if (operation !== "cancel" && operation !== "confirm" && args.rosterAt !== input.conn.rosterAt) changed();
   const { booking, forms, calendars } = input.view;
   const ids = booking ? [booking.calendarId] : forms.find((f) => f.id === args.formId)?.calendars;
   if (!ids || (booking && !booking.canEdit) || (args.calendarId && !ids.includes(args.calendarId))) changed();
@@ -267,7 +273,7 @@ function check(
 
 export const authorize = internalQuery({
   args: {
-    ...guard,
+    ...selection,
     meetingId,
     calendarId: v.optional(v.string()),
     formId: v.optional(v.string()),
@@ -282,7 +288,7 @@ export const authorize = internalQuery({
 });
 
 export const route = action({
-  args: { ...guard, formId: v.string(), answers, hostMemberId },
+  args: { ...selection, formId: v.string(), answers, hostMemberId },
   handler: async (ctx, { answers, ...args }): Promise<ReturnType<typeof parseCalvanaRoute>> => {
     await requireIdentity(ctx);
     const scope = await ctx.runQuery(internal.calvana.scheduling.authorize, args);
@@ -308,7 +314,7 @@ export const route = action({
 
 export const availability = action({
   args: {
-    ...guard,
+    ...selection,
     meetingId,
     formId: v.optional(v.string()),
     calendarId: v.string(),
@@ -462,7 +468,7 @@ async function verifySlot(
   }
 }
 
-const submission = { ...guard, requestId: v.string(), input: v.string() };
+const submission = { ...selection, requestId: v.string(), input: v.string() };
 const conflict = () =>
   new ConvexError("This booking is already being updated. Wait for the change to arrive.");
 // For edits, first verify the invitation we are about to change. Calvana
@@ -486,7 +492,7 @@ export const preflight = internalQuery({
     const scope = await access(ctx, actor, id);
     if (!scope) changed();
     const { hostId, calendarId } = prepare(input, scope);
-    check(scope, { ...args, hostMemberId: hostId, calendarId });
+    check(scope, { ...args, hostMemberId: hostId, calendarId }, input.operation);
     const meeting = await ctx.db.get("meetings", id);
     if (!meeting?.calvanaBookingId || meeting.tenantId !== actor.tenantId) changed();
     return { meeting, conn: scope.conn };
@@ -533,7 +539,7 @@ export const reserve = internalMutation({
       hostMemberId: hostId,
       calendarId,
       formId: input.operation === "create" ? input.formId : undefined,
-    });
+    }, operation);
     if (
       existing &&
       existing.generation !== scope.conn.generation &&
@@ -545,6 +551,12 @@ export const reserve = internalMutation({
       ctx, scope.conn, { calendarId: input.calendarId, formId: input.formId, hostId },
       existing.createdAt, existing.version,
     ))) changed();
+    if (existing && (operation === "reschedule" || operation === "change_host")) {
+      // Retrying the same request must respect its original host list,
+      // even if Calvana has since restored that list.
+      const history = await rosterWindow(ctx, scope.conn, calendarId, existing.createdAt);
+      if (!history || history.after || existing.calendarId !== calendarId || existing.hostId !== hostId) changed();
+    }
     const lock = await sha256Hex(tenantId + ":" + prepared.lock);
     const earlier = await ctx.db
       .query("bookingCommands")
