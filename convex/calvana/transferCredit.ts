@@ -26,29 +26,25 @@ export async function lastCalvanaTransfer(
         row.revision <= cursor.applied ||
         (row.type !== "booking.host_changed" && row.type !== "booking.restored")) return;
   }
-  // Apply the bound to this slot's transfer history only. A move and
-  // unrelated invitation updates must not evict an earlier handoff.
+  // Read one meeting in occurrence order. Bound the full range before
+  // filtering so a partial history can never authorize a marker repair.
   const budget = createLiveReadState();
-  const legs: Doc<"domainEvents">[] = [];
+  const events = await readLiveQueryRows(ctx.db.query("domainEvents")
+    .withIndex("by_tenantId_and_entityType_and_entityId_and_occurredAt", (q) =>
+      q.eq("tenantId", tenantId).eq("entityType", "meeting").eq("entityId", m._id)), 256, budget);
+  if (events.capped) return;
+  const legs = events.rows.filter((e) => e.eventType === "meeting.reassigned" || e.eventType === "meeting.restored");
+  if (!legs.length || legs.length > 50) return;
   const changes: Doc<"calvanaReceipts">[] = [];
-  for (const [eventType, type] of [
-    ["meeting.reassigned", "booking.host_changed"],
-    ["meeting.restored", "booking.restored"],
-  ] as const) {
-    const events = await readLiveQueryRows(ctx.db.query("domainEvents")
-      .withIndex("by_tenantId_and_entityType_and_entityId_and_eventType", (q) =>
-        q.eq("tenantId", tenantId).eq("entityType", "meeting").eq("entityId", m._id)
-          .eq("eventType", eventType)), 50 - legs.length, budget);
-    if (events.capped) return;
+  for (const type of ["booking.host_changed", "booking.restored"] as const) {
     const applied = await readLiveQueryRows(ctx.db.query("calvanaReceipts")
       .withIndex("by_tenantId_and_meetingId_and_state_and_type", (q) =>
         q.eq("tenantId", tenantId).eq("meetingId", m._id).eq("state", "applied")
           .eq("type", type)), 50 - changes.length, budget);
-    if (applied.capped || events.rows.length !== applied.rows.length) return;
-    legs.push(...events.rows);
+    if (applied.capped) return;
     changes.push(...applied.rows);
   }
-  legs.sort((a, b) => a.occurredAt - b.occurredAt);
+  if (changes.length !== legs.length) return;
   changes.sort((a, b) => a.revision - b.revision);
   const participants = new Set([booked]);
   let current = booked;
