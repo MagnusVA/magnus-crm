@@ -16,6 +16,7 @@ import { contactAnswers, contactHold, heldFormMismatch, originalHandleQuestion }
 import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking } from "./events";
 import { objectState, originalNeedsReview } from "./inbox";
 import { reviewPerson as personReviewReason } from "./inboxQueue";
+import { originalInvitations } from "./originalInvitations";
 import { outsideInitialWindow } from "./routeHistory";
 import { repairContext, snapshotHash } from "./sync";
 
@@ -225,9 +226,10 @@ async function context(ctx: QueryCtx, args: ObjectType<typeof check>) {
   let instagram = invalid ? undefined : args.instagram;
   let contactEvidence;
   let links: Links | undefined;
+  let prospect: Doc<"calvanaObjects"> | null = null;
   if (args.submitted) {
     if (!contactHold(row) || !row.body || args.digest !== await sha256Hex(row.body)) throw changed();
-    const prospect = args.prospectId ? await objectState(ctx, conn.tenantId, args.prospectId) : null;
+    prospect = args.prospectId ? await objectState(ctx, conn.tenantId, args.prospectId) : null;
     if (prospect && prospect.workspaceId !== conn.workspaceId) throw changed();
     const issues: string[] = [];
     if (submission?.deleted) issues.push("The original form submission was deleted in Calvana.");
@@ -291,8 +293,12 @@ async function context(ctx: QueryCtx, args: ObjectType<typeof check>) {
     submission.observed !== submission.applied ? "Magnus has not finished processing this form." :
     invalid ? "The saved form still differs from the original invitation." :
     "The saved form shows no conflicting references now. The earlier hold did not record which field differed.";
+  const invitations = args.submitted && row.reason === "phone_match_new_email" && active &&
+    conn.verifiedAt && conn.approvedAt && !conn.error && !stale && !existing
+    ? await originalInvitations(ctx, conn, row, people, obj, invalid ? null : submission, prospect)
+    : undefined;
   return {
-    canCheckFormHistory, formHistoryStatus,
+    canCheckFormHistory, formHistoryStatus, originalInvitations: invitations,
     ...people, contactEvidence, reviewPerson: active && needsPerson,
     rosterAt: conn.rosterAt, proposalRosterAt: row.proposalRosterAt,
     instagram,

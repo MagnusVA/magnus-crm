@@ -26,6 +26,34 @@ function appointmentTime(at: number | undefined, zone: string) {
   }).format(at) : "Time unavailable";
 }
 
+type OriginalInvitations = NonNullable<Details["originalInvitations"]>;
+const MATCH = { same: "Same", different: "Different", unknown: "Can’t compare" };
+const UNAVAILABLE = {
+  calvana: "Magnus couldn’t verify the original Calvana booking and its form history.",
+  candidate: "Magnus couldn’t identify a single earlier Calendly call for this phone match.",
+  calendly: "Magnus couldn’t verify the earlier Calendly invitation. Original records may expire after 30 days.",
+};
+
+function InvitationComparison({ value }: { value: OriginalInvitations }) {
+  return (
+    <section className="grid gap-1" aria-labelledby="original-invitations">
+      <h3 id="original-invitations" className={LABEL}>Original invitations</h3>
+      {value.status === "unavailable" ? <p className="text-muted-foreground">{UNAVAILABLE[value.reason]}</p> : <>
+        <p className="text-sm">How the original Calvana booking compares with the earlier Calendly invitation</p>
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 [&>dt]:text-muted-foreground">
+          <dt>Full name</dt><dd>{MATCH[value.name]}</dd>
+          <dt>Contact email</dt><dd>{value.email === "username" ? "Same text before @, different domains" : MATCH[value.email]}</dd>
+          <dt>Phone</dt><dd>{MATCH[value.phone]}{value.phone !== "unknown" && value.phoneSource && (value.phoneSource === "answer" ? " · Calendly form answer" : " · Calendly text reminder number")}</dd>
+        </dl>
+        {value.profileName !== "unknown" && <p className="text-sm">{value.profileName === "same"
+          ? "The Magnus profile name matches the name on the Calendly invitation."
+          : "The Magnus profile name differs from the name on the Calendly invitation."}</p>}
+        <p className="text-xs text-muted-foreground">Calvana uses the contact’s email. These original details exclude later changes and can’t confirm who booked on their own.</p>
+      </>}
+    </section>
+  );
+}
+
 function Evidence({ info, zone }: { info: Details; zone: string }) {
   const duplicate = info.matches.some((person) => person.calls.some((call) => call.sameTime && !call.linked));
   return (
@@ -81,6 +109,7 @@ function Evidence({ info, zone }: { info: Details; zone: string }) {
           {info.partial ? "Some records are omitted. " : ""}Check recent deals for the same call. These suggestions don’t link records.
         </p>}
       </section>
+      {info.originalInvitations && <InvitationComparison value={info.originalInvitations} />}
     </>
   );
 }
