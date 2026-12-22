@@ -130,6 +130,37 @@ async function lists(read: Read, onFailure?: (error: unknown) => void) {
   return [members.value, calendars.value, forms.value] as const;
 }
 
+function formSnapshot(f: z.infer<typeof form>): Catalog["forms"][number] {
+  const prefills = new Set(
+    f.questions.flatMap((q) => (q.prefill_key ? [q.prefill_key.toLowerCase()] : [])),
+  );
+  return {
+    id: f.id,
+    name: f.name,
+    live: f.live,
+    url: hostedLink(f.booking_link, prefills),
+    calendars: f.calendar_ids.sort(),
+    updatedAt: f.updated_at,
+    questions: f.questions.map((q) => ({
+      id: q.id,
+      text: q.text,
+      type: q.type,
+      required: q.required,
+      options: q.options,
+      contact: q.contact_field,
+    })),
+  };
+}
+
+export async function readCatalogForms(read: Read, snapshot: Catalog) {
+  const forms = (await pages(read, "/forms", form)).map(formSnapshot);
+  return boundedCatalog({ ...snapshot, forms }).forms;
+}
+
+export function supportedAssignment(assignment?: string) {
+  return assignment === "round_robin" || assignment === "capacity_weighted" || assignment === "priority";
+}
+
 export async function readCatalog(read: Read, onFailure?: (error: unknown) => void): Promise<Catalog> {
   const [members, calendars, forms] = await lists(read, onFailure);
   const snapshot: Catalog = {
@@ -142,28 +173,12 @@ export async function readCatalog(read: Read, onFailure?: (error: unknown) => vo
       pickable: m.pickable,
     })),
     calendars: calendars.map(calendarSnapshot),
-    forms: forms.map((f) => {
-      const prefills = new Set(
-        f.questions.flatMap((q) => (q.prefill_key ? [q.prefill_key.toLowerCase()] : [])),
-      );
-      return {
-        id: f.id,
-        name: f.name,
-        live: f.live,
-        url: hostedLink(f.booking_link, prefills),
-        calendars: f.calendar_ids.sort(),
-        updatedAt: f.updated_at,
-        questions: f.questions.map((q) => ({
-          id: q.id,
-          text: q.text,
-          type: q.type,
-          required: q.required,
-          options: q.options,
-          contact: q.contact_field,
-        })),
-      };
-    }),
+    forms: forms.map(formSnapshot),
   };
+  return boundedCatalog(snapshot);
+}
+
+function boundedCatalog(snapshot: Catalog) {
   if (new TextEncoder().encode(JSON.stringify(snapshot)).byteLength > 580_000) {
     throw new ConvexError("The Calvana catalog exceeds the workspace setup limit.");
   }
