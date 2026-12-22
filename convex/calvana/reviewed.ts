@@ -249,7 +249,7 @@ export async function otherAppointments(
 
 async function qualification(ctx: QueryCtx, deal: Deal, handle: string, before: number,
   canceled?: Doc<"meetings">) {
-  const { tenantId, leadId } = deal;
+  const { tenantId } = deal;
   if (deal.source !== "slack_qualified" || deal.createdAt >= before || deal._creationTime >= before) return checkSlack;
   if (deal.paymentReceivedAt || deal.potentialDuplicateLeadId || deal.nextMeetingId || deal.soldProgramId ||
       await hasPayment(ctx, deal._id) || await hasPendingWork(ctx, deal._id)) return checkHistory;
@@ -270,7 +270,16 @@ async function qualification(ctx: QueryCtx, deal: Deal, handle: string, before: 
         closers[0].source.userId !== canceled.assignedCloserId)
       return "Magnus couldn’t verify the original closer’s credit on the canceled call.";
   }
-  const setters = credit.rows.filter((r) => r.role === "setter");
+  return setterQualification(ctx, deal, handle, before, credit.rows);
+}
+
+// Both the original booking check and a review of a superseded schedule
+// copy must identify exactly the qualification that earned the setter credit.
+export async function setterQualification(
+  ctx: QueryCtx, deal: Deal, handle: string, before: number, rows: Doc<"dealAttributions">[],
+) {
+  const { tenantId, leadId } = deal;
+  const setters = rows.filter((r) => r.role === "setter");
   const source = setters[0]?.source;
   if (setters.length !== 1 || source?.kind !== "slack_qualification") return checkSlack;
   // Duplicate Slack submissions leave an audit event on the original
@@ -284,7 +293,7 @@ async function qualification(ctx: QueryCtx, deal: Deal, handle: string, before: 
       event.submittedAt >= before || event._creationTime >= before || !deal.qualifiedBy ||
       event.slackUserId !== source.slackUserId || event.slackUserId !== deal.qualifiedBy.slackUserId ||
       event.slackTeamId !== deal.qualifiedBy.slackTeamId || event.submittedAt !== deal.qualifiedBy.submittedAt) return checkSlack;
-  return { event, events: events.rows, credit: credit.rows };
+  return { event, events: events.rows, credit: rows };
 }
 
 // An old loss may corroborate a person's identity, never serve as the

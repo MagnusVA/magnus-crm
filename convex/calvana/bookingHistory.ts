@@ -153,7 +153,7 @@ export function sameHandle(value: unknown, text: unknown) {
 
 // Only fixed descriptions may leave the comparison. In particular, never
 // include a parser error, question label, submitted value or handle.
-function answerIssue(raw: unknown, booking: BookingEvent["booking"], handleQuestion?: string) {
+export function answerIssue(raw: unknown, booking: BookingEvent["booking"], handleQuestion?: string) {
   const parsed = answers.safeParse(raw);
   if (!parsed.success) {
     const [index, field] = parsed.error.issues[0]?.path ?? [];
