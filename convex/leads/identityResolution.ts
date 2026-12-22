@@ -24,6 +24,7 @@ import {
   syncLeadStageEntries,
 } from "../lib/leadLifecycle";
 import { reportError } from "../lib/observability/log";
+import { mergedLeadIds, MERGED_SOURCE_LIMIT } from "../lib/mergedLeads";
 import type { LifecycleEvidence } from "./lifecycle";
 import { buildLeadSearchText } from "./searchTextBuilder";
 
@@ -497,7 +498,11 @@ async function syncSubmittedIdentifiersForExistingLead(
 
 // Keep matching separate from identifier and lifecycle writes. In particular,
 // reviewers must see the same normalized handles and prior phone decisions.
-async function findLeadMatch(ctx: QueryCtx, args: ResolveLeadIdentityArgs) {
+async function findLeadMatch(
+  ctx: QueryCtx,
+  args: Pick<ResolveLeadIdentityArgs, "tenantId" | "email" | "phone" | "socialHandle" | "fullName" | "deliveryId"> &
+    { identifierSource: IdentifierSource | "calvana_form" },
+) {
   const normalizedEmail = args.email ? normalizeEmail(args.email) : undefined;
   // A placeholder email (email@gmail.com) never decides identity: it is not
   // looked up, not stored as an identifier, and never becomes the lead's email.
@@ -534,6 +539,7 @@ async function findLeadMatch(ctx: QueryCtx, args: ResolveLeadIdentityArgs) {
     if (lead) matches.push({ lead, via: "phone" });
   }
   const isBooking = args.identifierSource === "calendly_booking" || args.identifierSource === "calvana_booking";
+  const checkConflicts = isBooking || args.identifierSource === "calvana_form";
   const booking: BookingIdentifiers = {
     ...(args.fullName?.trim() && { name: args.fullName.trim() }),
     ...(identityEmail && { email: identityEmail }),
@@ -572,7 +578,7 @@ async function findLeadMatch(ctx: QueryCtx, args: ResolveLeadIdentityArgs) {
     }
   }
   let conflicts: IdentityConflict[] | undefined;
-  if (isBooking && new Set(matches.map(m => m.lead._id)).size > 1) {
+  if (checkConflicts && new Set(matches.map(m => m.lead._id)).size > 1) {
     // The social handle (the Instagram username on the Calendly form) decides.
     // Setters and DM closers book calls for the people they talk to, and may
     // type someone else's email or phone; the handle is the one the person
@@ -590,7 +596,7 @@ async function findLeadMatch(ctx: QueryCtx, args: ResolveLeadIdentityArgs) {
   }
   const match = matches[0];
   if (match) {
-    if (isBooking && normalizedEmail && match.lead.email && normalizeEmail(match.lead.email) !== normalizedEmail) {
+    if (checkConflicts && normalizedEmail && match.lead.email && normalizeEmail(match.lead.email) !== normalizedEmail) {
       // The canonical email is never changed here. All matches point at one
       // lead (checked above), so an email match means the email is already
       // one of this lead's known emails. Otherwise the email belongs to no
@@ -624,6 +630,74 @@ async function findLeadMatch(ctx: QueryCtx, args: ResolveLeadIdentityArgs) {
     }
   }
   return { match, conflicts, booking, withholdPhone, identityEmail, normalizedEmail, normalizedPhone, normalizedSocialHandle };
+}
+
+async function priorFormEmailOwner(ctx: QueryCtx, answer: Doc<"bookingIdentityDecisions">) {
+  const { tenantId, email } = answer;
+  if (!email) return;
+  let id = answer.priorEmailOwnerId;
+  if (!id) {
+    // Before owner snapshots, a two-person review recorded the existing
+    // email owner separately from the person whose phone was in dispute.
+    const review = await ctx.db.get("bookingReviews", answer.reviewId);
+    if (review?.tenantId === tenantId && "deliveryId" in review && review.kind === "held" &&
+        review.resolution === "kept_separate" && review.booking.email === email &&
+        answer.decision === "different_person" && review._creationTime < answer._creationTime) {
+      const matches = review.conflicts.filter(c => c.via === "email");
+      if (matches.length === 1) id = matches[0].leadId;
+    }
+  }
+  if (!id) {
+    const prior = await ctx.db.query("leadIdentifiers")
+      .withIndex("by_tenantId_and_type_and_value", q => q.eq("tenantId", tenantId)
+        .eq("type", "email").eq("value", email).lt("_creationTime", answer._creationTime))
+      .first();
+    id = prior?.leadId;
+  }
+  const owner = id && await ctx.db.get("leads", id);
+  if (owner?.tenantId === tenantId) return (await followMergeChain(ctx, owner))?._id;
+}
+
+/** Form activity can use an existing contact, but can't use a booking decision. */
+export async function findCalvanaFormLead(
+  ctx: QueryCtx,
+  { tenantId, email, phone, fullName }: Pick<ResolveLeadIdentityArgs, "tenantId" | "email" | "phone" | "fullName">,
+) {
+  const { match, identityEmail } = await findLeadMatch(ctx, {
+    tenantId, email, phone, fullName, identifierSource: "calvana_form",
+  });
+  if (!match || !identityEmail) return match?.lead._id;
+
+  if (match.via === "phone") {
+    // Only an exclusion about this person can veto an independent phone
+    // match. The merge log preserves earlier owners beyond the pointer walk.
+    const any = await ctx.db.query("bookingIdentityDecisions")
+      .withIndex("by_tenantId_and_email_and_leadId", q => q.eq("tenantId", tenantId).eq("email", identityEmail))
+      .first();
+    if (!any) return match.lead._id;
+    const ids = await mergedLeadIds(ctx, tenantId, match.lead._id);
+    if (ids.length >= MERGED_SOURCE_LIMIT) blockBooking("identity_conflict");
+    for (const id of ids) {
+      const decisions = await ctx.db.query("bookingIdentityDecisions")
+        .withIndex("by_tenantId_and_email_and_leadId", q => q.eq("tenantId", tenantId)
+          .eq("email", identityEmail).eq("leadId", id)).take(2);
+      if (decisions.length > 1 || decisions[0]?.decision === "different_person") blockBooking("identity_conflict");
+    }
+    return match.lead._id;
+  }
+
+  // After a booking applies, its answer can also match through the new
+  // person's primary email or an alternate email on the original person.
+  // The earliest answer sets the cutoff for independent ownership.
+  const answers = await ctx.db.query("bookingIdentityDecisions")
+    .withIndex("by_tenantId_and_email_and_leadId", q => q.eq("tenantId", tenantId).eq("email", identityEmail))
+    .take(IDENTITY_ANSWER_LIMIT + 1);
+  if (answers.length > IDENTITY_ANSWER_LIMIT) blockBooking("identity_conflict");
+  if (answers.length) {
+    const first = answers.reduce((a, b) => a._creationTime < b._creationTime ? a : b);
+    if (await priorFormEmailOwner(ctx, first) !== match.lead._id) blockBooking("identity_conflict");
+  }
+  return match.lead._id;
 }
 
 /** Read-only counterpart of resolving a booking that would create a booked person. */

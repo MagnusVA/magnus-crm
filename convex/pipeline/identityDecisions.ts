@@ -143,6 +143,26 @@ async function emailHeldByAnother(
   return false;
 }
 
+// A later merge recreates identifiers and a primary email may have no
+// identifier at all. Capture the owner before retry can change either.
+async function priorEmailOwner(ctx: QueryCtx, tenantId: Id<"tenants">, email: string) {
+  const [primary, identifiers] = await Promise.all([
+    ctx.db.query("leads").withIndex("by_tenantId_and_email", q =>
+      q.eq("tenantId", tenantId).eq("email", email)).take(17),
+    ctx.db.query("leadIdentifiers").withIndex("by_tenantId_and_type_and_value", q =>
+      q.eq("tenantId", tenantId).eq("type", "email").eq("value", email)).take(17),
+  ]);
+  if (primary.length > 16 || identifiers.length > 16) return;
+  const ids = new Set([...primary.map(p => p._id), ...identifiers.map(i => i.leadId)]);
+  let owner: Id<"leads"> | undefined;
+  for (const id of ids) {
+    const person = await currentPerson(ctx, tenantId, id);
+    if (!person || (owner && owner !== person._id)) return;
+    owner = person._id;
+  }
+  return owner;
+}
+
 /**
  * Stores an answer about the booking's email and a person: one per email and
  * person, or per delivery when the email is a placeholder. The same answer
@@ -183,7 +203,8 @@ async function recordAnswer(
   }
   await ctx.db.insert("bookingIdentityDecisions", {
     tenantId: review.tenantId,
-    ...(email ? { email } : { deliveryId: review.deliveryId }),
+    ...(email ? { email, priorEmailOwnerId: await priorEmailOwner(ctx, review.tenantId, email) }
+      : { deliveryId: review.deliveryId }),
     leadId,
     decision,
     reviewId: review._id,
