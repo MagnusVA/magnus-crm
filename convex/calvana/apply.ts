@@ -18,7 +18,7 @@ import { book, evidence, hold, mappedHost, safeTags, type ContactAnswer, type Or
 import { carriedReview } from "./trackedCredit";
 import { waitingForRoster } from "./rosterHistory";
 import { contact, parseCalvanaEvent, repeatedContactEmail, type CalvanaEvent } from "./events";
-import { resolveExistingLeadIdentity } from "../leads/identityResolution";
+import { findCalvanaFormLead } from "../leads/identityResolution";
 import { assertContactMatches } from "./contacts";
 import { objectState, retainedCreation } from "./inbox";
 import { canonical, predatesImport } from "./cancellation";
@@ -429,18 +429,15 @@ async function applyActivity(
       (details.email || details.phone) &&
       !(await objectState(ctx, conn.tenantId, prospectId))?.spam
     ) {
-      const linked = await resolveExistingLeadIdentity(ctx, {
+      const linked = await findCalvanaFormLead(ctx, {
         tenantId: conn.tenantId,
         email: details.email,
         phone: details.phone,
         fullName: details.name,
-        identifierSource: "calvana_booking",
-        createdAt: submittedAt,
       });
       if (linked) {
-        if (linked.conflicts?.length || (leadId && linked.leadId !== leadId))
-          hold("Review conflicting form identifiers.");
-        leadId = linked.leadId;
+        if (leadId && linked !== leadId) hold("Review conflicting form identifiers.");
+        leadId = linked;
         await emitDomainEvent(ctx, {
           tenantId: conn.tenantId,
           entityType: "lead",

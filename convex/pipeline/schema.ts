@@ -122,6 +122,9 @@ export const pipelineTables = {
     deliveryId: v.optional(v.id("webhookDeliveries")),
     leadId: v.id("leads"),
     decision: v.union(v.literal("same_person"), v.literal("different_person")),
+    // The independent email match, if any, before this decision could
+    // create an email identifier. Kept through later person merges.
+    priorEmailOwnerId: v.optional(v.id("leads")),
     reviewId: v.id("bookingReviews"),
     decidedByUserId: v.id("users"),
     decidedAt: v.number(),

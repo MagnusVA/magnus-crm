@@ -3630,6 +3630,186 @@ it("records one form touch on an existing person and holds a conflicting booking
   expect(state.credits.filter((c) => c.role === "dm_closer")).toHaveLength(1);
 });
 
+async function unbookedFormFixture(twoOwners = false) {
+  const h = await harness();
+  const phone = "+12025551000";
+  const prospect = { ...booking.prospect, phone };
+  const { leadId } = await h.t.run(async (ctx) => {
+    await ctx.db.patch("tenants", h.tenantId, { bookingProviderVersion: 1 });
+    await ctx.db.insert("bookingProviderChanges", {
+      tenantId: h.tenantId, userId: h.adminId, version: 1, reason: "switch",
+      previous: "calendly", selected: "calvana", paused: false, changedAt: now - 500,
+    });
+    return resolveLeadIdentity(ctx, {
+      tenantId: h.tenantId, email: "phone-owner@example.org", phone, fullName: "Phone owner",
+      identifierSource: "manual_entry", createIdentifiers: true, createdAt: now - 2000,
+      initialLifecycle: { stage: "qualified", at: now - 2000 },
+    });
+  });
+  const newContact = (email?: string, phone?: string) => h.t.run((ctx) => resolveLeadIdentity(ctx, {
+    tenantId: h.tenantId, email, phone, fullName: "Another contact",
+    identifierSource: "manual_entry", createIdentifiers: true, createdAt: now,
+    initialLifecycle: { stage: "qualified", at: now },
+  }));
+  const setEmail = (id: Id<"leads">, email: string) => h.admin.mutation(api.leads.mutations.updateLead, { leadId: id, email });
+  const owner = twoOwners ? await newContact("previous@example.org") : undefined;
+  if (owner) await setEmail(owner.leadId, prospect.email);
+  const payload = { ...bookingPayload("identity-review", prospect.email), text_reminder_number: phone };
+  const rawEventId = (await h.t.mutation(internal.webhooks.calendlyMutations.persistRawEvent, {
+    tenantId: h.tenantId, calendlyEventUri: payload.uri, eventType: "invitee.created",
+    payload: JSON.stringify({ created_at: iso(now - 1000), payload }),
+  }))!;
+  await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId });
+  const [review] = await h.t.run(({ db }) => db.query("bookingReviews").take(2));
+  const sub = {
+    object: "submission", id: "sub_unbooked", status: "partial", booking_id: null,
+    form: booking.form, prospect, routed_calendar: booking.calendar, qualified: true,
+    created_at: iso(now + 500),
+  };
+  if (owner) {
+    expect(review).toMatchObject({ kind: "held", booking: { email: prospect.email, phone } });
+  } else {
+    expect(review).toMatchObject({
+      tenantId: h.tenantId, kind: "identity_check", reason: "phone_match_new_email",
+      conflicts: [{ leadId, via: "phone" }], booking: { email: prospect.email, phone },
+    });
+  }
+  const decide = (decision: "same_person" | "different_person") =>
+    h.admin.mutation(api.pipeline.identityDecisions.decideIdentityCheck, { reviewId: review._id, decision });
+  return { h, leadId, prospect, sub, review, decide, newContact, setEmail, owner };
+}
+
+it.each(["same_person", "different_person"] as const)(
+  "checks an unbooked Calvana form independently of a Calendly identity answer (%s)", async (decision) => {
+    const { h, leadId, prospect, sub, decide, newContact } = await unbookedFormFixture();
+    await decide(decision);
+    // The answer is persisted before the queued Calendly retry can claim the email.
+    const leadState = () => h.t.run(async ({ db }) => ({
+      leads: await db.query("leads").take(5),
+      identifiers: await db.query("leadIdentifiers").take(10),
+    }));
+    const before = await leadState();
+    const raw = delivery("submission.abandoned", 1, sub);
+    const receipt = await h.apply(raw);
+    const afterForm = await leadState();
+    const formState = await h.state();
+    const { form, touches } = await h.t.run(async (ctx) => ({
+      form: await objectState(ctx, h.tenantId, sub.id),
+      touches: (await ctx.db.query("domainEvents").take(25)).filter((event) => event.eventType === "lead.calvana_form"),
+    }));
+
+    const booked = await h.apply(delivery("booking.created", 2, { ...booking, prospect }));
+    expect(booked).toMatchObject({ state: "applied" });
+    const { deals, leads } = await h.state();
+    const person = leads.find((lead) => lead._id === deals[0]?.leadId);
+    if (decision === "same_person") {
+      expect(person?._id).toBe(leadId);
+    } else {
+      expect(person).toMatchObject({ email: prospect.email });
+      expect(person?._id).not.toBe(leadId);
+      expect(person?.phone).toBeUndefined();
+    }
+
+    // Once the booking has applied, the same address can match directly
+    // through an alternate identifier or the new person's primary email.
+    const fresh = { ...sub, id: "sub_after_booking", prospect: { ...booking.prospect, id: "pro_other" } };
+    const later = await h.apply(delivery("submission.created", 3, fresh));
+    expect(later).toMatchObject({ state: "held", reason: "identity_conflict", body: expect.any(String) });
+    const latest = await h.t.run(async ({ db }) => (await db.query("domainEvents").take(50))
+      .filter((event) => event.eventType === "lead.calvana_form"));
+    expect(latest).toEqual([]);
+
+    expect(receipt).toMatchObject({ state: "held", reason: "phone_match_new_email", body: expect.any(String) });
+    expect(await open({ tenantId: h.tenantId, workspaceId }, `event:${receipt!.eventId}`, receipt!.body!)).toBe(raw);
+    expect(afterForm).toEqual(before);
+    expect(formState).toMatchObject({ credits: [], meetings: [], deals: [] });
+    expect(form).toMatchObject({ observed: 1, applied: -1 });
+    expect(form?.leadId).toBeUndefined();
+    expect(form?.recoveryAt).toBeUndefined();
+    expect(touches).toEqual([]);
+
+    const survivor = await newContact("survivor@example.org");
+    await h.admin.mutation(api.leads.merge.mergeLead, { sourceLeadId: person!._id, targetLeadId: survivor.leadId });
+    expect(await h.apply(delivery("submission.created", 4, { ...fresh, id: "sub_after_merge" })))
+      .toMatchObject({ state: "held", reason: "identity_conflict" });
+  },
+);
+
+it("holds an unbooked Calvana form when the phone owner has no primary email but was ruled out", async () => {
+  const { h, sub, leadId, decide } = await unbookedFormFixture();
+  await decide("different_person");
+  await h.t.run(({ db }) => db.patch("leads", leadId, { email: undefined }));
+  expect(await h.apply(delivery("submission.created", 1, sub)))
+    .toMatchObject({ state: "held", reason: "identity_conflict", body: expect.any(String) });
+  expect((await h.t.run((ctx) => objectState(ctx, h.tenantId, sub.id)))?.leadId).toBeUndefined();
+});
+
+it("keeps a phone exclusion on an unbooked Calvana form through repeated merges", async () => {
+  const { h, sub, leadId, decide, newContact } = await unbookedFormFixture();
+  await decide("different_person");
+  await h.t.run(({ db }) => db.patch("leads", leadId, { email: undefined }));
+  let survivor = leadId;
+  for (let i = 0; i < 9; i++) {
+    const next = await newContact(undefined, "+1202555110" + i);
+    await h.admin.mutation(api.leads.merge.mergeLead, { sourceLeadId: survivor, targetLeadId: next.leadId });
+    survivor = next.leadId;
+  }
+  expect(await h.apply(delivery("submission.created", 1, sub)))
+    .toMatchObject({ state: "held", reason: "identity_conflict", body: expect.any(String) });
+  expect((await h.t.run((ctx) => objectState(ctx, h.tenantId, sub.id)))?.leadId).toBeUndefined();
+});
+
+it("keeps an independent phone match on an unbooked Calvana form with many unrelated decisions", async () => {
+  const { h, sub, prospect, review, decide, newContact } = await unbookedFormFixture();
+  await decide("different_person");
+  for (let i = 0; i < 16; i++) {
+    const { leadId } = await newContact("other-" + i + "@example.org");
+    await h.t.run(({ db }) => db.insert("bookingIdentityDecisions", {
+      tenantId: h.tenantId, email: prospect.email, leadId, decision: "different_person",
+      reviewId: review._id, decidedByUserId: h.adminId, decidedAt: now,
+    }));
+  }
+  const phone = "+12025551099";
+  const matched = await newContact(undefined, phone);
+  expect(await h.apply(delivery("submission.created", 1, { ...sub, prospect: { ...prospect, phone } })))
+    .toMatchObject({ state: "applied" });
+  expect((await h.t.run((ctx) => objectState(ctx, h.tenantId, sub.id)))?.leadId).toBe(matched.leadId);
+});
+
+it.each(["primary", "identifier", "merged alternate", "two merges", "earlier review", "other phone"] as const)(
+  "preserves an independent match on an unbooked Calvana form (%s)", async (source) => {
+    const { h, sub, prospect, review, decide, newContact, setEmail, owner } = await unbookedFormFixture(source === "earlier review");
+    const phone = "+12025551099";
+    const matched = owner ?? (source === "other phone" ? await newContact(undefined, phone)
+      : await newContact(source === "primary" ? "previous@example.org" : prospect.email));
+    if (source === "primary") await setEmail(matched.leadId, prospect.email);
+    if (source === "merged alternate") await setEmail(matched.leadId, "primary@example.org");
+    let expected = matched.leadId;
+    if (source === "two merges") {
+      const intermediate = await newContact("intermediate@example.org");
+      await h.admin.mutation(api.leads.merge.mergeLead, { sourceLeadId: expected, targetLeadId: intermediate.leadId });
+      expected = intermediate.leadId;
+    }
+    if (owner) {
+      await h.admin.mutation(api.pipeline.bookingReviews.keepSeparate, { reviewId: review._id, bookForEmailOwner: true });
+      // A decision made before the independent owner was saved explicitly.
+      const [answer] = await h.t.run(({ db }) => db.query("bookingIdentityDecisions").take(1));
+      await h.t.run(({ db }) => db.patch("bookingIdentityDecisions", answer._id, { priorEmailOwnerId: undefined }));
+    } else {
+      await decide("different_person");
+    }
+    if (source === "merged alternate" || source === "two merges") {
+      const survivor = await newContact("survivor@example.org");
+      await h.admin.mutation(api.leads.merge.mergeLead, { sourceLeadId: expected, targetLeadId: survivor.leadId });
+      expected = survivor.leadId;
+    }
+    const contact = source === "other phone" ? { ...booking.prospect, phone } : booking.prospect;
+    expect(await h.apply(delivery("submission.created", 1, { ...sub, prospect: contact })))
+      .toMatchObject({ state: "applied" });
+    expect((await h.t.run((ctx) => objectState(ctx, h.tenantId, sub.id)))?.leadId).toBe(expected);
+  },
+);
+
 async function rosterHistoryFixture(singleHost = true) {
   const h = await harness({ singleHost });
   const calendarId = booking.calendar.id;
