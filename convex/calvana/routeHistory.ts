@@ -4,6 +4,7 @@ import { issuedWhileSelected } from "../lib/bookingProvider";
 import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
 import type { OriginalProof } from "./bookingHistory";
 import { expectedRouteDigest } from "./legacyRoute";
+import { effectiveHosts, explainsPoolChange, rosterWindow, samePool, uncertainRoster } from "./rosterHistory";
 import type { Mappings } from "./schema";
 import { reviewTrackedCredit } from "./trackedCredit";
 
@@ -79,6 +80,26 @@ export function setupAt(ctx: Reader, conn: Connection, at: number, version?: num
   ).order("desc").first();
 }
 
+// An admin can save the cached catalog again between the last good poll
+// and discovery of drift. The cutoff applies to every earlier approval.
+export function cutoffAt(ctx: Reader, conn: Connection, at: number) {
+  return ctx.db.query("bookingProviderChanges").withIndex("by_tenantId_and_invalidatedAt", (q) =>
+    q.eq("tenantId", conn.tenantId).gt("invalidatedAt", undefined).lte("invalidatedAt", at),
+  ).order("desc").first();
+}
+
+// A review can confirm a missing program or a person. It cannot establish
+// historical membership from a later list, even for an unlinked snapshot.
+export async function rosterAllowsOriginal(ctx: Reader, conn: Connection, calendarId: string, hostId: string, at: number) {
+  const window = await rosterWindow(ctx, conn, calendarId, at);
+  if (!window) return false;
+  if (!window.before && !window.after) return true;
+  const [setup, cutoff] = await Promise.all([setupAt(ctx, conn, at), cutoffAt(ctx, conn, at)]);
+  return !!setup && (!cutoff || cutoff.version < setup.version) &&
+    setup.changedAt < at && setup.routes?.workspaceId === conn.workspaceId &&
+    !!effectiveHosts(setup, calendarId, window.before)?.includes(hostId);
+}
+
 function sameIds(a: string[], b: string[]) {
   return a.length === b.length && a.every((id) => b.includes(id));
 }
@@ -119,8 +140,7 @@ async function assignmentHistory(
     at ? setupAt(ctx, conn, bookedAt, at) : ctx.db.query("bookingProviderChanges")
       .withIndex("by_tenantId_and_reason_and_changedAt", (q) =>
         q.eq("tenantId", tenantId).eq("reason", "setup").lt("changedAt", receivedAt)).order("desc").first(),
-    ctx.db.query("bookingProviderChanges").withIndex("by_tenantId_and_invalidatedAt", (q) =>
-      q.eq("tenantId", tenantId).gt("invalidatedAt", undefined).lte("invalidatedAt", bookedAt)).order("desc").first(),
+    cutoffAt(ctx, conn, bookedAt),
   ]);
   if (at !== undefined && (at < (inserted?.version ?? 0) || (at > 0 && !proposalChange)))
     return "The saved proposal refers to an inconsistent Calvana setup version.";
@@ -218,15 +238,16 @@ async function legacyAssignment(
       continue;
     }
     const edges = row.routes.forms.filter((f) => f.id === form.formId);
-    const pools = row.routes.calendars.filter((c) => c.id === calendarId);
+    const window = row === latest ? await rosterWindow(ctx, conn, calendarId, Date.now()) : {};
+    const hosts = window && effectiveHosts(row, calendarId, window.before);
     if (row.routes.workspaceId !== conn.workspaceId || edges.length !== 1 ||
         new Set(edges[0].calendars).size !== edges[0].calendars.length || !edges[0].calendars.includes(calendarId))
       return "A saved review setup doesn’t confirm the original form and calendar.";
-    if (pools.length !== 1 || !pools[0].hosts.includes(hostId) || new Set(pools[0].hosts).size !== pools[0].hosts.length ||
-        (mapped.programId === null && pools[0].hosts.length !== 1))
+    if (!hosts?.includes(hostId) || new Set(hosts).size !== hosts.length ||
+        (mapped.programId === null && hosts.length !== 1))
       return "A saved review setup doesn’t confirm this host on the booked calendar.";
     if (row === latest && (!sameIds(edges[0].calendars, conn.catalog.forms.find((f) => f.id === form.formId)!.calendars) ||
-        !sameIds(pools[0].hosts, conn.catalog.calendars.find((c) => c.id === calendarId)!.hosts)))
+        !samePool(hosts, conn.catalog.calendars.find((c) => c.id === calendarId)!.hosts)))
       return "The approved form or host list changed. Check the current Calvana setup.";
   }
   const digest = await expectedRouteDigest(conn, b);
@@ -256,9 +277,13 @@ export async function reviewedOriginalRoute(
       (calendar.programId === null && live.hosts.length !== 1) ||
       (formId && (!form || current.forms.filter((f) => f.formId === formId).length !== 1))) return conflict;
 
+  const window = await rosterWindow(ctx, conn, calendarId, bookedAt);
+  if (!window) return uncertainRoster;
   const history = await assignmentHistory(ctx, conn, bookedAt, receipt, version);
   if (typeof history === "string") return history;
   const { prior, possible, notes, rows } = history;
+  if ((window.before || window.after) && (!prior || !effectiveHosts(prior, calendarId, window.before)))
+    return uncertainRoster;
   let exclusion: Exclude<Awaited<ReturnType<typeof reviewTrackedCredit>>, string> | undefined;
   let legacy: Exclude<Awaited<ReturnType<typeof legacyAssignment>>, string>["route"] | undefined;
   for (const row of rows) {
@@ -283,6 +308,7 @@ export async function reviewedOriginalRoute(
     if (!hosts.length) notes.push("The original setup didn’t record a closer for this host.");
     if (!calendars.length) notes.push("The original setup didn’t record a program or Direct assignment for this calendar.");
     const pools = edges?.calendars.filter((c) => c.id === calendarId);
+    const bookedHosts = effectiveHosts(row, calendarId, window.before);
     if (form) {
       const forms = saved.forms.filter((f) => f.formId === formId);
       const [old] = forms;
@@ -327,7 +353,7 @@ export async function reviewedOriginalRoute(
             (routes ? routes[0].calendars.filter((id) => id === calendarId).length !== 1 : !source.campaign))
           return change + " Check the original form and its route to this calendar.";
         if (source.campaign) {
-          if (edges && (pools?.length !== 1 || !pools[0].hosts.includes(hostId)))
+          if (edges && !bookedHosts?.includes(hostId))
             return change + " The original setup doesn’t confirm this host on the booked calendar.";
           const earlier = edges ? undefined :
             await legacyAssignment(ctx, conn, history, bookedAt, form, calendarId, hostId, source.events?.[0]);
@@ -355,7 +381,8 @@ export async function reviewedOriginalRoute(
     }
     if (pools.length !== calendars.length) return incomplete;
     if (pools.length) {
-      const pool = pools[0].hosts;
+      const pool = bookedHosts;
+      if (!pool) return incomplete;
       if (new Set(pool).size !== pool.length || (calendar.programId === null && pool.length !== 1)) return conflict;
       if (!pool.includes(hostId)) return "The booked host wasn’t on the calendar in the original setup.";
       if (!sameIds(pool, live.hosts)) notes.push("The calendar’s host list changed. The booked host is on both lists.");
@@ -374,20 +401,17 @@ export async function routeStillMatches(
 ) {
   const current = conn.mappings;
   if (!current || !conn.approvedAt) return false;
-  if (commandVersion === undefined && at > conn.approvedAt) return true;
+  const window = await rosterWindow(ctx, conn, calendarId, at);
+  if (!window || (commandVersion !== undefined && window.after)) return false;
+  const observed = !!(window.before || window.after);
+  if (!observed && commandVersion === undefined && at > conn.approvedAt) return true;
   const change = await setupAt(ctx, conn, at, commandVersion);
   if (!change) {
     // An existing installation can have an approved catalog but no version
     // history. Once a setup is saved, never guess at a missing older route.
-    return !(await setupAt(ctx, conn, conn.approvedAt));
+    return !observed && !(await setupAt(ctx, conn, conn.approvedAt));
   }
-  // An admin can save the cached catalog again between the last good poll
-  // and discovery of drift. That cutoff applies to every earlier approval
-  // during the gap, including the one in force when this booking was made.
-  const cutoff = await ctx.db.query("bookingProviderChanges")
-    .withIndex("by_tenantId_and_invalidatedAt", (q) =>
-      q.eq("tenantId", conn.tenantId).gt("invalidatedAt", undefined).lte("invalidatedAt", at),
-    ).order("desc").first();
+  const cutoff = await cutoffAt(ctx, conn, at);
   if (cutoff && cutoff.version >= change.version) return false;
   if (commandVersion === undefined && change.changedAt === at) return false;
   const saved = change.mappings;
@@ -398,12 +422,14 @@ export async function routeStillMatches(
   const edges = change.routes;
   // Key rotation keeps the same workspace and approval when the catalog
   // is unchanged. The worker separately fences its live generation.
-  if (!edges) return change.changedAt === conn.approvedAt;
+  if (!edges) return !observed && change.changedAt === conn.approvedAt;
   if (edges.workspaceId !== conn.workspaceId) return false;
-  const approvedHosts = edges.calendars.find((c) => c.id === calendarId)?.hosts;
+  const approvedHosts = effectiveHosts(change, calendarId, window.before);
   const hosts = conn.catalog.calendars.find((c) => c.id === calendarId)?.hosts;
-  if (!approvedHosts || !hosts || !sameIds(approvedHosts, hosts)) return false;
-  if (hostId && !approvedHosts.includes(hostId)) return false;
+  if (!approvedHosts || !hosts || (hostId && (!approvedHosts.includes(hostId) || !hosts.includes(hostId)))) return false;
+  if (window.after) {
+    if (!hostId || !await explainsPoolChange(ctx, conn, window.after, approvedHosts, hosts)) return false;
+  } else if (!samePool(approvedHosts, hosts)) return false;
   for (const id of hostId ? [hostId] : approvedHosts) {
     const user = saved.hosts.find((h) => h.memberId === id)?.userId;
     if (!user || current.hosts.find((h) => h.memberId === id)?.userId !== user) return false;

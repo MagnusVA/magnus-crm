@@ -22,10 +22,34 @@ const calendar = z.object({
   id: z.string().startsWith("cal_"),
   name: z.string(),
   active: z.boolean(),
-  hosts: z.array(z.object({ member: z.object({ id: z.string() }) })),
+  hosts: z.array(z.object({ member: z.object({ id: z.string() }), cap: z.number().int().min(1).max(4).optional() })),
   health: z.object({ state: z.string() }).nullable(),
   duration_minutes: z.number().positive(),
+  host_assignment: z.string().optional(),
+  form_id: z.string().nullable().optional(),
+  buffer_before_minutes: z.number().int().min(0).max(720).optional(),
+  buffer_after_minutes: z.number().int().min(0).max(720).optional(),
+  minimum_notice_minutes: z.number().int().nonnegative().optional(),
+  booking_window_days: z.number().int().min(1).max(365).optional(),
 });
+
+function calendarSnapshot(c: z.infer<typeof calendar>): Catalog["calendars"][number] {
+  const hosts = c.hosts.map((h) => h.member.id).sort();
+  const caps = new Map(c.hosts.map((h) => [h.member.id, h.cap]));
+  const capacities = hosts.map((id) => caps.get(id));
+  const policy = c.host_assignment && c.form_id !== undefined && c.buffer_before_minutes !== undefined &&
+    c.buffer_after_minutes !== undefined && c.minimum_notice_minutes !== undefined && c.booking_window_days !== undefined &&
+    caps.size === hosts.length && capacities.every((cap) => cap !== undefined)
+    ? {
+      assignment: c.host_assignment, formId: c.form_id, bufferBefore: c.buffer_before_minutes,
+      bufferAfter: c.buffer_after_minutes, minimumNotice: c.minimum_notice_minutes,
+      windowDays: c.booking_window_days, capacities,
+    } : undefined;
+  return {
+    id: c.id, name: c.name, active: c.active, health: c.health?.state,
+    duration: c.duration_minutes, hosts, ...(policy ? { policy } : {}),
+  };
+}
 const form = z.object({
   id: z.string().startsWith("frm_"),
   name: z.string(),
@@ -117,14 +141,7 @@ export async function readCatalog(read: Read, onFailure?: (error: unknown) => vo
       takesCalls: m.takes_calls,
       pickable: m.pickable,
     })),
-    calendars: calendars.map((c) => ({
-      id: c.id,
-      name: c.name,
-      active: c.active,
-      health: c.health?.state,
-      duration: c.duration_minutes,
-      hosts: c.hosts.map((h) => h.member.id).sort(),
-    })),
+    calendars: calendars.map(calendarSnapshot),
     forms: forms.map((f) => {
       const prefills = new Set(
         f.questions.flatMap((q) => (q.prefill_key ? [q.prefill_key.toLowerCase()] : [])),

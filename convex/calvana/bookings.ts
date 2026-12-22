@@ -23,7 +23,7 @@ import {
 import { insertOpportunityAggregate } from "../reporting/writeHooks";
 import { roster, routeIssue } from "./catalog";
 import { matchesReturnProgram, returnForm } from "./links";
-import { routeStillMatches } from "./routeHistory";
+import { rosterAllowsOriginal, routeStillMatches } from "./routeHistory";
 import { teamAllowed } from "./trackedCredit";
 import type { BookedProgram } from "../pipeline/bookedProgram";
 import type { CalvanaBooking } from "./events";
@@ -386,10 +386,12 @@ export async function book(
   const tags = move?.utmParams ?? (staffCreate || receipt.baseline || target || stored ? undefined : safeTags(b));
   if ((receipt.baseline || target) && isInternalUtm(safeTags(b)))
     hold("Verify this return against its original booking task.");
+  const reviewed = !!receipt.reviewedBy && !!receipt.proposal;
+  if (!move && (receipt.baseline || reviewed || staffCreate) &&
+      !await rosterAllowsOriginal(ctx, conn, calendar.id, host.id, now)) hold(CHANGED_ROUTE);
   if (!move && !receipt.baseline) {
     // Approval is for the displayed assignment only. A later edit can
     // restore an earlier mapping while a different proposal is on screen.
-    const reviewed = !!receipt.reviewedBy && !!receipt.proposal;
     if (reviewed && receipt.proposal?.setupVersion !== (tenant.bookingProviderVersion ?? 0)) {
       hold(CHANGED_ROUTE);
     }
@@ -399,7 +401,9 @@ export async function book(
     }
     // Superseded routes belong in historical review, even when the host
     // or form has been removed. They must not block later live bookings.
-    if (!reviewed && conn.mappings && !(await routeStillMatches(ctx, conn, {
+    // The staff choice and the provider's booking may straddle an inspection.
+    // Reviewing the receipt cannot restore an expired reservation.
+    if ((!reviewed || (staffCreate && conn.rosterAt !== undefined)) && conn.mappings && !(await routeStillMatches(ctx, conn, {
       calendarId: calendar.id, formId: b.form?.id, hostId: host.id,
     }, staffCreate?.createdAt ?? now, staffCreate?.version))) hold(CHANGED_ROUTE);
   }
