@@ -195,7 +195,7 @@ export function AppointmentQueue({ status, history }: { status: ProviderStatus; 
                   !row.waitingFor && row.mayReview && <Button size="sm" variant="outline" disabled={busy} onClick={async () => {
                     setBusy(true);
                     try {
-                      await decide({ id: row.id, decision: "retry", setupVersion: p?.setupVersion });
+                      await decide({ id: row.id, decision: "retry", setupVersion: p?.setupVersion, proposalRosterAt: row.proposalRosterAt });
                       toast.success("Update queued for processing.");
                     } catch (error) {
                       toast.error(getErrorMessage(error, "Couldn’t retry this update."));

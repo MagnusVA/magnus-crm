@@ -47,6 +47,7 @@ type Candidate = {
 
 export const connection = {
   tenantId: v.id("tenants"), userId: v.id("users"), generation: v.number(), workspaceId: v.string(),
+  rosterAt: v.optional(v.number()),
 };
 
 export async function activeSetup(ctx: QueryCtx, tenant: Doc<"tenants">) {
@@ -68,7 +69,8 @@ export async function scope(ctx: QueryCtx, expected?: ObjectType<typeof connecti
   const cutover = await firstCalvanaActivation(ctx, conn);
   return {
     conn, setup, version: tenant.bookingProviderVersion ?? 0, cutover,
-    actor: { tenantId: tenant._id, userId, workspaceId: conn.workspaceId, generation: conn.generation },
+    actor: { tenantId: tenant._id, userId, workspaceId: conn.workspaceId, generation: conn.generation,
+      ...(conn.rosterAt === undefined ? {} : { rosterAt: conn.rosterAt }) },
   };
 }
 
@@ -279,6 +281,7 @@ export async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking,
 
   row.key = await sha256Hex(JSON.stringify([
     actor.tenantId, actor.userId, actor.workspaceId, actor.generation, cutover, version, conn.approvedAt,
+    ...(conn.rosterAt === undefined ? [] : [conn.rosterAt]),
     b, row, closer.id, programId, receipts.map((r) => [r._id, r.eventId, r.snapshotHash, r.bindingHash]),
     ...(assignment ? [assignment, route, calendar.hosts] : []),
   ]));
@@ -291,7 +294,7 @@ export const inspect = internalQuery({
   args: { ...read, version: v.number(), cutover: v.number() },
   handler: async (ctx, args): Promise<Row | null> => {
     const current = await scope(ctx, args);
-    if (args.version !== current.version || args.cutover !== current.cutover)
+    if (args.version !== current.version || args.cutover !== current.cutover || args.rosterAt !== current.conn.rosterAt)
       throw new ConvexError("The setup changed. Check upcoming calls again.");
     const result = await assess(ctx, current, parseCalvanaBooking(JSON.parse(args.raw)));
     return result?.row ?? null;
@@ -392,7 +395,7 @@ export async function commitCandidate(
   if (!id) rollback(issues.changed);
   await ctx.db.patch("calvanaReceipts", id, {
     state: "pending", reviewedBy: userId, reviewedAt: at, reason: undefined,
-    ...(signed && { proposal: {
+    ...(signed && { proposalRosterAt: current.conn.rosterAt, proposal: {
       ...signed.receipt.proposal!, afterCloser: row.closer, program: row.program, setupVersion: current.version,
     } }),
   });
@@ -415,6 +418,7 @@ export const commitOne = internalMutation({
   args: { ...read, ...approval },
   handler: async (ctx, args): Promise<Result> => {
     const current = await scope(ctx, args);
+    if (args.rosterAt !== current.conn.rosterAt) return { imported: false, issue: stale };
     const b = parseCalvanaBooking(JSON.parse(args.raw));
     const checked = b.id === args.id ? await assess(ctx, current, b) : null;
     if (!checked || checked.row.key !== args.key)

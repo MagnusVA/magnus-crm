@@ -24,8 +24,18 @@ async function bindingAtCopy(ctx: QueryCtx, conn: Connection, copy: Receipt): Pr
   const request = await ctx.db.query("bookingCommands").withIndex("by_tenantId_and_providerBookingId",
     q => q.eq("tenantId", tenantId).eq("providerBookingId", id)).first();
   if (request) return "request";
+  const rosterAt = copy.proposalRosterAt;
+  if (conn.rosterAt !== undefined || rosterAt !== undefined) {
+    if (conn.rosterAt === undefined) return "unknown";
+    const last = await ctx.db.query("calvanaRosterChanges")
+      .withIndex("by_tenantId_and_workspaceId_and_acceptedAt", q => q.eq("tenantId", tenantId)
+        .eq("workspaceId", workspaceId).lte("acceptedAt", copy._creationTime)).order("desc").first();
+    if (last?.acceptedAt !== rosterAt || (last && (last.acceptedAt > conn.rosterAt ||
+        last.acceptedAt === Math.floor(copy._creationTime) || last.generation > conn.generation))) return "unknown";
+  }
   if (conn.approvedAt && conn.approvedAt <= copy._creationTime &&
-      (await repairContext(ctx, conn, { id }, null)).binding === bindingHash) return "current";
+      (await repairContext(ctx, { ...conn, rosterAt }, { id }, null)).binding === bindingHash)
+    return rosterAt === conn.rosterAt ? "current" : "roster";
 
   // receivedAt is the start of a provider read. The insertion can use a
   // different setup. Never search older approvals for one that happens to fit.
@@ -38,7 +48,7 @@ async function bindingAtCopy(ctx: QueryCtx, conn: Connection, copy: Receipt): Pr
     .withIndex("by_tenantId_and_reason_and_version", q => q.eq("tenantId", tenantId).eq("reason", "setup")
       .eq("version", setup.version)).take(2);
   if (versions.length !== 1 || versions[0]._id !== setup._id) return "unknown";
-  const then = { ...conn, approvedAt: setup.changedAt, mappings: setup.mappings };
+  const then = { ...conn, approvedAt: setup.changedAt, mappings: setup.mappings, rosterAt };
   return (await repairContext(ctx, then, { id }, null)).binding === bindingHash ? "earlier" : "unknown";
 }
 
@@ -66,13 +76,15 @@ export async function heldImportState(ctx: QueryCtx, conn: Connection, id: strin
   const lead = await ctx.db.get("leads", deal.leadId);
   if (lead?.tenantId !== tenantId) return;
   const binding = await bindingAtCopy(ctx, conn, copy);
-  const stamp = await sha256Hex(canonical([conn._id, conn.generation, conn.approvedAt, conn.mappings, conn.catalog,
+  const stamp = await sha256Hex(canonical([conn._id, conn.generation, conn.approvedAt,
+    ...(conn.rosterAt === undefined ? [] : [conn.rosterAt]), conn.mappings, conn.catalog,
     obj, rows, capped, calls, deal, lead._id, binding]));
   return { stamp, capped, obj, rows, copy, creation, meeting, unique: calls.length === 1, binding };
 }
 
 const context = {
   current: "The copy matches the current setup with no booking linked at capture.",
+  roster: "The copy matches an earlier roster check under the same approval. No booking was linked then.",
   earlier: "The copy matches an earlier approved setup with no booking linked at capture.",
   invalid: "The saved copy reference and its recorded fields disagree.",
   request: "A booking request exists. Check its history separately.",
@@ -141,7 +153,7 @@ export async function compareHeldImport(
       meeting.calvanaEvidence?.outcome !== b.outcome?.status)
     return result("Check the linked call against the current invitation and confirmation.");
   changes.push("The proposal details match the current catalog and the linked call’s time and host.");
-  if (!original || matches.length !== 1 || (binding !== "earlier" && binding !== "current"))
+  if (!original || matches.length !== 1 || (binding !== "earlier" && binding !== "current" && binding !== "roster"))
     return result("The linked call has an unresolved import proposal. The copy stays on hold.");
   return result("The booking event already linked this call. The earlier import proposal stays on hold. No changes were made.");
 }

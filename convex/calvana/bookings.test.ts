@@ -3628,13 +3628,13 @@ async function rosterHistoryFixture(singleHost = true) {
     checkedAt: at(2_000), lastGoodCatalogAt: at(2_000),
   }));
 
-  async function accept(hosts: string[], checkedAt: number, acceptedAt: number, setup = approval) {
+  async function accept(hosts: string[], checkedAt: number, acceptedAt: number, setup = approval, changedId = calendarId) {
     vi.setSystemTime(acceptedAt);
     await h.t.run(async ({ db }) => {
       const conn = (await db.get("calvanaConnections", h.connectionId))!;
-      const previousHosts = conn.catalog.calendars.find((c) => c.id === calendarId)!.hosts;
+      const previousHosts = conn.catalog.calendars.find((c) => c.id === changedId)!.hosts;
       await db.insert("calvanaRosterChanges", {
-        tenantId: h.tenantId, workspaceId: conn.workspaceId, calendarId, generation: conn.generation,
+        tenantId: h.tenantId, workspaceId: conn.workspaceId, calendarId: changedId, generation: conn.generation,
         setupId: setup._id, setupVersion: setup.version,
         previousCheckedAt: conn.lastGoodCatalogAt!, checkedAt, acceptedAt, previousHosts, hosts,
       });
@@ -3642,7 +3642,7 @@ async function rosterHistoryFixture(singleHost = true) {
         checkedAt, lastGoodCatalogAt: checkedAt, rosterAt: acceptedAt,
         catalog: {
           ...conn.catalog,
-          calendars: conn.catalog.calendars.map((c) => c.id === calendarId ? { ...c, hosts } : c),
+          calendars: conn.catalog.calendars.map((c) => c.id === changedId ? { ...c, hosts } : c),
         },
       });
     });
@@ -3722,7 +3722,9 @@ it.each(["signed", "snapshot", "withdrawn setup"])("a reviewed %s original canno
     const row = (await h.receive(raw, { signed: true }))!;
     const commit = () => h.t.mutation(internal.calvana.inbox.commit, { id: row._id, generation: 1, raw });
     await commit();
-    await h.admin.mutation(api.calvana.inbox.review, { id: row._id, decision: "retry", setupVersion: approval.version });
+    const retry = { id: row._id, decision: "retry" as const, setupVersion: approval.version };
+    await expect(h.admin.mutation(api.calvana.inbox.review, retry)).rejects.toThrow(/open the appointment again/i);
+    await h.admin.mutation(api.calvana.inbox.review, { ...retry, proposalRosterAt: at(5_000) });
     await commit();
     expect((await h.state()).receipts[0]).toMatchObject({ state: "held", fromLog: false });
   } else {
@@ -3730,7 +3732,7 @@ it.each(["signed", "snapshot", "withdrawn setup"])("a reviewed %s original canno
     const id = (await h.t.mutation(internal.calvana.sync.observe, {
       tenantId: h.tenantId, generation: 1, at: Date.now(), raw,
     }))!;
-    await h.admin.mutation(api.calvana.inbox.review, { id, decision: "retry" });
+    await h.admin.mutation(api.calvana.inbox.review, { id, decision: "retry", proposalRosterAt: at(5_000) });
     await expect(h.t.mutation(internal.calvana.sync.adopt, { id, generation: 1, raw })).rejects.toThrow(/route|host list/i);
   }
   expect((await h.state()).meetings).toHaveLength(0);
@@ -3823,7 +3825,227 @@ it("checks the actual booking time against roster history on a reviewed staff re
   const row = (await h.apply(raw))!;
   expect(row.state).toBe("held");
   expect(row.proposal?.setupVersion).toBe(approval.version);
-  await h.admin.mutation(api.calvana.inbox.review, { id: row._id, decision: "retry", setupVersion: approval.version });
+  await h.admin.mutation(api.calvana.inbox.review, {
+    id: row._id, decision: "retry", setupVersion: approval.version, proposalRosterAt: at(5_000),
+  });
   expect((await h.apply(raw))?.state).toBe("held");
   expect((await h.state()).meetings).toHaveLength(0);
+});
+
+async function historicalRosterProposal(legacy = false) {
+  const { h, approval, at, accept, spareId } = await rosterHistoryFixture();
+  if (!legacy) await accept([host.id, nextHost.id], at(4_000), at(5_000), approval, spareId);
+  vi.setSystemTime(at(6_000));
+
+  // This signed original predates Calvana intake. Its host remains on the
+  // calendar throughout both observations, and no person already matches it.
+  const raw = JSON.stringify({
+    ...JSON.parse(delivery("booking.created", 1, {
+      ...booking,
+      booked_at: iso(now - 2_000),
+      booked_by: null,
+      url_params: {},
+    })),
+    actor: { type: "prospect" },
+  });
+  const { _id: id } = (await h.receive(raw, { signed: true }))!;
+  const commit = () => h.t.mutation(internal.calvana.inbox.commit, { id, raw, generation: 1 });
+  const read = () => h.t.run(({ db }) => db.get("calvanaReceipts", id));
+  const retry = (proposalRosterAt?: number) => h.admin.mutation(api.calvana.inbox.review, {
+    id, decision: "retry", setupVersion: approval.version, proposalRosterAt,
+  });
+  const alerts = () => h.t.run(async ({ db }) =>
+    (await db.system.query("_scheduled_functions").take(50)).filter(
+      (job) => job.name === "slack/heldBookingNotify:post" && job.args[0]?.receiptId === id,
+    ));
+  const nextRosterAt = at(8_000);
+  const changeRoster = async () => {
+    await accept(legacy ? [host.id, nextHost.id] : [host.id], at(7_000), nextRosterAt, approval, spareId);
+    vi.setSystemTime(at(9_000));
+  };
+
+  await commit();
+  const original = (await read())!;
+  expect(original).toMatchObject({
+    state: "held", fromLog: false, body: expect.any(String),
+    reason: expect.stringContaining("outside the active booking window"),
+    proposal: { setupVersion: approval.version, requiresOwner: false },
+  });
+  expect(original.proposalRosterAt).toBe(legacy ? undefined : at(5_000));
+  return { h, id, original, commit, read, retry, alerts, changeRoster, nextRosterAt };
+}
+
+it.each([
+  { scenario: "before retry", legacy: false, changeAfterRetry: false },
+  { scenario: "after retry but before the worker commits", legacy: false, changeAfterRetry: true },
+  { scenario: "before retry from a legacy proposal", legacy: true, changeAfterRetry: false },
+])("refreshes historical booking consent when the roster changes $scenario", async ({ legacy, changeAfterRetry }) => {
+  const { h, original, commit, read, retry, alerts, changeRoster, nextRosterAt } = await historicalRosterProposal(legacy);
+  const previousAlerts = await alerts();
+  expect(previousAlerts).toHaveLength(1);
+  const displayed = original.proposalRosterAt;
+  const { receipts: _, ...before } = await h.state();
+
+  if (!changeAfterRetry) await changeRoster();
+  await retry(displayed);
+  if (changeAfterRetry) {
+    expect(await read()).toMatchObject({ state: "pending", reviewedBy: h.adminId });
+    await changeRoster();
+  }
+  await commit();
+
+  const refreshed = await read();
+  expect(refreshed).toMatchObject({
+    state: "held", body: original.body, proposal: original.proposal, proposalRosterAt: nextRosterAt,
+  });
+  expect(refreshed?.reviewedBy).toBeUndefined();
+  expect(refreshed?.reviewedAt).toBeUndefined();
+  expect(refreshed?.meetingId).toBeUndefined();
+  expect(await alerts()).toEqual(previousAlerts);
+
+  await expect(retry(displayed)).rejects.toThrow(/open the appointment again/i);
+  await commit();
+  expect(await read()).toEqual(refreshed);
+  const { receipts: _after, ...after } = await h.state();
+  expect(after).toEqual(before);
+
+  await retry(nextRosterAt);
+  await commit();
+  expect(await read()).toMatchObject({ state: "applied", reviewedBy: h.adminId, meetingId: expect.any(String) });
+  expect((await h.state()).meetings.map((meeting) => meeting.calvanaBookingId)).toEqual([booking.id]);
+  expect(await alerts()).toEqual(previousAlerts);
+});
+
+it("accepts an unstamped historical proposal when the roster still has no stamp", async () => {
+  const { h, commit, read, retry } = await historicalRosterProposal(true);
+  await retry();
+  await commit();
+  expect(await read()).toMatchObject({ state: "applied", meetingId: expect.any(String) });
+  expect((await h.state()).meetings.map((meeting) => meeting.calvanaBookingId)).toEqual([booking.id]);
+});
+
+it("keeps a queued schedule copy on hold after a roster change and reversal", async () => {
+  const { h, at, accept, approval, spareId } = await rosterHistoryFixture();
+  const raw = JSON.stringify({ ...booking, booked_at: iso(at(1_000)) });
+  const observe = () => h.t.mutation(internal.calvana.sync.observe, {
+    tenantId: h.tenantId, generation: 1, at: Date.now(), raw,
+  });
+  const id = (await observe())!;
+  const [copy] = (await h.state()).receipts;
+  await h.admin.mutation(api.calvana.inbox.review, { id, decision: "retry" });
+  await accept([host.id, nextHost.id], at(4_000), at(5_000), approval, spareId);
+  await accept([host.id], at(7_000), at(8_000), approval, spareId);
+  await h.t.mutation(internal.calvana.sync.adopt, { id, generation: 1, raw });
+  const { receipts: [held], meetings } = await h.state();
+  expect(meetings).toHaveLength(0);
+  expect(held).toMatchObject({ _id: id, state: "held", bindingHash: copy.bindingHash, proposal: copy.proposal });
+  expect(held.reviewedBy ?? held.reviewedAt).toBeUndefined();
+  expect(held.proposalRosterAt).toBeUndefined();
+  expect(held.reason).toBe(copy.reason);
+  const fresh = await observe();
+  expect(fresh).toBeTruthy();
+  expect(fresh).not.toBe(id);
+  const next = (await h.state()).receipts.find((r) => r._id === fresh)!;
+  expect(next.proposalRosterAt).toBe(at(8_000));
+  expect(next.bindingHash).not.toBe(held.bindingHash);
+});
+
+it("releases the next booking when a roster change expires a signed retry without a proposal", async () => {
+  const { h, at, accept, approval, spareId } = await rosterHistoryFixture();
+  const raw = delivery("booking.created", 1, { ...booking, booked_at: iso(at(1_000)) });
+  const old = (await h.receive(raw, { signed: true }))!;
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", old._id, {
+    state: "held", reason: "Processing failed. Check the connection and retry.",
+  }));
+  const next = (await h.receive(delivery("booking.created", 2, {
+    ...booking, id: "bkg_later", submission_id: "sub_later", booked_at: iso(at(1_500)), ...slot(48),
+  }), { signed: true }))!;
+  await h.t.action(internal.calvana.inbox.process, { id: next._id });
+  expect((await h.state()).receipts[1].reason).toBe("waiting_for_earlier_booking");
+  await h.admin.mutation(api.calvana.inbox.review, { id: old._id, decision: "retry" });
+  await accept([host.id, nextHost.id], at(3_000), at(4_000), approval, spareId);
+  await h.t.mutation(internal.calvana.inbox.commit, { id: old._id, raw, generation: 1 });
+  const { receipts, meetings } = await h.state();
+  expect(meetings).toHaveLength(0);
+  expect(receipts[0]).toMatchObject({ state: "held", body: old.body, reason: expect.stringContaining("hosts changed") });
+  expect(receipts[0].identityKey).toBeUndefined();
+  expect(receipts[0].reviewedBy).toBeUndefined();
+  expect(receipts[1]).toMatchObject({ _id: next._id, state: "pending" });
+  await h.t.action(internal.calvana.inbox.process, { id: next._id });
+  expect((await h.state()).meetings).toMatchObject([{ calvanaBookingId: next.subjectId }]);
+});
+
+it.each([false, true])("rechecks the roster for a transfer retry without a proposal (legacy=%s)", async (legacy) => {
+  const { h, at, approval, accept, spareId } = await rosterHistoryFixture();
+  const initial = { ...booking, booked_at: iso(at(1_000)) };
+  expect((await h.apply(delivery("booking.created", 1, initial)))?.state).toBe("applied");
+  const raw = delivery("booking.host_changed", 2, { ...initial, host: nextHost }, { host });
+  const row = (await h.receive(raw, { signed: true }))!;
+  const commit = () => h.t.mutation(internal.calvana.inbox.commit, { id: row._id, raw, generation: 1 });
+  await commit();
+  if (!legacy) await accept([host.id, nextHost.id], at(3_000), at(4_000), approval, spareId);
+  const retry = (rosterAt?: number) => h.admin.mutation(api.calvana.inbox.review, {
+    id: row._id, decision: "retry", ...(rosterAt === undefined ? {} : { rosterAt }),
+  });
+  const before = await h.state();
+  expect(before.receipts[1].state).toBe("held");
+  expect(before.receipts[1].proposal).toBeUndefined();
+  const shown = await h.admin.action(api.calvana.appointmentReview.details, { id: row._id });
+  expect(shown.rosterAt).toBe(legacy ? undefined : at(4_000));
+  await retry(shown.rosterAt);
+  await accept([host.id, nextHost.id], at(6_000), at(7_000));
+  await commit();
+  const after = await h.state();
+  expect(after.meetings).toEqual(before.meetings);
+  expect(after.deals).toEqual(before.deals);
+  expect(after.receipts[1]).toMatchObject({ state: "held", body: row.body });
+  expect(after.receipts[1].reviewedBy ?? after.receipts[1].reviewedAt).toBeUndefined();
+  await expect(retry(shown.rosterAt)).rejects.toThrow(/open the appointment again/i);
+  await retry(at(7_000));
+  await commit();
+  const fresh = await h.state();
+  expect(fresh.meetings).toMatchObject([{ assignedCloserId: h.secondId }]);
+  expect(fresh.deals).toEqual(before.deals);
+  expect(fresh.credits).toEqual(before.credits);
+});
+
+it("dismisses a historical booking after its proposal's roster changes", async () => {
+  const { h, id, read, changeRoster } = await historicalRosterProposal();
+  await changeRoster();
+  await h.admin.mutation(api.calvana.inbox.review, { id, decision: "dismiss" });
+  const row = await read();
+  expect(row).toMatchObject({ state: "ignored", reviewedBy: h.adminId });
+  expect(row?.body).toBeUndefined();
+  expect((await h.state()).meetings).toHaveLength(0);
+});
+
+it("rechecks the live roster and saved proposal when opening an Inbox appointment", async () => {
+  const { h, id, original, commit, retry, changeRoster, nextRosterAt } = await historicalRosterProposal();
+  const detail = () => h.admin.action(api.calvana.appointmentReview.details, { id });
+  const { rosterAt, proposalRosterAt } = await detail();
+  expect(rosterAt).toBe(original.proposalRosterAt);
+  expect(proposalRosterAt).toBe(original.proposalRosterAt);
+  const { page } = await h.admin.query(api.calvana.inboxQueue.list, {
+    group: "events", cutoff: Date.now(), paginationOpts: { cursor: null, numItems: 10 },
+  });
+  expect(page).toMatchObject([{ id, proposalRosterAt }]);
+
+  const { row, conn, userId, version } = await h.admin.query(internal.calvana.appointmentReview.source, { id });
+  const verify = (liveRosterAt: number | undefined) => h.admin.query(internal.calvana.appointmentReview.verify, {
+    id, tenantId: h.tenantId, userId, version, generation: conn.generation, workspaceId: conn.workspaceId,
+    eventId: row.eventId, reviewedAt: row.reviewedAt, proposalVersion: row.proposal?.setupVersion,
+    bookingId: row.subjectId, rosterAt: liveRosterAt, proposalRosterAt,
+  });
+  const changed = /open the appointment again/i;
+
+  // Interleave the two queries used by details without racing the sealed event read.
+  await changeRoster();
+  await expect(verify(rosterAt)).rejects.toThrow(changed);
+  await expect(detail()).resolves.toMatchObject({ rosterAt: nextRosterAt, proposalRosterAt });
+  await expect(verify(nextRosterAt)).resolves.toMatchObject({ rosterAt: nextRosterAt, proposalRosterAt });
+
+  await retry(proposalRosterAt);
+  await commit();
+  await expect(verify(nextRosterAt)).rejects.toThrow(changed);
+  await expect(detail()).resolves.toMatchObject({ rosterAt: nextRosterAt, proposalRosterAt: nextRosterAt });
 });

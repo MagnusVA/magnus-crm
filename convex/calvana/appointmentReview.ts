@@ -102,6 +102,7 @@ export async function crmMatches(ctx: QueryCtx, tenantId: Id<"tenants">, booking
 const check = {
   ...item, tenantId: v.id("tenants"), userId: v.id("users"), generation: v.number(), version: v.number(),
   workspaceId: v.string(), eventId: v.string(), reviewedAt: v.optional(v.number()),
+  rosterAt: v.optional(v.number()), proposalRosterAt: v.optional(v.number()),
   proposalVersion: v.optional(v.number()), digest: v.optional(v.string()),
   bookingId: v.string(), prospectId: v.optional(v.string()), email: v.optional(v.string()),
   phone: v.optional(v.string()), start: v.optional(v.number()), end: v.optional(v.number()), calendarId: v.optional(v.string()),
@@ -114,6 +115,7 @@ async function context(ctx: QueryCtx, args: ObjectType<typeof check>) {
   if (userId !== args.userId || conn.tenantId !== args.tenantId || conn.generation !== args.generation ||
       version !== args.version || conn.workspaceId !== args.workspaceId || row.eventId !== args.eventId ||
       row.subjectId !== args.bookingId || row.reviewedAt !== args.reviewedAt ||
+      conn.rosterAt !== args.rosterAt || row.proposalRosterAt !== args.proposalRosterAt ||
       row.proposal?.setupVersion !== args.proposalVersion) throw changed();
   const mapping = conn.mappings?.calendars.find((c) => c.calendarId === args.calendarId);
   const program = mapping?.programId && await ctx.db.get("tenantPrograms", mapping.programId);
@@ -150,6 +152,7 @@ async function context(ctx: QueryCtx, args: ObjectType<typeof check>) {
     stale += " Resolve any pending updates, then use Check booking history for a range that includes this call. Review the latest entry.";
   return {
     ...people, reviewPerson: active && needsPerson,
+    rosterAt: conn.rosterAt, proposalRosterAt: row.proposalRosterAt,
     instagram,
     stale, meetingId: existing?._id,
     closer: closer?.tenantId === conn.tenantId ? closer.fullName || closer.email : undefined,
@@ -195,6 +198,7 @@ export const details = action({
       const answer = question && booking.answers?.find((item) => item.id === question);
       const local = await ctx.runQuery(internal.calvana.appointmentReview.verify, {
         id, tenantId: conn.tenantId, userId, version, generation: conn.generation, workspaceId: conn.workspaceId,
+        rosterAt: conn.rosterAt, proposalRosterAt: row.proposalRosterAt,
         eventId: row.eventId, reviewedAt: row.reviewedAt, proposalVersion: row.proposal?.setupVersion,
         digest: row.baseline ? await snapshotHash(booking) : undefined, bookingId: booking.id,
         prospectId: booking.prospect?.id, email: booking.prospect?.email, phone: booking.prospect?.phone,
