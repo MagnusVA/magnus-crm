@@ -122,3 +122,52 @@ describe("the call details' deal stage", () => {
     ).rejects.toThrow("Unexpected field `opportunityStatus`");
   });
 });
+
+it.each([
+  { name: "list", load: salesCalls },
+  {
+    name: "search",
+    load: (admin: Admin) => admin.query(api.operations.salesCallsDashboard.searchSalesCallsMeetings, {
+      searchTerm: "prospect",
+      ...CALLS_WINDOW,
+    }),
+  },
+])("shows moved slots alongside raw meeting statuses in the sales calls $name", async ({ load }) => {
+  const { t, admin, fixture: { meetings } } = await setup();
+  const { outsideSuccessor, terminalCancellation } = await t.run(async (ctx) => {
+    const addReplacement = async (
+      previousId: Id<"meetings">,
+      status: "scheduled" | "canceled",
+      scheduledAt?: number,
+    ) => {
+      const previous = (await ctx.db.get("meetings", previousId))!;
+      return await ctx.db.insert("meetings", {
+        tenantId: previous.tenantId,
+        opportunityId: previous.opportunityId,
+        assignedCloserId: previous.assignedCloserId,
+        createdAt: previous.createdAt,
+        scheduledAt: scheduledAt ?? previous.scheduledAt + 60 * 60 * 1000,
+        durationMinutes: previous.durationMinutes,
+        rescheduledFromMeetingId: previousId,
+        status,
+      });
+    };
+
+    // Alpha's first two slots are in the window. Its final replacement is outside it.
+    await ctx.db.patch("meetings", meetings.firstNorthA, { status: "canceled" });
+    await ctx.db.patch("meetings", meetings.rebookNorthB, { status: "canceled" });
+    await ctx.db.patch("meetings", meetings.legacyNorthB, { status: "no_show" });
+    return {
+      outsideSuccessor: await addReplacement(meetings.rebookNorthB, "scheduled", CALLS_WINDOW.end),
+      terminalCancellation: await addReplacement(meetings.legacyNorthB, "canceled"),
+    };
+  });
+
+  const rows = await load(admin);
+  const row = (meetingId: Id<"meetings">) => rows.find((meeting) => meeting.meetingId === meetingId);
+  expect(row(meetings.firstNorthA)).toMatchObject({ meetingStatus: "canceled", moved: true });
+  expect(row(meetings.rebookNorthB)).toMatchObject({ meetingStatus: "canceled", moved: true });
+  expect(row(meetings.legacyNorthB)).toMatchObject({ meetingStatus: "no_show", moved: false });
+  expect(row(terminalCancellation)).toMatchObject({ meetingStatus: "canceled", moved: false });
+  expect(row(outsideSuccessor)).toBeUndefined();
+});

@@ -15,6 +15,7 @@ import {
 } from "../lib/memberIdentity";
 import { dealLabelOf } from "../opportunities/stageLabels";
 import { requireTenantUser } from "../requireTenantUser";
+import { contributionStatus } from "./meetingStats";
 
 const meetingStatusValidator = v.union(
   v.literal("scheduled"),
@@ -247,6 +248,8 @@ export async function enrichPhoneSalesRows(
       scheduledAt: meeting.scheduledAt,
       durationMinutes: meeting.durationMinutes,
       meetingStatus: meeting.status,
+      // The replacement may fall outside the page, date range or closer filter.
+      moved: (await contributionStatus(ctx, meeting)) === "moved",
       // The deal's position and the loss the system wrote on it, from the
       // deal (docs/plans/phase-5-deal-status.md §6.6).
       dealPosition: deal?.position ?? null,

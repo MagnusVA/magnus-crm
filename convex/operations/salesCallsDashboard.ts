@@ -96,6 +96,7 @@ const salesCallsMeetingRowValidator = v.object({
   scheduledAt: v.number(),
   durationMinutes: v.number(),
   meetingStatus: meetingStatusValidator,
+  moved: v.boolean(),
   dealPosition: v.union(dealPositionValidator, v.null()),
   dealSystemLoss: v.union(systemLossReasonValidator, v.null()),
   bookingProgramName: v.union(v.string(), v.null()),
