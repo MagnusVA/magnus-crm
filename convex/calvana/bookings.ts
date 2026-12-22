@@ -21,12 +21,13 @@ import {
   resolveAttributionForTenant,
 } from "../lib/attribution/resolveAttribution";
 import { insertOpportunityAggregate } from "../reporting/writeHooks";
-import { roster, routeIssue } from "./catalog";
+import { approved, roster, routeIssue } from "./catalog";
+import { rosterWindow, uncertainRoster } from "./rosterHistory";
 import { matchesReturnProgram, returnForm } from "./links";
 import { rosterAllowsOriginal, routeStillMatches } from "./routeHistory";
 import { teamAllowed } from "./trackedCredit";
 import type { BookedProgram } from "../pipeline/bookedProgram";
-import type { CalvanaBooking } from "./events";
+import type { CalvanaBooking, CalvanaEvent } from "./events";
 import type { Mappings } from "./schema";
 
 type Connection = Doc<"calvanaConnections">;
@@ -39,6 +40,14 @@ export const LATE_BOOKING =
   "A later booking has already been recorded. Verify the earlier booking before attaching it without new credit.";
 export function hold(reason: string): never {
   throw new ConvexError("Hold: " + reason);
+}
+
+// A previous meeting for this provider prospect is a reason to retain
+// evidence. It does not establish that two contact records are the same.
+export function latestProspectMeeting(ctx: QueryCtx, tenantId: Id<"tenants">, prospectId: string) {
+  return ctx.db.query("meetings")
+    .withIndex("by_tenantId_and_calvanaProspectId_and_createdAt", (q) =>
+      q.eq("tenantId", tenantId).eq("calvanaProspectId", prospectId)).order("desc").first();
 }
 
 export async function mappedHost(ctx: MutationCtx, conn: Connection, memberId: string, previous?: Meeting) {
@@ -336,6 +345,24 @@ async function contactOnlyIdentity(
   identity.socialHandle = undefined;
 }
 
+// A new host may reach the webhook before the next catalog check. A
+// mapping is enough to isolate the receipt, never to grant membership.
+async function possibleHostAddition(
+  ctx: QueryCtx, conn: Connection, calendarId: string, hostId: string, route: Mappings["forms"][number],
+) {
+  const setup = conn.mappings;
+  const cal = conn.catalog.calendars.find((c) => c.id === calendarId);
+  if (!setup || !cal?.active || cal.hosts.includes(hostId) || !approved(conn) ||
+      cal.policy?.assignment !== "round_robin") return false;
+  const members = conn.catalog.members.filter((m) => m.id === hostId);
+  const assignments = setup.hosts.filter((h) => h.memberId === hostId);
+  if (members.length !== 1 || !members[0].active || !members[0].takesCalls || !members[0].pickable ||
+      assignments.length !== 1) return false;
+  const people = await roster(ctx, conn.tenantId);
+  return people.closers.some((c) => c.id === assignments[0].userId && !c.pending) &&
+    !routeIssue(conn.catalog, setup, people, route);
+}
+
 // Only a single, reviewed invitation can carry this server-selected target.
 // An absent deal ID commits the reviewer to a new deal on that same person.
 export type OriginalTarget = { original: true; leadId: Id<"leads">; dealId: Id<"opportunities"> };
@@ -356,8 +383,9 @@ export async function book(
   staffCreate?: Doc<"bookingCommands">,
   importUpcoming = false,
   review?: ReviewedTarget | ReviewedMove,
-  contactAnswer?: ContactAnswer,
+  creation?: Pick<CalvanaEvent, "actor"> & { contactAnswer?: ContactAnswer },
 ) {
+  const contactAnswer = creation?.contactAnswer;
   const stored = review && "storedAnswers" in review ? review.storedAnswers : undefined;
   const target = review && "leadId" in review ? review : undefined;
   if (stored && (!move || move.utmParams || receipt.baseline || receipt.type !== "booking.rescheduled"))
@@ -400,13 +428,27 @@ export async function book(
       (now < conn.connectedAt || !(await issuedWhileSelected(ctx, tenant, "calvana", now)))) {
       hold(OUTSIDE_BOOKING_WINDOW);
     }
+    // A later setup save may have changed the program or form using the
+    // same cached catalog. Keep those originals on the historical path.
+    const route = conn.mappings?.forms.find((f) => f.formId === b.form?.id);
+    const organic = !reviewed && !staffCreate && !importUpcoming && !target &&
+      creation?.actor?.type === "prospect" && receipt.type === "booking.created" &&
+      b.bookedById === null && !isInternalUtm(tags) && conn.approvedAt !== undefined && now > conn.approvedAt &&
+      (route?.purpose === "program" || route?.purpose === "routing") &&
+      conn.mappings?.calendars.some((c) => c.calendarId === calendar.id && c.programId !== null) &&
+      conn.catalog.forms.some((f) => f.id === route.formId && f.calendars.includes(calendar.id));
+    if (organic && now >= conn.checkedAt && await possibleHostAddition(ctx, conn, calendar.id, host.id, route))
+      hold(uncertainRoster);
     // Superseded routes belong in historical review, even when the host
     // or form has been removed. They must not block later live bookings.
     // The staff choice and the provider's booking may straddle an inspection.
     // Reviewing the receipt cannot restore an expired reservation.
     if ((!reviewed || (staffCreate && conn.rosterAt !== undefined)) && conn.mappings && !(await routeStillMatches(ctx, conn, {
       calendarId: calendar.id, formId: b.form?.id, hostId: host.id,
-    }, staffCreate?.createdAt ?? now, staffCreate?.version))) hold(CHANGED_ROUTE);
+    }, staffCreate?.createdAt ?? now, staffCreate?.version))) {
+      if (organic && !await rosterWindow(ctx, conn, calendar.id, now)) hold(uncertainRoster);
+      hold(CHANGED_ROUTE);
+    }
   }
   const setup = conn.mappings;
   if (!setup || (!move && !conn.approvedAt)) hold("Approve the Calvana booking setup.");

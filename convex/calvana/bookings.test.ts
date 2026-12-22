@@ -4049,3 +4049,238 @@ it("rechecks the live roster and saved proposal when opening an Inbox appointmen
   await expect(verify(nextRosterAt)).rejects.toThrow(changed);
   await expect(detail()).resolves.toMatchObject({ rosterAt: nextRosterAt, proposalRosterAt: nextRosterAt });
 });
+
+it.each([
+  { scenario: "during a known roster gap", beforeInspection: false },
+  { scenario: "before inspection with a mapped host absent from a shared calendar", beforeInspection: true },
+])("holds a signed booking $scenario and releases the next booking for the same email", async ({ beforeInspection }) => {
+  const { h, approval, at, accept, save, spareId } = await rosterHistoryFixture(!beforeInspection);
+  const rosterAt = at(5_000);
+  const newHost = { id: "mem_kai", name: "Kai" };
+  const bookedHost = beforeInspection ? newHost : host;
+  let setupVersion = approval.version;
+  if (beforeInspection) {
+    await h.t.run(async ({ db }) => {
+      const conn = (await db.get("calvanaConnections", h.connectionId))!;
+      const userId = await db.insert("users", {
+        tenantId: h.tenantId, role: "closer", isActive: true,
+        workosUserId: "user_kai", email: "kai@example.com",
+      });
+      await db.patch("calvanaConnections", conn._id, {
+        catalog: {
+          ...conn.catalog,
+          members: [...conn.catalog.members, {
+            ...newHost, email: "kai@example.org", active: true, takesCalls: true, pickable: true,
+          }],
+          calendars: conn.catalog.calendars.map((calendar) => calendar.id === booking.calendar.id
+            ? { ...calendar, health: "operational", policy: {
+              assignment: "round_robin", formId: null, bufferBefore: 0, bufferAfter: 0,
+              minimumNotice: 0, windowDays: 30, capacities: [1, 1],
+            } }
+            : calendar),
+        },
+        mappings: { ...conn.mappings!, hosts: [...conn.mappings!.hosts, { memberId: newHost.id, userId }] },
+      });
+    });
+    const setup = await save();
+    setupVersion = setup.version;
+    // The current roster stamp came from a different calendar before this
+    // booking. The shared calendar still lists only its two original hosts.
+    await accept([host.id, nextHost.id], at(4_000), rosterAt, setup, spareId);
+  } else {
+    await accept([host.id, nextHost.id], at(4_000), rosterAt);
+  }
+  vi.setSystemTime(at(9_000));
+
+  const signedCreation = (revision: number, bookedAt: number, fields: Partial<typeof booking>) =>
+    JSON.stringify({
+      ...JSON.parse(delivery("booking.created", revision, {
+        ...booking, ...fields, booked_at: iso(bookedAt), updated_at: iso(bookedAt),
+        booked_by: null, channel: null, setter: null, url_params: {},
+      })),
+      timestamp: iso(bookedAt),
+      actor: { type: "prospect" },
+    });
+  const raw = signedCreation(1, at(beforeInspection ? 6_000 : 3_000), { host: bookedHost });
+  const laterId = "bkg_after_roster_hold";
+  const laterRaw = signedCreation(2, at(7_000), {
+    ...slot(48), id: laterId, submission_id: "sub_after_roster_hold",
+  });
+  const earlier = (await h.receive(raw, { signed: true }))!;
+  const later = (await h.receive(laterRaw, { signed: true }))!;
+  expect(earlier.identityKey).toEqual(expect.any(String));
+  expect(later.identityKey).toBe(earlier.identityKey);
+
+  const process = (id: Id<"calvanaReceipts">) => h.t.action(internal.calvana.inbox.process, { id });
+  await process(later._id);
+  expect((await h.state()).receipts[1]).toMatchObject({
+    _id: later._id, state: "held", reason: "waiting_for_earlier_booking",
+  });
+  await process(earlier._id);
+
+  const released = await h.state();
+  const held = released.receipts[0];
+  expect(held).toMatchObject({
+    _id: earlier._id, state: "held", fromLog: false, reason: "Check the calendar’s host list when this booking was made.",
+    body: earlier.body, proposalRosterAt: rosterAt,
+    proposal: {
+      after: Date.parse(booking.start_at), afterHost: bookedHost.name,
+      afterCloser: beforeInspection ? "kai@example.com" : "closer@example.com",
+      program: "Blue", setupVersion, status: "scheduled", requiresOwner: false,
+    },
+  });
+  expect(held.identityKey).toBeUndefined();
+  expect(await open({ tenantId: h.tenantId, workspaceId }, "event:" + held.eventId, held.body!)).toBe(raw);
+  expect(released.receipts[1]).toMatchObject({ _id: later._id, state: "pending" });
+  expect(released).toMatchObject({ meetings: [], leads: [], deals: [], credits: [] });
+
+  const alerts = () => h.t.run(async ({ db }) =>
+    (await db.system.query("_scheduled_functions").take(50)).filter(
+      (job) => job.name === "slack/heldBookingNotify:post",
+    ));
+  expect(await alerts()).toHaveLength(0);
+  expect(await h.receive(raw, { signed: true })).toEqual(held);
+  expect(await h.t.query(internal.calvana.inbox.heldAlert, { id: earlier._id })).toBeNull();
+  const status = await h.admin.query(api.calvana.settings.status, {});
+  expect(status.held.find((r) => r.id === earlier._id)).toMatchObject({
+    checkOnly: true, mayReview: false, canSkipRoster: true, reason: held.reason,
+  });
+  await expect(h.admin.mutation(api.calvana.inbox.review, {
+    id: earlier._id, decision: "retry", setupVersion, proposalRosterAt: rosterAt, rosterAt,
+  })).rejects.toThrow("Check the calendar’s host list");
+  expect(await h.state()).toEqual(released);
+  expect(await alerts()).toHaveLength(0);
+
+  await h.t.finishAllScheduledFunctions(vi.runAllTimers);
+  const applied = await h.state();
+  expect(applied.receipts).toEqual([held, expect.objectContaining({ _id: later._id, state: "applied" })]);
+  expect(applied.meetings).toMatchObject([{ calvanaBookingId: laterId }]);
+  expect(applied.leads).toHaveLength(1);
+  await expect(h.admin.mutation(api.calvana.inbox.review, {
+    id: earlier._id, decision: "dismiss",
+  })).rejects.toThrow("Check this booking against the existing person");
+});
+
+it.each(["Direct", "inactive", "unmapped", "staff"])(
+  "keeps the ordinary off-calendar hold for a %s booking before roster inspection",
+  async (scenario) => {
+    const h = await harness({ direct: scenario === "Direct", singleHost: true });
+    await h.t.run(async ({ db }) => {
+      const conn = (await db.get("calvanaConnections", h.connectionId))!;
+      const { catalog, mappings } = conn;
+      catalog.calendars[0].policy = {
+        assignment: "round_robin", formId: null, bufferBefore: 0, bufferAfter: 0,
+        minimumNotice: 0, windowDays: 30, capacities: [1],
+      };
+      if (scenario === "inactive") catalog.members[1].active = false;
+      if (scenario === "unmapped") mappings!.hosts.pop();
+      await db.patch("calvanaConnections", conn._id, { catalog, mappings });
+    });
+    const row = await h.apply(JSON.stringify({
+      ...JSON.parse(delivery("booking.created", 1, {
+        ...booking, host: nextHost, booked_by: scenario === "staff" ? host : null,
+      })),
+      actor: { type: "prospect" },
+    }));
+    expect(row).toMatchObject({
+      state: "held", reason: "Check the actual calendar, form and host against the approved route.",
+    });
+    expect(row?.proposal).toBeUndefined();
+  },
+);
+
+it.each(["api", "new setup", "Direct", "personal"])(
+  "keeps the historical route check for a roster gap after %s",
+  async (scenario) => {
+    const { h, at, accept } = await rosterHistoryFixture();
+    await accept([host.id, nextHost.id], at(4_000), at(5_000));
+    vi.setSystemTime(at(7_000));
+    if (scenario === "new setup") await h.saveMappings();
+    if (scenario === "Direct" || scenario === "personal") {
+      await h.t.run(async ({ db }) => {
+        const { mappings } = (await db.get("calvanaConnections", h.connectionId))!;
+        if (scenario === "Direct") mappings!.calendars[0].programId = null;
+        else mappings!.forms[0].purpose = "personal";
+        await db.patch("calvanaConnections", h.connectionId, { mappings });
+      });
+    }
+    const raw = JSON.stringify({
+      ...JSON.parse(delivery("booking.created", 1, {
+        ...booking, booked_at: iso(at(3_000)), booked_by: null, url_params: {},
+      })),
+      actor: scenario === "api" ? { type: "api_key", api_key_id: "key_other" } : { type: "prospect" },
+    });
+    const row = await h.apply(raw);
+    expect(row?.reason).toContain("original Calvana route");
+    expect(row?.proposal).toBeDefined();
+  },
+);
+
+it("preserves program review when an absent host booked before a cached setup save", async () => {
+  const { h, at } = await rosterHistoryFixture();
+  await h.t.run(async ({ db }) => {
+    const { catalog } = (await db.get("calvanaConnections", h.connectionId))!;
+    catalog.calendars[0].policy = {
+      assignment: "round_robin", formId: null, bufferBefore: 0, bufferAfter: 0,
+      minimumNotice: 0, windowDays: 30, capacities: [1],
+    };
+    await db.patch("calvanaConnections", h.connectionId, { catalog });
+  });
+  vi.setSystemTime(at(5_000));
+  const programId = await h.t.run(async ({ db }) => db.insert("tenantPrograms", {
+    tenantId: h.tenantId, name: "Green", normalizedName: "green", linkCode: "green",
+    createdByUserId: h.adminId, createdAt: Date.now(), updatedAt: Date.now(),
+  }));
+  await h.t.run(async ({ db }) => {
+    const { mappings } = (await db.get("calvanaConnections", h.connectionId))!;
+    mappings!.calendars[0].programId = programId;
+    await db.patch("calvanaConnections", h.connectionId, { mappings });
+  });
+  await h.saveMappings();
+  const raw = JSON.stringify({
+    ...JSON.parse(delivery("booking.created", 1, {
+      ...booking, host: nextHost, booked_at: iso(at(3_000)), booked_by: null, url_params: {},
+    })),
+    actor: { type: "prospect" },
+  });
+  const row = await h.apply(raw);
+  expect(row?.reason).toContain("original Calvana route");
+  expect(row?.proposal?.program).toBe("Green");
+});
+
+it.each(["same prospect", "same contact", "unrelated person"])(
+  "checks %s against a later call before skipping a roster hold",
+  async (scenario) => {
+    const { h, at, accept } = await rosterHistoryFixture();
+    await accept([host.id, nextHost.id], at(4_000), at(5_000));
+    vi.setSystemTime(at(7_000));
+    const raw = JSON.stringify({
+      ...JSON.parse(delivery("booking.created", 1, {
+        ...booking, booked_at: iso(at(3_000)), booked_by: null, url_params: {},
+      })),
+      actor: { type: "prospect" },
+    });
+    const { _id: id } = (await h.receive(raw, { signed: true }))!;
+    await h.t.mutation(internal.calvana.inbox.commit, { id, raw, generation: 1 });
+    const original = (await h.state()).receipts[0];
+    expect(original.reason).toContain("calendar’s host list");
+    const later = await h.apply(delivery("booking.created", 2, {
+      ...booking, ...slot(48), id: "bkg_after_hold", submission_id: "sub_after_hold",
+      booked_at: iso(at(6_000)), url_params: {},
+      prospect: {
+        id: scenario === "same prospect" ? booking.prospect.id : "pro_other",
+        email: scenario === "same contact" ? booking.prospect.email : "other@example.org",
+      },
+    }));
+    expect(later?.state).toBe("applied");
+    const skip = h.admin.mutation(api.calvana.inbox.review, { id, decision: "dismiss" });
+    if (scenario === "unrelated person") {
+      await skip;
+      expect((await h.state()).receipts[0]).toMatchObject({ state: "ignored", reviewedBy: h.adminId });
+    } else {
+      await expect(skip).rejects.toThrow("Check this booking against the existing person");
+      expect((await h.state()).receipts[0]).toEqual(original);
+    }
+    expect((await h.state()).meetings).toMatchObject([{ calvanaBookingId: "bkg_after_hold" }]);
+  },
+);

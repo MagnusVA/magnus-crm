@@ -1,6 +1,7 @@
 import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
+import { uncertainRoster } from "./rosterHistory";
 import { query, type QueryCtx } from "../_generated/server";
 import { getCalvana, requireBookingAdmin } from "../lib/bookingProvider";
 import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
@@ -63,10 +64,12 @@ function requestRow(row: Doc<"bookingCommands">) {
 }
 
 function reviewRow(row: Receipt, owner: boolean, checkOnly = !!row.protectedDelivery) {
+  const rosterReview = row.reason === uncertainRoster;
   return {
     id: row._id, type: row.type, subjectId: row.subjectId, receivedAt: row.receivedAt,
     waitingFor: row.waitingFor, proposal: row.proposal, proposalRosterAt: row.proposalRosterAt, snapshot: !!row.baseline,
-    checkOnly, mayReview: !checkOnly && (!row.proposal?.requiresOwner || owner),
+    checkOnly: checkOnly || rosterReview, canSkipRoster: rosterReview && !checkOnly,
+    mayReview: !checkOnly && !rosterReview && (!row.proposal?.requiresOwner || owner),
     reason: row.protectedDelivery ? checkChange : row.reason === WAITING_FOR_EARLIER_BOOKING
       ? "Waiting for an earlier booking for the same person. This will retry automatically."
       : row.reason,

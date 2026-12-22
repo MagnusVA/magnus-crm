@@ -21,7 +21,7 @@ import { isRecord } from "../lib/payloadExtraction";
 
 type BookingEvent = Pick<
   Extract<CalvanaEvent, { kind: "booking" }>,
-  "type" | "booking" | "timestamp" | "previous" | "exactCampaign"
+  "type" | "booking" | "timestamp" | "previous" | "exactCampaign" | "actor"
 > & { contactAnswer?: ContactAnswer };
 type ObjectState = Doc<"calvanaObjects">;
 type Applied = { meetingId?: Id<"meetings">; leadId?: Id<"leads">; ignored?: boolean; deleted?: boolean };
@@ -113,7 +113,7 @@ export async function applySlot(
     const carried = event.exactCampaign && !target && !staffCreate && !row.baseline
       ? await carriedReview(ctx, conn, b, safeTags(b)) : undefined;
     const created = await book(ctx, conn, row, carried ? { ...b, urlParams: undefined } : b,
-      undefined, staffCreate, importUpcoming, target, event.contactAnswer);
+      undefined, staffCreate, importUpcoming, target, event);
     await ctx.db.patch("calvanaObjects", object._id, { prospectId: b.prospect?.id, formId: b.form?.id, ...carried });
     return created;
   }

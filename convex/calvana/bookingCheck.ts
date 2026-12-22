@@ -14,7 +14,7 @@ import { WAITING_FOR_EARLIER_BOOKING } from "../pipeline/holdOrder";
 import { requireIdentity } from "../requireIdentity";
 import { providerError, request } from "./api";
 import { applySlot } from "./apply";
-import { bookingInputs, CHANGED_ROUTE, LATE_BOOKING, OUTSIDE_BOOKING_WINDOW } from "./bookings";
+import { bookingInputs, CHANGED_ROUTE, LATE_BOOKING, latestProspectMeeting, OUTSIDE_BOOKING_WINDOW } from "./bookings";
 import { compareHistory, historyIssue, historyLog, readHistory, retention, sameInvitation, type CancellationProof, type EventCheck, type OriginalProof } from "./bookingHistory";
 import { bookingFields, canonical, checkChange, matchesCancellation, predatesImport } from "./cancellation";
 import { sha256Hex } from "../lib/secretBox";
@@ -22,6 +22,7 @@ import { CalvanaError, CalvanaResponseTooLarge } from "./client";
 import { CALVANA_EVENT_TYPES, parseCalvanaBooking, repeatedContactEmail, type CalvanaBooking } from "./events";
 import { compareHeldImport, heldImportState } from "./heldImport";
 import { objectState, recordApplied, resumeQueue } from "./inbox";
+import { uncertainRoster } from "./rosterHistory";
 import { originalImport, reviewPerson } from "./inboxQueue";
 import { legacyProof, type LegacyProof } from "./legacyCancellation";
 import { checkLegacyRoute } from "./legacyRoute";
@@ -288,9 +289,7 @@ async function verifiedLink(ctx: QueryCtx, s: Scope, b: CalvanaBooking, warnings
 async function previousCall(ctx: QueryCtx, s: Scope, b: CalvanaBooking, warnings: Set<string>) {
   if (!b.prospect) return;
   const { tenantId, workspaceId } = s.conn;
-  const call = await ctx.db.query("meetings")
-    .withIndex("by_tenantId_and_calvanaProspectId_and_createdAt", (q) =>
-      q.eq("tenantId", tenantId).eq("calvanaProspectId", b.prospect!.id)).order("desc").first();
+  const call = await latestProspectMeeting(ctx, tenantId, b.prospect.id);
   if (!call || call.calvanaBookingId === b.id) return;
   const obj = call.calvanaBookingId && await objectState(ctx, tenantId, call.calvanaBookingId);
   const deal = await ctx.db.get("opportunities", call.opportunityId);
@@ -312,6 +311,7 @@ function heldReason(row: Doc<"calvanaReceipts">, checkHere: boolean) {
     case WAITING_FOR_EARLIER_BOOKING: return "Waiting for an earlier booking for the same person. Magnus will retry automatically.";
     case OUTSIDE_BOOKING_WINDOW: return "The booking arrived outside Calvana’s active window. Verify the original invitation.";
     case CHANGED_ROUTE: return CHANGED_ROUTE;
+    case uncertainRoster: return uncertainRoster;
     case LATE_BOOKING: return LATE_BOOKING;
     case "The original scheduling task was already used or changed.":
       return "The original scheduling task was already used or changed. Check the return link and deal.";
