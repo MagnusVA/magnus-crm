@@ -224,9 +224,12 @@ async function callEvidence(ctx: QueryCtx, meeting: Doc<"meetings">, warnings: S
 
 // Check the same server selection and ended-call filter as the closer's
 // Today page. Only a boolean about this verified meeting leaves this query.
-async function needsOutcome(ctx: QueryCtx, meeting: Doc<"meetings">, b: CalvanaBooking) {
+async function needsOutcome(
+  ctx: QueryCtx, meeting: Doc<"meetings">, b: CalvanaBooking, reviewedAttendance = false,
+) {
   const evidence = meeting.calvanaEvidence;
-  return b.attendance === "conducted" && b.outcome?.status === "conducted" &&
+  return (b.attendance === "conducted" || (reviewedAttendance && b.attendance === "no_show_prospect")) &&
+    b.outcome?.status === b.attendance &&
     evidence?.attendance === b.attendance && evidence.outcome === b.outcome.status &&
     evidence.outcomeRecordedBy === b.outcome.recordedBy && evidence.outcomeRecordedAt === b.outcome.recordedAt &&
     meetingAttendanceDisplay(meeting, Date.now()) === "not_recorded" &&
@@ -234,7 +237,7 @@ async function needsOutcome(ctx: QueryCtx, meeting: Doc<"meetings">, b: CalvanaB
 }
 
 async function verifiedLink(ctx: QueryCtx, s: Scope, b: CalvanaBooking, warnings: Set<string>,
-  obj: Doc<"calvanaObjects"> | null, originalId?: Id<"meetings">) {
+  obj: Doc<"calvanaObjects"> | null, reviewedAttendance: boolean, originalId?: Id<"meetings">) {
   const { tenantId, workspaceId } = s.conn;
   if (obj && obj.workspaceId !== workspaceId) throw changed();
   const local = await readLiveQueryRows(ctx.db.query("meetings")
@@ -261,7 +264,8 @@ async function verifiedLink(ctx: QueryCtx, s: Scope, b: CalvanaBooking, warnings
     else warnings.add(incomplete);
   }
   const current = await callEvidence(ctx, meeting, warnings);
-  const queued = matches && !duplicate && !warnings.has(incomplete) && await needsOutcome(ctx, meeting, b);
+  const queued = matches && !duplicate && !warnings.has(incomplete) &&
+    await needsOutcome(ctx, meeting, b, reviewedAttendance && obj?.meetingId === meeting._id);
   // Only a complete credit read on a verified appointment can show a
   // pending referral. An unrelated queued update doesn't decide credit.
   let uncredited = "No DM credit on this call";
@@ -415,7 +419,8 @@ async function compare(
     : "Updates are still processing. Check again before deciding.");
   const firstApplied = creation?.state === "applied" ? creation :
     rows.find((r) => r.state === "applied" && r.baseline && !r.proposal?.fromId);
-  const link = await verifiedLink(ctx, s, b, warnings, tracking, firstApplied?.meetingId);
+  const reviewedAttendance = history.reconciled?.effect === "attendance" && !history.reconciled.changed;
+  const link = await verifiedLink(ctx, s, b, warnings, tracking, reviewedAttendance, firstApplied?.meetingId);
   const previous = !link ? await previousCall(ctx, s, b, warnings) : undefined;
   const { match, instagram } = await identify(ctx, s, b, warnings,
     reviewLinkedContactAnswers && link && b.status === "cancelled" ? data : undefined);

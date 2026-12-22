@@ -217,6 +217,14 @@ export function transitionIssue(
       return "Check the invitation confirmation time.";
     return checkedChange(event, before, fields, previous);
   }
+  if (type === "booking.outcome_recorded" && who === "attendance service" &&
+      fields.attendance === "no_show_prospect") {
+    // The provider must positively report the absence. A missing join
+    // or a clock transition on its own cannot establish a no-show.
+    if (prior?.event.type !== "booking.host_joined" || !b.outcome?.recordedAt ||
+        prior.event.timestamp > b.outcome.recordedAt) return "Check the host’s join before the attendance report.";
+    return attendanceIssue(event, fields, previous, before, "no_show_prospect");
+  }
   if ((type === "booking.host_joined" && who === "booked host") ||
       (type === "booking.prospect_joined" && who === "prospect") ||
       (type === "booking.outcome_recorded" && who === "attendance service"))

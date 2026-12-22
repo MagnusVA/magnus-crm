@@ -307,6 +307,8 @@ const conducted = z.strictObject({
   recorded_at: z.iso.datetime({ offset: true }), cancel_reasons: z.tuple([]),
 });
 
+const prospectAbsent = conducted.extend({ status: z.literal("no_show_prospect") });
+
 // Only this complete history can establish attendance for a past invitation.
 // The generic event parser intentionally omits some actor and outcome fields.
 function elapsedIssue(
@@ -334,7 +336,10 @@ function elapsedIssue(
 }
 
 // Called after checking the actor, event order and invitation identity.
-export function attendanceIssue(event: BookingEvent, fields: Fields, previous: unknown, before: Fields) {
+export function attendanceIssue(
+  event: BookingEvent, fields: Fields, previous: unknown, before: Fields,
+  expected: "conducted" | "no_show_prospect" = "conducted",
+) {
   const b = event.booking;
   const result = event.type === "booking.outcome_recorded";
   const changed = difference(before, fields).filter((k) => k !== "updated_at");
@@ -342,10 +347,12 @@ export function attendanceIssue(event: BookingEvent, fields: Fields, previous: u
     if (previous !== null) return "The join event includes an unexpected booking change.";
     return changed.length ? describe(changed) : undefined;
   }
-  const outcome = conducted.safeParse(fields.outcome).data;
-  if (!outcome || fields.attendance !== "conducted" || Date.parse(outcome.recorded_at) < b.endAt! ||
+  const schema = expected === "conducted" ? conducted : prospectAbsent;
+  const outcome = schema.safeParse(fields.outcome).data;
+  if (!outcome || fields.attendance !== expected || Date.parse(outcome.recorded_at) < b.endAt! ||
       Date.parse(outcome.recorded_at) > b.updatedAt! || b.updatedAt! > event.timestamp)
-    return "Calvana didn’t confirm a completed call through its automatic attendance check.";
+    return expected === "conducted" ? "Calvana didn’t confirm a completed call through its automatic attendance check." :
+      "Calvana didn’t verify a prospect no-show through its automatic attendance check.";
   // The clock alone can change upcoming to unknown after the scheduled
   // end, without an event or an updated_at change (Calvana webhooks).
   if (!["upcoming", "unknown"].some((attendance) => canonical(previous) === canonical({ attendance, outcome: null })))

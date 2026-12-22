@@ -3541,6 +3541,7 @@ const linkedReconciliationRevisions = {
   "contact answer cancellation": 4,
   "future cancellation": 7,
   "attendance": 2,
+  "prospect no-show attendance": 4,
   "confirmed attendance": 2,
   "imported move attendance": 4,
   "imported move cancellation": 4,
@@ -3839,6 +3840,7 @@ async function linkedReconciliationFixture(
   const cancel = scenario.endsWith("cancellation");
   const contactAnswer = scenario === "contact answer cancellation";
   const importedMove = scenario.startsWith("imported move ");
+  const noShow = scenario === "prospect no-show attendance";
   const future = scenario === "future cancellation";
   const prospectMove = scenario === "prospect move";
   const memberMove = scenario === "member move";
@@ -3998,6 +4000,7 @@ async function linkedReconciliationFixture(
       reschedule_count: 1, confirmation: { confirmed: false, confirmed_at: null, source: null },
     }),
   };
+  const attendance = noShow ? "no_show_prospect" : "conducted";
   const terminal = move ? movedTerminal : cancel ? {
     ...anchor, status: "cancelled", attendance: "cancelled", free: true, conferencing: null, updated_at: iso(at),
     outcome: { status: "cancelled",
@@ -4005,8 +4008,8 @@ async function linkedReconciliationFixture(
         contactVariant === "outcome at import" ? now : at),
       recorded_by: "host", cancel_reasons: [] },
   } : {
-    ...anchor, attendance: "conducted", updated_at: iso(at + 1_000),
-    outcome: { status: "conducted", recorded_at: iso(at), recorded_by: "system", cancel_reasons: [] },
+    ...anchor, attendance, updated_at: iso(at + 1_000),
+    outcome: { status: attendance, recorded_at: iso(at), recorded_by: "system", cancel_reasons: [] },
   };
   const firstMove = bookingHistoryEvent(anchorRevision + 1, "booking.rescheduled", twoMoves ? middle : movedTerminal, {
     start_at: anchor.start_at, end_at: anchor.end_at,
@@ -4024,8 +4027,10 @@ async function linkedReconciliationFixture(
     cancel ? [bookingHistoryEvent(anchorRevision + 1, "booking.cancelled", terminal,
     { status: "scheduled", attendance: "upcoming", outcome: null })] : [
     { ...bookingHistoryEvent(anchorRevision + 1, "booking.host_joined", anchor, null), timestamp: iso(startAt + 1_000) },
-    { ...bookingHistoryEvent(anchorRevision + 2, "booking.prospect_joined", anchor, null), timestamp: iso(startAt + 2_000) },
-    { ...bookingHistoryEvent(anchorRevision + 3, "booking.outcome_recorded", terminal,
+    ...(noShow ? [] : [
+      { ...bookingHistoryEvent(anchorRevision + 2, "booking.prospect_joined", anchor, null), timestamp: iso(startAt + 2_000) },
+    ]),
+    { ...bookingHistoryEvent(anchorRevision + (noShow ? 2 : 3), "booking.outcome_recorded", terminal,
       { attendance: "upcoming", outcome: null }, "attendance"), timestamp: iso(at + 2_000) },
   ];
   if (!move) Object.assign(suffix[0].actor, {
@@ -5114,6 +5119,150 @@ it.each(["elapsed cancellation", "future cancellation", "attendance", "confirmed
     await expect(h.closer.query(api.calvana.bookingCheck.linkedResult, { id })).rejects.toThrow();
   },
 );
+
+it("reconciles exact prospect no-show evidence on an imported call and keeps its CRM outcome pending", async () => {
+  const f = await linkedReconciliationFixture("prospect no-show attendance", true);
+  const { h, before, id, meeting, deal, at } = f;
+  const copy = before.receipts.find(({ baseline, state }) => baseline && state === "applied")!;
+  expect(copy).toMatchObject({ reviewedBy: h.adminId, reviewedAt: now });
+  expect(before.responses).toMatchObject([{ meetingId: meeting._id, questionLabelSnapshot: "Instagram" }]);
+  expect(before.receipts.filter(({ baseline }) => !baseline)).toMatchObject([
+    { revision: 4, type: "booking.created", state: "ignored" },
+    { revision: 5, type: "booking.updated", state: "held", reason: expect.stringContaining("predates a reviewed import") },
+    { revision: 6, type: "booking.host_joined", state: "pending" },
+    { revision: 7, type: "booking.outcome_recorded", state: "pending" },
+  ]);
+  const reviewerId = await h.t.run(({ db }) => db.insert("users", {
+    tenantId: h.tenantId, workosUserId: "attendance_admin", role: "tenant_admin",
+    email: "attendance-admin@example.com", isActive: true,
+  }));
+  const reviewer = h.t.withIdentity({ subject: "attendance_admin", org_id: "org_test" });
+  const options = { id, reviewLinkedHistory: true, reviewLinkedChanges: true };
+  const fetch = stubCalvana(f.respond);
+  await expect(h.closer.action(api.calvana.bookingCheck.lookup, options)).rejects.toThrow();
+  expect(fetch).not.toHaveBeenCalled();
+  const checked = await reviewer.action(api.calvana.bookingCheck.lookup, options);
+  expect(checked.current).toMatchObject({ status: "scheduled", attendance: "no_show_prospect" });
+  const completed = { anchor: 5, through: 7, effect: "attendance" };
+  expect(checked.reconciliation, checked.reconciliationIssue).toMatchObject({
+    ...completed, at, key: expect.any(String),
+  });
+  expect(await recoveryState(h)).toEqual(before);
+
+  const approval = { id, key: checked.reconciliation!.key };
+  fetch.mockClear();
+  await expect(h.closer.action(api.calvana.bookingCheck.reconcileLinked, approval)).rejects.toThrow();
+  expect(fetch).not.toHaveBeenCalled();
+  const result = await reviewer.action(api.calvana.bookingCheck.reconcileLinked, approval);
+  expect(result, result.issue).toMatchObject({ applied: true });
+  const reads = fetch.mock.calls.map(([url]) => new URL(url));
+  const terminal = reads.findIndex(({ pathname }) => pathname === "/v1/bookings/" + id);
+  expect(terminal).toBeGreaterThan(0);
+  expect(reads.slice(terminal + 1).some(({ pathname, searchParams }) =>
+    pathname === "/v1/events" && searchParams.get("cursor") === "history-end")).toBe(true);
+
+  const after = await recoveryState(h);
+  const outcomeReceipt = after.receipts.find(({ eventId }) => eventId === f.last.id)!;
+  expect(after.meetings).toEqual([{ ...meeting, calvanaEvidence: {
+    attendance: "no_show_prospect", outcome: "no_show_prospect", updatedAt: outcomeReceipt.receivedAt,
+    outcomeRecordedAt: at, outcomeRecordedBy: "system",
+  } }]);
+  expect(after).toMatchObject({
+    deals: [deal], leads: before.leads, credits: before.credits, responses: before.responses,
+    identifiers: before.identifiers, events: before.events, commands: before.commands, outgoingJobs: before.outgoingJobs,
+  });
+  expect(after.receipts.filter(({ baseline }) => baseline)).toEqual(before.receipts.filter(({ baseline }) => baseline));
+  expect(after.receipts.filter(({ baseline }) => !baseline)).toMatchObject([
+    { revision: 4, state: "ignored" },
+    { revision: 5, state: "ignored", coveredBy: copy._id },
+    { revision: 6, state: "applied", meetingId: meeting._id },
+    { revision: 7, state: "applied", meetingId: meeting._id },
+  ]);
+  expect(after.objects).toMatchObject([{
+    subjectId: id, meetingId: meeting._id, observed: 7, applied: 7, lastType: "booking.outcome_recorded",
+    linkedReview: { ...completed, original: meeting._id, final: meeting._id, copy: copy._id, reviewedBy: reviewerId },
+  }]);
+  expect(await f.queue()).toMatchObject({ meetings: [{ meetingId: meeting._id, scheduledAt: f.startAt }] });
+  expect(await f.lookup()).toMatchObject({
+    linked: { id: meeting._id, status: "scheduled", stage: "booked", outcome: "open", needsOutcome: true },
+    history: { appliedRevision: 7, observedRevision: 7, held: 0, pending: 0, reconciled: { ...completed, changed: false } },
+  });
+
+  // A later observation can differ without moving the revision cursor.
+  // Never use the old approval to describe this new invitation as reviewed.
+  const changed = { ...f.terminal, prospect: { ...f.terminal.prospect, name: "Changed after approval" } };
+  stubCalvana(historyResponses(changed, [...f.prefix, ...f.suffix]));
+  const stale = await f.lookup();
+  expect(stale.history.reconciled?.changed).toBe(true);
+  expect(stale.linked?.needsOutcome).toBeUndefined();
+});
+
+it("verifies a prospect no-show after the clock changed upcoming attendance to unknown", async () => {
+  const f = await linkedReconciliationFixture("prospect no-show attendance", true, undefined, (events) => {
+    Object.assign(events.at(-1)!.data, { previous: { attendance: "unknown", outcome: null } });
+  });
+  stubCalvana(f.respond);
+  const checked = await f.lookup();
+  expect(checked.reconciliation, checked.reconciliationIssue).toMatchObject({ effect: "attendance", through: 7 });
+  expect(await recoveryState(f.h)).toEqual(f.before);
+});
+
+it.each([
+  "missing host join", "different join actor", "different outcome", "manual outcome", "different service",
+  "contradictory outcome", "premature report", "late join", "wrong prior attendance", "prospect join",
+] as const)(
+  "keeps the imported prospect absence on hold for %s", async (scenario) => {
+    const f = await linkedReconciliationFixture("prospect no-show attendance", true, undefined, (events) => {
+      const outcome = events.at(-1)!;
+      const result = (outcome.data.object as { outcome: { recorded_at: string } }).outcome;
+      if (scenario === "manual outcome") Object.assign(result, { recorded_by: "host" });
+      if (scenario === "different service") Object.assign(outcome.actor, { reason: "conferencing" });
+      if (scenario === "contradictory outcome") Object.assign(result, { status: "conducted" });
+      if (scenario === "premature report") result.recorded_at = iso(now + 2 * hour - 1);
+      if (scenario === "late join") events.at(-2)!.timestamp = iso(Date.parse(result.recorded_at) + 1);
+      if (scenario === "wrong prior attendance")
+        Object.assign(outcome.data, { previous: { attendance: "conducted", outcome: null } });
+      if (scenario === "prospect join") {
+        const join = events.at(-2)!;
+        Object.assign(join, { type: "booking.prospect_joined" });
+        Object.assign(join.actor, { type: "prospect", member_id: null });
+      }
+      if (scenario === "different join actor") {
+        const host = events.find(({ type }) => type === "booking.host_joined")!;
+        Object.assign(host.actor, { type: "prospect", member_id: null });
+      }
+      if (scenario === "different outcome") {
+        const { object } = events.at(-1)!.data;
+        Object.assign(object, { attendance: "no_show_both", outcome: {
+          status: "no_show_both", recorded_by: "system",
+          recorded_at: (object as { outcome: { recorded_at: string } }).outcome.recorded_at, cancel_reasons: [],
+        } });
+      }
+    });
+    const events = [...f.prefix, ...f.suffix].filter(({ type }) =>
+      scenario !== "missing host join" || type !== "booking.host_joined");
+    stubCalvana(historyResponses(f.terminal, events));
+    const checked = await f.lookup();
+    expect(checked.reconciliation).toBeUndefined();
+    expect(checked.reconciliationIssue).toEqual(expect.any(String));
+    expect(await f.readResult()).toBeNull();
+    expect(await recoveryState(f.h)).toEqual(f.before);
+  },
+);
+
+it("keeps imported prospect no-show evidence held when the terminal invitation changes before approval", async () => {
+  const f = await linkedReconciliationFixture("prospect no-show attendance", true);
+  stubCalvana(f.respond);
+  const checked = await f.lookup();
+  expect(checked.reconciliation, checked.reconciliationIssue).toMatchObject({ effect: "attendance", through: 7 });
+
+  const changed = { ...f.terminal, attendance: "unknown", outcome: null };
+  stubCalvana(historyResponses(changed, [...f.prefix, ...f.suffix]));
+  const result = await f.reconcile(checked.reconciliation!.key);
+  expect(result).toMatchObject({ applied: false, issue: expect.any(String) });
+  expect(await f.readResult()).toBeNull();
+  expect(await recoveryState(f.h)).toEqual(f.before);
+});
 
 it.each(["before preview", "during confirmation"] as const)(
   "keeps a held owner copy that matches the imported move attendance terminal %s", async (arrival) => {

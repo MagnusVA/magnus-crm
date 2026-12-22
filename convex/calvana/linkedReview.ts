@@ -230,10 +230,12 @@ async function reviewedChain(s: Scope, state: LinkedState, b: CalvanaBooking, ra
       m.calvanaEvidence?.outcomeRecordedAt || m.calvanaEvidence?.outcomeRecordedBy) return checkCopy;
   const suffix = steps.slice(prefix.length);
   const sequence = suffix.map((step) => step.row.type).join(",");
+  const absent = ordinary && sequence === "booking.host_joined,booking.outcome_recorded" &&
+    b.attendance === "no_show_prospect" && b.outcome?.status === b.attendance;
   const effect = sequence === "booking.cancelled" ? "cancel" :
     sequence === "booking.rescheduled" ||
       sequence === "booking.rescheduled,booking.host_joined,booking.rescheduled" ? "move" :
-    sequence === "booking.host_joined,booking.prospect_joined,booking.outcome_recorded" ? "attendance" : undefined;
+    absent || sequence === "booking.host_joined,booking.prospect_joined,booking.outcome_recorded" ? "attendance" : undefined;
   if (!effect || !prior || canonical(prior.fields) !== canonical(bookingFields(raw))) return checkChain;
   if (importedMove && (keepOther || effect !== "attendance" || !importedMoveAttendance(state, prefix, suffix, prior.fields)))
     return checkCopy;
