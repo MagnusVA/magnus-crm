@@ -19,7 +19,9 @@ import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaEvent } from "./eve
 import { verifyCalvanaSignature } from "./signature";
 import { z } from "zod";
 import { normalizeEmail, normalizePhone, isPlaceholderEmail } from "../lib/normalization";
-import { hasRelatedWork, historyAge, optionalImport, outstandingCreate, reviewPerson } from "./inboxQueue";
+import {
+  checkLinkedCall, hasRelatedWork, historyAge, linkedImport, optionalImport, outstandingCreate, reviewPerson,
+} from "./inboxQueue";
 import { correlate } from "./commands";
 import { needsTransferCheck, outsideHostPool, protectPending, transferEvidence } from "./transferProtection";
 import {
@@ -281,7 +283,8 @@ export const pending = internalQuery({
     const object = row.type.startsWith("booking.")
       ? await objectState(ctx, row.tenantId, row.subjectId) : null;
     const baselineAt = object?.baselineAt;
-    if (object?.linkedConflict) return null;
+    const linked = linkedImport(row, object);
+    if (object?.linkedConflict && !linked) return null;
     // A signed change can reveal previously missing revisions. Do that
     // discovery first, then avoid rereading the invitation while commit
     // would wait behind an earlier event. Commit still checks the order.
@@ -291,7 +294,7 @@ export const pending = internalQuery({
         ((await first(ctx, row, "pending"))?._id !== id || await earlierHold(ctx, row))) return null;
     const protectTransfer = await protectPending(ctx, conn, row, object);
     if (protectTransfer === "wait") return null;
-    return { row, conn, baselineAt, protectTransfer };
+    return { row, conn, baselineAt, protectTransfer, linked };
   },
 });
 
@@ -403,6 +406,35 @@ export async function completeAnswers(
   return JSON.stringify(envelope);
 }
 
+// Cancel only the stale import approval. A real booking may have arrived
+// before the worker starts, during the GET, or before a transport retry.
+export async function holdLinkedImport(ctx: MutationCtx, row: Receipt, obj: Doc<"calvanaObjects"> | null) {
+  if (row.state !== "pending" || !linkedImport(row, obj)) return false;
+  await ctx.db.patch("calvanaReceipts", row._id, {
+    state: "held", reason: checkLinkedCall, reviewedBy: undefined, reviewedAt: undefined,
+  });
+  return true;
+}
+
+export const prepareImportRead = internalMutation({
+  args: {
+    ...receiptArg, connection: workerConnection,
+    reviewedBy: v.optional(v.id("users")), reviewedAt: v.optional(v.number()),
+  },
+  handler: async (ctx, { id, connection, reviewedBy, reviewedAt }) => {
+    const row = await ctx.db.get("calvanaReceipts", id);
+    if (!row?.baseline || row.state !== "pending" || row.reviewedBy !== reviewedBy ||
+        row.reviewedAt !== reviewedAt || row.proposal?.requiresOwner || row.protectedDelivery) return false;
+    const conn = await getCalvana(ctx, row.tenantId);
+    if (!conn || conn._id !== connection.connectionId || conn.generation !== connection.generation ||
+        conn.workspaceId !== row.workspaceId || (await ctx.db.get("tenants", row.tenantId))?.status !== "active")
+      return false;
+    const obj = await objectState(ctx, row.tenantId, row.subjectId);
+    if (await holdLinkedImport(ctx, row, obj)) return false;
+    return !obj?.linkedConflict;
+  },
+});
+
 export const process = internalAction({
   args: receiptArg,
   handler: async (ctx, { id }): Promise<void> => {
@@ -412,11 +444,21 @@ export const process = internalAction({
     const connection = { connectionId: conn._id, generation: conn.generation };
     try {
       if (row.baseline) {
+        const beforeRead = () => ctx.runMutation(internal.calvana.inbox.prepareImportRead, {
+          id, connection, reviewedBy: row.reviewedBy, reviewedAt: row.reviewedAt,
+        });
+        if (work.linked) {
+          await beforeRead();
+          return;
+        }
         if (row.proposal?.requiresOwner) {
           // Discover any missing predecessors before attempting a correction.
           await predecessors(ctx, conn, { ...row, revision: Number.MAX_SAFE_INTEGER });
         }
-        const fresh = await request(ctx, conn, "/bookings/" + row.subjectId);
+        const fresh = await request(ctx, conn, "/bookings/" + row.subjectId, {
+          beforeRead: row.proposal?.requiresOwner === false ? beforeRead : undefined,
+        });
+        if (fresh === undefined) return;
         await ctx.runMutation(internal.calvana.sync.adopt, {
           id,
           raw: JSON.stringify(fresh),
@@ -499,15 +541,20 @@ export const failed = internalMutation({
     const row = await ctx.db.get("calvanaReceipts", id);
     if (row?.state !== "pending") return;
     const object = row.subjectId.startsWith("bkg_") ? await objectState(ctx, row.tenantId, row.subjectId) : null;
-    if (object?.linkedConflict) return;
+    const linked = linkedImport(row, object);
+    if (object?.linkedConflict && !linked) return;
     // A reconnect can invalidate a predecessor read mid-page. A stale
     // worker must not spend the replacement connection's retry allowance.
     const attempts = (row.attempts ?? 0) + 1;
     const held = attempts >= 4;
     const transfer = held && !row.baseline && row.type === "booking.host_changed" && object?.meetingId;
-    if (connection || transfer) {
+    if (connection || transfer || linked) {
       const conn = await getCalvana(ctx, row.tenantId);
       if (connection && (conn?._id !== connection.connectionId || conn.generation !== connection.generation)) return;
+      if (linked) {
+        if (conn?.workspaceId === row.workspaceId) await holdLinkedImport(ctx, row, object);
+        return;
+      }
       if (transfer && object &&
           (!conn || conn.workspaceId !== row.workspaceId || await preserveTransfer(ctx, conn, row, object, true))) return;
     }
@@ -788,7 +835,9 @@ export const review = mutation({
       const conn = await getCalvana(ctx, tenant._id);
       if (retry && update && rosterAt !== conn?.rosterAt)
         throw new ConvexError("The booking details changed. Open the appointment again before approving it.");
-      const guard = await reviewGuard(ctx, conn, await objectState(ctx, tenant._id, row.subjectId));
+      const obj = await objectState(ctx, tenant._id, row.subjectId);
+      if (linkedImport(row, obj)) throw new ConvexError(checkLinkedCall);
+      const guard = await reviewGuard(ctx, conn, obj);
       if (guard) throw new ConvexError(guard);
       if (original) {
         if (!conn || conn.workspaceId !== row.workspaceId) throw new ConvexError("Check the booking connection.");
