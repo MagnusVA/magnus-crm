@@ -81,7 +81,7 @@ const fact = v.object({
 type Fact = Infer<typeof fact>;
 export const linkedLog = v.object({
   stamp: v.string(), events: v.optional(v.array(fact)), endpoint: v.string(), terminal: v.optional(v.string()),
-  contactForm: v.optional(v.string()),
+  contactForm: v.optional(v.string()), elapsedTransfer: v.optional(v.string()),
 });
 export type LinkedLog = Infer<typeof linkedLog>;
 
@@ -411,7 +411,13 @@ export async function readLinkedHistory(
           event.description = issue ? description + " · " + issue : description;
         }
       }
+      // Diagnostics may explain an imported transfer after the attendance
+      // clock advances. Only an exact match can supply a review terminal.
+      const elapsedTransfer = review && prior?.event.type === "booking.host_changed" &&
+        delta?.length === 1 && delta[0] === "attendance" && prior.fields.attendance === "upcoming" &&
+        b.attendance === "unknown" && b.endAt !== undefined && b.endAt <= Date.now();
       const log = { stamp, events, endpoint,
+        ...(elapsedTransfer ? { elapsedTransfer: await digest(bookingFields(latest)) } : {}),
         ...(checkContact ? { contactForm: await contactFormDigest(conn, b) } : {}),
         ...(review && delta?.length === 0 ? { terminal: await digest(prior!.fields) } : {}) };
       if (bytes(JSON.stringify(log)) > 64 * 1024) return large();
