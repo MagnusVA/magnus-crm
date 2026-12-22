@@ -1,10 +1,11 @@
 import { ConvexError, v, type ObjectType } from "convex/values";
 import { normalizeInstagramHandle } from "../../lib/lead-gen/instagram-handle";
 import { internal } from "../_generated/api";
-import type { Id } from "../_generated/dataModel";
+import type { Doc, Id } from "../_generated/dataModel";
 import { action, internalQuery, type QueryCtx } from "../_generated/server";
 import { followMergeChain } from "../leads/identityResolution";
 import { getCalvana, requireBookingAdmin, selectedProvider } from "../lib/bookingProvider";
+import { mergedLeadIds } from "../lib/mergedLeads";
 import { isPlaceholderEmail, normalizeEmail, normalizePhone } from "../lib/normalization";
 import { requireIdentity } from "../requireIdentity";
 import { sha256Hex } from "../lib/secretBox";
@@ -129,6 +130,65 @@ const check = {
   submitted: v.optional(v.object({ email: v.boolean(), phone: v.boolean(), instagram: v.boolean() })),
 };
 
+// The submission and the booking advance independently. A booked form
+// can be waiting behind an earlier update for the same submission.
+async function formHistoryIssues(
+  ctx: QueryCtx, conn: Doc<"calvanaConnections">, form: Doc<"calvanaObjects">, args: ObjectType<typeof check>,
+): Promise<string[]> {
+  const fallback = ["Magnus hasn’t verified the latest form update for this booking."];
+  if (form.applied >= form.observed || !args.formId || !args.prospectId) return fallback;
+  const typed = (state: "held" | "pending", type: "submission.booked" | "submission.deleted") =>
+    ctx.db.query("calvanaReceipts")
+      .withIndex("by_tenantId_and_subjectId_and_state_and_type_and_revision", q => q.eq("tenantId", conn.tenantId)
+        .eq("subjectId", form.subjectId).eq("state", state).eq("type", type)
+        .gt("revision", form.applied).lte("revision", form.observed))
+      .first();
+  const [held, pending, deleting, heldDeletion] = await Promise.all([
+    ctx.db.query("calvanaReceipts").withIndex("by_tenantId_and_subjectId_and_state_and_revision", q =>
+      q.eq("tenantId", conn.tenantId).eq("subjectId", form.subjectId).eq("state", "held")
+        .gt("revision", form.applied).lte("revision", form.observed)).first(),
+    typed("pending", "submission.booked"), typed("pending", "submission.deleted"), typed("held", "submission.deleted"),
+  ]);
+  if (!held && !pending && !deleting) {
+    const latest = await ctx.db.query("calvanaReceipts").withIndex("by_tenantId_and_subjectId_and_revision", q =>
+      q.eq("tenantId", conn.tenantId).eq("subjectId", form.subjectId).eq("revision", form.observed)).first();
+    if (latest?.workspaceId === conn.workspaceId && latest.state === "ignored" && latest.reviewedAt !== undefined)
+      return ["The latest form update was skipped. Magnus can’t verify these answers."];
+    return fallback;
+  }
+  const retained = async (row: Doc<"calvanaReceipts"> | null) => {
+    if (!row?.body || row.workspaceId !== conn.workspaceId || row.baseline || row.fromLog === undefined) return;
+    try {
+      const event = parseCalvanaEvent(JSON.parse(await open(conn, "event:" + row.eventId, row.body)));
+      if (event.kind !== "submission" || event.workspaceId !== conn.workspaceId || event.test ||
+          event.subjectId !== form.subjectId || event.revision !== row.revision || event.id !== row.eventId ||
+          event.type !== row.type || event.timestamp !== row.occurredAt) return;
+      const s = event.submission;
+      if (s.deleted) return s;
+      if (s.form?.id === args.formId && s.prospectId === args.prospectId &&
+          (!s.routedCalendar || s.routedCalendar.id === args.calendarId)) return s;
+    } catch {
+      // Leave the answers unverified if the original event is unreadable.
+    }
+  };
+  if (deleting || heldDeletion) {
+    return (await retained(deleting ?? heldDeletion))?.deleted
+      ? ["Magnus is waiting to process a form deletion for this booking."]
+      : fallback;
+  }
+  const [before, next] = await Promise.all([retained(held), retained(pending)]);
+  if (!held || !before || held.type === "submission.booked" || before.bookingId ||
+      (before.status !== "partial" && before.status !== "completed"))
+    return fallback;
+  const issues = [held.reason === "phone_match_new_email"
+    ? "An earlier form update is on hold because the phone matched a person with a different email."
+    : "An earlier form update is on hold in the Booking Inbox."];
+  if (pending && pending.revision > held.revision &&
+      next?.bookingId === args.bookingId && next.status === "booked")
+    issues.push("The booked form is waiting for that earlier update.");
+  return issues;
+}
+
 async function context(ctx: QueryCtx, args: ObjectType<typeof check>) {
   const { row, conn, userId, version, active } = await current(ctx, args.id);
   if (userId !== args.userId || conn.tenantId !== args.tenantId || conn.generation !== args.generation ||
@@ -168,11 +228,17 @@ async function context(ctx: QueryCtx, args: ObjectType<typeof check>) {
     if (!contactHold(row) || !row.body || args.digest !== await sha256Hex(row.body)) throw changed();
     const prospect = args.prospectId ? await objectState(ctx, conn.tenantId, args.prospectId) : null;
     if (prospect && prospect.workspaceId !== conn.workspaceId) throw changed();
-    const issues = [];
-    const unsettled = (submission && submission.observed !== submission.applied) ||
-      (prospect && prospect.observed !== prospect.applied);
-    const unavailable = invalid || unsettled || submission?.spam || prospect?.deleted || prospect?.spam;
-    if (unavailable) issues.push("Check the form and contact history before relying on these answers.");
+    const issues: string[] = [];
+    if (submission?.deleted) issues.push("The original form submission was deleted in Calvana.");
+    else if (invalid) issues.push("The saved form and the original booking refer to different records.");
+    else if (submission?.spam) issues.push("The form submission is marked as spam.");
+    else if (submission && submission.observed !== submission.applied)
+      issues.push(...await formHistoryIssues(ctx, conn, submission, args));
+    if (prospect?.deleted) issues.push("The Calvana contact was deleted.");
+    else if (prospect?.spam) issues.push("The Calvana contact is marked as spam.");
+    else if (prospect && prospect.observed !== prospect.applied)
+      issues.push("Magnus hasn’t verified the latest Calvana contact update.");
+    const unavailable = issues.length > 0;
     const answers = unavailable ? { email: false, phone: false, instagram: false } : { ...args.submitted };
     if (answers.instagram && !await originalHandleQuestion(ctx, conn, args.formId, args.bookedAt)) {
       answers.instagram = false;
@@ -181,7 +247,29 @@ async function context(ctx: QueryCtx, args: ObjectType<typeof check>) {
     if (!answers.instagram) instagram = undefined;
     if (!answers.email && args.email && !unavailable)
       issues.push("The booking has a contact email. The original answers do not verify that it was submitted.");
-    if (submission?.leadId || prospect?.leadId)
+    if (!unavailable && submission?.leadId && submission.leadId === prospect?.leadId) {
+      // A form can inherit the email match and a prospect can inherit the
+      // form link. A coincident touch proves neither the source nor identity.
+      const { leadId, submittedAt } = submission;
+      const person = await ctx.db.get("leads", leadId);
+      if (person?.tenantId === conn.tenantId) {
+        if (submittedAt !== undefined && args.bookedAt && submittedAt <= args.bookedAt) {
+          // A merge moves both links, but the touch keeps its original person.
+          const people = await mergedLeadIds(ctx, conn.tenantId, leadId);
+          for (const id of people) {
+            const touches = await ctx.db.query("domainEvents")
+              .withIndex("by_tenantId_and_entityType_and_entityId_and_occurredAt", q =>
+                q.eq("tenantId", conn.tenantId).eq("entityType", "lead").eq("entityId", id)
+                  .eq("occurredAt", submittedAt)).take(4);
+            if (touches.some(e => e.eventType === "lead.calvana_form" && e.source === "pipeline" && e.leadId === id)) {
+              issues.push("Magnus recorded form activity for the linked person at this submission time.");
+              break;
+            }
+          }
+        }
+        issues.push("The form and Calvana contact link to the same person. Both links can come from one answer.");
+      }
+    } else if (!unavailable && (submission?.leadId || prospect?.leadId))
       issues.push("Check the existing CRM links before deciding who booked this call.");
     contactEvidence = { ...answers, issues };
     links = unavailable ? {} : { submission: submission?.leadId, prospect: prospect?.leadId };
