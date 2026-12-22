@@ -31,6 +31,8 @@ const app = defineApp({
     FATHOM_CLIENT_SECRET: v.optional(v.string()),
     FATHOM_TOKEN_KEY: v.optional(v.string()),
     CALVANA_TOKEN_KEY: v.optional(v.string()),
+    // "1" stops automatic transfer checks and rejects an in-flight commit.
+    CALVANA_TRANSFER_RECOVERY_DISABLED: v.optional(v.string()),
     // The app's webhook secret from Fathom's app page (whsec_…). Fathom's API
     // docs only describe a secret per webhook; this one is used when a new
     // webhook comes back without its own, and to verify deliveries it signs.

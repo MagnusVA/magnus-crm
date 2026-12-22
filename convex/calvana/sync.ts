@@ -3,6 +3,7 @@ import { z } from "zod";
 import { internal } from "../_generated/api";
 import type { Doc } from "../_generated/dataModel";
 import {
+  env,
   internalAction,
   internalMutation,
   mutation,
@@ -53,9 +54,13 @@ export const tick = internalMutation({
         // chooses the current connection and rechecks freshness when it runs.
         await ctx.scheduler.runAfter(20_000, internal.calvana.connections.refreshScheduled, { tenantId });
       }
-      await ctx.scheduler.runAfter(3_000, internal.calvana.sync.sweepStale, {
-        tenantId, connectionId: c._id, generation: c.generation,
-      });
+      const scope = { tenantId, connectionId: c._id, generation: c.generation };
+      await ctx.scheduler.runAfter(3_000, internal.calvana.sync.sweepStale, scope);
+      // Keep provider history reads clear of the ordinary pull and catalog refresh.
+      if (env.CALVANA_TRANSFER_RECOVERY_DISABLED !== "1") {
+        await ctx.scheduler.runAfter(30_000, internal.calvana.transferRecovery.sweep, { ...scope, state: "held" });
+        await ctx.scheduler.runAfter(60_000, internal.calvana.transferRecovery.sweep, { ...scope, state: "pending" });
+      }
     }
     if (!batch.isDone)
       await ctx.scheduler.runAfter(0, internal.calvana.sync.tick, { cursor: batch.continueCursor });

@@ -126,9 +126,13 @@ export async function applySlot(
   staffCreate?: Doc<"bookingCommands">,
   importUpcoming = false,
   target?: OriginalTarget | ReviewedMove,
+  transfer?: { from: Id<"users">; to: Id<"users">; booked: Id<"users">; elapsed: boolean },
 ): Promise<Applied> {
   const { tenantId } = conn;
   const { type, booking: b, timestamp: at } = event;
+  if (transfer && (type !== "booking.host_changed" || row.type !== type || !object.meetingId ||
+      row.baseline || !row.body || row.reviewedBy || row.protectedDelivery || staffCreate || target || importUpcoming))
+    hold(outsideHostPool);
   const approvedMove = target && "storedAnswers" in target ? target : undefined;
   if (approvedMove && (type !== "booking.rescheduled" || !object.meetingId || row.baseline))
     hold("Review the move against the original invitation.");
@@ -253,19 +257,25 @@ export async function applySlot(
     return current;
   }
   const newHostId = b.host?.id;
-  if (
-    !newHostId ||
-    !conn.catalog.calendars.find((c) => c.id === m.calvanaCalendarId)?.hosts.includes(newHostId)
-  ) {
+  const calendar = conn.catalog.calendars.find((c) => c.id === m.calvanaCalendarId);
+  if (!calendar || !newHostId || !(transfer ? calendar.active : calendar.hosts.includes(newHostId)))
     hold(outsideHostPool);
-  }
   const closer = await mappedHost(ctx, conn, newHostId);
   const reassigned = closer._id !== m.assignedCloserId;
+  const original = reassigned ? await originalCloser(ctx, m, row) : undefined;
+  if (transfer) {
+    if (m.assignedCloserId !== transfer.from || closer._id !== transfer.to || original !== transfer.booked ||
+        !m.calvanaEvidence) hold(outsideHostPool);
+    // Publication order can differ from receipt order. A pure transfer
+    // cannot undo newer clock evidence or change the confirmation.
+    info.calvanaEvidence.updatedAt = Math.max(m.calvanaEvidence.updatedAt, row.receivedAt);
+    if (transfer.elapsed || m.calvanaEvidence.attendance === "unknown") info.calvanaEvidence.attendance = "unknown";
+  }
   await patchMeetingLifecycle(ctx, m._id, {
     ...info,
     assignedCloserId: closer._id,
     calvanaHostId: newHostId,
-    ...(reassigned ? { reassignedFromCloserId: await originalCloser(ctx, m, row) } : {}),
+    ...(reassigned ? { reassignedFromCloserId: original } : {}),
     ...(restore
       ? { status: "scheduled" as const, canceledAt: undefined, calvanaCancellationLoss: undefined }
       : {}),
