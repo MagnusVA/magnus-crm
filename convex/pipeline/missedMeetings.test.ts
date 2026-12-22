@@ -194,6 +194,14 @@ it("a booking through the closer's scheduling link moves the deal from Follow-up
     calendlyEventUri: "https://api.calendly.com/scheduled_events/rebook",
   });
   expect(await h.meeting("rebook")).toMatchObject({ status: "scheduled", opportunityId });
+  const delivery = await h.receipt("invitee.created", "rebook");
+  const returned = await h.t.run((ctx) => ctx.db.query("bookingSettlements")
+    .withIndex("by_tenantId_and_meetingId", (q) =>
+      q.eq("tenantId", h.tenantId).eq("meetingId", next.meetingId)).unique());
+  expect(returned).toMatchObject({
+    kind: "created", provider: "calendly", opportunityId, leadId: delivery.leadId,
+    source: { receiptId: delivery._id, generation: delivery.generation },
+  });
   expect(await h.dealCount()).toBe(1);
 });
 

@@ -28,6 +28,7 @@ const TENANT_INDEX_BY_TABLE = {
   calvanaReceiptSweeps: "by_tenantId",
   calvanaRosterChanges: "by_tenantId_and_workspaceId_and_acceptedAt",
   bookingCommands: "by_tenantId_and_requestId",
+  bookingSettlements: "by_tenantId_and_meetingId",
   bookingReviews: "by_tenantId_and_status_and_createdAt",
   bookingIdentityDecisions: "by_tenantId_and_email_and_leadId",
   bookingProviderChanges: "by_tenantId_and_changedAt",

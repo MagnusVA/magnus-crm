@@ -76,7 +76,43 @@ const reviewFields = {
   resolvedByUserId: v.optional(v.id("users")),
 };
 
+const settlementTimes = {
+  occurredAt: v.number(),
+  receivedAt: v.number(),
+  insertedAt: v.number(),
+};
+
 export const pipelineTables = {
+  // Original booking links survive receipt cleanup and person merges. No
+  // backfill. Absence of a row cannot establish the absence of a booking.
+  bookingSettlements: defineTable({
+    tenantId: v.id("tenants"),
+    kind: v.union(v.literal("created"), v.literal("restored"), v.literal("no_show_reverted")),
+    provider: v.union(v.literal("calendly"), v.literal("calvana")),
+    meetingId: v.id("meetings"),
+    opportunityId: v.id("opportunities"),
+    leadId: v.id("leads"),
+    eventId: v.id("domainEvents"),
+    eventInsertedAt: v.number(),
+    // A missing source leaves the provider history unverified.
+    source: v.optional(v.union(
+      v.object({
+        ...settlementTimes,
+        receiptId: v.id("calvanaReceipts"),
+        workspaceId: v.string(),
+        revision: v.number(),
+      }),
+      v.object({
+        ...settlementTimes,
+        receiptId: v.id("webhookDeliveries"),
+        generation: v.number(),
+      }),
+    )),
+    // Another Calendly delivery may apply a previously received correction.
+    executingDeliveryId: v.optional(v.id("webhookDeliveries")),
+    executingGeneration: v.optional(v.number()),
+  }).index("by_tenantId_and_meetingId", ["tenantId", "meetingId"]),
+
   bookingReviews: defineTable(v.union(
     v.object({
       ...reviewFields,
@@ -160,6 +196,8 @@ export const pipelineTables = {
     // invitee, whose invitee.created names this one in `old_invitee`.
     rescheduled: v.optional(v.boolean()),
     noShowAt: v.optional(v.number()),
+    // Only set when the winning no-show fact has an unambiguous source.
+    noShowRawEventId: v.optional(v.id("rawWebhookEvents")),
     noShow: v.optional(v.boolean()),
   }).index("by_tenantId_and_eventUri_and_inviteeUri", [
     "tenantId",

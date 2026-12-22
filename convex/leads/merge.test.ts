@@ -317,7 +317,7 @@ async function dumpTables(ctx: MutationCtx) {
 
 // History keeps naming the merged lead, and so does its own (hidden)
 // lead/customer search row.
-const MAY_NAME_MERGED_LEAD = new Set(["leadMergeHistory", "domainEvents", "leadCustomerSearchRows"]);
+const MAY_NAME_MERGED_LEAD = new Set(["leadMergeHistory", "domainEvents", "bookingSettlements", "leadCustomerSearchRows"]);
 
 /** `table:_id` for every row, other than the lead itself, that contains its ID. */
 async function rowsNaming({ t }: Harness, leadId: Id<"leads">) {
@@ -355,7 +355,7 @@ async function countFlagged({ t, tenantId }: Harness, leadId: Id<"leads">) {
   );
 }
 
-it("moves every row that names the source lead onto the target", async () => {
+it("moves live references onto the target while preserving original booking history", async () => {
   const h = await setup();
   const { t, tenantId, admin } = h;
   const booked = await bookLead(h, "merge-source", "source@example.com", "Sam Source");
@@ -528,6 +528,11 @@ it("moves every row that names the source lead onto the target", async () => {
   });
   const { targetLeadId } = seeded;
 
+  const settlement = () => t.run((ctx) => ctx.db.query("bookingSettlements")
+    .withIndex("by_tenantId_and_meetingId", (q) =>
+      q.eq("tenantId", tenantId).eq("meetingId", booked.meetingId)).unique());
+  const original = await settlement();
+  expect(original).toMatchObject({ leadId: sourceLeadId, opportunityId: booked.opportunityId });
   const tablesBefore = new Set(
     (await rowsNaming(h, sourceLeadId)).map((row) => row.split(":")[0]),
   );
@@ -552,6 +557,7 @@ it("moves every row that names the source lead onto the target", async () => {
   await t.finishAllScheduledFunctions(vi.runAllTimers);
 
   expect(await rowsNaming(h, sourceLeadId)).toEqual([]);
+  expect(await settlement()).toEqual(original);
 
   const state = await t.run(async (ctx) => ({
     source: await ctx.db.get("leads", sourceLeadId),

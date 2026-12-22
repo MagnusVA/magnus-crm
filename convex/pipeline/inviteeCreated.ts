@@ -1,4 +1,5 @@
 import { recordMeeting } from "../lib/leadLifecycle";
+import { recordBookingSettlement } from "./bookingSettlements";
 import { patchMeetingLifecycle } from "../lib/meetingLifecycle";
 import { callTypeForBooking } from "../lib/dealCallTypes";
 import { requestMeetingProjection } from "../operations/meetingStats";
@@ -870,6 +871,10 @@ export const process = internalMutation({
 			await holdKeyFor(tenantId, inviteeEmail),
 		);
 
+		const evidence = {
+			provider: "calendly", kind: "created", delivery: ownDelivery, raw: rawEvent,
+			eventUri: calendlyEventUri, inviteeUri: calendlyInviteeUri,
+		} as const;
 		const now = rawEvent.occurredAt ?? rawEvent.receivedAt;
 		const durationMinutes = Math.max(
 			1,
@@ -1236,7 +1241,7 @@ export const process = internalMutation({
 						questionsAndAnswers: bookingQuestionsAndAnswers,
 						capturedAt: rawEvent.receivedAt,
 					});
-					await emitDomainEvent(ctx, {
+					const eventId = await emitDomainEvent(ctx, {
 						tenantId,
 						entityType: "meeting",
 						entityId: meetingId,
@@ -1248,6 +1253,9 @@ export const process = internalMutation({
 						},
 						occurredAt: now,
 					});
+					await recordBookingSettlement(ctx, {
+						tenantId, meetingId, opportunityId: targetOpportunityId, leadId: lead._id, eventId,
+					}, evidence);
 
 					await updateOpportunityMeetingRefs(
 						ctx,
@@ -1575,7 +1583,7 @@ export const process = internalMutation({
 				questionsAndAnswers: bookingQuestionsAndAnswers,
 				capturedAt: rawEvent.receivedAt,
 			});
-			await emitDomainEvent(ctx, {
+			const eventId = await emitDomainEvent(ctx, {
 				tenantId,
 				entityType: "meeting",
 				entityId: meetingId,
@@ -1587,6 +1595,9 @@ export const process = internalMutation({
 				},
 				occurredAt: now,
 			});
+			await recordBookingSettlement(ctx, {
+				tenantId, meetingId, opportunityId: reschedOpportunityId, leadId: lead._id, eventId,
+			}, evidence);
 
 			await updateOpportunityMeetingRefs(ctx, reschedOpportunityId);
 			await rebuildQualificationRowsForOpportunity(ctx, reschedOpportunityId);
@@ -1904,13 +1915,16 @@ export const process = internalMutation({
 			...meetingBookingProgram,
 			...resolutionPatch(resolvedAttribution),
 		});
-		await recordInsertedBooking(ctx, {
+		const eventId = await recordInsertedBooking(ctx, {
 			provider: "calendly", tenantId, opportunityForFirstBooking, meetingId,
 			scheduledAt, meetingBookingProgram, utmParams, resolvedAttribution,
 			lead, leadIdentifiers, socialHandle: extractedIdentifiers.socialHandle,
 			meetingEventTypeConfigId, bookingQuestionsAndAnswers,
 			createdOpportunityId, slackJoinEventOpportunityId, receivedAt: rawEvent.receivedAt, now,
 		});
+		await recordBookingSettlement(ctx, {
+			tenantId, meetingId, opportunityId, leadId: lead._id, eventId,
+		}, evidence);
 
 		await syncKnownCustomFieldKeys(
 			ctx,
@@ -1994,7 +2008,7 @@ export async function recordInsertedBooking(
 		preserveLeadFields: args.preserveLeadFields,
 		capturedAt: receivedAt,
 	});
-	await emitDomainEvent(ctx, {
+	const eventId = await emitDomainEvent(ctx, {
 		tenantId,
 		entityType: "meeting",
 		entityId: meetingId,
@@ -2047,5 +2061,6 @@ export async function recordInsertedBooking(
 		provider === "calvana" ? "calvana_booking" : "calendly_booking",
 	);
 	await updateLeadSearchText(ctx, lead._id);
+	return eventId;
 	// === End Feature E ===
 }

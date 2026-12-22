@@ -11,6 +11,7 @@ import { followUpJoinTargets, positionOf } from "../pipeline/bookingTargets";
 import { findOpenSlackQualifiedOpportunity, wasStaleExpiredAfter } from "../pipeline/slackJoinLookup";
 import { recordInsertedBooking, syncLeadFromBooking } from "../pipeline/inviteeCreated";
 import { emitDomainEvent } from "../lib/domainEvents";
+import { recordBookingSettlement } from "../pipeline/bookingSettlements";
 import { patchOpportunityLifecycle, transitionOpportunity } from "../lib/opportunityActivity";
 import { callTypeForBooking } from "../lib/dealCallTypes";
 import { issuedWhileSelected } from "../lib/bookingProvider";
@@ -711,7 +712,7 @@ export async function book(
     callProgram: move?.callProgram,
     ...resolutionPatch(attribution),
   });
-  await recordInsertedBooking(ctx, {
+  const eventId = await recordInsertedBooking(ctx, {
     provider: "calvana",
     tenantId,
     opportunityForFirstBooking: deal,
@@ -730,6 +731,9 @@ export async function book(
     receivedAt: receipt.receivedAt,
     now,
   });
+  await recordBookingSettlement(ctx, {
+    tenantId, meetingId, opportunityId: deal._id, leadId: lead._id, eventId,
+  }, { provider: "calvana", kind: "created", receipt, workspaceId: conn.workspaceId, bookingId: b.id });
   if (stored && !restricted) {
     if (submission && submission.deleted && stored.length) hold("Check the deleted form submission.");
     for (const { _id, _creationTime, ...answer } of stored) {

@@ -29,7 +29,7 @@ export const persistRawEvent = internalMutation({
         ? await holdKeyFor(args.tenantId,getString(payload,"email")) : undefined,
       eventType: args.eventType, rawEventId, occurredAt, receivedAt, status: "queued", queuedAt: Date.now(), generation: 0,
     });
-    await recordBookingFact(ctx, { tenantId: args.tenantId, eventType: args.eventType, eventUri, inviteeUri: args.calendlyEventUri, occurredAt, payload });
+    await recordBookingFact(ctx, { rawEventId, tenantId: args.tenantId, eventType: args.eventType, eventUri, inviteeUri: args.calendlyEventUri, occurredAt, payload });
     await enqueueDelivery(ctx, deliveryId);
     return rawEventId;
   },

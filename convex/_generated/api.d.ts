@@ -596,8 +596,10 @@ import type * as pipeline_bookingRelevance from "../pipeline/bookingRelevance.js
 import type * as pipeline_bookingReviewRecords from "../pipeline/bookingReviewRecords.js";
 import type * as pipeline_bookingReviews from "../pipeline/bookingReviews.js";
 import type * as pipeline_bookingReviewsCore from "../pipeline/bookingReviewsCore.js";
+import type * as pipeline_bookingSettlements from "../pipeline/bookingSettlements.js";
 import type * as pipeline_bookingTargets from "../pipeline/bookingTargets.js";
 import type * as pipeline_delivery from "../pipeline/delivery.js";
+import type * as pipeline_deliveryMetadata from "../pipeline/deliveryMetadata.js";
 import type * as pipeline_dismissal from "../pipeline/dismissal.js";
 import type * as pipeline_heldBookings from "../pipeline/heldBookings.js";
 import type * as pipeline_holdNextStep from "../pipeline/holdNextStep.js";
@@ -1359,8 +1361,10 @@ declare const fullApi: ApiFromModules<{
   "pipeline/bookingReviewRecords": typeof pipeline_bookingReviewRecords;
   "pipeline/bookingReviews": typeof pipeline_bookingReviews;
   "pipeline/bookingReviewsCore": typeof pipeline_bookingReviewsCore;
+  "pipeline/bookingSettlements": typeof pipeline_bookingSettlements;
   "pipeline/bookingTargets": typeof pipeline_bookingTargets;
   "pipeline/delivery": typeof pipeline_delivery;
+  "pipeline/deliveryMetadata": typeof pipeline_deliveryMetadata;
   "pipeline/dismissal": typeof pipeline_dismissal;
   "pipeline/heldBookings": typeof pipeline_heldBookings;
   "pipeline/holdNextStep": typeof pipeline_holdNextStep;
