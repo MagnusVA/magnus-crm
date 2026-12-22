@@ -161,6 +161,7 @@ import type * as calvana_commands from "../calvana/commands.js";
 import type * as calvana_connections from "../calvana/connections.js";
 import type * as calvana_contacts from "../calvana/contacts.js";
 import type * as calvana_events from "../calvana/events.js";
+import type * as calvana_heldImport from "../calvana/heldImport.js";
 import type * as calvana_inbox from "../calvana/inbox.js";
 import type * as calvana_inboxQueue from "../calvana/inboxQueue.js";
 import type * as calvana_legacyCalendly from "../calvana/legacyCalendly.js";
@@ -908,6 +909,7 @@ declare const fullApi: ApiFromModules<{
   "calvana/connections": typeof calvana_connections;
   "calvana/contacts": typeof calvana_contacts;
   "calvana/events": typeof calvana_events;
+  "calvana/heldImport": typeof calvana_heldImport;
   "calvana/inbox": typeof calvana_inbox;
   "calvana/inboxQueue": typeof calvana_inboxQueue;
   "calvana/legacyCalendly": typeof calvana_legacyCalendly;
