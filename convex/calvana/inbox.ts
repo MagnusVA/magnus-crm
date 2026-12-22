@@ -21,6 +21,7 @@ import { z } from "zod";
 import { normalizeEmail, normalizePhone, isPlaceholderEmail } from "../lib/normalization";
 import { hasRelatedWork, historyAge, optionalImport, outstandingCreate, reviewPerson } from "./inboxQueue";
 import { correlate } from "./commands";
+import { needsTransferCheck, outsideHostPool, protectPending, transferEvidence } from "./transferProtection";
 import {
   checkCancellation, checkChange, holdQueuedCopy, linkedHold, predatesImport, protectDelivery, reviewGuard,
 } from "./cancellation";
@@ -222,10 +223,13 @@ export const receive = internalMutation({
         bookingId = b.id;
     }
     const current = await objectState(ctx, tenantId, duplicate?.subjectId ?? bookingId);
-    const protectedOriginal = await protectDelivery(ctx, conn, entry, duplicate, current);
+    const checkTransfer = entry.type === "booking.host_changed" && !!current?.meetingId &&
+      current.subjectId === bookingId && await needsTransferCheck(ctx, conn, entry, current);
+    const protectedOriginal = await protectDelivery(ctx, conn, entry, duplicate, current, checkTransfer);
     if (duplicate && duplicate.subjectId !== bookingId && bookingId.startsWith("bkg_")) {
       const incoming = await objectState(ctx, tenantId, bookingId);
-      if (incoming?.meetingId && await protectDelivery(ctx, conn, entry, duplicate, incoming)) return;
+      if (incoming?.meetingId && await protectDelivery(ctx, conn, entry, duplicate, incoming,
+        !protectedOriginal && await needsTransferCheck(ctx, conn, entry, incoming))) return;
     }
     if (protectedOriginal) return;
     if (duplicate) {
@@ -252,7 +256,10 @@ export const receive = internalMutation({
       receivedAt: Date.now(),
       state: old ? "ignored" : "pending",
       body: old ? undefined : entry.body,
+      ...(entry.type === "booking.host_changed" && obj?.meetingId ? { transferCheck: checkTransfer } : {}),
     });
+    if (checkTransfer && obj && !old && !obj.transferReceiptId)
+      await ctx.db.patch("calvanaObjects", obj._id, { transferReceiptId: id });
     if (!old) await schedule(ctx, id);
   },
 });
@@ -281,7 +288,9 @@ export const pending = internalQuery({
         (row.fromLog || afterDiscovery) && row.type !== "booking.created" &&
         !row.reviewedBy && !object.canceledBeforeImport && row.revision > object.applied &&
         ((await first(ctx, row, "pending"))?._id !== id || await earlierHold(ctx, row))) return null;
-    return { row, conn, baselineAt };
+    const protectTransfer = await protectPending(ctx, conn, row, object);
+    if (protectTransfer === "wait") return null;
+    return { row, conn, baselineAt, protectTransfer };
   },
 });
 
@@ -418,6 +427,11 @@ export const process = internalAction({
       if (row.type === "booking.created") raw = await completeAnswers(ctx, conn, raw);
       if (row.type === "submission.booked") await findBooking(ctx, conn, row, raw);
       let baselineAt = work.baselineAt;
+      if (work.protectTransfer) {
+        // Defer provider reads to the bounded transfer check, even on webhook intake.
+        await ctx.runMutation(internal.calvana.inbox.commit, { id, raw, generation: conn.generation });
+        return;
+      }
       if (!row.fromLog && row.type.startsWith("booking.") && row.type !== "booking.created") {
         await predecessors(ctx, conn, row);
         if (baselineAt !== undefined && row.occurredAt > baselineAt) {
@@ -462,21 +476,40 @@ export const process = internalAction({
   },
 });
 
+// Recheck in the transaction that would release or hold the receipt. A
+// roster observation can commit while the worker is reading Calvana.
+async function preserveTransfer(
+  ctx: MutationCtx, conn: Connection, row: Receipt, object: Doc<"calvanaObjects">, failed = false,
+) {
+  const protection = await protectPending(ctx, conn, row, object, failed);
+  if (!protection) return false;
+  if (protection === "wait") return true;
+  if (!object.transferReceiptId)
+    await ctx.db.patch("calvanaObjects", object._id, { transferReceiptId: row._id });
+  await ctx.db.patch("calvanaReceipts", row._id, {
+    state: "held", reason: outsideHostPool, transferCheck: true,
+  });
+  return true;
+}
+
 export const failed = internalMutation({
   args: { ...receiptArg, connection: v.optional(workerConnection) },
   handler: async (ctx, { id, connection }) => {
     const row = await ctx.db.get("calvanaReceipts", id);
     if (row?.state !== "pending") return;
-    if (row.subjectId.startsWith("bkg_") &&
-        (await objectState(ctx, row.tenantId, row.subjectId))?.linkedConflict) return;
+    const object = row.subjectId.startsWith("bkg_") ? await objectState(ctx, row.tenantId, row.subjectId) : null;
+    if (object?.linkedConflict) return;
     // A reconnect can invalidate a predecessor read mid-page. A stale
     // worker must not spend the replacement connection's retry allowance.
-    if (connection) {
-      const conn = await getCalvana(ctx, row.tenantId);
-      if (conn?._id !== connection.connectionId || conn.generation !== connection.generation) return;
-    }
     const attempts = (row.attempts ?? 0) + 1;
     const held = attempts >= 4;
+    const transfer = held && !row.baseline && row.type === "booking.host_changed" && object?.meetingId;
+    if (connection || transfer) {
+      const conn = await getCalvana(ctx, row.tenantId);
+      if (connection && (conn?._id !== connection.connectionId || conn.generation !== connection.generation)) return;
+      if (transfer && object &&
+          (!conn || conn.workspaceId !== row.workspaceId || await preserveTransfer(ctx, conn, row, object, true))) return;
+    }
     await ctx.db.patch("calvanaReceipts", id, {
       attempts,
       ...(held
@@ -556,6 +589,12 @@ export const commit = internalMutation({
     )
       throw new Error("Stale worker");
     if (object.linkedConflict || (await first(ctx, row, "pending"))?._id !== id) return;
+    if (!row.baseline && await preserveTransfer(ctx, conn, row, object)) return;
+    // Mark a verified legacy mapping retry as ordinary before the shared
+    // owner guard checks the unresolved transfer queue in this mutation.
+    if (!row.baseline && transferEvidence(row)) {
+      await ctx.db.patch("calvanaReceipts", id, { transferCheck: false });
+    }
     const guard = (row.reviewedBy || row.type === "booking.created")
       ? await reviewGuard(ctx, conn, object) : undefined;
     if (row.protectedDelivery || object.canceledBeforeImport || guard === checkChange || (row.reviewedBy && guard)) {
@@ -652,6 +691,13 @@ export const commit = internalMutation({
         // The verified staff echo can resolve an uncertain request now.
         // Leave the transfer pending for the bounded sweep to retry in order.
         if (reason === waitingForRoster) return;
+        // A host may have left the pool during predecessor discovery.
+        if (reason === outsideHostPool && row.type === "booking.host_changed" && !match?.command) {
+          await ctx.db.patch("calvanaReceipts", id, { state: "held", reason, transferCheck: true });
+          if (!object.transferReceiptId)
+            await ctx.db.patch("calvanaObjects", object._id, { transferReceiptId: id });
+          return;
+        }
         const rosterReview = reason === uncertainRoster;
         const historical = rosterReview || reason === OUTSIDE_BOOKING_WINDOW || reason === LATE_BOOKING || reason === CHANGED_ROUTE;
         if (historical && event.kind === "booking") {
@@ -729,7 +775,7 @@ export const review = mutation({
       if (decision === "dismiss") throw new ConvexError("Reconcile this invitation before releasing it.");
     }
     if (row.waitingFor) throw new ConvexError("Resolve the pending request first.");
-    if (row.protectedDelivery) throw new ConvexError(checkChange);
+    if (row.protectedDelivery || transferEvidence(row)) throw new ConvexError(checkChange);
     const retry = decision === "retry";
     // Retry cannot establish eligibility at booking time. An explicit Skip
     // still goes through the conflict and existing-person checks below.

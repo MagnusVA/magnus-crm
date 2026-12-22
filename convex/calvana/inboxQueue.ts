@@ -7,6 +7,7 @@ import { getCalvana, requireBookingAdmin } from "../lib/bookingProvider";
 import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
 import { WAITING_FOR_EARLIER_BOOKING } from "../pipeline/holdOrder";
 import { checkChange, reviewOnly } from "./cancellation";
+import { transferEvidence } from "./transferProtection";
 
 type Receipt = Doc<"calvanaReceipts">;
 type Tenant = Id<"tenants">;
@@ -64,6 +65,7 @@ function requestRow(row: Doc<"bookingCommands">) {
 }
 
 function reviewRow(row: Receipt, owner: boolean, checkOnly = !!row.protectedDelivery) {
+  checkOnly ||= transferEvidence(row);
   const rosterReview = row.reason === uncertainRoster;
   return {
     id: row._id, type: row.type, subjectId: row.subjectId, receivedAt: row.receivedAt,

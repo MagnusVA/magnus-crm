@@ -94,11 +94,32 @@ export async function requestRosterCheck(ctx: MutationCtx, conn: Connection) {
   await ctx.db.patch("calvanaConnections", conn._id, await recheck(ctx, conn));
 }
 
-async function deferRoster(ctx: MutationCtx, conn: Connection, ids: string[], at: number) {
+// The final pool can match the cached one even after a host left. Track
+// only absences among the cached hosts. A legacy or oversized interval
+// cannot establish continuous membership for a queued transfer.
+function observedAbsences(conn: Connection, ids: string[], catalog: Catalog) {
+  const prior = conn.rosterPending;
+  if (prior && !prior.observedAbsent) return;
+  const removed = new Map(prior?.observedAbsent?.map(({ calendarId, hosts }) => [calendarId, new Set(hosts)]));
+  const current = new Map(catalog.calendars.map((c) => [c.id, c.hosts]));
+  const affected = new Set(ids);
+  for (const { id, hosts } of conn.catalog.calendars) {
+    if (!affected.has(id)) continue;
+    const present = new Set(current.get(id));
+    const absent = removed.get(id) ?? new Set<string>();
+    for (const host of hosts) if (!present.has(host)) absent.add(host);
+    if (absent.size) removed.set(id, absent);
+  }
+  const result = [...removed].map(([calendarId, hosts]) => ({ calendarId, hosts: [...hosts].sort() }));
+  if (new TextEncoder().encode(JSON.stringify(result)).byteLength <= 16 * 1024) return result;
+}
+
+async function deferRoster(ctx: MutationCtx, conn: Connection, ids: string[], at: number, catalog?: Catalog) {
   const pending = conn.rosterPending;
   await ctx.db.patch("calvanaConnections", conn._id, {
     rosterPending: {
       ...pending, calendarIds: ids, previousCheckedAt: pending?.previousCheckedAt ?? conn.checkedAt,
+      observedAbsent: catalog ? observedAbsences(conn, ids, catalog) : pending?.observedAbsent,
       observedAt: Math.max(at, pending?.observedAt ?? 0), attempts: (pending?.attempts ?? 0) + 1,
     },
     ...await recheck(ctx, conn),
@@ -133,6 +154,7 @@ export async function noteRoster(ctx: MutationCtx, conn: Connection, catalog: Ca
   const rosterPending = {
     calendarIds: ids, observedAt: at, previousCheckedAt: conn.rosterPending?.previousCheckedAt ?? conn.checkedAt,
     attempts: conn.rosterPending?.attempts ?? 0, ...(requiresApproval && { requiresApproval: true as const }),
+    observedAbsent: observedAbsences(conn, ids, catalog),
   };
   await ctx.db.patch("calvanaConnections", conn._id, { rosterPending });
   return inspectionStamp({ ...conn, rosterPending });
@@ -163,7 +185,7 @@ export async function adoptRoster(ctx: MutationCtx, conn: Connection, input: Ins
     const candidate = rosterCandidates(conn.catalog, catalog, conn.mappings, pending?.calendarIds);
     if (candidate.kind === "candidate" && candidate.calendarIds.length <= 32 &&
         Number.isSafeInteger(checkedAt) && checkedAt <= now && checkedAt >= conn.checkedAt) {
-      await deferRoster(ctx, conn, candidate.calendarIds, checkedAt);
+      await deferRoster(ctx, conn, candidate.calendarIds, checkedAt, catalog);
     } else {
       await ctx.db.patch("calvanaConnections", conn._id, await recheck(ctx, conn));
     }
@@ -179,14 +201,16 @@ export async function adoptRoster(ctx: MutationCtx, conn: Connection, input: Ins
   const setup = await authority(ctx, conn, version, ids, checkedAt);
   if (!setup) return "manual";
   if (inspection.forms === "interrupted" || result.kind === "defer" || await inFlight(ctx, conn, ids)) {
-    await deferRoster(ctx, conn, ids, checkedAt);
+    await deferRoster(ctx, conn, ids, checkedAt, catalog);
     return "deferred";
   }
 
   // Include pending calendars even if the pool has since reverted. The
   // interval between the observations is still unknown in that case.
+  const absent = observedAbsences(conn, ids, catalog);
   for (const calendarId of ids) {
     await ctx.db.insert("calvanaRosterChanges", {
+      observedAbsent: absent && (absent.find((entry) => entry.calendarId === calendarId)?.hosts ?? []),
       tenantId: conn.tenantId, workspaceId: conn.workspaceId, generation: conn.generation,
       setupId: setup._id, setupVersion: setup.version, calendarId,
       previousCheckedAt: conn.checkedAt, checkedAt, acceptedAt: now,

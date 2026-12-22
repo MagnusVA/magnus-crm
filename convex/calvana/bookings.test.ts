@@ -3628,7 +3628,10 @@ async function rosterHistoryFixture(singleHost = true) {
     checkedAt: at(2_000), lastGoodCatalogAt: at(2_000),
   }));
 
-  async function accept(hosts: string[], checkedAt: number, acceptedAt: number, setup = approval, changedId = calendarId) {
+  async function accept(
+    hosts: string[], checkedAt: number, acceptedAt: number, setup = approval, changedId = calendarId,
+    observedAbsent: string[] | null = [],
+  ) {
     vi.setSystemTime(acceptedAt);
     await h.t.run(async ({ db }) => {
       const conn = (await db.get("calvanaConnections", h.connectionId))!;
@@ -3637,6 +3640,7 @@ async function rosterHistoryFixture(singleHost = true) {
         tenantId: h.tenantId, workspaceId: conn.workspaceId, calendarId: changedId, generation: conn.generation,
         setupId: setup._id, setupVersion: setup.version,
         previousCheckedAt: conn.lastGoodCatalogAt!, checkedAt, acceptedAt, previousHosts, hosts,
+        ...(observedAbsent && { observedAbsent }),
       });
       await db.patch("calvanaConnections", conn._id, {
         checkedAt, lastGoodCatalogAt: checkedAt, rosterAt: acceptedAt,
@@ -3976,24 +3980,27 @@ it("releases the next booking when a roster change expires a signed retry withou
 });
 
 it.each([false, true])("rechecks the roster for a transfer retry without a proposal (legacy=%s)", async (legacy) => {
-  const { h, at, approval, accept, spareId } = await rosterHistoryFixture();
+  const { h, at, approval, accept, spareId } = await rosterHistoryFixture(false);
   const initial = { ...booking, booked_at: iso(at(1_000)) };
   expect((await h.apply(delivery("booking.created", 1, initial)))?.state).toBe("applied");
+  // A temporarily inactive on-calendar closer can still use ordinary Retry.
+  await h.t.run(({ db }) => db.patch("users", h.secondId, { isActive: false }));
   const raw = delivery("booking.host_changed", 2, { ...initial, host: nextHost }, { host });
   const row = (await h.receive(raw, { signed: true }))!;
   const commit = () => h.t.mutation(internal.calvana.inbox.commit, { id: row._id, raw, generation: 1 });
   await commit();
+  await h.t.run(({ db }) => db.patch("users", h.secondId, { isActive: true }));
   if (!legacy) await accept([host.id, nextHost.id], at(3_000), at(4_000), approval, spareId);
   const retry = (rosterAt?: number) => h.admin.mutation(api.calvana.inbox.review, {
     id: row._id, decision: "retry", ...(rosterAt === undefined ? {} : { rosterAt }),
   });
   const before = await h.state();
-  expect(before.receipts[1].state).toBe("held");
+  expect(before.receipts[1]).toMatchObject({ state: "held", reason: expect.stringMatching(/inactive/) });
   expect(before.receipts[1].proposal).toBeUndefined();
   const shown = await h.admin.action(api.calvana.appointmentReview.details, { id: row._id });
   expect(shown.rosterAt).toBe(legacy ? undefined : at(4_000));
   await retry(shown.rosterAt);
-  await accept([host.id, nextHost.id], at(6_000), at(7_000));
+  await accept([nextHost.id], at(6_000), at(7_000));
   await commit();
   const after = await h.state();
   expect(after.meetings).toEqual(before.meetings);
@@ -4007,6 +4014,23 @@ it.each([false, true])("rechecks the roster for a transfer retry without a propo
   expect(fresh.meetings).toMatchObject([{ assignedCloserId: h.secondId }]);
   expect(fresh.deals).toEqual(before.deals);
   expect(fresh.credits).toEqual(before.credits);
+});
+
+it("preserves a signed off-calendar transfer receipt after its host joins the verified roster", async () => {
+  const { h, at, accept } = await rosterHistoryFixture();
+  const initial = { ...booking, booked_at: iso(at(1_000)) };
+  await h.apply(delivery("booking.created", 1, initial));
+  const raw = delivery("booking.host_changed", 2, { ...initial, host: nextHost }, { host });
+  const row = (await h.receive(raw, { signed: true }))!;
+  await h.t.mutation(internal.calvana.inbox.commit, { id: row._id, raw, generation: 1 });
+  const before = await h.state();
+  expect(before.receipts[1]).toMatchObject({ state: "held", body: row.body, transferCheck: true });
+  await accept([host.id, nextHost.id], at(6_000), at(7_000));
+  for (const decision of ["retry", "dismiss"] as const) {
+    await expect(h.admin.mutation(api.calvana.inbox.review, { id: row._id, decision, rosterAt: at(7_000) }))
+      .rejects.toThrow(/history/);
+  }
+  expect(await h.state()).toEqual(before);
 });
 
 it("dismisses a historical booking after its proposal's roster changes", async () => {
@@ -5044,3 +5068,168 @@ it("uses the replacement slot's own booking credit when its host changes", async
   expect(after.deals).toEqual(before.deals);
   expect(after.credits).toEqual(before.credits);
 });
+
+async function staffHostCommand(h: Awaited<ReturnType<typeof harness>>, state: "sending" | "uncertain") {
+  return h.t.run(({ db }) => db.insert("bookingCommands", {
+    tenantId: h.tenantId, userId: h.adminId, provider: "calvana", requestId: "change", key: "key",
+    fingerprint: "fixture", version: 1, generation: 1, operation: "change_host", keyId: staffActor.api_key_id,
+    providerBookingId: booking.id, calendarId: booking.calendar.id, hostId: nextHost.id,
+    expectedRevision: 1, state, createdAt: Date.now(), updatedAt: Date.now(),
+  }));
+}
+
+it.each([
+  "removed", "staff removed", "rejoined", "inspection pending", "interrupted", "unknown interval",
+  "failure", "failure while pending",
+])(
+  "keeps an on-calendar Retry protected if the host leaves before processing (%s)", async (state) => {
+    const { h, at, accept } = await rosterHistoryFixture(false);
+    const initial = { ...booking, booked_at: iso(at(1_000)) };
+    await h.apply(delivery("booking.created", 1, initial));
+    await h.t.run(({ db }) => db.patch("users", h.secondId, { isActive: false }));
+    const command = state === "staff removed" ? await staffHostCommand(h, "uncertain") : undefined;
+    const raw = delivery("booking.host_changed", 2, { ...initial, host: nextHost }, { host }, command ? staffActor : undefined);
+    const row = (await h.receive(raw, { signed: true }))!;
+    const commit = () => h.t.mutation(internal.calvana.inbox.commit, { id: row._id, raw, generation: 1 });
+    await commit();
+    if (command) expect(await h.t.run(({ db }) => db.get("bookingCommands", command)))
+      .toMatchObject({ state: "sent", eventId: row.eventId });
+    await h.t.run(({ db }) => db.patch("users", h.secondId, { isActive: true }));
+    await h.admin.mutation(api.calvana.inbox.review, { id: row._id, decision: "retry" });
+    const before = await h.state();
+    expect(before.receipts[1]).toMatchObject({ state: "pending", transferCheck: false });
+    if (state === "interrupted" || state === "unknown interval") {
+      await accept([host.id, nextHost.id], at(6_000), at(7_000), undefined, undefined,
+        state === "interrupted" ? [nextHost.id] : null);
+    } else {
+      await accept([host.id], at(4_000), at(5_000));
+      if (!state.endsWith("removed")) await accept([host.id, nextHost.id], at(6_000), at(7_000));
+    }
+    const fail = () => h.t.mutation(internal.calvana.inbox.failed, {
+      id: row._id, connection: { connectionId: h.connectionId, generation: 1 },
+    });
+    if (state.startsWith("failure"))
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", row._id, { attempts: 3 }));
+    if (state.endsWith("pending")) {
+      await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+        rosterPending: {
+          calendarIds: [booking.calendar.id], previousCheckedAt: at(6_000), observedAt: at(7_000), attempts: 1,
+        },
+      }));
+      const pending = (await h.state()).receipts[1];
+      await (state.startsWith("failure") ? fail() : commit());
+      expect((await h.state()).receipts[1]).toEqual(pending);
+      await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { rosterPending: undefined }));
+    }
+    await (state.startsWith("failure") ? fail() : commit());
+    const after = await h.state();
+    expect(after.receipts[1]).toMatchObject({
+      state: "held", transferCheck: true, body: row.body, reviewedBy: h.adminId,
+    });
+    expect(await h.t.run((ctx) => objectState(ctx, h.tenantId, booking.id))).toMatchObject({
+      applied: 1, observed: 2, transferReceiptId: row._id,
+    });
+    await expect(h.admin.mutation(api.calvana.inbox.review, { id: row._id, decision: "dismiss" }))
+      .rejects.toThrow(/history/);
+    expect(after.meetings).toEqual(before.meetings);
+    expect(after.credits).toEqual(before.credits);
+  },
+);
+
+it.each(["same ID", "different ID"])("protects the original transfer receipt across off-calendar log replay and readdition (%s)", async (which) => {
+  const { h, at, accept } = await rosterHistoryFixture(false);
+  const initial = { ...booking, booked_at: iso(at(1_000)) };
+  await h.apply(delivery("booking.created", 1, initial));
+  const raw = delivery("booking.host_changed", 2, { ...initial, host: nextHost }, { host });
+  const row = (await h.receive(raw, { signed: true }))!;
+  const before = await h.state();
+  await accept([host.id], at(4_000), at(5_000));
+  await h.receive(which === "same ID" ? raw : JSON.stringify({ ...JSON.parse(raw), id: "evt_host_log" }));
+  await accept([host.id, nextHost.id], at(6_000), at(7_000));
+  expect((await h.state()).receipts[1]).toMatchObject({
+    transferCheck: true, transferCorroborated: true, fromLog: false, body: row.body,
+  });
+  expect((await h.t.run((ctx) => objectState(ctx, h.tenantId, booking.id)))?.transferReceiptId).toBe(row._id);
+  await h.t.mutation(internal.calvana.inbox.commit, { id: row._id, raw, generation: 1 });
+  const after = await h.state();
+  expect(after.receipts[1]).toMatchObject({ state: "held", body: row.body });
+  expect(after.meetings).toEqual(before.meetings);
+  expect(after.credits).toEqual(before.credits);
+});
+
+it("waits for an in-progress roster check before classifying a transfer to a newly added host", async () => {
+  const { h, at, accept } = await rosterHistoryFixture();
+  const initial = { ...booking, booked_at: iso(at(1_000)) };
+  await h.apply(delivery("booking.created", 1, initial));
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+    rosterPending: {
+      calendarIds: [booking.calendar.id], previousCheckedAt: at(2_000), observedAt: at(3_000), attempts: 1,
+    },
+  }));
+  const raw = delivery("booking.host_changed", 2, { ...initial, host: nextHost }, { host });
+  const row = (await h.receive(raw, { signed: true }))!;
+  const commit = () => h.t.mutation(internal.calvana.inbox.commit, { id: row._id, raw, generation: 1 });
+  await commit();
+  const waiting = await h.state();
+  expect(waiting.receipts[1]).toMatchObject({ state: "pending", body: row.body });
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", row._id, { attempts: 3 }));
+  await h.t.mutation(internal.calvana.inbox.failed, {
+    id: row._id, connection: { connectionId: h.connectionId, generation: 1 },
+  });
+  expect((await h.state()).receipts[1]).toMatchObject({ state: "pending", attempts: 3, body: row.body });
+  await accept([host.id, nextHost.id], at(4_000), at(5_000));
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { rosterPending: undefined }));
+  await commit();
+  const after = await h.state();
+  expect(after.receipts[1].state).toBe("applied");
+  expect(after.meetings[0].assignedCloserId).toBe(h.secondId);
+  expect(after.credits).toEqual(waiting.credits);
+  expect(after.deals).toEqual(waiting.deals);
+});
+
+it.each([
+  { state: "sending", removed: false }, { state: "uncertain", removed: false },
+  { state: "sending", removed: true }, { state: "uncertain", removed: true },
+] as const)(
+  "correlates a signed staff echo during roster review ($state, removed=$removed)", async ({ state, removed }) => {
+    const { h, at, accept } = await rosterHistoryFixture(false);
+    const initial = { ...booking, booked_at: iso(at(1_000)) };
+    await h.apply(delivery("booking.created", 1, initial));
+    const before = await h.state();
+    const commandId = await staffHostCommand(h, state);
+    await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { rosterPending: {
+      calendarIds: [booking.calendar.id], previousCheckedAt: at(2_000), observedAt: at(3_000), attempts: 1,
+    } }));
+    const raw = delivery("booking.host_changed", 2, { ...initial, host: nextHost }, { host }, staffActor);
+    const receipt = (await h.receive(raw, { signed: true }))!;
+    const args = { id: receipt._id };
+    const commit = () => h.t.mutation(internal.calvana.inbox.commit, { ...args, raw, generation: 1 });
+    expect(await h.t.query(internal.calvana.inbox.pending, args)).toMatchObject({ protectTransfer: false });
+    await h.t.run(({ db }) => db.patch("calvanaReceipts", receipt._id, { attempts: 3 }));
+    await h.t.mutation(internal.calvana.inbox.failed, {
+      ...args, connection: { connectionId: h.connectionId, generation: 1 },
+    });
+    expect((await h.state()).receipts[1]).toMatchObject({ state: "pending", attempts: 3 });
+    await commit();
+    expect(await h.t.run(({ db }) => db.get("bookingCommands", commandId)))
+      .toMatchObject({ state: "sent", eventId: receipt.eventId });
+    const waiting = await h.state();
+    expect(waiting.receipts[1]).toMatchObject({ state: "pending", transferCheck: false, body: receipt.body });
+    expect(waiting.meetings).toEqual(before.meetings);
+    if (removed) await accept([host.id], at(4_000), at(5_000));
+    await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { rosterPending: undefined }));
+    await commit();
+    const after = await h.state();
+    if (removed) {
+      expect(after.receipts[1]).toMatchObject({ state: "held", transferCheck: true, body: receipt.body });
+      expect(after.meetings).toEqual(before.meetings);
+      await expect(h.admin.mutation(api.calvana.inbox.review, { ...args, decision: "dismiss" }))
+        .rejects.toThrow(/history/);
+    } else {
+      expect(after.receipts[1].state).toBe("applied");
+      expect(after.meetings[0].assignedCloserId).toBe(h.secondId);
+    }
+    expect(after.credits).toEqual(before.credits);
+    expect(after.deals).toEqual(before.deals);
+  },
+);

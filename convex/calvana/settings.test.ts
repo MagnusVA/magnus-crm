@@ -1055,6 +1055,7 @@ it.each(["same", "changed", "interrupted"] as const)(
     });
     const rosterPending = {
       calendarIds: ["cal_primary"], previousCheckedAt: prior.checkedAt, observedAt: NOW + 2_000, attempts: 0,
+      observedAbsent: [],
     };
     expect(proof).toEqual({ version, stamp: await inspectionStamp({ ...prior, rosterPending }), forms: second });
     expect(state.forms).toBe(2);
@@ -2507,6 +2508,49 @@ it.each(["prospects", "workspace", "webhook_endpoints"] as const)(
     }]);
   },
 );
+
+it("records only the host observed absent when a sibling probe fails before the roster returns", async () => {
+  const { f, prior, remote, state } = await rosterInspectionFixture();
+  await f.activateCloser();
+  const hosts = ["mem_primary", "mem_secondary"];
+  const changes = () => f.t.run(({ db }) => db.query("calvanaRosterChanges").take(3));
+  const approval = { approvedAt: prior.approvedAt, approvedBy: prior.approvedBy, mappings: prior.mappings };
+
+  await f.admin.action(connections.refresh, {});
+  const confirmed = (await f.connection())!;
+  expect(confirmed).toMatchObject(approval);
+  expect(confirmed.catalog.calendars.find((c) => c.id === "cal_primary")?.hosts).toEqual(hosts);
+  const original = await changes();
+  expect(original).toMatchObject([{ calendarId: "cal_primary", hosts }]);
+
+  const provider = remote.fetch.getMockImplementation()!;
+  state.hosts = ["mem_primary"];
+  state.forms = 0;
+  vi.setSystemTime(NOW + 3_000);
+  remote.fetch.mockImplementation(async (input, init) =>
+    new URL(input).pathname === "/v1/prospects" ? Response.json({}, { status: 503 }) : provider(input, init));
+  await expect(f.admin.action(connections.refresh, {})).rejects.toThrow();
+  expect(await f.connection()).toMatchObject({
+    ...approval, checkedAt: confirmed.checkedAt, catalog: confirmed.catalog,
+    rosterPending: { calendarIds: ["cal_primary"] },
+  });
+  expect(await changes()).toEqual(original);
+
+  remote.fetch.mockImplementation(provider);
+  state.hosts = hosts;
+  state.forms = 0;
+  const checkedAt = NOW + 5_000;
+  vi.setSystemTime(checkedAt);
+  await f.admin.action(connections.refresh, {});
+
+  const current = await f.connection();
+  expect(current).toMatchObject({ ...approval, checkedAt, lastGoodCatalogAt: checkedAt, catalog: confirmed.catalog });
+  expect(current?.rosterPending).toBeUndefined();
+  expect(await changes()).toMatchObject([original[0], {
+    calendarId: "cal_primary", previousCheckedAt: confirmed.checkedAt, checkedAt,
+    previousHosts: hosts, hosts, observedAbsent: ["mem_secondary"],
+  }]);
+});
 
 it("ignores more than a hundred unrelated uncertain commands without losing an affected command", async () => {
   const { f, prior, state } = await rosterInspectionFixture();

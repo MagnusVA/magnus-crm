@@ -5,6 +5,7 @@ import { isRecord } from "../lib/payloadExtraction";
 import { sha256Hex } from "../lib/secretBox";
 import { open, seal } from "./api";
 import { parseCalvanaEvent } from "./events";
+import { transferEvidence, transferOutstanding } from "./transferProtection";
 import { outsideInitialWindow } from "./routeHistory";
 
 type Connection = Doc<"calvanaConnections">;
@@ -128,7 +129,8 @@ export async function holdQueuedCopy(ctx: MutationCtx, obj: Tracking) {
   if (copy?.baseline && copy.proposal?.requiresOwner && copy.state === "pending" &&
       copy.tenantId === obj.tenantId && copy.workspaceId === obj.workspaceId && copy.subjectId === obj.subjectId)
     await ctx.db.patch("calvanaReceipts", copy._id, {
-      state: "held", reason: checkChange, reviewedBy: undefined, reviewedAt: undefined,
+      state: "held", reason: checkChange,
+      ...(transferEvidence(copy) ? {} : { reviewedBy: undefined, reviewedAt: undefined }),
     });
 }
 
@@ -137,7 +139,8 @@ export async function holdQueuedCopy(ctx: MutationCtx, obj: Tracking) {
 // discarding evidence or creating a call.
 export async function reviewGuard(ctx: QueryCtx, conn: Connection | null, obj: Tracking | null) {
   if (!obj || !obj.subjectId.startsWith("bkg_")) return;
-  if (obj.canceledBeforeImport || obj.linkedConflict || await linkedHold(ctx, obj)) return checkChange;
+  if (obj.canceledBeforeImport || obj.linkedConflict || await linkedHold(ctx, obj) ||
+      await transferOutstanding(ctx, obj)) return checkChange;
   if (obj.applied !== -1 || obj.meetingId) return;
   if (await receiptOfType(ctx, obj, "booking.conflict")) return checkChange;
   if (conn && await receiptOfType(ctx, obj, "booking.cancelled") && await earlierCreation(ctx, conn, obj))
@@ -167,20 +170,21 @@ async function savedDigest(conn: Connection, row: Receipt) {
 // payload may now name another booking, which must not receive this change.
 export async function protectDelivery(
   ctx: MutationCtx, conn: Connection, entry: Delivery, duplicate: Receipt | null,
-  obj: Tracking | null,
+  obj: Tracking | null, newTransfer = false,
 ) {
   if (!obj || obj.workspaceId !== conn.workspaceId) return false;
   const { eventId: providerId, revision, tenantId, workspaceId, occurredAt, fromLog } = entry;
   const { subjectId } = obj;
-  const linked = !!obj.linkedReview || !!obj.linkedConflict || await linkedHold(ctx, obj);
+  const transfer = newTransfer || await transferOutstanding(ctx, obj);
+  const linked = transfer || !!obj.linkedReview || !!obj.linkedConflict || await linkedHold(ctx, obj);
   if (!linked && !obj.canceledBeforeImport && !await earlierCreation(ctx, conn, obj)) return false;
   // A reviewed prefix never covers a new revision. Leave the live path
   // alone unless this ID was reused or the booking is already quarantined.
-  const laterRepeat = obj.linkedReview && duplicate && !duplicate.protectedDelivery && !duplicate.body &&
+  const laterRepeat = !transfer && obj.linkedReview && duplicate && !duplicate.protectedDelivery && !duplicate.body &&
     (duplicate.state === "applied" || duplicate.state === "ignored") &&
     duplicate.subjectId === subjectId && duplicate.revision === revision && duplicate.type === entry.type;
   if (linked && !obj.linkedConflict && (!duplicate || laterRepeat) &&
-      revision > (obj.linkedReview?.through ?? obj.observed) &&
+      revision > (transfer ? obj.observed : obj.linkedReview?.through ?? obj.observed) &&
       entry.subjectId === subjectId && entry.type !== "booking.created") return false;
   const raw = JSON.parse(await open(conn, "event:" + providerId, entry.body));
   let digest: string;
@@ -196,6 +200,16 @@ export async function protectDelivery(
   const base = { tenantId, workspaceId, subjectId, occurredAt, receivedAt: Date.now(), fromLog };
   const exact = same && same.workspaceId === workspaceId && same.subjectId === subjectId &&
     await savedDigest(conn, same) === digest;
+  // The verified predecessor may predate retention of delivery digests.
+  // Keep the first replay only as a comparison for the authenticated log.
+  if (transfer && !obj.linkedConflict && duplicate && !duplicate.body && !duplicate.protectedDelivery &&
+      duplicate.workspaceId === workspaceId && duplicate.subjectId === entry.subjectId &&
+      duplicate.type === entry.type && revision === duplicate.revision && occurredAt === duplicate.occurredAt &&
+      duplicate.state === "applied" && (!duplicate.replayedDigest || duplicate.replayedDigest === digest)) {
+    if (!duplicate.replayedDigest)
+      await ctx.db.patch("calvanaReceipts", duplicate._id, { replayedDigest: digest });
+    return true;
+  }
   // An imported creation can have lost its body before these protections
   // existed. Keep the first replay fingerprint to verify against the log.
   if (linked && !obj.linkedReview && !obj.linkedConflict && duplicate && !duplicate.body &&
@@ -216,7 +230,30 @@ export async function protectDelivery(
   const equivalent = exact ? same : quarantined?.workspaceId === workspaceId &&
       quarantined.protectedDelivery?.revision === revision ? quarantined : null;
   if (equivalent) {
-    // Preserve normal event-log corroboration of a pending signed delivery.
+    // Keep the original channel, even if the second source used another
+    // delivery ID. A collision or matching revision alone proves nothing.
+    if (transfer && exact && entry.type === "booking.host_changed") {
+      const owner = equivalent.protectedDelivery?.kind === "alias" && equivalent.coveredBy
+        ? await ctx.db.get("calvanaReceipts", equivalent.coveredBy) : equivalent;
+      if (owner && owner.tenantId === tenantId && owner.workspaceId === workspaceId &&
+          owner.subjectId === subjectId && owner.type === entry.type && owner.revision === revision &&
+          owner.body && (owner === same || await savedDigest(conn, owner) === digest)) {
+        const corroborated = owner.fromLog !== undefined && owner.fromLog !== fromLog && !owner.transferCorroborated;
+        // The first delivery may still have been on-calendar. Record an
+        // observed removal before a reversal can make that evidence disappear.
+        const protect = newTransfer && !owner.protectedDelivery && revision > obj.applied &&
+          (owner.state === "pending" || owner.state === "held");
+        if (corroborated || (protect && !owner.transferCheck)) {
+          await ctx.db.patch("calvanaReceipts", owner._id, {
+            ...(corroborated ? { transferCorroborated: true } : {}),
+            ...(protect ? { transferCheck: true } : {}),
+          });
+        }
+        if (protect && !obj.transferReceiptId)
+          await ctx.db.patch("calvanaObjects", obj._id, { transferReceiptId: owner._id });
+      }
+      if (duplicate) return true;
+    }
     if (duplicate) return !exact;
     await ctx.db.insert("calvanaReceipts", {
       ...base, eventId: providerId, revision, type: "booking.replay", state: "ignored",
@@ -240,6 +277,8 @@ export async function protectDelivery(
     type: conflict ? "booking.conflict" : entry.type, revision: conflict ? -2 : revision,
     protectedDelivery: { kind: conflict ? "conflict" : "change", providerId, revision, digest },
   });
+  if (newTransfer && !conflict && !obj.transferReceiptId)
+    await ctx.db.patch("calvanaObjects", obj._id, { transferReceiptId: held });
   if (linked && conflict && !obj.linkedConflict) {
     await holdQueuedCopy(ctx, obj);
     await ctx.db.patch("calvanaObjects", obj._id, { linkedConflict: held });

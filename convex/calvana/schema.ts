@@ -139,6 +139,9 @@ export const calvanaTables = {
       observedAt: v.number(),
       attempts: v.number(),
       requiresApproval: v.optional(v.literal(true)),
+      // Hosts seen leaving a cached calendar, including on partial reads.
+      // Omitted for legacy or over-budget observations.
+      observedAbsent: v.optional(v.array(v.object({ calendarId: v.string(), hosts: v.array(v.string()) }))),
     })),
     rosterRecheckAt: v.optional(v.number()),
     rosterQuickChecks: v.optional(v.object({ startedAt: v.number(), count: v.number() })),
@@ -177,6 +180,7 @@ export const calvanaTables = {
     acceptedAt: v.number(),
     previousHosts: v.array(v.string()),
     hosts: v.array(v.string()),
+    observedAbsent: v.optional(v.array(v.string())),
   })
     .index("by_tenantId_and_workspaceId_and_calendarId_and_acceptedAt", ["tenantId", "workspaceId", "calendarId", "acceptedAt"])
     .index("by_tenantId_and_workspaceId_and_acceptedAt", ["tenantId", "workspaceId", "acceptedAt"]),
@@ -223,6 +227,11 @@ export const calvanaTables = {
     bindingHash: v.optional(v.string()),
     coveredBy: v.optional(v.id("calvanaReceipts")),
     replayedDigest: v.optional(v.string()),
+    // A schedule snapshot or sealed transfer that still needs provider history.
+    // False distinguishes ordinary new rows from pre-deployment receipts.
+    transferCheck: v.optional(v.boolean()),
+    // The opposite delivery channel supplied an exact matching event.
+    transferCorroborated: v.optional(v.literal(true)),
     // Keep the delivery identity separate from the local key of a conflict.
     // Only reviewed events and equivalent redeliveries can discard the body.
     protectedDelivery: v.optional(v.object({
@@ -277,6 +286,9 @@ export const calvanaTables = {
     .index("by_tenantId_and_state_and_type_and_receivedAt", ["tenantId", "state", "type", "receivedAt"])
     .index("by_tenantId_and_identityKey_and_state", ["tenantId", "identityKey", "state", "occurredAt"])
     .index("by_tenantId_and_meetingId_and_state_and_type", ["tenantId", "meetingId", "state", "type"])
+    .index("by_tenantId_and_subjectId_and_state_and_type_and_revision", [
+      "tenantId", "subjectId", "state", "type", "revision",
+    ])
     .index("by_tenantId_and_subjectId_and_state_and_revision", [
       "tenantId",
       "subjectId",
@@ -311,6 +323,7 @@ export const calvanaTables = {
     checkedAt: v.optional(v.number()),
     baselineAt: v.optional(v.number()),
     driftReceiptId: v.optional(v.id("calvanaReceipts")),
+    transferReceiptId: v.optional(v.id("calvanaReceipts")),
     reviewedThrough: v.optional(v.number()),
     // A reviewed event chain on an existing meeting. The schedule copy
     // remains the original import. No private provider fields are copied.

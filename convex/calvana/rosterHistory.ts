@@ -41,7 +41,7 @@ const byCalendar = "by_tenantId_and_workspaceId_and_calendarId_and_acceptedAt";
 // A manual save or key rotation cannot remove a known gap in this workspace.
 export async function rosterWindow(
   ctx: Reader, conn: Connection, calendarId: string, at: number,
-  purpose: "assignment" | "historicalCancellation" = "assignment",
+  purpose: "assignment" | "historicalCancellation" | "transferRetry" = "assignment",
 ): Promise<Window | null> {
   // A deferral can precede the first accepted observation. The cached
   // calendar cannot certify a host while its replacement is being checked.
@@ -61,7 +61,9 @@ export async function rosterWindow(
   ]);
   const rows = [...past.toReversed(), ...future];
   if (rows.some((r, i) => !valid(r, conn) || (i > 0 && !ordered(rows[i - 1], r)))) return null;
-  if (future[0] && future[0].previousCheckedAt <= at) return null;
+  // An on-calendar transfer retry separately verifies that its host was
+  // present on both sides of every observation, including this interval.
+  if (purpose !== "transferRetry" && future[0] && future[0].previousCheckedAt <= at) return null;
   return { before: past[0], after: future[0] };
 }
 
@@ -85,6 +87,7 @@ export function effectiveHosts(setup: Setup, calendarId: string, before?: Observ
 // A staff reservation, in contrast, pins the entire pool even on reversal.
 export async function explainsPoolChange(
   ctx: Reader, conn: Connection, first: Observation, original: string[], current: string[],
+  retainedHost?: string,
 ) {
   const { rows, capped } = await readLiveQueryRows(ctx.db.query("calvanaRosterChanges").withIndex(byCalendar, (q) =>
     q.eq("tenantId", conn.tenantId).eq("workspaceId", conn.workspaceId).eq("calendarId", first.calendarId)
@@ -94,6 +97,8 @@ export async function explainsPoolChange(
   for (const [i, row] of rows.entries()) {
     if (!valid(row, conn) || !samePool(hosts, row.previousHosts) || (i > 0 && !ordered(rows[i - 1], row)))
       return false;
+    if (retainedHost && (!row.previousHosts.includes(retainedHost) || !row.hosts.includes(retainedHost) ||
+        !row.observedAbsent || row.observedAbsent.includes(retainedHost))) return false;
     hosts = row.hosts;
   }
   return samePool(hosts, current);
