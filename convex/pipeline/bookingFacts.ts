@@ -1,6 +1,6 @@
 import { protectsDeal } from "../lib/bookingSlots";
 import { isHeldStatus } from "../lib/meetingAttendance";
-import type { Id } from "../_generated/dataModel";
+import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import { patchMeetingLifecycle } from "../lib/meetingLifecycle";
 import {
@@ -12,11 +12,13 @@ import { emitDomainEvent } from "../lib/domainEvents";
 import { getString, isRecord } from "../lib/payloadExtraction";
 import { closedByThisMiss } from "../lib/missedMeetingResult";
 import { bookingFactMove } from "./bookingTargets";
+import { recordBookingSettlement } from "./bookingSettlements";
 
 export async function recordBookingFact(
   ctx: MutationCtx,
   args: {
     tenantId: Id<"tenants">;
+    rawEventId?: Id<"rawWebhookEvents">;
     eventUri?: string;
     inviteeUri: string;
     eventType: string;
@@ -62,6 +64,11 @@ export async function recordBookingFact(
             args.eventType === "invitee_no_show.deleted")
         ? {
             noShowAt: args.occurredAt,
+            // Removal wins a tie with creation. Two removals at the same
+            // clock cannot establish which receipt supplied the change.
+            noShowRawEventId:
+              args.occurredAt === row?.noShowAt && row.noShow === false &&
+              row.noShowRawEventId !== args.rawEventId ? undefined : args.rawEventId,
             noShow: args.eventType === "invitee_no_show.created",
           }
         : {};
@@ -83,6 +90,7 @@ export async function reconcileBookingFact(
   tenantId: Id<"tenants">,
   eventUri: string,
   inviteeUri: string,
+  executing?: Doc<"webhookDeliveries">,
 ) {
   const fact = await ctx.db
     .query("calendlyBookingFacts")
@@ -141,7 +149,7 @@ export async function reconcileBookingFact(
     noShowMarkedAt: status === "no_show" ? occurredAt : undefined,
     noShowSource: status === "no_show" ? "calendly_webhook" : undefined,
   });
-  await emitDomainEvent(ctx, {
+  const eventId = await emitDomainEvent(ctx, {
     tenantId,
     entityType: "meeting",
     entityId: meeting._id,
@@ -152,6 +160,11 @@ export async function reconcileBookingFact(
     toStatus: status,
     occurredAt,
   });
+  if (status === "scheduled") {
+    await recordBookingSettlement(ctx, {
+      tenantId, meetingId: meeting._id, opportunityId: opportunity._id, leadId: opportunity.leadId, eventId,
+    }, { provider: "calendly", kind: "no_show_reverted", fact, executing });
+  }
   // A Calendly reschedule moves the booking, it doesn't cancel the deal: the
   // new invitee's invitee.created names this one in `old_invitee` and moves
   // the deal to it, whichever of the two is processed first.

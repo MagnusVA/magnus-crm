@@ -1,51 +1,9 @@
 import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
-import { getString, isRecord } from "../lib/payloadExtraction";
+import { deliveryMetadata } from "./deliveryMetadata";
 import { recordBookingFact } from "./bookingFacts";
 
-export async function deliveryMetadata(
-  raw: Pick<
-    Doc<"rawWebhookEvents">,
-    "payload" | "eventType" | "calendlyEventUri" | "receivedAt"
-  >,
-) {
-  let envelope: unknown;
-  try {
-    envelope = JSON.parse(raw.payload);
-  } catch {
-    envelope = null;
-  }
-  const timestamp = isRecord(envelope)
-    ? getString(envelope, "created_at")
-    : undefined;
-  const parsed = timestamp ? Date.parse(timestamp) : NaN;
-  const occurredAt = Number.isFinite(parsed) ? parsed : raw.receivedAt;
-  const payload =
-    isRecord(envelope) && isRecord(envelope.payload) ? envelope.payload : null;
-  const scheduled =
-    payload && isRecord(payload.scheduled_event)
-      ? payload.scheduled_event
-      : null;
-  const eventUri =
-    (scheduled ? getString(scheduled, "uri") : undefined) ??
-    (payload ? getString(payload, "event") : undefined);
-  const immutable =
-    raw.eventType === "invitee.created" || raw.eventType === "invitee.canceled";
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(
-      JSON.stringify([
-        raw.eventType,
-        raw.calendlyEventUri,
-        immutable ? null : (timestamp ?? raw.payload),
-      ]),
-    ),
-  );
-  const key = Array.from(new Uint8Array(digest), (b) =>
-    b.toString(16).padStart(2, "0"),
-  ).join("");
-  return { key, occurredAt, payload, eventUri };
-}
+export { deliveryMetadata } from "./deliveryMetadata";
 
 /** Adoption never replays a historical event or trusts processed=true as proof of success. */
 export async function adoptRawDelivery(
@@ -75,6 +33,7 @@ export async function adoptRawDelivery(
   }
   await recordBookingFact(ctx, {
     tenantId: raw.tenantId,
+    rawEventId: raw._id,
     eventType: raw.eventType,
     eventUri: metadata.eventUri,
     inviteeUri: raw.calendlyEventUri,

@@ -50,6 +50,7 @@ const OPERATIONAL_TABLES = [
   "resparkBatchItems",
   "resparkBatches",
   "webhookRecoveryAttempts",
+  "bookingSettlements",
   "webhookDeliveries",
   "calendlyBookingFacts",
   "meetingProjections",
@@ -266,6 +267,7 @@ export const getSnapshot = internalQuery({
         "meetingReassignments",
       ),
       webhookRecoveryAttempts: await countTableDocuments(ctx, "webhookRecoveryAttempts"),
+      bookingSettlements: await countTableDocuments(ctx, "bookingSettlements"),
       webhookDeliveries: await countTableDocuments(ctx, "webhookDeliveries"),
       calendlyBookingFacts: await countTableDocuments(ctx, "calendlyBookingFacts"),
       meetingProjections: await countTableDocuments(ctx, "meetingProjections"),
@@ -361,6 +363,7 @@ export const deleteOperationalDataBatch = internalMutation({
   args: {
     tableName: v.union(
       v.literal("webhookRecoveryAttempts"),
+      v.literal("bookingSettlements"),
       v.literal("webhookDeliveries"),
       v.literal("calendlyBookingFacts"),
       v.literal("meetingProjections"),
@@ -565,6 +568,7 @@ export const resetOperationalData = internalAction({
       meetingComments: 0,
       meetingReassignments: 0,
       webhookRecoveryAttempts: 0,
+      bookingSettlements: 0,
       webhookDeliveries: 0,
       calendlyBookingFacts: 0,
       meetingProjections: 0,

@@ -104,6 +104,8 @@ export const processRawEvent = internalMutation({
     if (receipt?.eventUri)
       await recordBookingFact(ctx, {
         tenantId: raw.tenantId,
+        // Adoption may have found an older raw copy for this same delivery.
+        rawEventId: receipt.rawEventId,
         eventUri: receipt.eventUri,
         inviteeUri: receipt.inviteeUri,
         eventType: raw.eventType,
@@ -191,6 +193,7 @@ export const processRawEvent = internalMutation({
         raw.tenantId,
         receipt.eventUri,
         receipt.inviteeUri,
+        receipt.rawEventId === rawEventId ? receipt : undefined,
       );
     const meeting = !reason && receipt?.eventUri
       ? await ctx.db

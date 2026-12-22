@@ -8,9 +8,12 @@
  * would have written.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { internal } from "../_generated/api";
+import { reconcileBookingFact } from "./bookingFacts";
 import type { Id } from "../_generated/dataModel";
 import {
   crmLinkTracking,
+  inviteePayload,
   missedMeetingHarness,
   type MissedMeetingHarness,
 } from "../../tests/missedMeetingFixtures";
@@ -23,6 +26,7 @@ afterEach(() => vi.useRealTimers());
 const ORIGINAL = { key: "original", start: "2026-10-06T15:00:00Z" };
 const BOOKED_AT = "2026-10-02T10:00:00Z";
 const NO_SHOW_AT = "2026-10-06T16:00:00Z";
+const WITHDRAWN_AT = "2026-10-06T16:30:00Z";
 const CANCELED_AT = "2026-10-06T17:00:00Z";
 
 /** The deal stores no status, and its stage, loss and tasks name PR 7's `status`. */
@@ -41,6 +45,29 @@ async function expectPr7Status(
 async function moves(h: MissedMeetingHarness, opportunityId: Id<"opportunities">) {
   const events = await h.t.run((ctx) => dealEvents(ctx, h.tenantId, opportunityId));
   return events.filter((event) => event.eventType !== "opportunity.created");
+}
+
+async function queueNoShow(
+  h: MissedMeetingHarness,
+  eventType: "invitee_no_show.created" | "invitee_no_show.deleted",
+) {
+  const payload = inviteePayload(ORIGINAL);
+  h.clockAt(WITHDRAWN_AT);
+  vi.setSystemTime(Date.now() + 1_000);
+  const rawEventId = await h.t.mutation(internal.webhooks.calendlyMutations.persistRawEvent, {
+    tenantId: h.tenantId,
+    calendlyEventUri: payload.uri,
+    eventType,
+    payload: JSON.stringify({ created_at: WITHDRAWN_AT, event: eventType, payload }),
+  });
+  if (!rawEventId) throw new Error("Expected a new no-show delivery");
+  const receipt = await h.t.run((ctx) =>
+    ctx.db.query("webhookDeliveries")
+      .withIndex("by_rawEventId", (q) => q.eq("rawEventId", rawEventId))
+      .unique(),
+  );
+  if (receipt?.status !== "queued") throw new Error("Expected an unprocessed no-show delivery");
+  return receipt;
 }
 
 describe("a Calendly fact on the deal's current booking", () => {
@@ -139,17 +166,46 @@ describe("a Calendly fact on the deal's current booking", () => {
     });
   });
 
-  it("reopens the deal at Booked when Calendly withdraws the no-show", async () => {
+  it.each([
+    {
+      name: "the withdrawal worker",
+      worker: "invitee_no_show.deleted",
+      arrivals: ["invitee_no_show.deleted"],
+    },
+    {
+      name: "the tied no-show worker after an earlier withdrawal receipt",
+      worker: "invitee_no_show.created",
+      arrivals: ["invitee_no_show.deleted", "invitee_no_show.created"],
+    },
+    {
+      name: "the tied no-show worker after a later withdrawal receipt",
+      worker: "invitee_no_show.created",
+      arrivals: ["invitee_no_show.created", "invitee_no_show.deleted"],
+    },
+  ] as const)("reopens the deal at Booked through $name", async ({ worker, arrivals }) => {
     const h = await missedMeetingHarness();
-    const { opportunityId } = await h.book(ORIGINAL, BOOKED_AT);
+    const { opportunityId, meetingId } = await h.book(ORIGINAL, BOOKED_AT);
     await h.deliver("invitee_no_show.created", ORIGINAL, NO_SHOW_AT);
+    expect(await h.meeting(ORIGINAL.key)).toMatchObject({ status: "no_show" });
+    const settlements = () => h.t.run((ctx) => ctx.db.query("bookingSettlements").take(8));
+    expect(await settlements()).toMatchObject([{ kind: "created", meetingId }]);
 
-    await h.deliver("invitee_no_show.deleted", ORIGINAL, "2026-10-06T16:30:00Z");
+    // Let both receipts record their facts before choosing the worker that reconciles them.
+    const receipts = [];
+    for (const eventType of arrivals) receipts.push(await queueNoShow(h, eventType));
+    const withdrawal = receipts.find((row) => row.eventType === "invitee_no_show.deleted")!;
+    const executing = receipts.find((row) => row.eventType === worker)!;
+    await h.t.mutation(internal.pipeline.processor.processRawEvent, {
+      rawEventId: executing.rawEventId,
+      generation: executing.generation,
+    });
 
     const deal = await h.deal(opportunityId);
     expect(deal).toMatchObject({ stage: "booked", outcome: "open" });
     expect([deal?.lostReason, deal?.lostAt]).toEqual([undefined, undefined]);
-    expect((await h.meeting("original"))?.noShowMarkedAt).toBeUndefined();
+    const meeting = await h.meeting(ORIGINAL.key);
+    expect(meeting?.status).toBe("scheduled");
+    expect(meeting?.noShowMarkedAt).toBeUndefined();
     expect((await moves(h, opportunityId)).at(-1)).toEqual({
       eventType: "opportunity.stage_changed",
       fromStatus: "closed",
@@ -158,7 +214,112 @@ describe("a Calendly fact on the deal's current booking", () => {
       metadata: { fromOutcome: "lost", toOutcome: "open" },
     });
     await expectPr7Status(h, opportunityId, "scheduled");
+
+    expect((await h.facts())[ORIGINAL.key]).toMatchObject({
+      noShow: false,
+      noShowAt: Date.parse(WITHDRAWN_AT),
+      noShowRawEventId: withdrawal.rawEventId,
+    });
+    const afterWithdrawal = await settlements();
+    expect(afterWithdrawal).toHaveLength(2);
+    const reversion = afterWithdrawal.find((row) => row.kind === "no_show_reverted")!;
+    expect(reversion).toMatchObject({
+      tenantId: h.tenantId,
+      provider: "calendly",
+      meetingId,
+      opportunityId,
+      leadId: deal?.leadId,
+      source: {
+        receiptId: withdrawal._id,
+        generation: withdrawal.generation,
+        occurredAt: withdrawal.occurredAt,
+        receivedAt: withdrawal.receivedAt,
+        insertedAt: withdrawal._creationTime,
+      },
+      executingDeliveryId: executing._id,
+      executingGeneration: executing.generation,
+    });
+    const event = await h.t.run((ctx) => ctx.db.get("domainEvents", reversion.eventId));
+    expect(event).toMatchObject({
+      _creationTime: reversion.eventInsertedAt,
+      entityId: meetingId,
+      eventType: "meeting.no_show_reverted",
+      fromStatus: "no_show",
+      toStatus: "scheduled",
+      occurredAt: Date.parse(WITHDRAWN_AT),
+    });
+
+    await h.deliver("invitee_no_show.deleted", ORIGINAL, WITHDRAWN_AT);
+    await h.deliver("invitee_no_show.deleted", ORIGINAL, "2026-10-06T16:45:00Z");
+    expect(await settlements()).toEqual(afterWithdrawal);
   });
+
+  it("keeps the canonical withdrawal receipt when a legacy duplicate is processed first", async () => {
+    const h = await missedMeetingHarness();
+    const { meetingId } = await h.book(ORIGINAL, BOOKED_AT);
+    await h.deliver("invitee_no_show.created", ORIGINAL, NO_SHOW_AT);
+    const removal = await queueNoShow(h, "invitee_no_show.deleted");
+    const alias = await h.t.run(async ({ db }) => {
+      const raw = (await db.get("rawWebhookEvents", removal.rawEventId))!;
+      return db.insert("rawWebhookEvents", {
+        tenantId: h.tenantId, calendlyEventUri: raw.calendlyEventUri,
+        eventType: raw.eventType, payload: raw.payload,
+        receivedAt: raw.receivedAt + 1, processed: false,
+      });
+    });
+    await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId: alias });
+    expect(await h.meeting(ORIGINAL.key)).toMatchObject({ status: "scheduled" });
+    expect((await h.facts())[ORIGINAL.key].noShowRawEventId).toBe(removal.rawEventId);
+    const rows = await h.t.run(({ db }) => db.query("bookingSettlements").take(3));
+    expect(rows).toMatchObject([{ kind: "created" }, {
+      kind: "no_show_reverted", meetingId, source: { receiptId: removal._id },
+    }]);
+    expect(rows[1].executingDeliveryId).toBeUndefined();
+  });
+
+  it.each(["legacy", "missing raw", "other tenant", "different invitee", "ambiguous", "low budget"] as const)(
+    "preserves a real withdrawal without inventing evidence (%s)", async (gap) => {
+      const h = await missedMeetingHarness();
+      await h.book(ORIGINAL, BOOKED_AT);
+      await h.deliver("invitee_no_show.created", ORIGINAL, NO_SHOW_AT);
+      const removal = await queueNoShow(h, "invitee_no_show.deleted");
+      const trigger = await queueNoShow(h, "invitee_no_show.created");
+      await h.t.run(async (ctx) => {
+        const fact = (await ctx.db.query("calendlyBookingFacts").unique())!;
+        if (gap === "legacy") {
+          await ctx.db.patch("calendlyBookingFacts", fact._id, { noShowRawEventId: undefined });
+        } else if (gap === "missing raw") {
+          await ctx.db.delete("rawWebhookEvents", removal.rawEventId);
+        } else if (gap === "other tenant") {
+          const tenantId = await ctx.db.insert("tenants", {
+            companyName: "Other", contactEmail: "other@example.com", workosOrgId: "org_other",
+            status: "active", inviteExpiresAt: 0, createdBy: "test",
+          });
+          await ctx.db.patch("webhookDeliveries", removal._id, { tenantId });
+        } else if (gap === "different invitee") {
+          await ctx.db.patch("webhookDeliveries", removal._id, { inviteeUri: "other" });
+        } else if (gap === "ambiguous") {
+          const { _id, _creationTime, ...duplicate } = removal;
+          await ctx.db.insert("webhookDeliveries", duplicate);
+        }
+        const metrics = await ctx.meta.getTransactionMetrics();
+        if (gap === "low budget") vi.spyOn(ctx.meta, "getTransactionMetrics").mockResolvedValue({
+          ...metrics, documentsWritten: { used: 8100, remaining: 92 },
+        });
+        await reconcileBookingFact(ctx, h.tenantId, fact.eventUri, fact.inviteeUri, trigger);
+      });
+      expect(await h.meeting(ORIGINAL.key)).toMatchObject({ status: "scheduled" });
+      const rows = await h.t.run((ctx) => ctx.db.query("bookingSettlements").take(3));
+      if (gap === "low budget") {
+        expect(rows).toMatchObject([{ kind: "created" }]);
+      } else {
+        expect(rows).toMatchObject([{ kind: "created" }, {
+          kind: "no_show_reverted", executingDeliveryId: trigger._id,
+        }]);
+        expect(rows[1].source).toBeUndefined();
+      }
+    },
+  );
 
   it("changes the reason in place when a cancellation follows the no-show, with a closed -> closed event", async () => {
     const h = await missedMeetingHarness();

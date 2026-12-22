@@ -5,9 +5,9 @@ exports[`web paths write what they wrote before the split > createManualReminder
   "domainEvents": {
     "added": [
       {
-        "_id": "00000000000000010022domainEvents",
+        "_id": "00000000000000010023domainEvents",
         "actorUserId": "000000000000000000000010002users",
-        "entityId": "00000000000000000010021followUps",
+        "entityId": "00000000000000000010022followUps",
         "entityType": "followUp",
         "eventType": "followUp.created",
         "leadId": "000000000000000000000010007leads",
@@ -22,7 +22,7 @@ exports[`web paths write what they wrote before the split > createManualReminder
         "toStatus": "pending",
       },
       {
-        "_id": "00000000000000010023domainEvents",
+        "_id": "00000000000000010024domainEvents",
         "actorUserId": "000000000000000000000010002users",
         "entityId": "0000000000000010011opportunities",
         "entityType": "opportunity",
@@ -46,7 +46,7 @@ exports[`web paths write what they wrote before the split > createManualReminder
   "followUps": {
     "added": [
       {
-        "_id": "00000000000000000010021followUps",
+        "_id": "00000000000000000010022followUps",
         "closerId": "000000000000000000000010002users",
         "contactMethod": "call",
         "createdAt": 1790858400000,
@@ -87,7 +87,7 @@ exports[`web paths write what they wrote before the split > createManualReminder
         "removed": [],
         "set": {
           "lastTouch": {
-            "eventId": "00000000000000010023domainEvents",
+            "eventId": "00000000000000010024domainEvents",
             "eventType": "opportunity.stage_changed",
             "occurredAt": 1790858400000,
           },
@@ -133,9 +133,9 @@ exports[`web paths write what they wrote before the split > createManualReminder
   "domainEvents": {
     "added": [
       {
-        "_id": "00000000000000010022domainEvents",
+        "_id": "00000000000000010023domainEvents",
         "actorUserId": "000000000000000000000010002users",
-        "entityId": "00000000000000000010021followUps",
+        "entityId": "00000000000000000010022followUps",
         "entityType": "followUp",
         "eventType": "followUp.created",
         "leadId": "000000000000000000000010007leads",
@@ -150,7 +150,7 @@ exports[`web paths write what they wrote before the split > createManualReminder
         "toStatus": "pending",
       },
       {
-        "_id": "00000000000000010023domainEvents",
+        "_id": "00000000000000010024domainEvents",
         "actorUserId": "000000000000000000000010002users",
         "entityId": "0000000000000010011opportunities",
         "entityType": "opportunity",
@@ -168,7 +168,7 @@ exports[`web paths write what they wrote before the split > createManualReminder
         "toStatus": "follow_up",
       },
       {
-        "_id": "00000000000000010024domainEvents",
+        "_id": "00000000000000010025domainEvents",
         "entityId": "000000000000000000000010007leads",
         "entityType": "lead",
         "eventType": "lead.lifecycle_stage_changed",
@@ -187,7 +187,7 @@ exports[`web paths write what they wrote before the split > createManualReminder
   "followUps": {
     "added": [
       {
-        "_id": "00000000000000000010021followUps",
+        "_id": "00000000000000000010022followUps",
         "closerId": "000000000000000000000010002users",
         "contactMethod": "text",
         "createdAt": 1790858400000,
@@ -230,7 +230,7 @@ exports[`web paths write what they wrote before the split > createManualReminder
         "removed": [],
         "set": {
           "lastTouch": {
-            "eventId": "00000000000000010023domainEvents",
+            "eventId": "00000000000000010024domainEvents",
             "eventType": "opportunity.stage_changed",
             "occurredAt": 1790858400000,
           },
@@ -316,7 +316,7 @@ exports[`web paths write what they wrote before the split > logPayment, as an ad
   "domainEvents": {
     "added": [
       {
-        "_id": "00000000000000010022domainEvents",
+        "_id": "00000000000000010023domainEvents",
         "entityId": "000000000000000000000010007leads",
         "entityType": "lead",
         "eventType": "lead.lifecycle_stage_changed",
@@ -329,7 +329,7 @@ exports[`web paths write what they wrote before the split > logPayment, as an ad
         "toStatus": "customer",
       },
       {
-        "_id": "00000000000000010024domainEvents",
+        "_id": "00000000000000010025domainEvents",
         "actorUserId": "000000000000000000000010001users",
         "entityId": "0000000000000010011opportunities",
         "entityType": "opportunity",
@@ -338,7 +338,7 @@ exports[`web paths write what they wrote before the split > logPayment, as an ad
         "leadId": "000000000000000000000010007leads",
         "metadata": {
           "fromOutcome": "open",
-          "paymentId": "000000000000010021paymentRecords",
+          "paymentId": "000000000000010022paymentRecords",
           "toOutcome": "won",
         },
         "occurredAt": 1790858400000,
@@ -347,9 +347,9 @@ exports[`web paths write what they wrote before the split > logPayment, as an ad
         "toStatus": "closed",
       },
       {
-        "_id": "00000000000000010025domainEvents",
+        "_id": "00000000000000010026domainEvents",
         "actorUserId": "000000000000000000000010001users",
-        "entityId": "000000000000010021paymentRecords",
+        "entityId": "000000000000010022paymentRecords",
         "entityType": "payment",
         "eventType": "payment.recorded",
         "leadId": "000000000000000000000010007leads",
@@ -371,9 +371,9 @@ exports[`web paths write what they wrote before the split > logPayment, as an ad
         "toStatus": "recorded",
       },
       {
-        "_id": "00000000000000010027domainEvents",
+        "_id": "00000000000000010028domainEvents",
         "actorUserId": "000000000000000000000010001users",
-        "entityId": "000000000000000010026enrollments",
+        "entityId": "000000000000000010027enrollments",
         "entityType": "enrollment",
         "eventType": "enrollment.created",
         "leadId": "000000000000000000000010007leads",
@@ -387,7 +387,7 @@ exports[`web paths write what they wrote before the split > logPayment, as an ad
         "tenantId": "0000000000000000000010000tenants",
       },
       {
-        "_id": "00000000000000010028domainEvents",
+        "_id": "00000000000000010029domainEvents",
         "actorUserId": "000000000000000000000010001users",
         "entityId": "000000000000000000000010007leads",
         "entityType": "lead",
@@ -407,7 +407,7 @@ exports[`web paths write what they wrote before the split > logPayment, as an ad
   "enrollments": {
     "added": [
       {
-        "_id": "000000000000000010026enrollments",
+        "_id": "000000000000000010027enrollments",
         "createdAt": 1790858400000,
         "enrolledAt": 1790858400000,
         "leadId": "000000000000000000000010007leads",
@@ -450,7 +450,7 @@ exports[`web paths write what they wrote before the split > logPayment, as an ad
         "removed": [],
         "set": {
           "lastTouch": {
-            "eventId": "00000000000000010025domainEvents",
+            "eventId": "00000000000000010026domainEvents",
             "eventType": "payment.recorded",
             "occurredAt": 1790858400000,
           },
@@ -526,7 +526,7 @@ exports[`web paths write what they wrote before the split > logPayment, as an ad
   "opportunityProjectionJobs": {
     "added": [
       {
-        "_id": "0010023opportunityProjectionJobs",
+        "_id": "0010024opportunityProjectionJobs",
         "cursor": null,
         "dirty": false,
         "generation": 1,
@@ -556,7 +556,7 @@ exports[`web paths write what they wrote before the split > logPayment, as an ad
   "paymentRecords": {
     "added": [
       {
-        "_id": "000000000000010021paymentRecords",
+        "_id": "000000000000010022paymentRecords",
         "amountMinor": 25050,
         "attributedCloserId": "000000000000000000000010002users",
         "currency": "EUR",
@@ -585,7 +585,7 @@ exports[`web paths write what they wrote before the split > logPayment, as the c
   "domainEvents": {
     "added": [
       {
-        "_id": "00000000000000010023domainEvents",
+        "_id": "00000000000000010024domainEvents",
         "entityId": "000000000000000000000010007leads",
         "entityType": "lead",
         "eventType": "lead.lifecycle_stage_changed",
@@ -598,7 +598,7 @@ exports[`web paths write what they wrote before the split > logPayment, as the c
         "toStatus": "customer",
       },
       {
-        "_id": "00000000000000010025domainEvents",
+        "_id": "00000000000000010026domainEvents",
         "actorUserId": "000000000000000000000010002users",
         "entityId": "0000000000000010011opportunities",
         "entityType": "opportunity",
@@ -607,7 +607,7 @@ exports[`web paths write what they wrote before the split > logPayment, as the c
         "leadId": "000000000000000000000010007leads",
         "metadata": {
           "fromOutcome": "open",
-          "paymentId": "000000000000010022paymentRecords",
+          "paymentId": "000000000000010023paymentRecords",
           "toOutcome": "won",
         },
         "occurredAt": 1790858400000,
@@ -617,9 +617,9 @@ exports[`web paths write what they wrote before the split > logPayment, as the c
         "toStatus": "closed",
       },
       {
-        "_id": "00000000000000010026domainEvents",
+        "_id": "00000000000000010027domainEvents",
         "actorUserId": "000000000000000000000010002users",
-        "entityId": "000000000000010022paymentRecords",
+        "entityId": "000000000000010023paymentRecords",
         "entityType": "payment",
         "eventType": "payment.recorded",
         "leadId": "000000000000000000000010007leads",
@@ -642,9 +642,9 @@ exports[`web paths write what they wrote before the split > logPayment, as the c
         "toStatus": "recorded",
       },
       {
-        "_id": "00000000000000010028domainEvents",
+        "_id": "00000000000000010029domainEvents",
         "actorUserId": "000000000000000000000010002users",
-        "entityId": "000000000000000010027enrollments",
+        "entityId": "000000000000000010028enrollments",
         "entityType": "enrollment",
         "eventType": "enrollment.created",
         "leadId": "000000000000000000000010007leads",
@@ -659,7 +659,7 @@ exports[`web paths write what they wrote before the split > logPayment, as the c
         "tenantId": "0000000000000000000010000tenants",
       },
       {
-        "_id": "00000000000000010029domainEvents",
+        "_id": "00000000000000010030domainEvents",
         "actorUserId": "000000000000000000000010002users",
         "entityId": "000000000000000000000010007leads",
         "entityType": "lead",
@@ -680,7 +680,7 @@ exports[`web paths write what they wrote before the split > logPayment, as the c
   "enrollments": {
     "added": [
       {
-        "_id": "000000000000000010027enrollments",
+        "_id": "000000000000000010028enrollments",
         "createdAt": 1790858400000,
         "enrolledAt": 1790858400000,
         "leadId": "000000000000000000000010007leads",
@@ -723,7 +723,7 @@ exports[`web paths write what they wrote before the split > logPayment, as the c
         "removed": [],
         "set": {
           "lastTouch": {
-            "eventId": "00000000000000010026domainEvents",
+            "eventId": "00000000000000010027domainEvents",
             "eventType": "payment.recorded",
             "occurredAt": 1790858400000,
           },
@@ -799,7 +799,7 @@ exports[`web paths write what they wrote before the split > logPayment, as the c
   "opportunityProjectionJobs": {
     "added": [
       {
-        "_id": "0010024opportunityProjectionJobs",
+        "_id": "0010025opportunityProjectionJobs",
         "cursor": null,
         "dirty": false,
         "generation": 1,
@@ -829,7 +829,7 @@ exports[`web paths write what they wrote before the split > logPayment, as the c
   "paymentRecords": {
     "added": [
       {
-        "_id": "000000000000010022paymentRecords",
+        "_id": "000000000000010023paymentRecords",
         "amountMinor": 100000,
         "attributedCloserId": "000000000000000000000010002users",
         "currency": "USD",
@@ -839,7 +839,7 @@ exports[`web paths write what they wrote before the split > logPayment, as the c
         "paymentType": "pif",
         "programId": "000000000000010003tenantPrograms",
         "programName": "Program A",
-        "proofFileId": "000000000000000000010021_storage",
+        "proofFileId": "000000000000000000010022_storage",
         "proofSha256": "b1TQqvG4Wce8G/5ZeXnX0fVwCeya7djkf0hY/2B4wyg=",
         "recordedAt": 1790858400000,
         "recordedByUserId": "000000000000000000000010002users",
@@ -860,304 +860,6 @@ exports[`web paths write what they wrote before the split > logReminderPayment, 
   "domainEvents": {
     "added": [
       {
-        "_id": "00000000000000010023domainEvents",
-        "entityId": "000000000000000000000010007leads",
-        "entityType": "lead",
-        "eventType": "lead.lifecycle_stage_changed",
-        "fromStatus": "booked",
-        "leadId": "000000000000000000000010007leads",
-        "occurredAt": 1790858400000,
-        "reason": "payment",
-        "source": "system",
-        "tenantId": "0000000000000000000010000tenants",
-        "toStatus": "customer",
-      },
-      {
-        "_id": "00000000000000010025domainEvents",
-        "actorUserId": "000000000000000000000010001users",
-        "entityId": "0000000000000010011opportunities",
-        "entityType": "opportunity",
-        "eventType": "opportunity.stage_changed",
-        "fromStatus": "booked",
-        "leadId": "000000000000000000000010007leads",
-        "metadata": {
-          "followUpId": "00000000000000000010021followUps",
-          "fromOutcome": "open",
-          "paymentId": "000000000000010022paymentRecords",
-          "toOutcome": "won",
-        },
-        "occurredAt": 1790858400000,
-        "source": "admin",
-        "tenantId": "0000000000000000000010000tenants",
-        "toStatus": "closed",
-      },
-      {
-        "_id": "00000000000000010026domainEvents",
-        "actorUserId": "000000000000000000000010001users",
-        "entityId": "000000000000010022paymentRecords",
-        "entityType": "payment",
-        "eventType": "payment.recorded",
-        "leadId": "000000000000000000000010007leads",
-        "metadata": {
-          "amountMinor": 40000,
-          "attributedCloserId": "000000000000000000000010002users",
-          "currency": "USD",
-          "followUpId": "00000000000000000010021followUps",
-          "meetingId": "000000000000000000010014meetings",
-          "opportunityId": "0000000000000010011opportunities",
-          "origin": "admin_reminder",
-          "paymentType": "monthly",
-          "programId": "000000000000010003tenantPrograms",
-          "programName": "Program A",
-          "recordedByUserId": "000000000000000000000010001users",
-        },
-        "occurredAt": 1790858400000,
-        "source": "admin",
-        "tenantId": "0000000000000000000010000tenants",
-        "toStatus": "recorded",
-      },
-      {
-        "_id": "00000000000000010027domainEvents",
-        "actorUserId": "000000000000000000000010001users",
-        "entityId": "00000000000000000010021followUps",
-        "entityType": "followUp",
-        "eventType": "followUp.completed",
-        "fromStatus": "pending",
-        "leadId": "000000000000000000000010007leads",
-        "metadata": {
-          "origin": "admin_reminder",
-          "outcome": "payment_received",
-        },
-        "occurredAt": 1790858400000,
-        "source": "admin",
-        "tenantId": "0000000000000000000010000tenants",
-        "toStatus": "completed",
-      },
-      {
-        "_id": "00000000000000010029domainEvents",
-        "actorUserId": "000000000000000000000010001users",
-        "entityId": "000000000000000010028enrollments",
-        "entityType": "enrollment",
-        "eventType": "enrollment.created",
-        "leadId": "000000000000000000000010007leads",
-        "metadata": {
-          "leadId": "000000000000000000000010007leads",
-          "opportunityId": "0000000000000010011opportunities",
-          "programId": "000000000000010003tenantPrograms",
-        },
-        "occurredAt": 1790858400000,
-        "source": "admin",
-        "tenantId": "0000000000000000000010000tenants",
-      },
-      {
-        "_id": "00000000000000010030domainEvents",
-        "actorUserId": "000000000000000000000010001users",
-        "entityId": "000000000000000000000010007leads",
-        "entityType": "lead",
-        "eventType": "lead.status_changed",
-        "fromStatus": "active",
-        "leadId": "000000000000000000000010007leads",
-        "occurredAt": 1790858400000,
-        "reason": "enrolled",
-        "source": "admin",
-        "tenantId": "0000000000000000000010000tenants",
-        "toStatus": "converted",
-      },
-    ],
-    "changed": [],
-    "deleted": [],
-  },
-  "enrollments": {
-    "added": [
-      {
-        "_id": "000000000000000010028enrollments",
-        "createdAt": 1790858400000,
-        "enrolledAt": 1790858400000,
-        "leadId": "000000000000000000000010007leads",
-        "opportunityId": "0000000000000010011opportunities",
-        "programId": "000000000000010003tenantPrograms",
-        "status": "active",
-        "tenantId": "0000000000000000000010000tenants",
-      },
-    ],
-    "changed": [],
-    "deleted": [],
-  },
-  "followUps": {
-    "added": [],
-    "changed": [
-      {
-        "_id": "00000000000000000010021followUps",
-        "removed": [],
-        "set": {
-          "completedAt": 1790858400000,
-          "completionOutcome": "payment_received",
-          "status": "completed",
-        },
-      },
-    ],
-    "deleted": [],
-  },
-  "leadCustomerSearchRows": {
-    "added": [],
-    "changed": [
-      {
-        "_id": "0000010008leadCustomerSearchRows",
-        "removed": [],
-        "set": {
-          "convertedAt": 1790858400000,
-          "customerStatus": "active",
-          "latestActivityAt": 1790858400000,
-          "leadStatus": "converted",
-          "lifecycle": "customer",
-          "paymentCurrency": "USD",
-          "searchText": "000000000000000000000010007leads test lead lead@example.com 0000000000000010011opportunities won calendly program a 000000000000000000010014meetings",
-          "totalPaidMinor": 40000,
-          "updatedAt": 1790858400000,
-          "wonOpportunityCount": 1,
-        },
-      },
-    ],
-    "deleted": [],
-  },
-  "leads": {
-    "added": [],
-    "changed": [
-      {
-        "_id": "000000000000000000000010007leads",
-        "removed": [],
-        "set": {
-          "lastTouch": {
-            "eventId": "00000000000000010026domainEvents",
-            "eventType": "payment.recorded",
-            "occurredAt": 1790858400000,
-          },
-          "lifecycleStage": "customer",
-          "lifecycleStageEnteredAt": {
-            "booked": 1790762400000,
-            "customer": 1790858400000,
-            "in_conversation": 1790762400000,
-            "prospect": 1790762400000,
-            "qualified": 1790762400000,
-            "showed": 1790858400000,
-          },
-          "status": "converted",
-          "updatedAt": 1790858400000,
-        },
-      },
-    ],
-    "deleted": [],
-  },
-  "meetingProjections": {
-    "added": [],
-    "changed": [
-      {
-        "_id": "00000000010017meetingProjections",
-        "removed": [],
-        "set": {
-          "generation": 2,
-          "requestedAt": 1790858400000,
-          "status": "queued",
-        },
-      },
-    ],
-    "deleted": [],
-  },
-  "meetings": {
-    "added": [],
-    "changed": [
-      {
-        "_id": "000000000000000000010014meetings",
-        "removed": [],
-        "set": {
-          "soldProgramId": "000000000000010003tenantPrograms",
-          "soldProgramName": "Program A",
-        },
-      },
-    ],
-    "deleted": [],
-  },
-  "opportunities": {
-    "added": [],
-    "changed": [
-      {
-        "_id": "0000000000000010011opportunities",
-        "removed": [],
-        "set": {
-          "latestActivityAt": 1790858400000,
-          "outcome": "won",
-          "paymentReceivedAt": 1790858400000,
-          "soldProgramId": "000000000000010003tenantPrograms",
-          "soldProgramName": "Program A",
-          "stage": "closed",
-          "updatedAt": 1790858400000,
-        },
-      },
-    ],
-    "deleted": [],
-  },
-  "opportunityProjectionJobs": {
-    "added": [
-      {
-        "_id": "0010024opportunityProjectionJobs",
-        "cursor": null,
-        "dirty": false,
-        "generation": 1,
-        "opportunityId": "0000000000000010011opportunities",
-        "requestedAt": 1790858400000,
-        "status": "queued",
-        "tenantId": "0000000000000000000010000tenants",
-      },
-    ],
-    "changed": [],
-    "deleted": [],
-  },
-  "opportunitySearch": {
-    "added": [],
-    "changed": [
-      {
-        "_id": "000000000010012opportunitySearch",
-        "removed": [],
-        "set": {
-          "latestActivityAt": 1790858400000,
-          "updatedAt": 1790858400000,
-        },
-      },
-    ],
-    "deleted": [],
-  },
-  "paymentRecords": {
-    "added": [
-      {
-        "_id": "000000000000010022paymentRecords",
-        "amountMinor": 40000,
-        "attributedCloserId": "000000000000000000000010002users",
-        "currency": "USD",
-        "meetingId": "000000000000000000010014meetings",
-        "opportunityId": "0000000000000010011opportunities",
-        "origin": "admin_reminder",
-        "paymentType": "monthly",
-        "programId": "000000000000010003tenantPrograms",
-        "programName": "Program A",
-        "recordedAt": 1790858400000,
-        "recordedByUserId": "000000000000000000000010001users",
-        "recordedVia": "web",
-        "status": "recorded",
-        "statusChangedAt": 1790858400000,
-        "tenantId": "0000000000000000000010000tenants",
-      },
-    ],
-    "changed": [],
-    "deleted": [],
-  },
-}
-`;
-
-exports[`web paths write what they wrote before the split > logReminderPayment, as the closer 1`] = `
-{
-  "domainEvents": {
-    "added": [
-      {
         "_id": "00000000000000010024domainEvents",
         "entityId": "000000000000000000000010007leads",
         "entityType": "lead",
@@ -1172,27 +874,26 @@ exports[`web paths write what they wrote before the split > logReminderPayment, 
       },
       {
         "_id": "00000000000000010026domainEvents",
-        "actorUserId": "000000000000000000000010002users",
+        "actorUserId": "000000000000000000000010001users",
         "entityId": "0000000000000010011opportunities",
         "entityType": "opportunity",
         "eventType": "opportunity.stage_changed",
         "fromStatus": "booked",
         "leadId": "000000000000000000000010007leads",
         "metadata": {
-          "followUpId": "00000000000000000010021followUps",
+          "followUpId": "00000000000000000010022followUps",
           "fromOutcome": "open",
           "paymentId": "000000000000010023paymentRecords",
           "toOutcome": "won",
         },
         "occurredAt": 1790858400000,
-        "source": "closer",
-        "teamMemberId": "000000000000000010015teamMembers",
+        "source": "admin",
         "tenantId": "0000000000000000000010000tenants",
         "toStatus": "closed",
       },
       {
         "_id": "00000000000000010027domainEvents",
-        "actorUserId": "000000000000000000000010002users",
+        "actorUserId": "000000000000000000000010001users",
         "entityId": "000000000000010023paymentRecords",
         "entityType": "payment",
         "eventType": "payment.recorded",
@@ -1201,42 +902,40 @@ exports[`web paths write what they wrote before the split > logReminderPayment, 
           "amountMinor": 40000,
           "attributedCloserId": "000000000000000000000010002users",
           "currency": "USD",
-          "followUpId": "00000000000000000010021followUps",
+          "followUpId": "00000000000000000010022followUps",
           "meetingId": "000000000000000000010014meetings",
           "opportunityId": "0000000000000010011opportunities",
-          "origin": "closer_reminder",
-          "paymentType": "split",
+          "origin": "admin_reminder",
+          "paymentType": "monthly",
           "programId": "000000000000010003tenantPrograms",
           "programName": "Program A",
-          "recordedByUserId": "000000000000000000000010002users",
+          "recordedByUserId": "000000000000000000000010001users",
         },
         "occurredAt": 1790858400000,
-        "source": "closer",
-        "teamMemberId": "000000000000000010015teamMembers",
+        "source": "admin",
         "tenantId": "0000000000000000000010000tenants",
         "toStatus": "recorded",
       },
       {
         "_id": "00000000000000010028domainEvents",
-        "actorUserId": "000000000000000000000010002users",
-        "entityId": "00000000000000000010021followUps",
+        "actorUserId": "000000000000000000000010001users",
+        "entityId": "00000000000000000010022followUps",
         "entityType": "followUp",
         "eventType": "followUp.completed",
         "fromStatus": "pending",
         "leadId": "000000000000000000000010007leads",
         "metadata": {
-          "origin": "closer_reminder",
+          "origin": "admin_reminder",
           "outcome": "payment_received",
         },
         "occurredAt": 1790858400000,
-        "source": "closer",
-        "teamMemberId": "000000000000000010015teamMembers",
+        "source": "admin",
         "tenantId": "0000000000000000000010000tenants",
         "toStatus": "completed",
       },
       {
         "_id": "00000000000000010030domainEvents",
-        "actorUserId": "000000000000000000000010002users",
+        "actorUserId": "000000000000000000000010001users",
         "entityId": "000000000000000010029enrollments",
         "entityType": "enrollment",
         "eventType": "enrollment.created",
@@ -1247,13 +946,12 @@ exports[`web paths write what they wrote before the split > logReminderPayment, 
           "programId": "000000000000010003tenantPrograms",
         },
         "occurredAt": 1790858400000,
-        "source": "closer",
-        "teamMemberId": "000000000000000010015teamMembers",
+        "source": "admin",
         "tenantId": "0000000000000000000010000tenants",
       },
       {
         "_id": "00000000000000010031domainEvents",
-        "actorUserId": "000000000000000000000010002users",
+        "actorUserId": "000000000000000000000010001users",
         "entityId": "000000000000000000000010007leads",
         "entityType": "lead",
         "eventType": "lead.status_changed",
@@ -1261,8 +959,7 @@ exports[`web paths write what they wrote before the split > logReminderPayment, 
         "leadId": "000000000000000000000010007leads",
         "occurredAt": 1790858400000,
         "reason": "enrolled",
-        "source": "closer",
-        "teamMemberId": "000000000000000010015teamMembers",
+        "source": "admin",
         "tenantId": "0000000000000000000010000tenants",
         "toStatus": "converted",
       },
@@ -1290,7 +987,7 @@ exports[`web paths write what they wrote before the split > logReminderPayment, 
     "added": [],
     "changed": [
       {
-        "_id": "00000000000000000010021followUps",
+        "_id": "00000000000000000010022followUps",
         "removed": [],
         "set": {
           "completedAt": 1790858400000,
@@ -1438,11 +1135,314 @@ exports[`web paths write what they wrote before the split > logReminderPayment, 
         "currency": "USD",
         "meetingId": "000000000000000000010014meetings",
         "opportunityId": "0000000000000010011opportunities",
+        "origin": "admin_reminder",
+        "paymentType": "monthly",
+        "programId": "000000000000010003tenantPrograms",
+        "programName": "Program A",
+        "recordedAt": 1790858400000,
+        "recordedByUserId": "000000000000000000000010001users",
+        "recordedVia": "web",
+        "status": "recorded",
+        "statusChangedAt": 1790858400000,
+        "tenantId": "0000000000000000000010000tenants",
+      },
+    ],
+    "changed": [],
+    "deleted": [],
+  },
+}
+`;
+
+exports[`web paths write what they wrote before the split > logReminderPayment, as the closer 1`] = `
+{
+  "domainEvents": {
+    "added": [
+      {
+        "_id": "00000000000000010025domainEvents",
+        "entityId": "000000000000000000000010007leads",
+        "entityType": "lead",
+        "eventType": "lead.lifecycle_stage_changed",
+        "fromStatus": "booked",
+        "leadId": "000000000000000000000010007leads",
+        "occurredAt": 1790858400000,
+        "reason": "payment",
+        "source": "system",
+        "tenantId": "0000000000000000000010000tenants",
+        "toStatus": "customer",
+      },
+      {
+        "_id": "00000000000000010027domainEvents",
+        "actorUserId": "000000000000000000000010002users",
+        "entityId": "0000000000000010011opportunities",
+        "entityType": "opportunity",
+        "eventType": "opportunity.stage_changed",
+        "fromStatus": "booked",
+        "leadId": "000000000000000000000010007leads",
+        "metadata": {
+          "followUpId": "00000000000000000010022followUps",
+          "fromOutcome": "open",
+          "paymentId": "000000000000010024paymentRecords",
+          "toOutcome": "won",
+        },
+        "occurredAt": 1790858400000,
+        "source": "closer",
+        "teamMemberId": "000000000000000010015teamMembers",
+        "tenantId": "0000000000000000000010000tenants",
+        "toStatus": "closed",
+      },
+      {
+        "_id": "00000000000000010028domainEvents",
+        "actorUserId": "000000000000000000000010002users",
+        "entityId": "000000000000010024paymentRecords",
+        "entityType": "payment",
+        "eventType": "payment.recorded",
+        "leadId": "000000000000000000000010007leads",
+        "metadata": {
+          "amountMinor": 40000,
+          "attributedCloserId": "000000000000000000000010002users",
+          "currency": "USD",
+          "followUpId": "00000000000000000010022followUps",
+          "meetingId": "000000000000000000010014meetings",
+          "opportunityId": "0000000000000010011opportunities",
+          "origin": "closer_reminder",
+          "paymentType": "split",
+          "programId": "000000000000010003tenantPrograms",
+          "programName": "Program A",
+          "recordedByUserId": "000000000000000000000010002users",
+        },
+        "occurredAt": 1790858400000,
+        "source": "closer",
+        "teamMemberId": "000000000000000010015teamMembers",
+        "tenantId": "0000000000000000000010000tenants",
+        "toStatus": "recorded",
+      },
+      {
+        "_id": "00000000000000010029domainEvents",
+        "actorUserId": "000000000000000000000010002users",
+        "entityId": "00000000000000000010022followUps",
+        "entityType": "followUp",
+        "eventType": "followUp.completed",
+        "fromStatus": "pending",
+        "leadId": "000000000000000000000010007leads",
+        "metadata": {
+          "origin": "closer_reminder",
+          "outcome": "payment_received",
+        },
+        "occurredAt": 1790858400000,
+        "source": "closer",
+        "teamMemberId": "000000000000000010015teamMembers",
+        "tenantId": "0000000000000000000010000tenants",
+        "toStatus": "completed",
+      },
+      {
+        "_id": "00000000000000010031domainEvents",
+        "actorUserId": "000000000000000000000010002users",
+        "entityId": "000000000000000010030enrollments",
+        "entityType": "enrollment",
+        "eventType": "enrollment.created",
+        "leadId": "000000000000000000000010007leads",
+        "metadata": {
+          "leadId": "000000000000000000000010007leads",
+          "opportunityId": "0000000000000010011opportunities",
+          "programId": "000000000000010003tenantPrograms",
+        },
+        "occurredAt": 1790858400000,
+        "source": "closer",
+        "teamMemberId": "000000000000000010015teamMembers",
+        "tenantId": "0000000000000000000010000tenants",
+      },
+      {
+        "_id": "00000000000000010032domainEvents",
+        "actorUserId": "000000000000000000000010002users",
+        "entityId": "000000000000000000000010007leads",
+        "entityType": "lead",
+        "eventType": "lead.status_changed",
+        "fromStatus": "active",
+        "leadId": "000000000000000000000010007leads",
+        "occurredAt": 1790858400000,
+        "reason": "enrolled",
+        "source": "closer",
+        "teamMemberId": "000000000000000010015teamMembers",
+        "tenantId": "0000000000000000000010000tenants",
+        "toStatus": "converted",
+      },
+    ],
+    "changed": [],
+    "deleted": [],
+  },
+  "enrollments": {
+    "added": [
+      {
+        "_id": "000000000000000010030enrollments",
+        "createdAt": 1790858400000,
+        "enrolledAt": 1790858400000,
+        "leadId": "000000000000000000000010007leads",
+        "opportunityId": "0000000000000010011opportunities",
+        "programId": "000000000000010003tenantPrograms",
+        "status": "active",
+        "tenantId": "0000000000000000000010000tenants",
+      },
+    ],
+    "changed": [],
+    "deleted": [],
+  },
+  "followUps": {
+    "added": [],
+    "changed": [
+      {
+        "_id": "00000000000000000010022followUps",
+        "removed": [],
+        "set": {
+          "completedAt": 1790858400000,
+          "completionOutcome": "payment_received",
+          "status": "completed",
+        },
+      },
+    ],
+    "deleted": [],
+  },
+  "leadCustomerSearchRows": {
+    "added": [],
+    "changed": [
+      {
+        "_id": "0000010008leadCustomerSearchRows",
+        "removed": [],
+        "set": {
+          "convertedAt": 1790858400000,
+          "customerStatus": "active",
+          "latestActivityAt": 1790858400000,
+          "leadStatus": "converted",
+          "lifecycle": "customer",
+          "paymentCurrency": "USD",
+          "searchText": "000000000000000000000010007leads test lead lead@example.com 0000000000000010011opportunities won calendly program a 000000000000000000010014meetings",
+          "totalPaidMinor": 40000,
+          "updatedAt": 1790858400000,
+          "wonOpportunityCount": 1,
+        },
+      },
+    ],
+    "deleted": [],
+  },
+  "leads": {
+    "added": [],
+    "changed": [
+      {
+        "_id": "000000000000000000000010007leads",
+        "removed": [],
+        "set": {
+          "lastTouch": {
+            "eventId": "00000000000000010028domainEvents",
+            "eventType": "payment.recorded",
+            "occurredAt": 1790858400000,
+          },
+          "lifecycleStage": "customer",
+          "lifecycleStageEnteredAt": {
+            "booked": 1790762400000,
+            "customer": 1790858400000,
+            "in_conversation": 1790762400000,
+            "prospect": 1790762400000,
+            "qualified": 1790762400000,
+            "showed": 1790858400000,
+          },
+          "status": "converted",
+          "updatedAt": 1790858400000,
+        },
+      },
+    ],
+    "deleted": [],
+  },
+  "meetingProjections": {
+    "added": [],
+    "changed": [
+      {
+        "_id": "00000000010017meetingProjections",
+        "removed": [],
+        "set": {
+          "generation": 2,
+          "requestedAt": 1790858400000,
+          "status": "queued",
+        },
+      },
+    ],
+    "deleted": [],
+  },
+  "meetings": {
+    "added": [],
+    "changed": [
+      {
+        "_id": "000000000000000000010014meetings",
+        "removed": [],
+        "set": {
+          "soldProgramId": "000000000000010003tenantPrograms",
+          "soldProgramName": "Program A",
+        },
+      },
+    ],
+    "deleted": [],
+  },
+  "opportunities": {
+    "added": [],
+    "changed": [
+      {
+        "_id": "0000000000000010011opportunities",
+        "removed": [],
+        "set": {
+          "latestActivityAt": 1790858400000,
+          "outcome": "won",
+          "paymentReceivedAt": 1790858400000,
+          "soldProgramId": "000000000000010003tenantPrograms",
+          "soldProgramName": "Program A",
+          "stage": "closed",
+          "updatedAt": 1790858400000,
+        },
+      },
+    ],
+    "deleted": [],
+  },
+  "opportunityProjectionJobs": {
+    "added": [
+      {
+        "_id": "0010026opportunityProjectionJobs",
+        "cursor": null,
+        "dirty": false,
+        "generation": 1,
+        "opportunityId": "0000000000000010011opportunities",
+        "requestedAt": 1790858400000,
+        "status": "queued",
+        "tenantId": "0000000000000000000010000tenants",
+      },
+    ],
+    "changed": [],
+    "deleted": [],
+  },
+  "opportunitySearch": {
+    "added": [],
+    "changed": [
+      {
+        "_id": "000000000010012opportunitySearch",
+        "removed": [],
+        "set": {
+          "latestActivityAt": 1790858400000,
+          "updatedAt": 1790858400000,
+        },
+      },
+    ],
+    "deleted": [],
+  },
+  "paymentRecords": {
+    "added": [
+      {
+        "_id": "000000000000010024paymentRecords",
+        "amountMinor": 40000,
+        "attributedCloserId": "000000000000000000000010002users",
+        "currency": "USD",
+        "meetingId": "000000000000000000010014meetings",
+        "opportunityId": "0000000000000010011opportunities",
         "origin": "closer_reminder",
         "paymentType": "split",
         "programId": "000000000000010003tenantPrograms",
         "programName": "Program A",
-        "proofFileId": "000000000000000000010022_storage",
+        "proofFileId": "000000000000000000010023_storage",
         "proofSha256": "9QhLefEZQrlt6BPnEIUpA9SRm+ajITtDyp/oYA/rRG4=",
         "recordedAt": 1790858400000,
         "recordedByUserId": "000000000000000000000010002users",
@@ -1463,7 +1463,7 @@ exports[`web paths write what they wrote before the split > markAsLost, from the
   "domainEvents": {
     "added": [
       {
-        "_id": "00000000000000010021domainEvents",
+        "_id": "00000000000000010022domainEvents",
         "actorUserId": "000000000000000000000010002users",
         "entityId": "0000000000000010011opportunities",
         "entityType": "opportunity",
@@ -1507,7 +1507,7 @@ exports[`web paths write what they wrote before the split > markAsLost, from the
         "removed": [],
         "set": {
           "lastTouch": {
-            "eventId": "00000000000000010021domainEvents",
+            "eventId": "00000000000000010022domainEvents",
             "eventType": "opportunity.marked_lost",
             "occurredAt": 1790858400000,
           },
@@ -1557,7 +1557,7 @@ exports[`web paths write what they wrote before the split > markAsLost, from the
   "domainEvents": {
     "added": [
       {
-        "_id": "00000000000000010021domainEvents",
+        "_id": "00000000000000010022domainEvents",
         "actorUserId": "000000000000000000000010002users",
         "entityId": "0000000000000010011opportunities",
         "entityType": "opportunity",
@@ -1576,7 +1576,7 @@ exports[`web paths write what they wrote before the split > markAsLost, from the
         "toStatus": "closed",
       },
       {
-        "_id": "00000000000000010022domainEvents",
+        "_id": "00000000000000010023domainEvents",
         "entityId": "000000000000000000000010007leads",
         "entityType": "lead",
         "eventType": "lead.lifecycle_stage_changed",
@@ -1615,7 +1615,7 @@ exports[`web paths write what they wrote before the split > markAsLost, from the
         "removed": [],
         "set": {
           "lastTouch": {
-            "eventId": "00000000000000010021domainEvents",
+            "eventId": "00000000000000010022domainEvents",
             "eventType": "opportunity.marked_lost",
             "occurredAt": 1790858400000,
           },
@@ -1706,7 +1706,7 @@ exports[`web paths write what they wrote before the split > markNoShow 1`] = `
   "domainEvents": {
     "added": [
       {
-        "_id": "00000000000000010021domainEvents",
+        "_id": "00000000000000010022domainEvents",
         "actorUserId": "000000000000000000000010002users",
         "entityId": "0000000000000010011opportunities",
         "entityType": "opportunity",
@@ -1725,7 +1725,7 @@ exports[`web paths write what they wrote before the split > markNoShow 1`] = `
         "toStatus": "closed",
       },
       {
-        "_id": "00000000000000010022domainEvents",
+        "_id": "00000000000000010023domainEvents",
         "actorUserId": "000000000000000000000010002users",
         "entityId": "000000000000000000010014meetings",
         "entityType": "meeting",
@@ -1769,7 +1769,7 @@ exports[`web paths write what they wrote before the split > markNoShow 1`] = `
         "removed": [],
         "set": {
           "lastTouch": {
-            "eventId": "00000000000000010022domainEvents",
+            "eventId": "00000000000000010023domainEvents",
             "eventType": "meeting.no_show",
             "occurredAt": 1790858400000,
           },
@@ -1855,7 +1855,7 @@ exports[`web paths write what they wrote before the split > markReminderLost 1`]
   "domainEvents": {
     "added": [
       {
-        "_id": "00000000000000010022domainEvents",
+        "_id": "00000000000000010023domainEvents",
         "actorUserId": "000000000000000000000010002users",
         "entityId": "0000000000000010011opportunities",
         "entityType": "opportunity",
@@ -1863,7 +1863,7 @@ exports[`web paths write what they wrote before the split > markReminderLost 1`]
         "fromStatus": "booked",
         "leadId": "000000000000000000000010007leads",
         "metadata": {
-          "followUpId": "00000000000000000010021followUps",
+          "followUpId": "00000000000000000010022followUps",
           "fromOutcome": "open",
           "origin": "reminder",
           "toOutcome": "lost",
@@ -1876,9 +1876,9 @@ exports[`web paths write what they wrote before the split > markReminderLost 1`]
         "toStatus": "closed",
       },
       {
-        "_id": "00000000000000010023domainEvents",
+        "_id": "00000000000000010024domainEvents",
         "actorUserId": "000000000000000000000010002users",
-        "entityId": "00000000000000000010021followUps",
+        "entityId": "00000000000000000010022followUps",
         "entityType": "followUp",
         "eventType": "followUp.completed",
         "fromStatus": "pending",
@@ -1901,7 +1901,7 @@ exports[`web paths write what they wrote before the split > markReminderLost 1`]
     "added": [],
     "changed": [
       {
-        "_id": "00000000000000000010021followUps",
+        "_id": "00000000000000000010022followUps",
         "removed": [],
         "set": {
           "completedAt": 1790858400000,
@@ -1936,7 +1936,7 @@ exports[`web paths write what they wrote before the split > markReminderLost 1`]
         "removed": [],
         "set": {
           "lastTouch": {
-            "eventId": "00000000000000010022domainEvents",
+            "eventId": "00000000000000010023domainEvents",
             "eventType": "opportunity.marked_lost",
             "occurredAt": 1790858400000,
           },

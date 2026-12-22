@@ -46,6 +46,20 @@ it.each([
   expect(detail.opportunity).toMatchObject({ stage: "booked", outcome: "open" });
 });
 
+it("counts and clears the booking history with the other operational test data", async () => {
+  const { missedMeetingHarness } = await import("../../tests/missedMeetingFixtures");
+  const h = await missedMeetingHarness();
+  await h.book({ key: "test-reset", start: "2026-10-06T15:00:00Z" }, "2026-10-02T10:00:00Z");
+  const reset = internal.testing.operationalData;
+  const snapshot = await h.t.query(reset.getSnapshot, {});
+  expect(snapshot.operationalTables).toContain("bookingSettlements");
+  expect(snapshot.counts.bookingSettlements).toBe(1);
+  expect(await h.t.mutation(reset.deleteOperationalDataBatch, {
+    tableName: "bookingSettlements",
+  })).toMatchObject({ deleted: 1, hasMore: false });
+  expect((await h.t.query(reset.getSnapshot, {})).counts.bookingSettlements).toBe(0);
+});
+
 it("keeps a durable ignored outcome and deduplicates repeated delivery", async () => {
   vi.useFakeTimers();
   const t = convexTest(schema, convexTestModules);
@@ -151,7 +165,7 @@ it("does not join different emails through a placeholder phone", async () => {
       tenantId,
       calendlyEventUri: payload.uri,
       eventType: "invitee.created",
-      payload: JSON.stringify({ payload }),
+      payload: JSON.stringify({ event: "invitee.created", payload }),
     });
     await t.finishAllScheduledFunctions(vi.runAllTimers);
   }
@@ -160,6 +174,14 @@ it("does not join different emails through a placeholder phone", async () => {
   });
   expect(result.page.map((r) => r.status)).toEqual(["applied", "applied"]);
   expect(new Set(result.page.map((r) => r.leadId)).size).toBe(2);
+
+  const [first, second] = result.page;
+  const settlements = await t.run((ctx) => ctx.db.query("bookingSettlements").take(8));
+  expect(settlements.find((row) => row.source?.receiptId === first._id)).toMatchObject({
+    leadId: first.leadId,
+  });
+  await t.run((ctx) => ctx.db.patch("webhookDeliveries", first._id, { leadId: second.leadId }));
+  expect(await t.run((ctx) => ctx.db.query("bookingSettlements").take(8))).toEqual(settlements);
 });
 
 it("holds a new email that only shares a phone for review, without attaching it", async () => {
@@ -243,7 +265,7 @@ it("recovers a reviewed host failure once and rejects reuse of its preview", asy
     tenantId,
     calendlyEventUri: payload.uri,
     eventType: "invitee.created",
-    payload: JSON.stringify({ payload }),
+    payload: JSON.stringify({ event: "invitee.created", payload }),
   });
   await t.finishAllScheduledFunctions(vi.runAllTimers);
   const result = await admin.query(api.pipeline.delivery.list, {
@@ -271,13 +293,13 @@ it("recovers a reviewed host failure once and rejects reuse of its preview", asy
     admin.mutation(api.pipeline.recovery.retry, { manifest }),
   ).rejects.toThrow("Recovery preview is stale");
   await t.finishAllScheduledFunctions(vi.runAllTimers);
-  expect(
-    (
-      await admin.query(api.pipeline.delivery.list, {
-        paginationOpts: { cursor: null, numItems: 10 },
-      })
-    ).page[0],
-  ).toMatchObject({ status: "applied", generation: 2 });
+  const [applied] = (await admin.query(api.pipeline.delivery.list, {
+    paginationOpts: { cursor: null, numItems: 10 },
+  })).page;
+  expect(applied).toMatchObject({ status: "applied", generation: 2 });
+  expect(await t.run((ctx) => ctx.db.query("bookingSettlements").take(8))).toMatchObject([
+    { source: { receiptId: applied._id, generation: 2 } },
+  ]);
 });
 
 it("blocks a booking hosted by an inactive closer", async () => {

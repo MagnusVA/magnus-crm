@@ -11,6 +11,7 @@ import { attributionsForMeeting, bookingCloserOf } from "../lib/attribution/deal
 import { lastCalvanaTransfer } from "./transferCredit";
 import { joinLockKey } from "../lib/teamMembers";
 import { emitDomainEvent } from "../lib/domainEvents";
+import { recordBookingSettlement } from "../pipeline/bookingSettlements";
 import { missedMeetingLoss, transitionOpportunity } from "../lib/opportunityActivity";
 import { systemLossReasonOf } from "../opportunities/stages";
 import { requestMeetingProjection } from "../operations/meetingStats";
@@ -296,7 +297,7 @@ export async function applySlot(
   });
   // Calvana controls the invitation. Only an authorized handoff in Magnus
   // can transfer access to the deal, payments and the rest of its meetings.
-  await emitDomainEvent(ctx, {
+  const eventId = await emitDomainEvent(ctx, {
     tenantId,
     entityType: "meeting",
     entityId: m._id,
@@ -312,6 +313,11 @@ export async function applySlot(
       toCloserId: closer._id,
     },
   });
+  if (restore) {
+    await recordBookingSettlement(ctx, {
+      tenantId, meetingId: m._id, opportunityId: deal._id, leadId: deal.leadId, eventId,
+    }, { provider: "calvana", kind: "restored", receipt: row, workspaceId: conn.workspaceId, bookingId: b.id });
+  }
   return current;
 }
 

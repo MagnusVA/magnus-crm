@@ -120,13 +120,14 @@ async function setup() {
    * provider time (occurredAt) still comes from the envelope. */
   async function deliver(eventType: EventType, payload: Payload, createdAt: string) {
     vi.setSystemTime(Math.max(Date.now(), Date.parse(createdAt) + 600));
-    await t.mutation(internal.webhooks.calendlyMutations.persistRawEvent, {
+    const rawEventId = await t.mutation(internal.webhooks.calendlyMutations.persistRawEvent, {
       tenantId,
       calendlyEventUri: payload.uri,
       eventType,
       payload: JSON.stringify({ created_at: createdAt, event: eventType, payload }),
     });
     await t.finishAllScheduledFunctions(vi.runAllTimers);
+    return rawEventId;
   }
 
   /** A raw row stored by the pre-Workpool pipeline, which never produced a meeting. */
@@ -288,9 +289,8 @@ it("control: the same reschedule of a tracked closer booking moves the opportuni
 
   expect(created).toMatchObject({ status: "applied" });
   expect(await h.receipt("invitee.canceled", canceled)).toMatchObject({ status: "applied" });
-  expect(await h.receipt("invitee.created", replacement)).toMatchObject({
-    status: "applied", opportunityId: created.opportunityId,
-  });
+  const rescheduled = await h.receipt("invitee.created", replacement);
+  expect(rescheduled).toMatchObject({ status: "applied", opportunityId: created.opportunityId });
   const oldMeeting = await h.meetingFor(original);
   const newMeeting = await h.meetingFor(replacement);
   expect(oldMeeting).toMatchObject({ status: "canceled" });
@@ -301,6 +301,60 @@ it("control: the same reschedule of a tracked closer booking moves the opportuni
     stage: "booked", outcome: "open", calendlyEventUri: replacement.scheduled_event.uri,
   });
   expect(await h.counts()).toEqual({ meetings: 2, opportunities: 1, leads: 1 });
+
+  const settlements = await h.t.run((ctx) => ctx.db.query("bookingSettlements").take(8));
+  expect(settlements).toHaveLength(2);
+  for (const receipt of [created, rescheduled]) {
+    const settlement = settlements.find((row) => row.meetingId === receipt.meetingId);
+    if (!settlement) throw new Error("Missing Calendly booking settlement");
+    const event = await h.t.run((ctx) => ctx.db.get("domainEvents", settlement.eventId));
+    expect(event).toMatchObject({
+      tenantId: h.tenantId,
+      entityType: "meeting",
+      entityId: receipt.meetingId,
+      eventType: "meeting.created",
+      leadId: created.leadId,
+    });
+    expect(settlement).toStrictEqual({
+      _id: expect.any(String),
+      _creationTime: expect.any(Number),
+      tenantId: h.tenantId,
+      kind: "created",
+      provider: "calendly",
+      meetingId: receipt.meetingId,
+      eventId: event!._id,
+      eventInsertedAt: event!._creationTime,
+      opportunityId: created.opportunityId,
+      leadId: created.leadId,
+      source: {
+        receiptId: receipt._id,
+        generation: receipt.generation,
+        occurredAt: receipt.occurredAt,
+        receivedAt: receipt.receivedAt,
+        insertedAt: receipt._creationTime,
+      },
+    });
+  }
+  expect(await h.deliver("invitee.created", replacement, "2026-10-12T16:27:16Z")).toBeNull();
+  expect(await h.t.run((ctx) => ctx.db.query("bookingSettlements").take(8))).toEqual(settlements);
+});
+
+it("records a booking created from raw Calendly data without a receipt source", async () => {
+  const h = await setup();
+  const { original } = incidentAPayloads(CLOSER);
+  const rawEventId = await h.seedLegacyRaw("invitee.created", original, "2026-10-08T04:27:44Z", false);
+  await h.t.mutation(internal.pipeline.inviteeCreated.process, {
+    tenantId: h.tenantId,
+    payload: original,
+    rawEventId,
+  });
+  const meeting = await h.meetingFor(original);
+  if (!meeting) throw new Error("Fixture booking failed");
+  const settlements = await h.t.run((ctx) => ctx.db.query("bookingSettlements").take(8));
+  expect(settlements).toMatchObject([
+    { tenantId: h.tenantId, kind: "created", provider: "calendly", meetingId: meeting._id },
+  ]);
+  expect(settlements[0].source).toBeUndefined();
 });
 
 // A follow-up of an untracked booking gets the outcome its host gives the original: a known
@@ -322,6 +376,7 @@ it("reschedule of an ignored non-closer booking is ignored, not blocked", async 
   }
   expect(await h.counts()).toEqual(before);
   expect(before).toMatchObject({ meetings: 0, opportunities: 0 });
+  expect(await h.t.run((ctx) => ctx.db.query("bookingSettlements").take(8))).toEqual([]);
 });
 
 it.each(["invitee.canceled", "invitee_no_show.created", "invitee_no_show.deleted"] as const)(

@@ -7143,6 +7143,12 @@ it("applies both host moves and attendance while keeping the middle join and the
       reviewedBy: h.adminId, joined: { middle: middle._id, times: plan.joined, expiresAt: plan.joinedConsent.expiresAt } },
   });
   const events = after.receipts.filter(r => !r.baseline).sort((a, b) => a.revision - b.revision);
+  const settlements = await h.t.run(({ db }) => db.query("bookingSettlements").take(4));
+  expect(settlements).toMatchObject([
+    { meetingId: original._id, source: { receiptId: after.receipts.find(r => r.baseline && r.state === "applied")!._id } },
+    { meetingId: middle._id, source: { receiptId: events[2]._id } },
+    { meetingId: final._id, source: { receiptId: events[4]._id } },
+  ]);
   expect(obj.linkedReview?.events).toEqual(events.map((r, i) => ({
     receipt: r._id, prior: before.receipts.find(old => old._id === r._id)!.state, action: i < 2 ? "covered" : "applied",
   })));
@@ -7473,6 +7479,7 @@ async function joinedCommitState(h: Fixture) {
   return {
     ...await recoveryState(h),
     ...await h.t.run(async (ctx) => ({
+      settlements: await ctx.db.query("bookingSettlements").take(4),
       followUps: await ctx.db.query("followUps").take(10),
       projections: await ctx.db.query("meetingProjections").take(10),
       scheduled: await ctx.db.system.query("_scheduled_functions").take(100),
@@ -7526,6 +7533,8 @@ it("rolls back both joined moves, conducted evidence, receipts and queued work o
       projectionWorkIds.map(() => ({ state: "pending", previousAttempts: 0 })),
     );
 
+    expect((await ctx.db.query("bookingSettlements").take(4)).map(row => row.meetingId))
+      .toEqual([f.meeting._id, middle!._id, final!._id]);
     // Force the real reconciliation postcondition to reject the written deal.
     await ctx.db.patch("opportunities", f.deal._id, { assignedCloserId: f.h.adminId });
   });

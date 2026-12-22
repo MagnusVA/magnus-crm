@@ -11,7 +11,7 @@ import { blockedHold, blockedIdentity, blockedReason } from "../pipeline/blocked
 import { getString, isRecord } from "../lib/payloadExtraction";
 import { HISTORICAL_HOLD, isBefore } from "../pipeline/holdOrder";
 import { inviteeFields } from "../pipeline/inviteeCreated";
-import { deliveryMetadata } from "../pipeline/receipts";
+import { deliveryMetadata, verifiedDelivery } from "../pipeline/deliveryMetadata";
 import { contactAnswers, contactReview, originalHandleQuestion, retainedCreation } from "./contactAnswers";
 import { bookingInputs, PROSPECT_MISMATCH } from "./bookings";
 import type { CalvanaBooking } from "./events";
@@ -35,21 +35,6 @@ async function adoptionChecked(ctx: QueryCtx) {
   const check = status.find(s => s.name.endsWith(":assertWebhookDeliveryReceipts"));
   return !!(fill?.isDone && fill.state === "success" && check?.isDone && check.state === "success" &&
     fill.latestEnd !== undefined && fill.latestEnd <= check.latestStart);
-}
-
-async function invitation(raw: Raw, delivery: Delivery) {
-  if (raw.tenantId !== delivery.tenantId || raw.eventType !== "invitee.created" ||
-      delivery.eventType !== raw.eventType || raw._id !== delivery.rawEventId ||
-      raw.calendlyEventUri !== delivery.inviteeUri || raw.receivedAt !== delivery.receivedAt ||
-      (raw.occurredAt !== undefined && raw.occurredAt !== delivery.occurredAt)) return;
-  const { payload, key, occurredAt, eventUri } = await deliveryMetadata(raw);
-  if (!payload || key !== delivery.key || occurredAt !== delivery.occurredAt ||
-      !eventUri || eventUri !== delivery.eventUri || payload.uri !== delivery.inviteeUri ||
-      !isRecord(payload.scheduled_event) || payload.scheduled_event.uri !== eventUri ||
-      (payload.event !== undefined && payload.event !== eventUri)) return;
-  // deliveryMetadata only produces a payload for a parsed envelope.
-  if (JSON.parse(raw.payload).event !== raw.eventType) return;
-  return payload;
 }
 
 /** A receipt alone cannot establish complete coverage during Calendly adoption.
@@ -89,7 +74,7 @@ export async function openCalendlyInvitations(ctx: QueryCtx, tenantId: Id<"tenan
   let complete = true;
   for (const delivery of invites) {
     const raw = rawById.get(delivery.rawEventId);
-    const payload = raw && await invitation(raw, delivery);
+    const payload = raw && await verifiedDelivery(raw, delivery, "invitee.created");
     if (!payload) {
       complete = false;
       continue;
@@ -106,7 +91,7 @@ export async function openCalendlyInvitations(ctx: QueryCtx, tenantId: Id<"tenan
     const found = await readLiveQueryRows(ctx.db.query("webhookDeliveries")
       .withIndex("by_tenantId_and_key", q => q.eq("tenantId", tenantId).eq("key", key)), 1, budget, byteLimit);
     const [delivery] = found.rows;
-    if (found.capped || !delivery || !await invitation(raw, delivery)) return { complete: false, rows };
+    if (found.capped || !delivery || !await verifiedDelivery(raw, delivery, "invitee.created")) return { complete: false, rows };
   }
   return { complete, rows };
 }
