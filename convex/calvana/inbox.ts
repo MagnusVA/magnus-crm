@@ -14,7 +14,7 @@ import {
 import { getCalvana, requireBookingAdmin } from "../lib/bookingProvider";
 import { sha256Hex } from "../lib/secretBox";
 import { open, request, seal } from "./api";
-import { contactHold, contactReview } from "./contactAnswers";
+import { contactHold, contactReview, retainedCreation } from "./contactAnswers";
 import { WEBHOOK_PREFIX } from "./connections";
 import { objectState, prospectHistory } from "./objects";
 import { parseCalvanaBooking, parseCalvanaEvent, receiptOccurredAt, type CalvanaEvent } from "./events";
@@ -120,20 +120,7 @@ export const handle = httpAction(async (ctx, req) => {
 
 export { objectState } from "./objects";
 
-/** A retained create can be inspected only inside its original workspace. */
-export async function retainedCreation(conn: Connection, row: Receipt) {
-  if (row.tenantId !== conn.tenantId || row.workspaceId !== conn.workspaceId || !row.body ||
-      row.baseline || row.type !== "booking.created") return;
-  try {
-    const raw = await open(conn, "event:" + row.eventId, row.body);
-    const event = parseCalvanaEvent(JSON.parse(raw));
-    if (event.kind === "booking" && !event.test && event.type === row.type && event.id === row.eventId &&
-        event.workspaceId === row.workspaceId && event.subjectId === row.subjectId && event.revision === row.revision)
-      return { raw, booking: event.booking };
-  } catch {
-    // Missing or unreadable evidence must never be interpreted as a new person.
-  }
-}
+export { retainedCreation };
 
 // Generic historical approval only covers the displayed route. A later
 // live booking can also create a person while a roster hold is waiting.

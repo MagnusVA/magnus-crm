@@ -35,6 +35,11 @@ const EXPLANATIONS: Record<string, Omit<HoldExplanation, "needsOperator"> & { ne
     nextStep: "Open the people it matched. Merge them or fix who holds the detail, then retry.",
     actions: ["open_review", "open_people", "retry"],
   },
+  waiting_for_calvana_contact_review: {
+    cause: "This invitation shares contact details or a person with an earlier Calvana booking under review.",
+    nextStep: "Review the earlier booking in the Calvana Inbox, then retry this invitation.",
+    actions: ["retry"],
+  },
   waiting_for_earlier_booking: {
     cause: "An earlier booking from the same email is still held. Bookings from one email are added oldest first.",
     nextStep: "Settle the earlier booking. This one is added right after it.",

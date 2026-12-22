@@ -4,6 +4,7 @@ import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { preserveQualificationAuditMatchForScheduledMeeting } from "../leadGen/auditMatching";
 import { inspectBookingIdentity, resolveLeadIdentity } from "../leads/identityResolution";
 import { normalizeEmail, normalizePhone, isPlaceholderEmail } from "../lib/normalization";
+import { earlierContactDispute } from "./contactOrder";
 import { newDealStageFields } from "../opportunities/dealState";
 import { systemLossReasonOf } from "../opportunities/stages";
 import { followUpJoinTargets, positionOf } from "../pipeline/bookingTargets";
@@ -516,6 +517,8 @@ export async function book(
     deal = original;
     lead = person;
   } else {
+    if (await earlierContactDispute(ctx, receipt))
+      hold("An earlier Calvana booking needs a contact review. Retry this booking after the review.");
     const resolution = await resolveLeadIdentity(ctx, {
       ...identity,
       createIfMissing: !target,

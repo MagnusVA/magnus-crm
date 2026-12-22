@@ -26,6 +26,7 @@ import { deliveryMetadata } from "./receipts";
  */
 
 export const WAITING_FOR_EARLIER_BOOKING = "waiting_for_earlier_booking";
+export const WAITING_FOR_CALVANA_REVIEW = "waiting_for_calvana_contact_review";
 /**
  * An earlier booking in this hold can't get any worse, so nobody waits on it:
  * the processor drops its key and releases the next booking.
@@ -56,7 +57,7 @@ export async function holdKeyFor(
 
 /** Booking order: when it happened, then when it arrived. */
 type OrderedReceipt = Doc<"webhookDeliveries"> | Doc<"calvanaReceipts">;
-function isBefore(a: OrderedReceipt, b: OrderedReceipt) {
+export function isBefore(a: OrderedReceipt, b: OrderedReceipt) {
   if (a.occurredAt !== b.occurredAt) return a.occurredAt < b.occurredAt;
   if (a.receivedAt !== b.receivedAt) return a.receivedAt < b.receivedAt;
   return a._creationTime < b._creationTime;

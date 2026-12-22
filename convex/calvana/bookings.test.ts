@@ -1225,6 +1225,114 @@ it("keeps an existing ordinary Calvana person and their real Instagram when the 
   expect(identifiers.map((r) => r.type).sort()).toEqual(["email", "phone"]);
 });
 
+it.each(["pending", "held"] as const)(
+  "holds a later Calvana booking for the same person under different identifiers while the earlier split match is %s",
+  async (earlierState) => {
+    const h = await contactAnswerHarness();
+    const emailQuestion = { id: "qst_email", text: "Email", type: "email", contact: "email" } as const;
+    await h.t.run(async ({ db }) => {
+      const conn = (await db.get("calvanaConnections", h.connectionId))!;
+      const [form] = conn.catalog.forms;
+      await db.patch("calvanaConnections", conn._id, {
+        catalog: {
+          ...conn.catalog,
+          forms: [{ ...form, questions: [...form.questions, { ...emailQuestion, required: true, options: [] }] }],
+        },
+      });
+    });
+    await h.saveMappings();
+    const approvedAt = Date.now();
+    const seedPerson = (email: string, handle?: string) => h.t.run((ctx) => resolveLeadIdentity(ctx, {
+      tenantId: h.tenantId, email, socialHandle: handle ? { platform: "instagram", handle } : undefined,
+      identifierSource: "manual_entry", createIdentifiers: true, createdAt: now - 10_000,
+      initialLifecycle: { stage: "qualified", at: now - 10_000 },
+    }));
+    await seedPerson(booking.prospect.email);
+    await seedPerson("profile-owner@example.org", "profile.previous");
+    await seedPerson("profile-owner@example.org", "profile.current");
+    const unrelatedOwner = await seedPerson("other-owner@example.net", "other.profile");
+
+    const receive = async (revision: number, key: string, email: string, handle: string) => {
+      const bookedAt = iso(approvedAt + revision * 1_000);
+      const raw = JSON.stringify({
+        ...originalEnvelope(delivery("booking.created", revision, {
+          ...untrackedContactBooking, ...slot(revision * 24),
+          id: "bkg_" + key, submission_id: "sub_" + key, booked_at: bookedAt, updated_at: bookedAt,
+          prospect: { id: "pro_" + key, email },
+          answers: [
+            {
+              question_id: emailQuestion.id, question_text: emailQuestion.text, type: emailQuestion.type,
+              value: email, text: email, truncated: false,
+            },
+            { ...instagramAnswer, value: handle, text: handle },
+          ],
+        })),
+        timestamp: bookedAt,
+        actor: { type: "prospect" },
+      });
+      return (await h.receive(raw, { signed: true }))!;
+    };
+    const process = (id: Id<"calvanaReceipts">) => h.t.action(internal.calvana.inbox.process, { id });
+    const readReceipt = (id: Id<"calvanaReceipts">) => h.t.run(({ db }) => db.get("calvanaReceipts", id));
+
+    vi.setSystemTime(approvedAt + 10_000);
+    const earlier = await receive(1, "split_match", booking.prospect.email, "@profile.previous");
+    const expectSplitHold = async () => {
+      expect(await readReceipt(earlier._id)).toMatchObject({
+        state: "held", reason: "The submitted identifiers match different people.", body: earlier.body,
+      });
+    };
+    if (earlierState === "held") {
+      await process(earlier._id);
+      await expectSplitHold();
+    }
+    vi.setSystemTime(Date.now() + 1_000);
+    const later = await receive(2, "same_person", "new-address@example.org", "@profile.current");
+    expect(later).toMatchObject({ state: "pending", identityKey: expect.any(String) });
+    expect(earlier.identityKey).toEqual(expect.any(String));
+    expect(later.identityKey).not.toBe(earlier.identityKey);
+    expect(later.occurredAt).toBeGreaterThan(earlier.occurredAt);
+    expect(later.receivedAt).toBeGreaterThan(earlier.receivedAt);
+
+    const readEvidence = () => h.t.run(async (ctx) => ({
+      earlierInvitation: await objectState(ctx, h.tenantId, earlier.subjectId),
+      identifiers: await ctx.db.query("leadIdentifiers").take(20),
+      responses: await ctx.db.query("meetingFormResponses").take(20),
+      activity: await ctx.db.query("domainEvents").take(20),
+      reviews: await ctx.db.query("bookingReviews").take(20),
+    }));
+    const before = await h.state();
+    const evidence = await readEvidence();
+    expect(before.receipts[0]).toMatchObject({ _id: earlier._id, state: earlierState, body: earlier.body });
+
+    await process(later._id);
+    expect(await h.state()).toEqual({
+      ...before,
+      receipts: [
+        before.receipts[0],
+        expect.objectContaining({
+          _id: later._id, state: "held", body: later.body,
+          reason: "An earlier Calvana booking needs a contact review. Retry this booking after the review.",
+        }),
+      ],
+    });
+    expect(await readEvidence()).toEqual(evidence);
+
+    const unrelated = await receive(3, "unrelated", "other-address@example.net", "@other.profile");
+    await process(unrelated._id);
+    const { meetings, deals, receipts } = await h.state();
+    expect(meetings).toMatchObject([{ calvanaBookingId: unrelated.subjectId }]);
+    expect(deals).toMatchObject([{ _id: meetings[0].opportunityId, leadId: unrelatedOwner.leadId }]);
+    expect(receipts[2]).toMatchObject({ _id: unrelated._id, state: "applied", meetingId: meetings[0]._id });
+    expect(receipts[0]).toEqual(before.receipts[0]);
+
+    if (earlierState === "pending") {
+      await process(earlier._id);
+      await expectSplitHold();
+    }
+  },
+);
+
 it.each([
   { scenario: "genuine Instagram", answer: { text: "@Jane.Social", value: "@Jane.Social" }, handle: "jane.social" },
   { scenario: "raw case mismatch", answer: { text: booking.prospect.email.toUpperCase() } },
@@ -6321,3 +6429,534 @@ it.each([
     expect(after.deals).toEqual(before.deals);
   },
 );
+
+const calvanaDisputeHandleEmail = "instagram-owner@example.org";
+
+async function calvanaContactDisputeHarness({ mapInstagram = true } = {}) {
+  vi.setSystemTime(now - 3_000);
+  const h = await contactAnswerHarness();
+  const submittedHandle = "@Contact.Order";
+  const signingSecret = "fixture-calendly-contact-order";
+  const emailQuestion = { id: "qst_contact_email", text: "Email", type: "email" as const,
+    contact: "email" as const, required: true, options: [] };
+  const phoneQuestion = { id: "qst_contact_phone", text: "Phone", type: "phone" as const,
+    contact: "none" as const, required: false, options: [] };
+  const seedContact = (
+    email: string, fullName: string, { phone, withHandle }: { phone?: string; withHandle?: boolean } = {},
+  ) =>
+    h.t.run((ctx) => resolveLeadIdentity(ctx, {
+      tenantId: h.tenantId, identifierSource: "manual_entry", createIdentifiers: true,
+      createdAt: Date.now(), initialLifecycle: { stage: "qualified", at: Date.now() },
+      email, fullName, phone, ...(withHandle && { socialHandle: { platform: "instagram", rawValue: submittedHandle } }),
+    }));
+  await seedContact(booking.prospect.email, "Email Owner");
+
+  const fixture = bookingPayload("calendly-contact-order");
+  const eventTypeConfigId = await h.t.run(async ({ db }) => {
+    await db.insert("tenantCalendlyConnections", {
+      tenantId: h.tenantId, connectionStatus: "connected", calendlyWebhookSigningKey: signingSecret,
+    });
+    return db.insert("eventTypeConfigs", {
+      tenantId: h.tenantId, calendlyEventTypeUri: fixture.scheduled_event.event_type,
+      displayName: "Strategy", createdAt: Date.now(), bookingProgramId: h.programId,
+      bookingProgramName: "Blue", bookingProgramMappingStatus: "mapped",
+      knownCustomFieldKeys: [instagramAnswer.question_text],
+      customFieldMappings: mapInstagram
+        ? { socialHandleField: instagramAnswer.question_text, socialHandleType: "instagram" }
+        : undefined,
+    });
+  });
+  vi.setSystemTime(now - 500);
+  const providerChange = { tenantId: h.tenantId, userId: h.adminId, paused: false };
+  await h.t.run(async ({ db }) => {
+    const conn = (await db.get("calvanaConnections", h.connectionId))!;
+    const [form] = conn.catalog.forms;
+    await db.patch("calvanaConnections", conn._id, {
+      catalog: { ...conn.catalog, forms: [{ ...form, questions: [...form.questions, emailQuestion, phoneQuestion] }] },
+    });
+    await db.insert("bookingProviderChanges", {
+      ...providerChange, reason: "switch", version: 1, previous: "calendly", selected: "calvana", changedAt: now - 1_000,
+    });
+    await db.insert("bookingProviderChanges", {
+      ...providerChange, reason: "setup", version: 2, previous: "calvana", selected: "calvana", changedAt: Date.now(),
+      mappings: conn.mappings, routes: approvedRoutes(conn, conn.mappings!),
+    });
+    await db.patch("tenants", h.tenantId, { bookingProviderVersion: 2 });
+  });
+
+  const holdCalvanaDispute = async ({ phone, withHandle }: { phone?: string; withHandle?: boolean }) => {
+    const answer = (question: typeof emailQuestion | typeof phoneQuestion, value: string) => ({
+      question_id: question.id, question_text: question.text, type: question.type, value, text: value, truncated: false,
+    });
+    const raw = JSON.stringify({
+      ...originalEnvelope(delivery("booking.created", 1, {
+        ...booking, created_at: booking.booked_at, booked_by: null, url_params: {},
+        prospect: { ...booking.prospect, phone },
+        answers: [
+          answer(emailQuestion, booking.prospect.email),
+          ...(phone ? [answer(phoneQuestion, phone)] : []),
+          ...(withHandle ? [{ ...instagramAnswer, value: submittedHandle, text: submittedHandle }] : []),
+        ],
+      })),
+      actor: { type: "prospect" },
+    });
+    const original = (await h.receive(raw, { signed: true }))!;
+    expect(original).toMatchObject({ body: expect.any(String), identityKey: expect.any(String) });
+    await h.t.action(internal.calvana.inbox.process, { id: original._id });
+    const { receipts: [held] } = await h.state();
+    expect(held).toMatchObject({
+      _id: original._id, state: "held",
+      reason: withHandle ? "The submitted identifiers match different people." : "identity_conflict",
+      body: original.body, occurredAt: now, fromLog: false,
+    });
+    return held;
+  };
+
+  const switchToCalendly = async () => {
+    vi.setSystemTime(now + 2_000);
+    await h.t.run(async ({ db }) => {
+      await db.insert("bookingProviderChanges", {
+        ...providerChange, reason: "switch", version: 3, previous: "calvana", selected: "calendly", changedAt: Date.now(),
+      });
+      await db.patch("tenants", h.tenantId, { bookingProvider: "calendly", bookingProviderVersion: 3 });
+    });
+  };
+
+  const receiveCalendly = async (
+    email: string, offset: number,
+    { phone, withHandle, oldInvitee }: { phone?: string; withHandle?: boolean; oldInvitee?: string } = {},
+  ) => {
+    const createdAt = iso(now + offset);
+    const invitation = oldInvitee ? bookingPayload("calendly-contact-order-move") : fixture;
+    const time = slot(oldInvitee ? 72 : 48);
+    const payload = {
+      ...invitation,
+      email,
+      created_at: createdAt,
+      text_reminder_number: phone,
+      ...(oldInvitee && { old_invitee: oldInvitee }),
+      scheduled_event: {
+        ...invitation.scheduled_event,
+        start_time: time.start_at, end_time: time.end_at,
+      },
+      ...(withHandle && { questions_and_answers: [
+        { question: instagramAnswer.question_text, answer: submittedHandle.toLowerCase(), position: 0 },
+      ] }),
+    };
+    const rawBody = JSON.stringify({ event: "invitee.created", created_at: createdAt, payload });
+    const timestamp = String(Math.floor(Date.now() / 1_000));
+    const signature = createHmac("sha256", signingSecret).update(`${timestamp}.${rawBody}`).digest("hex");
+    const response = await h.t.fetch(`/webhooks/calendly?tenantId=${h.tenantId}`, {
+      method: "POST",
+      body: rawBody,
+      headers: { "Calendly-Webhook-Signature": `t=${timestamp},v1=${signature}` },
+    });
+    expect(response.status).toBe(200);
+    const rawEvent = (await h.t.run(({ db }) => db.query("rawWebhookEvents")
+      .withIndex("by_tenantId_and_eventType_and_calendlyEventUri", q => q.eq("tenantId", h.tenantId)
+        .eq("eventType", "invitee.created").eq("calendlyEventUri", payload.uri)).unique()))!;
+    const calendlyReceipt = () => h.t.run(({ db }) => db.query("webhookDeliveries")
+      .withIndex("by_rawEventId", q => q.eq("rawEventId", rawEvent._id)).unique());
+    return { rawEvent, rawBody, payload, calendlyReceipt };
+  };
+
+  return { ...h, eventTypeConfigId, seedContact, holdCalvanaDispute, switchToCalendly, receiveCalendly };
+}
+
+it("locks both Calendly identity answers when a newly mapped question links an earlier Calvana dispute", async () => {
+  const h = await calvanaContactDisputeHarness({ mapInstagram: false });
+  const phone = "+12025551000";
+  const email = "new-calendly-contact@example.org";
+  const question = instagramAnswer.question_text;
+  await h.seedContact(calvanaDisputeHandleEmail, "Instagram Owner", { withHandle: true });
+  const { leadId } = await h.seedContact("phone-owner@example.org", "Phone Owner", { phone });
+  vi.setSystemTime(now + 1_000);
+  const earlier = await h.holdCalvanaDispute({ withHandle: true });
+  await h.switchToCalendly();
+  vi.setSystemTime(now + 5_000);
+  const { rawEvent, rawBody, calendlyReceipt } = await h.receiveCalendly(email, 3_000, { phone, withHandle: true });
+  expect(rawEvent).toMatchObject({ tenantId: h.tenantId, eventType: "invitee.created", payload: rawBody });
+  await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId: rawEvent._id });
+  const later = (await calendlyReceipt())!;
+  expect(later).toMatchObject({ tenantId: h.tenantId, status: "blocked", reason: "phone_match_new_email" });
+  expect(earlier.tenantId).toBe(later.tenantId);
+  expect(earlier.occurredAt).toBeLessThan(later.occurredAt);
+  expect(earlier.identityKey).not.toBe(later.holdKey);
+  const review = (await h.t.run(({ db }) => db.query("bookingReviews")
+    .withIndex("by_deliveryId", q => q.eq("deliveryId", later._id)).unique()))!;
+  expect(review).toMatchObject({
+    tenantId: h.tenantId, kind: "identity_check", status: "open", booking: { email, phone },
+    conflicts: [{ leadId, via: "phone" }],
+  });
+  expect(review.booking).not.toHaveProperty("socialHandle");
+  const detail = () => h.admin.query(api.pipeline.bookingReviews.get, { reviewId: review._id });
+  const before = await detail();
+  expect(before).toMatchObject({
+    booking: { payloadAvailable: true, answers: [{ question, answer: "@contact.order" }] },
+  });
+  expect(before?.waitingForEarlierBooking).toBeUndefined();
+
+  await h.admin.mutation(api.eventTypeConfigs.mutations.updateCustomFieldMappings, {
+    eventTypeConfigId: h.eventTypeConfigId,
+    customFieldMappings: { socialHandleField: question, socialHandleType: "instagram" },
+  });
+  expect(await detail()).toMatchObject({ waitingForEarlierBooking: true, status: "open" });
+  for (const decision of ["same_person", "different_person"] as const) {
+    await expect(h.admin.mutation(api.pipeline.identityDecisions.decideIdentityCheck, {
+      reviewId: review._id, decision,
+    })).rejects.toThrow(/earlier booking/i);
+    expect(await h.t.run(({ db }) => db.query("bookingIdentityDecisions").take(1))).toEqual([]);
+    expect(await h.t.run(({ db }) => db.get("bookingReviews", review._id))).toEqual(review);
+    expect(await calendlyReceipt()).toEqual(later);
+  }
+  await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId: rawEvent._id });
+  expect(await calendlyReceipt()).toMatchObject({ status: "blocked", reason: "waiting_for_calvana_contact_review" });
+});
+
+it("answers and applies a Calendly reschedule beside an earlier Calvana dispute on its phone", async () => {
+  const h = await calvanaContactDisputeHarness();
+  const phone = "+12025551000";
+  const originalEmail = "move-owner@example.org";
+  const email = "move-new-email@example.org";
+  const { leadId } = await h.seedContact(originalEmail, "Phone Owner", { phone });
+  await h.switchToCalendly();
+  vi.setSystemTime(now + 5_000);
+  const original = await h.receiveCalendly(originalEmail, 3_000, { phone });
+  await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId: original.rawEvent._id });
+  expect(await original.calendlyReceipt()).toMatchObject({ status: "applied", leadId });
+  const { meetings: [originalMeeting] } = await h.state();
+  const oldInvitee = original.payload.uri;
+  expect(originalMeeting).toMatchObject({ tenantId: h.tenantId, status: "scheduled", calendlyInviteeUri: oldInvitee });
+
+  const { rawEvent, rawBody, payload, calendlyReceipt } = await h.receiveCalendly(email, 4_000, { phone, oldInvitee });
+  expect(payload.old_invitee).toBe(oldInvitee);
+  expect(rawEvent).toMatchObject({ tenantId: h.tenantId, eventType: "invitee.created", payload: rawBody });
+  await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId: rawEvent._id });
+  const move = (await calendlyReceipt())!;
+  expect(move).toMatchObject({
+    tenantId: h.tenantId, status: "blocked", reason: "phone_match_new_email", holdKey: expect.any(String),
+  });
+  const review = (await h.t.run(({ db }) => db.query("bookingReviews")
+    .withIndex("by_deliveryId", q => q.eq("deliveryId", move._id)).unique()))!;
+  expect(review).toMatchObject({
+    tenantId: h.tenantId, kind: "identity_check", status: "open", booking: { email, phone },
+    conflicts: [{ leadId, via: "phone" }],
+  });
+
+  vi.setSystemTime(now + 6_000);
+  const earlier = await h.holdCalvanaDispute({ phone });
+  expect(earlier.tenantId).toBe(move.tenantId);
+  expect(earlier.occurredAt).toBeLessThan(move.occurredAt);
+  expect(earlier.receivedAt).toBeGreaterThan(move.receivedAt);
+  expect(earlier.identityKey).not.toBe(move.holdKey);
+  const detail = await h.admin.query(api.pipeline.bookingReviews.get, { reviewId: review._id });
+  expect(detail).toMatchObject({ status: "open", booking: { payloadAvailable: true } });
+  expect(detail?.waitingForEarlierBooking).toBeUndefined();
+
+  await h.admin.mutation(api.pipeline.identityDecisions.decideIdentityCheck, {
+    reviewId: review._id, decision: "same_person",
+  });
+  await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId: rawEvent._id });
+  expect(await calendlyReceipt()).toMatchObject({ status: "applied", leadId });
+  expect(await h.t.run(({ db }) => db.get("bookingReviews", review._id)))
+    .toMatchObject({ status: "resolved", resolution: "same_person" });
+  expect(await h.state()).toMatchObject({
+    receipts: [earlier],
+    meetings: [
+      { _id: originalMeeting._id, status: "canceled" },
+      {
+        tenantId: h.tenantId, status: "scheduled", calendlyInviteeUri: payload.uri,
+        rescheduledFromMeetingId: originalMeeting._id, opportunityId: originalMeeting.opportunityId,
+      },
+    ],
+  });
+});
+
+it.each([
+  { scenario: "a later invitation with a new email and the submitted Instagram handle",
+    email: "alternate-contact@example.org", withHandle: true, offset: 3_000, status: "blocked" },
+  { scenario: "a later invitation with the Instagram owner's canonical email",
+    email: calvanaDisputeHandleEmail, withHandle: false, offset: 3_000, status: "blocked" },
+  { scenario: "an earlier invitation for the Instagram owner",
+    email: calvanaDisputeHandleEmail, withHandle: false, offset: -2_000, status: "applied" },
+  { scenario: "a later invitation for an unrelated contact",
+    email: "unrelated-contact@example.org", withHandle: false, offset: 3_000, status: "applied" },
+] as const)("processes $scenario beside a held Calvana contact dispute", async ({
+  email, withHandle, offset, status,
+}) => {
+  const h = await calvanaContactDisputeHarness();
+  const { leadId: instagramOwnerId } = await h.seedContact(calvanaDisputeHandleEmail, "Instagram Owner", { withHandle: true });
+  vi.setSystemTime(now + 1_000);
+  const original = await h.holdCalvanaDispute({ withHandle: true });
+  const before = await h.state();
+  expect(before.meetings).toEqual([]);
+  expect(before.deals).toEqual([]);
+  const calvanaObjects = () => h.t.run(({ db }) => db.query("calvanaObjects").take(10));
+  const relatedCrmState = () => h.t.run(async ({ db }) => ({
+    identifiers: await db.query("leadIdentifiers").take(10),
+    formResponses: await db.query("meetingFormResponses").take(10),
+    events: await db.query("domainEvents").take(20),
+  }));
+  const beforeObjects = await calvanaObjects();
+  const beforeRelatedCrm = await relatedCrmState();
+
+  await h.switchToCalendly();
+  vi.setSystemTime(now + 5_000);
+  const { rawEvent, rawBody, payload, calendlyReceipt } = await h.receiveCalendly(email, offset, { withHandle });
+  const queued = await calendlyReceipt();
+  expect(queued).toMatchObject({ status: "queued", occurredAt: now + offset, holdKey: expect.any(String) });
+  expect(queued?.holdKey).not.toBe(original.identityKey);
+  await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId: rawEvent._id });
+
+  const after = await h.state();
+  expect(after.receipts).toEqual(before.receipts);
+  expect(await calvanaObjects()).toEqual(beforeObjects);
+  const receipt = await calendlyReceipt();
+  if (status === "blocked") {
+    expect(receipt).toMatchObject({ status, reason: "waiting_for_calvana_contact_review" });
+    const jobs = await h.t.run(ctx => ctx.db.system.query("_scheduled_functions").take(100));
+    expect(jobs.some(job => job.name === "slack/heldBookingNotify:post")).toBe(false);
+    expect(await h.t.query(internal.pipeline.heldBookings.getForAlert, { deliveryId: receipt!._id })).toBeNull();
+    expect(receipt?.meetingId).toBeUndefined();
+    expect(await h.t.run(({ db }) => db.get("rawWebhookEvents", rawEvent._id)))
+      .toMatchObject({ processed: false, payload: rawBody });
+    expect(after).toEqual(before);
+    expect(await relatedCrmState()).toEqual(beforeRelatedCrm);
+  } else {
+    const lead = after.leads.find((person) => person.email === email);
+    expect(lead).toBeDefined();
+    if (email === calvanaDisputeHandleEmail) expect(lead?._id).toBe(instagramOwnerId);
+    expect(receipt).toMatchObject({ status, leadId: lead?._id, meetingId: expect.any(String) });
+    expect(after.meetings).toMatchObject([{
+      _id: receipt?.meetingId, calendlyInviteeUri: payload.uri,
+      assignedCloserId: h.firstId, bookingProgramId: h.programId,
+    }]);
+    expect(after.deals).toMatchObject([{ _id: receipt?.opportunityId, leadId: lead?._id }]);
+  }
+});
+
+it.each([
+  { overlap: "the submitted phone", withHandle: false },
+  { overlap: "the Instagram owner's current email", withHandle: true },
+] as const)("keeps both Calendly answers locked when an earlier Calvana dispute shares $overlap", async ({ withHandle }) => {
+  const h = await calvanaContactDisputeHarness();
+  const phone = "+12025551000";
+  const email = "new-calendly-contact@example.org";
+  const { leadId } = await h.seedContact(calvanaDisputeHandleEmail, "Phone Owner", { phone, withHandle });
+  await h.switchToCalendly();
+  vi.setSystemTime(now + 5_000);
+  const { rawEvent, calendlyReceipt } = await h.receiveCalendly(email, 3_000, { phone });
+  await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId: rawEvent._id });
+  const later = (await calendlyReceipt())!;
+  expect(later).toMatchObject({ status: "blocked", reason: "phone_match_new_email", holdKey: expect.any(String) });
+  const [review] = await h.t.run(({ db }) => db.query("bookingReviews").take(2));
+  expect(review).toMatchObject({
+    deliveryId: later._id, kind: "identity_check", status: "open", booking: { email, phone },
+    conflicts: [{ leadId, via: "phone" }],
+  });
+
+  vi.setSystemTime(now + 6_000);
+  if (withHandle) {
+    // The email was new when Calendly opened the review. The earlier Calvana
+    // receipt only names this person by Instagram and has no submitted phone.
+    await h.admin.mutation(api.leads.mutations.updateLead, { leadId, email });
+  }
+  const earlier = await h.holdCalvanaDispute(withHandle ? { withHandle } : { phone });
+  expect(earlier.occurredAt).toBeLessThan(later.occurredAt);
+  expect(earlier.receivedAt).toBeGreaterThan(later.receivedAt);
+  expect(earlier.identityKey).not.toBe(later.holdKey);
+
+  expect(await h.admin.query(api.pipeline.bookingReviews.get, { reviewId: review._id }))
+    .toMatchObject({ waitingForEarlierBooking: true });
+  for (const decision of ["same_person", "different_person"] as const) {
+    await expect(h.admin.mutation(api.pipeline.identityDecisions.decideIdentityCheck, {
+      reviewId: review._id, decision,
+    })).rejects.toThrow(/earlier booking/i);
+    expect(await h.t.run(({ db }) => db.query("bookingIdentityDecisions").take(1))).toEqual([]);
+    expect(await h.t.run(({ db }) => db.get("bookingReviews", review._id))).toEqual(review);
+    expect(await calendlyReceipt()).toEqual(later);
+  }
+});
+
+it.each(["blocked", "queued", "failed"] as const)(
+  "rejects an open Calendly merge when an earlier disputed Calvana booking arrives (%s)", async status => {
+    const h = await calvanaContactDisputeHarness();
+    const { leadId } = await h.seedContact(calvanaDisputeHandleEmail, "Instagram Owner", { withHandle: true });
+    const phone = "+12025551000";
+    await h.seedContact("phone-owner@example.org", "Phone Owner", { phone });
+    await h.switchToCalendly();
+    vi.setSystemTime(now + 5_000);
+    const { rawEvent, calendlyReceipt } = await h.receiveCalendly(calvanaDisputeHandleEmail, 3_000, { phone });
+    await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId: rawEvent._id });
+    const later = (await calendlyReceipt())!;
+    expect(later).toMatchObject({ status: "blocked", reason: "identity_conflict" });
+    const [review] = await h.t.run(({ db }) => db.query("bookingReviews").take(2));
+    expect(review).toMatchObject({ deliveryId: later._id, kind: "held", status: "open" });
+    const detail = () => h.admin.query(api.pipeline.bookingReviews.get, { reviewId: review._id });
+    expect((await detail())?.waitingForEarlierBooking).toBeUndefined();
+    vi.setSystemTime(now + 6_000);
+    const earlier = await h.holdCalvanaDispute({ withHandle: true });
+    expect(earlier.identityKey).not.toBe(later.holdKey);
+    expect((await detail())?.waitingForEarlierBooking).toBe(true);
+    if (status !== "blocked") {
+      await h.admin.mutation(api.pipeline.bookingReviews.retryBooking, { reviewId: review._id });
+      expect(await calendlyReceipt()).toMatchObject({ status: "queued" });
+      if (status === "failed") await h.t.run(({ db }) => db.patch("webhookDeliveries", later._id, {
+        status: "failed", reason: "processing_failed",
+      }));
+    }
+    const pending = await calendlyReceipt();
+    expect(pending?.status).toBe(status);
+    const before = await h.state();
+    await expect(h.admin.mutation(api.pipeline.bookingReviews.mergePeople, {
+      reviewId: review._id, keepLeadId: leadId,
+    })).rejects.toThrow(/earlier booking/i);
+    expect(await h.state()).toEqual(before);
+    expect(await h.t.run(({ db }) => db.get("bookingReviews", review._id))).toEqual(review);
+    expect(await calendlyReceipt()).toEqual(pending);
+    expect((await detail())?.waitingForEarlierBooking).toBe(true);
+  });
+
+it.each(["untracked", "conflicting phone"])(
+  "checks a non-closer Calendly booking beside a held Calvana contact dispute (%s)", async scenario => {
+    const h = await calvanaContactDisputeHarness();
+    await h.seedContact(calvanaDisputeHandleEmail, "Instagram Owner", { withHandle: true });
+    const phone = scenario === "conflicting phone" ? "+12025551000" : undefined;
+    if (phone) await h.seedContact("phone-owner@example.org", "Phone Owner", { phone });
+    vi.setSystemTime(now + 1_000);
+    await h.holdCalvanaDispute({ withHandle: true });
+
+    // Give the Calendly fixture's host URI to the admin while keeping the Calvana closer mapping.
+    await h.t.run(async ({ db }) => {
+      const closer = (await db.get("users", h.firstId))!;
+      await db.patch("users", h.firstId, { calendlyUserUri: undefined });
+      await db.patch("users", h.adminId, { calendlyUserUri: closer.calendlyUserUri });
+    });
+    const before = await h.state();
+    expect(before.deals).toEqual([]);
+    const relatedCrmState = () => h.t.run(async ({ db }) => ({
+      identifiers: await db.query("leadIdentifiers").take(10),
+      formResponses: await db.query("meetingFormResponses").take(10),
+      events: await db.query("domainEvents").take(20),
+      reviews: await db.query("bookingReviews").take(10),
+      calvanaObjects: await db.query("calvanaObjects").take(10),
+    }));
+    const beforeRelated = await relatedCrmState();
+
+    await h.switchToCalendly();
+    vi.setSystemTime(now + 5_000);
+    const { rawEvent, calendlyReceipt } = await h.receiveCalendly(calvanaDisputeHandleEmail, 3_000, { phone });
+    expect(await calendlyReceipt()).toMatchObject({
+      status: "queued", occurredAt: now + 3_000, holdKey: expect.any(String),
+    });
+    await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId: rawEvent._id });
+
+    const receipt = await calendlyReceipt();
+    if (phone) {
+      expect(receipt).toMatchObject({ status: "blocked", reason: "waiting_for_calvana_contact_review" });
+      expect(await h.state()).toEqual(before);
+      expect(await relatedCrmState()).toEqual(beforeRelated);
+      return;
+    }
+    expect(receipt).toMatchObject({ status: "ignored", reason: "non_closer_host" });
+    expect(receipt?.holdKey).toBeUndefined();
+    expect(await h.t.run(({ db }) => db.get("rawWebhookEvents", rawEvent._id)))
+      .toMatchObject({ processed: true, processingReason: "non_closer_host" });
+    expect(await h.state()).toEqual(before);
+    expect(await relatedCrmState()).toEqual(beforeRelated);
+  });
+
+it.each(["phone candidate", "unreadable evidence", "remapped question", "unrelated queue overflow"] as const)(
+  "lets a Calendly booking proceed when only a %s suggests a possible connection", async scenario => {
+    const h = await calvanaContactDisputeHarness();
+    const phone = "+12025551000";
+    const withHandle = scenario !== "phone candidate";
+    const { leadId } = await h.seedContact(calvanaDisputeHandleEmail, "Owner", { phone, withHandle });
+    const earlier = await h.holdCalvanaDispute(withHandle ? { withHandle } : { phone });
+    await h.t.run(async ({ db }) => {
+      if (scenario === "unreadable evidence")
+        await db.patch("calvanaReceipts", earlier._id, { body: "unreadable" });
+      if (scenario === "remapped question") {
+        const conn = (await db.get("calvanaConnections", h.connectionId))!;
+        await db.patch("calvanaConnections", conn._id, {
+          mappings: { ...conn.mappings!, forms: [{ ...conn.mappings!.forms[0], handleQuestion: "qst_other" }] },
+        });
+      }
+      if (scenario === "unrelated queue overflow") {
+        for (let i = 0; i < 33; i++) await db.insert("calvanaReceipts", {
+          tenantId: h.tenantId, workspaceId: earlier.workspaceId,
+          subjectId: "bkg_retained_" + i, eventId: "evt_retained_" + i,
+          receivedAt: earlier.receivedAt, occurredAt: earlier.occurredAt, revision: 1,
+          state: "pending", type: "booking.created", fromLog: true,
+        });
+      }
+    });
+    await h.switchToCalendly();
+    vi.setSystemTime(now + 5_000);
+    const unrelated = scenario === "unrelated queue overflow";
+    const { rawEvent, calendlyReceipt } = await h.receiveCalendly(
+      unrelated ? "independent@example.org" : calvanaDisputeHandleEmail, 3_000,
+    );
+    await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId: rawEvent._id });
+    expect(await calendlyReceipt()).toMatchObject({
+      status: "applied", leadId: unrelated ? expect.any(String) : leadId, meetingId: expect.any(String),
+    });
+    expect(await h.t.run(({ db }) => db.get("calvanaReceipts", earlier._id))).toMatchObject({
+      state: "held", reason: earlier.reason,
+    });
+  },
+);
+
+it.each([
+  { source: "a different prospect", reason: "The form and call identify different Calvana prospects." },
+  { source: "a different linked person", reason: "The form and booking identify different people." },
+  { source: "a shared phone with a placeholder email", reason: "phone_match_new_email" },
+  { source: "a different routing calendar", reason: "Check the form, calendar and booking references." },
+])("checks a pending Calvana creation with $source before processing a related invitation", async ({ source, reason }) => {
+  const h = await calvanaContactDisputeHarness();
+  const phone = reason === "phone_match_new_email" ? "+12025551000" : undefined;
+  const email = phone ? "email@gmail.com" : booking.prospect.email;
+  const routedElsewhere = source === "a different routing calendar";
+  const other = await h.seedContact(calvanaDisputeHandleEmail, "Other Owner", { phone });
+  if (!phone) {
+    await h.seedContact(email, "Email Owner", { withHandle: true });
+    await h.t.run(({ db }) => db.insert("calvanaObjects", {
+      tenantId: h.tenantId, workspaceId, subjectId: booking.submission_id, observed: 1, applied: 1,
+      prospectId: source === "a different prospect" ? "pro_other" : booking.prospect.id,
+      routedCalendarId: routedElsewhere ? "cal_other" : booking.calendar.id,
+      leadId: source === "a different linked person" ? other.leadId : undefined,
+    }));
+  }
+  vi.setSystemTime(now + 1_000);
+  const raw = JSON.stringify({
+    ...originalEnvelope(delivery("booking.created", 1, {
+      ...booking, created_at: booking.booked_at, booked_by: null, url_params: {},
+      prospect: { ...booking.prospect, email, phone },
+      answers: [
+        { question_id: "qst_contact_email", question_text: "Email", type: "email", value: email, text: email, truncated: false },
+        phone ? { question_id: "qst_contact_phone", question_text: "Phone", type: "phone", value: phone, text: phone, truncated: false }
+          : { ...instagramAnswer, value: "@Contact.Order", text: "@Contact.Order" },
+      ],
+    })),
+    actor: { type: "prospect" },
+  });
+  const earlier = (await h.receive(raw, { signed: true }))!;
+  expect(earlier.state).toBe("pending");
+  await h.switchToCalendly();
+  vi.setSystemTime(now + 5_000);
+  const { rawEvent, calendlyReceipt } = await h.receiveCalendly(
+    phone ? calvanaDisputeHandleEmail : "calendly-later@example.org", 3_000, { phone, withHandle: !phone },
+  );
+  const before = await h.state();
+  await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId: rawEvent._id });
+  const later = await calendlyReceipt();
+  if (routedElsewhere) expect(later?.status).toBe("applied");
+  else {
+    expect(later).toMatchObject({ status: "blocked", reason: "waiting_for_calvana_contact_review" });
+    expect(await h.state()).toEqual(before);
+  }
+  await h.t.action(internal.calvana.inbox.process, { id: earlier._id });
+  expect(await h.t.run(({ db }) => db.get("calvanaReceipts", earlier._id))).toMatchObject({
+    state: "held", reason, body: earlier.body,
+  });
+});

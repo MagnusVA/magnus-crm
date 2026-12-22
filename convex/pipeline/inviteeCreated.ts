@@ -2,19 +2,20 @@ import { recordMeeting } from "../lib/leadLifecycle";
 import { patchMeetingLifecycle } from "../lib/meetingLifecycle";
 import { callTypeForBooking } from "../lib/dealCallTypes";
 import { requestMeetingProjection } from "../operations/meetingStats";
-import { blockBooking, holdEvidence, ignoreBooking } from "./blocked";
+import { earlierContactDispute } from "../calvana/contactOrder";
+import { blockBooking, blockedReason, holdEvidence, ignoreBooking } from "./blocked";
 import { lookupCanonicalEventTypeConfig } from "../lib/closerLinkData";
 import {
 	bookedProgramPatch,
 	resolveBookedProgram,
 	type BookedProgram,
 } from "./bookedProgram";
-import { holdIfEarlierBookingWaiting, holdKeyFor } from "./holdOrder";
+import { holdIfEarlierBookingWaiting, holdKeyFor, WAITING_FOR_CALVANA_REVIEW } from "./holdOrder";
 import { v } from "convex/values";
 import { internal } from "../_generated/api";
 import { internalMutation } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
-import type { MutationCtx } from "../_generated/server";
+import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { rebuildLeadCustomerSearchRow } from "../leadCustomers/projection";
 import { updateOpportunityMeetingRefs } from "../lib/opportunityMeetingRefs";
 import { rebuildQualificationRowsForOpportunity } from "../operations/projections";
@@ -349,6 +350,25 @@ function extractIdentifiersFromCustomFields(
 	return result;
 }
 
+// Use the current mapping on both processing and review. A review can be
+// open across a mapping change, while a retry always re-reads the payload.
+export async function inviteeFields(
+	ctx: QueryCtx,
+	tenantId: Id<"tenants">,
+	payload: Record<string, unknown>,
+) {
+	const eventTypeUri = isRecord(payload.scheduled_event) ? getString(payload.scheduled_event, "event_type") : undefined;
+	const bookingQuestionsAndAnswers = extractQuestionsAndAnswers(payload.questions_and_answers);
+	const latestCustomFields = await toQuestionAnswerRecord(bookingQuestionsAndAnswers);
+	const eventTypeConfigLookup = await lookupEventTypeConfig(ctx, { tenantId, eventTypeUri });
+	const extractedIdentifiers = extractIdentifiersFromCustomFields(
+		{ ...latestCustomFields, ...Object.fromEntries(bookingQuestionsAndAnswers.map(qa => [qa.question, qa.answer])) },
+		eventTypeConfigLookup.existingConfig,
+	);
+	const effectivePhone = extractedIdentifiers.phoneOverride ?? getString(payload, "text_reminder_number");
+	return { bookingQuestionsAndAnswers, latestCustomFields, eventTypeConfigLookup, extractedIdentifiers, effectivePhone };
+}
+
 /**
  * Insert a leadIdentifier record if one with the same (tenantId, type, value)
  * does not already exist. Idempotent for webhook retries.
@@ -592,7 +612,7 @@ async function updateLeadSearchText(
 }
 
 async function lookupEventTypeConfig(
-	ctx: MutationCtx,
+	ctx: QueryCtx,
 	{
 		tenantId,
 		eventTypeUri,
@@ -787,7 +807,6 @@ export const process = internalMutation({
 			? normalizeEmail(rawInviteeEmail)
 			: undefined;
 		const inviteeName = getString(payload, "name");
-		const inviteePhone = getString(payload, "text_reminder_number");
 		const calendlyInviteeUri = getString(payload, "uri");
 		const scheduledEvent = payload.scheduled_event;
 		const calendlyEventUri = getString(scheduledEvent, "uri");
@@ -856,12 +875,8 @@ export const process = internalMutation({
 			1,
 			Math.round((endTime - scheduledAt) / 60000),
 		);
-		const bookingQuestionsAndAnswers = extractQuestionsAndAnswers(
-			payload.questions_and_answers,
-		);
-		const latestCustomFields = await toQuestionAnswerRecord(
-			bookingQuestionsAndAnswers,
-		);
+		const { bookingQuestionsAndAnswers, latestCustomFields, eventTypeConfigLookup, extractedIdentifiers, effectivePhone } =
+			await inviteeFields(ctx, tenantId, payload);
 		const rawUtmParams = extractUtmParams(payload.tracking);
 		const clampedSource = clampUtmValue(rawUtmParams?.utm_source);
 		const clampedMedium = clampUtmValue(rawUtmParams?.utm_medium);
@@ -876,10 +891,6 @@ export const process = internalMutation({
 		const resolvedAttribution = await resolveAttributionForTenant(ctx, {
 			tenantId,
 			utmParams,
-		});
-		const eventTypeConfigLookup = await lookupEventTypeConfig(ctx, {
-			tenantId,
-			eventTypeUri,
 		});
 		const earlyEventTypeConfig = eventTypeConfigLookup.existingConfig;
 		if (eventTypeConfigLookup.candidateCount > 1 && earlyEventTypeConfig) {
@@ -898,12 +909,6 @@ export const process = internalMutation({
 				},
 			);
 		}
-		const extractedIdentifiers = extractIdentifiersFromCustomFields(
-			{ ...latestCustomFields, ...Object.fromEntries(bookingQuestionsAndAnswers.map(qa => [qa.question, qa.answer])) },
-			earlyEventTypeConfig,
-		);
-		const effectivePhone =
-			extractedIdentifiers.phoneOverride ?? inviteePhone;
 		const { hostUserUri, hostCalendlyEmail, hostCalendlyName } =
 			extractHostMembership(scheduledEvent);
 		const assignedCloserResolution = await resolveAssignedCloser(
@@ -917,6 +922,10 @@ export const process = internalMutation({
 		// fresh booking can redeem that link. Moves follow old_invitee below.
 		const oldInvitee = getString(payload, "old_invitee");
 		const isReturnLink = !oldInvitee && utmParams?.utm_source === "ptdom";
+		// Moves keep the original invitation's place in the queue.
+		const waitsForCalvana = () => !oldInvitee && ownDelivery && earlierContactDispute(ctx, ownDelivery, {
+			email: inviteeEmail, phone: effectivePhone, socialHandle: extractedIdentifiers.socialHandle,
+		});
 
 		// A link the CRM sent that no longer waits on the person (canceled,
 		// closed with the deal marked lost, or already used) still works in
@@ -999,6 +1008,7 @@ export const process = internalMutation({
 					targetOpportunity,
 					await loadDealTasks(ctx, targetOpportunity._id),
 				);
+				if (await waitsForCalvana()) blockBooking(WAITING_FOR_CALVANA_REVIEW);
 				const targetLead = await ctx.db.get("leads", targetOpportunity.leadId);
         const resolvedTarget = await resolveExistingLeadIdentity(ctx, { tenantId, email: inviteeEmail, phone: effectivePhone,
           socialHandle: extractedIdentifiers.socialHandle, identifierSource: "calendly_booking", createdAt: now,
@@ -1340,6 +1350,12 @@ export const process = internalMutation({
 			if (hostOutcome.status === "blocked") blockBooking(hostOutcome.reason);
 		}
 
+		// Compare before resolution can create a person or identifiers. If
+		// the host isn't a closer, the target deal determines whether this
+		// invitation is tracked at all. An ignored event must stay ignored.
+		const waiting = await waitsForCalvana();
+		if (waiting && assignedCloserId) blockBooking(WAITING_FOR_CALVANA_REVIEW);
+
 		// === Feature E: Multi-identifier identity resolution ===
 		const resolution = await resolveLeadIdentity(ctx, {
 			tenantId,
@@ -1352,6 +1368,11 @@ export const process = internalMutation({
 			createIdentifiers: false,
 			initialLifecycle: { stage: "booked", at: now },
 			deliveryId: ownDelivery?._id,
+		}).catch((error: unknown) => {
+			// With no closer, we still need the person to establish whether
+			// the call is tracked. Don't open a second identity review first.
+			if (waiting && blockedReason(error)) blockBooking(WAITING_FOR_CALVANA_REVIEW);
+			throw error;
 		});
 
 		let lead = resolution.lead;
@@ -1672,6 +1693,8 @@ export const process = internalMutation({
 				hostOutcome.status === "blocked" ? hostOutcome.reason : "host_not_linked",
 			);
 		}
+
+		if (waiting) blockBooking(WAITING_FOR_CALVANA_REVIEW);
 
 		let opportunityId: Id<"opportunities">;
 		let meetingEventTypeConfigId: Id<"eventTypeConfigs"> | undefined =
