@@ -4644,6 +4644,9 @@ it.each([
   "move after 50 receipts",
   "move after 50 events",
   "missing first event",
+  "too many events to verify",
+  "extra reassigned event after unrelated updates",
+  "extra restored event after unrelated updates",
   "wrong event source",
   "wrong provider metadata",
   "wrong final destination",
@@ -4716,6 +4719,29 @@ it.each([
       case "missing first event":
         await db.delete("domainEvents", firstEvent._id);
         break;
+      case "too many events to verify":
+      case "extra reassigned event after unrelated updates":
+      case "extra restored event after unrelated updates": {
+        const event = { tenantId: h.tenantId, entityType: "meeting" as const, entityId: meeting._id, source: "pipeline" as const };
+        const at = secondEvent.occurredAt;
+        const updates = scenario === "too many events to verify" ? 257 : 60;
+        for (let i = 1; i <= updates; i++) {
+          await db.insert("domainEvents", { ...event, eventType: "meeting.updated", occurredAt: at + i * 10 });
+        }
+        if (scenario === "too many events to verify") break;
+        const restored = scenario === "extra restored event after unrelated updates";
+        await db.insert("domainEvents", {
+          ...event,
+          eventType: restored ? "meeting.restored" : "meeting.reassigned",
+          occurredAt: at + 555,
+          fromStatus: restored ? "canceled" : "scheduled",
+          toStatus: "scheduled",
+          metadata: JSON.stringify({
+            source: "calvana", opportunityId: meeting.opportunityId, fromCloserId: thirdId, toCloserId: h.firstId,
+          }),
+        });
+        break;
+      }
       case "wrong event source":
         await db.patch("domainEvents", firstEvent._id, { source: "admin" });
         break;
