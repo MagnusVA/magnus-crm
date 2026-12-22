@@ -2,6 +2,7 @@ import { v } from "convex/values";
 import { internal } from "../_generated/api";
 import { internalMutation, type MutationCtx, type QueryCtx } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
+import { outsideHostPool } from "./transferProtection";
 import { getCalvana, issuedWhileSelected } from "../lib/bookingProvider";
 import { heldWhileBooked, hasOtherScheduledCall, hasPayment, hasPendingWork } from "../lib/bookingSlots";
 import { patchMeetingLifecycle } from "../lib/meetingLifecycle";
@@ -256,7 +257,7 @@ export async function applySlot(
     !newHostId ||
     !conn.catalog.calendars.find((c) => c.id === m.calvanaCalendarId)?.hosts.includes(newHostId)
   ) {
-    hold("Review this calendar's new host.");
+    hold(outsideHostPool);
   }
   const closer = await mappedHost(ctx, conn, newHostId);
   const reassigned = closer._id !== m.assignedCloserId;

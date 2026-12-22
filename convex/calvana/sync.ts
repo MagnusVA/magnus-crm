@@ -20,6 +20,7 @@ import { CATALOG_REFRESH_INTERVAL } from "./catalog";
 import { discardSetup } from "./connections";
 import { parseCalvanaBooking, type CalvanaBooking } from "./events";
 import { originalImport, reviewPerson } from "./inboxQueue";
+import { outsidePool, transferCopy, transferEvidence, transferOutstanding } from "./transferProtection";
 import { inspectBookingIdentity } from "../leads/identityResolution";
 import { outsideInitialWindow } from "./routeHistory";
 import { ingest, objectState } from "./inbox";
@@ -283,6 +284,7 @@ export async function retireMatchingCopy(ctx: MutationCtx, obj: Doc<"calvanaObje
   if (obj.driftReceiptId) {
     const drift = await ctx.db.get("calvanaReceipts", obj.driftReceiptId);
     if (drift?.tenantId === obj.tenantId && drift.state === "held") {
+      if (transferEvidence(drift)) return;
       await ctx.db.patch("calvanaReceipts", drift._id, {
         state: "ignored",
         reason: "Verified against the current invitation.",
@@ -321,6 +323,10 @@ export const observe = internalMutation({
         (obj.lastEventAt ?? 0) > args.at
       )
         return;
+      // A round trip to the original host can arrive before the individual
+      // transfers. A matching snapshot alone cannot retire that evidence.
+      const prior = await transferCopy(ctx, obj);
+      if (prior) return prior._id;
       if (!unresolved && sameSlot(m, b)) {
         // Attendance can change without updating updated_at or firing an event.
         // A snapshot has no revision and can never advance this booking's cursor.
@@ -375,6 +381,8 @@ export const observe = internalMutation({
       type: "booking.snapshot",
       snapshotHash: digest,
       bindingHash: binding,
+      ...(m ? { transferCheck: m.status === "scheduled" && b.host?.id !== m.calvanaHostId &&
+        outsidePool(conn, b) && sameSlot({ ...m, calvanaHostId: b.host?.id }, b) } : {}),
       proposalRosterAt: conn.rosterAt,
       revision: -1,
       occurredAt: b.bookedAt ?? args.at,
@@ -433,6 +441,10 @@ export async function adoptSnapshot(ctx: MutationCtx, args: ObjectType<typeof ad
   )
     hold("Check booking import permissions.");
   const state = await objectState(ctx, conn.tenantId, b.id);
+  if (transferEvidence(row) || (state && await transferOutstanding(ctx, state))) {
+    await ctx.db.patch("calvanaReceipts", row._id, { state: "held", reason: checkChange });
+    return;
+  }
   if (state?.linkedConflict || (state && await linkedHold(ctx, state))) {
     await ctx.db.patch("calvanaReceipts", row._id, {
       state: "held", reason: checkChange, reviewedBy: undefined, reviewedAt: undefined,
