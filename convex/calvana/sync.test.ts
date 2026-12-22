@@ -4373,32 +4373,45 @@ it.each(["active", "canceled", "rescheduled"] as const)(
 );
 
 it.each([
-  ["the receipt is missing", ({ db }, f) => db.delete("webhookDeliveries", f.deliveryId)],
-  ["the original body is missing", ({ db }, f) => db.delete("rawWebhookEvents", f.rawId)],
-  ["the original body is unprocessed", ({ db }, f) => db.patch("rawWebhookEvents", f.rawId, { processed: false })],
-  ["the receipt has no sink at generation one", ({ db }, f) =>
+  ["the receipt is missing", "receiptMissing", ({ db }, f) => db.delete("webhookDeliveries", f.deliveryId)],
+  ["the receipt is indexed only by invitee", "invitation", ({ db }, f) =>
+    db.patch("webhookDeliveries", f.deliveryId, { eventUri: undefined })],
+  ["the receipt is indexed only by event", "invitation", ({ db }, f) =>
+    db.patch("webhookDeliveries", f.deliveryId, { inviteeUri: otherInviteeUri })],
+  ["the receipt is duplicated", "limit", async ({ db }, f) => {
+    const { _id, _creationTime, ...receipt } = (await db.get("webhookDeliveries", f.deliveryId))!;
+    await db.insert("webhookDeliveries", receipt);
+  }],
+  ["the original body is missing", "bodyMissing", ({ db }, f) => db.delete("rawWebhookEvents", f.rawId)],
+  ["the original body is unprocessed", "invitation", ({ db }, f) =>
+    db.patch("rawWebhookEvents", f.rawId, { processed: false })],
+  ["the original body is duplicated", "limit", async ({ db }, f) => {
+    const { _id, _creationTime, ...raw } = (await db.get("rawWebhookEvents", f.rawId))!;
+    await db.insert("rawWebhookEvents", raw);
+  }],
+  ["the receipt has no sink at generation one", "invitation", ({ db }, f) =>
     db.patch("webhookDeliveries", f.deliveryId, { leadId: undefined, opportunityId: undefined })],
-  ["the generation one meeting uses processing time", async ({ db }, f) => {
+  ["the generation one meeting uses processing time", "invitation", async ({ db }, f) => {
     const receipt = (await db.get("webhookDeliveries", f.deliveryId))!;
     await db.patch("meetings", f.args.earlierId, { createdAt: receipt.occurredAt + 2_000 });
   }],
-  ["the adopted meeting predates its own invitation", async ({ db }, f) => {
+  ["the adopted meeting predates its own invitation", "invitation", async ({ db }, f) => {
     const receipt = (await db.get("webhookDeliveries", f.deliveryId))!;
     await db.patch("webhookDeliveries", receipt._id, { generation: 0 });
     await db.patch("meetings", f.args.earlierId, { createdAt: receipt.occurredAt - 1 });
   }],
-  ["the receipt names the other deal at generation zero", async ({ db }, f) => {
+  ["the receipt names the other deal at generation zero", "invitation", async ({ db }, f) => {
     const current = (await db.get("meetings", f.args.meetingId))!;
     await db.patch("webhookDeliveries", f.deliveryId, { generation: 0, opportunityId: current.opportunityId });
   }],
-] satisfies [string, (ctx: MutationCtx, f: SameTimeFixture) => Promise<void>][])(
-  "Calendly invitation is unverified without an exact applied original when %s", async (_, change) => {
+] satisfies [string, string, (ctx: MutationCtx, f: SameTimeFixture) => Promise<void>][])(
+  "Calendly invitation is unverified without an exact applied original when %s", async (_, reason, change) => {
     const f = await sameTimeFixture();
     await f.h.t.run((ctx) => change(ctx, f));
     const before = await legacyCancellationState(f.h);
     const fetch = stubSameTime(f);
     await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
-      .resolves.toEqual({ status: "unverified", checkedAt: expect.any(Number) });
+      .resolves.toEqual({ status: "unverified", reason, checkedAt: expect.any(Number) });
     expect(fetch).not.toHaveBeenCalled();
     expect(await legacyCancellationState(f.h)).toEqual(before);
   },
@@ -4418,16 +4431,18 @@ it.each([
   });
   const fetch = stubSameTime(f);
   await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
-    .resolves.toEqual({ status: "unverified", checkedAt: expect.any(Number) });
+    .resolves.toEqual({ status: "unverified", reason: "invitation", checkedAt: expect.any(Number) });
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it.each(["before the switch", "at the switch", "reviewed import"] as const)(
-  "Calendly invitation cannot use an imported Calvana creation (%s)", async scenario => {
+it.each(["before the switch", "at the switch", "reviewed import", "missing receipt"] as const)(
+  "Calendly invitation needs a live Calvana creation (%s)", async scenario => {
     const f = await sameTimeFixture();
     await f.h.t.run(async ({ db }) => {
       const row = (await db.query("calvanaReceipts").unique())!;
-      if (scenario === "reviewed import") {
+      if (scenario === "missing receipt") {
+        await db.delete("calvanaReceipts", row._id);
+      } else if (scenario === "reviewed import") {
         await db.patch("calvanaReceipts", row._id, {
           reviewedBy: f.h.adminId, reviewedAt: now, proposal: { requiresOwner: false, setupVersion: 1 },
         });
@@ -4440,10 +4455,23 @@ it.each(["before the switch", "at the switch", "reviewed import"] as const)(
     });
     const fetch = stubSameTime(f);
     expect(await f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
-      .toEqual({ status: "unverified", checkedAt: now });
+      .toEqual({ status: "unverified", reason: "calvana", checkedAt: now });
+    await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, { ...f.args, earlierId: f.args.meetingId }))
+      .resolves.toEqual({ status: "unverified", reason: "selection", checkedAt: now });
     expect(fetch).not.toHaveBeenCalled();
   },
 );
+
+it("Calendly invitation verifies the earlier booking for a converted person", async () => {
+  const f = await sameTimeFixture();
+  await f.h.t.run(({ db }) => db.patch("leads", f.args.leadId, { status: "converted" }));
+  const before = await legacyCancellationState(f.h);
+  const fetch = stubSameTime(f);
+  await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
+    .resolves.toEqual({ status: "active", checkedAt: now });
+  expect(fetch).toHaveBeenCalledTimes(3);
+  expect(await legacyCancellationState(f.h)).toEqual(before);
+});
 
 it.each([2_000, day, day + 2_000])("Calendly invitation verifies a generation zero adoption processed %i ms later", async lag => {
   const f = await sameTimeFixture();
@@ -4488,7 +4516,7 @@ it.each([
     const args = { ...f.args, ...await select(f) };
     const fetch = stubSameTime(f);
     await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, args))
-      .resolves.toEqual({ status: "unverified", checkedAt: expect.any(Number) });
+      .resolves.toEqual({ status: "unverified", reason: "selection", checkedAt: expect.any(Number) });
     expect(fetch).not.toHaveBeenCalled();
   },
 );
@@ -4504,7 +4532,7 @@ it("Calendly invitation is unverified when the earlier meeting points outside th
   });
   const fetch = stubSameTime(f);
   await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
-    .resolves.toEqual({ status: "unverified", checkedAt: expect.any(Number) });
+    .resolves.toEqual({ status: "unverified", reason: "selection", checkedAt: expect.any(Number) });
   expect(fetch).not.toHaveBeenCalled();
 });
 
@@ -4527,9 +4555,98 @@ it("Calendly invitation is unverified when two earlier Calendly meetings share t
   });
   const fetch = stubSameTime(f);
   await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
-    .resolves.toEqual({ status: "unverified", checkedAt: expect.any(Number) });
+    .resolves.toEqual({ status: "unverified", reason: "selection", checkedAt: expect.any(Number) });
   expect(fetch).not.toHaveBeenCalled();
 });
+
+it.each([
+  ["a duplicate Calvana object", async ({ db }, f) => {
+    const { _id, _creationTime, ...object } = (await db.query("calvanaObjects")
+      .withIndex("by_tenantId_and_subjectId", q => q.eq("tenantId", f.h.tenantId).eq("subjectId", f.args.id)).unique())!;
+    await db.insert("calvanaObjects", object);
+  }],
+  ["a duplicate linked meeting", async ({ db }, f) => {
+    const { _id, _creationTime, ...meeting } = (await db.get("meetings", f.args.meetingId))!;
+    await db.insert("meetings", { ...meeting, scheduledAt: f.args.at + hour });
+  }],
+  ["two Calvana meetings and a missing Calendly grant", async ({ db }, f) => {
+    await db.patch("meetings", f.args.earlierId, {
+      bookingProvider: "calvana", calvanaBookingId: "bkg_earlier", calendlyEventUri: undefined, calendlyInviteeUri: undefined,
+    });
+    await db.delete("tenantCalendlyConnections", f.grantId);
+  }],
+] satisfies [string, (ctx: MutationCtx, f: SameTimeFixture) => Promise<void>][])(
+  "Calendly invitation returns only the selection reason for %s", async (_, change) => {
+    const f = await sameTimeFixture();
+    await f.h.t.run(ctx => change(ctx, f));
+    const fetch = stubSameTime(f);
+    await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
+      .resolves.toEqual({ status: "unverified", reason: "selection", checkedAt: now });
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+
+it("Calendly invitation returns only the selection reason when the slot scan is capped", async () => {
+  const f = await sameTimeFixture();
+  const { tenantId } = f.h;
+  const leadId = await seedPerson(f.h, "unrelated-slot-person@example.org");
+  await f.h.t.run(async ({ db }) => {
+    const opportunityId = await db.insert("opportunities", {
+      tenantId, leadId, assignedCloserId: f.hostId, stage: "booked", outcome: "open", source: "calendly",
+      createdAt: now, updatedAt: now,
+    });
+    for (let i = 0; i < 63; i++) {
+      await db.insert("meetings", {
+        tenantId, opportunityId, assignedCloserId: f.hostId, status: "scheduled", scheduledAt: f.args.at,
+        durationMinutes: 60, createdAt: now,
+      });
+    }
+  });
+  const fetch = stubSameTime(f);
+  await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
+    .resolves.toEqual({ status: "unverified", reason: "selection", checkedAt: now });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("Calendly invitation discloses an unresolved command only for the exact pair", async () => {
+  const f = await sameTimeFixture();
+  const { tenantId, adminId } = f.h;
+  const lock = await sha256Hex(tenantId + ":" + f.args.id);
+  await f.h.t.run(({ db }) => db.insert("bookingCommands", {
+    tenantId, userId: adminId, provider: "calvana", requestId: "cancel", key: "key", fingerprint: "test",
+    version: 1, generation: 1, operation: "cancel", providerBookingId: f.args.id, meetingId: f.args.meetingId,
+    expectedRevision: 4, lock, state: "uncertain", createdAt: now, updatedAt: now,
+  }));
+  const fetch = stubSameTime(f);
+  await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
+    .resolves.toEqual({ status: "unverified", reason: "command", checkedAt: now });
+  await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, { ...f.args, earlierId: f.args.meetingId }))
+    .resolves.toEqual({ status: "unverified", reason: "selection", checkedAt: now });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["an unusable CRM email", "contact", ({ db }, f) =>
+    db.patch("leads", f.args.leadId, { email: "email@gmail.com" })],
+  ["a conflicting earlier deal", "record", ({ db }, f) =>
+    db.patch("opportunities", f.earlierDealId, { calendlyEventUri: otherEventUri })],
+  ["a stored cancellation fact", "fact", (ctx, f) => recordBookingFact(ctx, {
+    tenantId: f.h.tenantId, eventUri: legacyEventUri, inviteeUri: legacyInviteeUri,
+    eventType: "invitee.canceled", occurredAt: now, payload: {},
+  })],
+  ["an inactive host", "host", ({ db }, f) => db.patch("users", f.hostId, { isActive: false })],
+] satisfies [string, string, (ctx: MutationCtx, f: SameTimeFixture) => Promise<void>][])(
+  "Calendly invitation explains %s before reading Calendly", async (_, reason, change) => {
+    const f = await sameTimeFixture();
+    await f.h.t.run(ctx => change(ctx, f));
+    const before = await legacyCancellationState(f.h);
+    const fetch = stubSameTime(f);
+    await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
+      .resolves.toEqual({ status: "unverified", reason, checkedAt: now });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await legacyCancellationState(f.h)).toEqual(before);
+  },
+);
 
 it.each(["missing", "expiring within the request budget"] as const)(
   "Calendly invitation makes no request when its grant is %s", async (grant) => {
@@ -4539,7 +4656,7 @@ it.each(["missing", "expiring within the request budget"] as const)(
       : db.patch("tenantCalendlyConnections", f.grantId, { calendlyTokenExpiresAt: now + 12_000 }));
     const fetch = stubSameTime(f);
     await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
-      .resolves.toEqual({ status: "unverified", checkedAt: expect.any(Number) });
+      .resolves.toEqual({ status: "unverified", reason: "grant", checkedAt: expect.any(Number) });
     expect(fetch).not.toHaveBeenCalled();
   },
 );
@@ -4583,13 +4700,36 @@ it.each(["queued", "blocked", "failed", "malformed"] as const)(
     if (status === "malformed") await seedSameTimeSuccessor(f, "queued", legacyInviteeUri + " ");
     else await seedSameTimeSuccessor(f, status);
     const fetch = stubSameTime(f);
-    await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
-      .resolves.toEqual({ status: "unverified", checkedAt: expect.any(Number) });
+    await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args)).resolves.toEqual({
+      status: "unverified", reason: status === "malformed" ? "pendingIncomplete" : "pendingConflict",
+      checkedAt: expect.any(Number),
+    });
     expect(fetch).not.toHaveBeenCalled();
   },
 );
 
 it.each([
+  ["an unmatched raw body", 1, "pendingIncomplete"],
+  ["more than 48 raw bodies", 49, "pendingLimit"],
+] as const)("Calendly invitation stops a tenant-wide pending scan with %s", async (_, count, reason) => {
+  const f = await sameTimeFixture();
+  await f.h.t.run(async ({ db }) => {
+    for (let i = 0; i < count; i++) {
+      await db.insert("rawWebhookEvents", {
+        tenantId: f.h.tenantId, calendlyEventUri: otherInviteeUri, eventType: "invitee.created",
+        payload: "{}", processed: false, receivedAt: now + i,
+      });
+    }
+  });
+  const fetch = stubSameTime(f);
+  await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
+    .resolves.toEqual({ status: "unverified", reason, checkedAt: now });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["a change to Calvana approval", (f) => f.h.t.run(({ db }) =>
+    db.patch("calvanaConnections", f.h.connectionId, { approvedAt: undefined }))],
   ["a grant refresh", (f) => f.h.t.run(({ db }) => db.patch("tenantCalendlyConnections", f.grantId, {
     calendlyAccessToken: "calendly_rotated_fixture_token", lastTokenRefreshAt: now,
   }))],
@@ -4607,20 +4747,21 @@ it.each([
       afterChange = await legacyCancellationState(f.h);
     });
     await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
-      .resolves.toEqual({ status: "unverified", checkedAt: expect.any(Number) });
+      .resolves.toEqual({ status: "unverified", checkedAt: expect.any(Number), reason: "changed" });
     expect(fetch).toHaveBeenCalledTimes(3);
     expect(afterChange).toBeDefined();
     expect(await legacyCancellationState(f.h)).toEqual(afterChange);
   },
 );
 
-it.each(["succeeds", "fails"] as const)(
-  "Calendly invitation rejects revoked Booking access when the final provider read %s", async (response) => {
+it.each([["succeeds", true], ["fails", true], ["succeeds", false], ["fails", false]] as const)(
+  "Calendly invitation rejects revoked Booking access when the final read %s and approval is %s", async (response, approved) => {
     const f = await sameTimeFixture();
     const { h } = f;
     const before = await legacyCancellationState(h);
     const fetch = stubSameTime(f, async () => {
       await h.t.run(({ db }) => db.patch("users", h.adminId, { role: "closer" }));
+      if (!approved) await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { approvedAt: undefined }));
       if (response === "fails") throw new Error("Private Calendly provider failure");
     });
     await expect(h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
@@ -4631,18 +4772,18 @@ it.each(["succeeds", "fails"] as const)(
 );
 
 it.each([
-  ["email", { email: "different@example.org" }],
-  ["event", { event: otherEventUri }],
-  ["no-show", { no_show: { uri: "unrelated" } }],
-  ["creation after Calvana", { created_at: booking.booked_at }],
-  ["creation after the CRM record", { created_at: iso(Date.parse(booking.booked_at) - hour) }],
-  ["move without cancellation", { rescheduled: true, new_invitee: otherInviteeUri }],
-] as const)("Calendly invitation rejects a conflicting provider %s", async (_, fields) => {
+  ["email", { email: "different@example.org" }, "disagreement"],
+  ["event", { event: otherEventUri }, "disagreement"],
+  ["no-show", { no_show: { uri: "unrelated" } }, "invitee"],
+  ["creation after Calvana", { created_at: booking.booked_at }, "disagreement"],
+  ["creation after the CRM record", { created_at: iso(Date.parse(booking.booked_at) - hour) }, "disagreement"],
+  ["move without cancellation", { rescheduled: true, new_invitee: otherInviteeUri }, "disagreement"],
+] as const)("Calendly invitation rejects a conflicting provider %s", async (_, fields, reason) => {
   const f = await sameTimeFixture();
   Object.assign(f.invitee, fields);
   const fetch = stubSameTime(f);
   expect(await f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
-    .toEqual({ status: "unverified", checkedAt: now });
+    .toEqual({ status: "unverified", checkedAt: now, reason });
   expect(fetch).toHaveBeenCalledTimes(3);
 });
 
@@ -4657,17 +4798,30 @@ it.each([
   Object.assign(f.invitee, { status: "canceled", rescheduled, new_invitee, cancellation });
   const fetch = stubSameTime(f);
   expect(await f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
-    .toEqual({ status: "unverified", checkedAt: now });
+    .toEqual({ status: "unverified", checkedAt: now, reason: "disagreement" });
   expect(fetch).toHaveBeenCalledTimes(4);
 });
 
-it.each(["quota", "truncated", "wrong host", "duplicate", "401", "404", "429", "too large"] as const)(
-  "Calendly invitation stops at the organization listing on %s", async (scenario) => {
+it.each([
+  ["quota", "quota"],
+  ["truncated", "listing"],
+  ["wrong host", "disagreement"],
+  ["duplicate", "listing"],
+  ["invalid listed event", "listing"],
+  ["401", "access"],
+  ["403", "access"],
+  ["404", "unavailable"],
+  ["429", "quota"],
+  ["503", "unavailable"],
+  ["too large", "listing"],
+] as const)(
+  "Calendly invitation stops at the organization listing on %s", async (scenario, reason) => {
     const f = await sameTimeFixture();
     const fetch = stubSameTime(f);
     if (scenario === "wrong host") f.event.event_memberships[0].user = legacyProfileUri;
+    if (scenario === "invalid listed event") f.event.event_memberships = [];
     if (scenario === "too large") fetch.mockResolvedValueOnce(new Response(" ".repeat(512 * 1024 + 1)));
-    else if (Number(scenario)) fetch.mockResolvedValueOnce(new Response("Private error", { status: Number(scenario) }));
+    else if (Number(scenario)) fetch.mockResolvedValueOnce(new Response(legacyPrivateNote, { status: Number(scenario) }));
     else {
       const collection = scenario === "duplicate" ? [f.event, f.event] : [f.event];
       fetch.mockResolvedValueOnce(Response.json({
@@ -4675,10 +4829,46 @@ it.each(["quota", "truncated", "wrong host", "duplicate", "401", "404", "429", "
       }, { headers: { "X-RateLimit-Remaining": scenario === "quota" ? "5" : "20" } }));
     }
     expect(await f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
-      .toEqual({ status: "unverified", checkedAt: now });
+      .toEqual({ status: "unverified", checkedAt: now, reason });
     expect(fetch).toHaveBeenCalledTimes(1);
   },
 );
+
+it.each([
+  ["a null listing", 1, "listing", () => Response.json(null)],
+  ["malformed JSON", 1, "listing", () => new Response(legacyPrivateNote)],
+  ["invalid UTF-8", 1, "listing", () => {
+    const encoder = new TextEncoder();
+    const prefix = encoder.encode('{"collection":[],"pagination":{"count":0,"next_page":null},"note":"');
+    const suffix = encoder.encode('"}');
+    return new Response(new Uint8Array([...prefix, 0xff, ...suffix]));
+  }],
+  ["a transport error", 1, "unavailable", () => { throw new TypeError(legacyPrivateNote); }],
+  ["a null event envelope", 2, "event", () => Response.json(null)],
+  ["a missing exact event", 2, "missing", () => new Response(legacyPrivateNote, { status: 404 })],
+  ["an invalid invitee envelope", 3, "invitee", () => Response.json({ resource: null })],
+  ["a missing exact invitee", 3, "missing", () => new Response(legacyPrivateNote, { status: 404 })],
+] as const)(
+  "Calendly invitation returns a fixed reason for %s", async (_, call, reason, response) => {
+    const f = await sameTimeFixture();
+    const fetch = stubSameTime(f);
+    const normalResponse = fetch.getMockImplementation()!;
+    for (let i = 1; i < call; i++) fetch.mockImplementationOnce(normalResponse);
+    fetch.mockImplementationOnce(async () => response());
+    expect(await f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
+      .toEqual({ status: "unverified", checkedAt: now, reason });
+    expect(fetch).toHaveBeenCalledTimes(call);
+  },
+);
+
+it("Calendly invitation reports a miss only after both complete listings", async () => {
+  const f = await sameTimeFixture();
+  f.event.uri = otherEventUri;
+  const fetch = stubSameTime(f);
+  expect(await f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
+    .toEqual({ status: "unverified", checkedAt: now, reason: "notListed" });
+  expect(fetch.mock.calls.map(([input]) => new URL(input).searchParams.get("status"))).toEqual(["active", "canceled"]);
+});
 
 it("Calendly invitation rejects an event that changed between the list and the exact read", async () => {
   const f = await sameTimeFixture();
@@ -4686,7 +4876,7 @@ it("Calendly invitation rejects an event that changed between the list and the e
   fetch.mockResolvedValueOnce(Response.json({ collection: [f.event], pagination: { count: 1, next_page: null } }));
   f.event.start_time = iso(f.args.at + 1);
   expect(await f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
-    .toEqual({ status: "unverified", checkedAt: now });
+    .toEqual({ status: "unverified", checkedAt: now, reason: "disagreement" });
   expect(fetch).toHaveBeenCalledTimes(2);
 });
 
@@ -4736,14 +4926,17 @@ it.each(["applied replacement", "replacement during adoption", "malformed predec
     });
     const fetch = stubSameTime(f);
     const separate = scenario === "separate call";
-    expect(await f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
-      .toEqual({ status: separate ? "active" : "unverified", checkedAt: now });
+    const expected = separate ? { status: "active", checkedAt: now }
+      : { status: "unverified", reason: scenario === "over budget" ? "limit" : "related", checkedAt: now };
+    expect(await f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args)).toEqual(expected);
     expect(fetch).toHaveBeenCalledTimes(separate ? 3 : 0);
   },
 );
 
-it.each(["sending", "uncertain", "sent"] as const)(
-  "Calendly invitation discards the result if a staff cancellation is %s during the read", async state => {
+it.each([
+  ["sending", "succeeds"], ["uncertain", "succeeds"], ["sent", "succeeds"], ["sending", "fails"],
+] as const)(
+  "Calendly invitation discards the result if a staff cancellation is %s and the final provider read %s", async (state, response) => {
     const f = await sameTimeFixture();
     const { tenantId, adminId } = f.h;
     const lock = await sha256Hex(tenantId + ":" + f.args.id);
@@ -4755,9 +4948,10 @@ it.each(["sending", "uncertain", "sent"] as const)(
         expectedRevision: 4, lock, state, createdAt: now, updatedAt: now,
       }));
       reserved = true;
+      if (response === "fails") throw new Error(legacyPrivateNote);
     });
     expect(await f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
-      .toEqual({ status: "unverified", checkedAt: now });
+      .toEqual({ status: "unverified", checkedAt: now, reason: "changed" });
     expect(fetch).toHaveBeenCalledTimes(3);
     expect(reserved).toBe(true);
   },

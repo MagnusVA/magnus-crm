@@ -580,8 +580,7 @@ function Evidence({ info, zone, retry, busy, lock }: {
 // uniqueness across the person's schedule before reading Calendly.
 function calendlyPair({ id, current, person, linked, history }: Check): SameTimePair | undefined {
   if (!person || !linked?.sameSlot || linked.status !== "scheduled" || current.status !== "scheduled" ||
-      history.held || history.pending || history.truncated ||
-      !history.receipts.some(r => r.type === "booking.created" && r.state === "applied")) return;
+      history.held || history.pending || history.truncated) return;
   const calls = person.deals.flatMap(deal => deal.calls);
   const sameTime = calls.filter(c => c.sameTime && c.status === "scheduled" && c.at === linked.at);
   const other = sameTime.find(c => c.id !== linked.id);
@@ -597,6 +596,44 @@ const invitationStatus = {
   rescheduled: "Calendly shows this invitation as rescheduled.",
   unverified: "Magnus couldn’t verify the Calendly invitation.",
 };
+
+type InvitationReason = Extract<FunctionReturnType<InvitationAction>, { status: "unverified" }>["reason"];
+
+const invitationReason = {
+  selection: "Refresh Check booking to see whether Magnus can still match these two scheduled calls.",
+  calvana: "Magnus couldn’t verify the original Calvana booking and its updates. Check the booking history.",
+  command: "A change to the Calvana booking is still unresolved. Check again after it settles.",
+  contact: "Magnus needs a usable email on this person’s profile to check the invitation.",
+  grant: "Check the Calendly connection in Booking, then try again.",
+  record: "Check the earlier meeting, its deal and its assigned closer for a move or conflicting records.",
+  fact: "Magnus has a cancellation or attendance update for the earlier Calendly event. Check its history.",
+  receiptMissing: "Magnus couldn’t find the original Calendly delivery for this call.",
+  bodyMissing: "Magnus couldn’t find the original invitation details for the Calendly delivery.",
+  invitation: "Magnus couldn’t match the saved Calendly invitation to the original booking records.",
+  related: "Another call in this person’s history could be a replacement. Check the other calls.",
+  pendingLimit: "Magnus reached the read limit while checking outstanding Calendly updates.",
+  pendingIncomplete: "Magnus couldn’t verify all outstanding Calendly invitations for possible replacements.",
+  pendingConflict: "An outstanding Calendly update may refer to this invitation.",
+  latest: "Magnus couldn’t confirm the most recent Calendly delivery.",
+  host: "Check the earlier closer’s Calendly account and team membership.",
+  limit: "Magnus reached a read limit while checking the earlier call’s history.",
+  listing: "Calendly’s event list was incomplete or in an unexpected format.",
+  event: "Magnus couldn’t read the event details Calendly returned.",
+  invitee: "Magnus couldn’t read the invitee details Calendly returned.",
+  access: "Calendly denied access. Check the Calendly connection in Booking.",
+  quota: "Calendly’s request allowance is low. Try again later.",
+  missing: "Calendly couldn’t find the exact event or invitation.",
+  unavailable: "Magnus couldn’t complete the request to Calendly. Try again later.",
+  notListed: "Calendly didn’t list this event among the closer’s active or canceled events at this time.",
+  disagreement: "The invitation details didn’t agree across the records checked.",
+  changed: "Booking records or the connection changed during the check. Try again.",
+} satisfies Record<InvitationReason, string>;
+
+function invitationReasonText(result: FunctionReturnType<InvitationAction>) {
+  // During deploy the server may still return the previous status-only response.
+  return result.status === "unverified" && Object.hasOwn(invitationReason, result.reason)
+    ? invitationReason[result.reason] : null;
+}
 
 function CalendlyInvitationCheck({ pair, zone }: { pair: SameTimePair; zone: string }) {
   const check = useAction(api.calvana.legacyCalendly.checkSameTime);
@@ -619,6 +656,7 @@ function CalendlyInvitationCheck({ pair, zone }: { pair: SameTimePair; zone: str
   };
 
   const checking = result === "checking";
+  const reason = typeof result === "object" ? invitationReasonText(result) : null;
   return (
     <div className="mt-1 grid justify-items-start gap-1 text-[13px]">
       <Button type="button" variant="outline" size="sm" disabled={checking} aria-busy={checking} onClick={run}>
@@ -627,7 +665,11 @@ function CalendlyInvitationCheck({ pair, zone }: { pair: SameTimePair; zone: str
       </Button>
       <p role="status" className="text-muted-foreground empty:hidden">
         {typeof result === "object" ? (
-          <>{invitationStatus[result.status]} Checked {when(result.checkedAt, zone)}.</>
+          <>
+            {invitationStatus[result.status]}
+            {reason && <> {reason}</>}
+            {" "}Checked {when(result.checkedAt, zone)}.
+          </>
         ) : result === "failed" ? "Magnus couldn’t check Calendly. Try again." : null}
       </p>
     </div>
