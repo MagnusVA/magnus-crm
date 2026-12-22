@@ -92,7 +92,7 @@ export async function cancellationClosesDeal(
 
 // Each slot, including a replacement, has its own immutable booking
 // credit. A legacy transfer chain may already have overwritten its marker.
-async function originalCloser(ctx: QueryCtx, meeting: Doc<"meetings">, row: Doc<"calvanaReceipts">) {
+export async function originalCloser(ctx: QueryCtx, meeting: Doc<"meetings">, row: Doc<"calvanaReceipts">) {
   const tenantId = meeting.tenantId;
   const credit = bookingCloserOf(meeting, await attributionsForMeeting(ctx, tenantId, meeting._id));
   const check = "Verify the original booking closer before changing this call’s host.";

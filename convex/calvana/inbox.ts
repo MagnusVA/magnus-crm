@@ -38,6 +38,7 @@ import {
 } from "../pipeline/holdOrder";
 
 type Scope = Pick<Doc<"calvanaConnections">, "tenantId" | "workspaceId" | "generation">;
+export const changedAfterImport = "The current invitation differs from this change after a reviewed import.";
 const receiptArg = { id: v.id("calvanaReceipts") };
 const workerConnection = v.object({ connectionId: v.id("calvanaConnections"), generation: v.number() });
 type Receipt = Doc<"calvanaReceipts">;
@@ -623,7 +624,7 @@ export const commit = internalMutation({
       ) {
         await ctx.db.patch("calvanaReceipts", id, {
           state: "held",
-          reason: "The current invitation differs from this change after a reviewed import.",
+          reason: changedAfterImport,
         });
         return;
       }
