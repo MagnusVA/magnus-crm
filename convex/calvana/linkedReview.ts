@@ -20,6 +20,7 @@ import { contactHistory, contactTransitionIssue, savedSlot, transitionIssue, typ
 import { keptSibling, meetingCredit, verifiedSibling, type SiblingProof } from "./linkedSibling";
 import { reviewedMoves, verifyReplacement, sameMovedDeal, type Replacement } from "./linkedMoves";
 import { retireMatchingCopy, sameSlot, snapshotHash } from "./sync";
+import { transferImportMessage } from "./transferImports";
 import type { scope } from "./upcoming";
 
 type Scope = Awaited<ReturnType<typeof scope>>;
@@ -121,13 +122,14 @@ function importedMoveAttendance(
     fields.setter === null && fields.channel === null && fields.booked_by === null;
 }
 
-async function reviewedChain(s: Scope, state: LinkedState, b: CalvanaBooking, raw: unknown, log: LinkedLog, keepOther: boolean)
-  : Promise<Chain | string> {
+async function reviewedChain(
+  ctx: QueryCtx, s: Scope, state: LinkedState, b: CalvanaBooking, raw: unknown, log: LinkedLog, keepOther: boolean,
+): Promise<Chain | string> {
   const { obj, meeting: m, rows, baselineAt } = state;
   const { events, terminal } = log;
   if (state.stamp !== log.stamp) return changedReview;
   if (state.capped) return checkLimit;
-  if (!events || !terminal || terminal !== await digest(bookingFields(raw))) return checkChain;
+  if (!events || (terminal ?? log.elapsedTransfer) !== await digest(bookingFields(raw))) return checkChain;
   if (obj.linkedConflict || obj.canceledBeforeImport || obj.linkedReview || obj.reviewedThrough !== undefined ||
       obj.deleted || obj.cancellationReviewId || obj.reviewedSourceDigest || obj.campaignReview ||
       obj.lastType !== "booking.created" || obj.leadId !== state.lead._id ||
@@ -181,7 +183,15 @@ async function reviewedChain(s: Scope, state: LinkedState, b: CalvanaBooking, ra
         f.at > Date.now() || (i && f.at < events[i - 1].at) || (f.revision <= anchor) !== (f.at <= baselineAt) ||
         row.proposal || row.coveredBy || row.reviewedBy || row.reviewedAt !== undefined ||
         row.receivedAt < baselineAt || row.fromLog === undefined) return checkChain;
-    if (f.review.issue) return "Revision " + row.revision + " · " + f.review.issue;
+    if (f.review.issue) {
+      // A host transfer has its own verifier. Only describe the original
+      // import after matching every preceding receipt and retained body.
+      if (f.type === "booking.host_changed") {
+        const message = await transferImportMessage(ctx, s.conn, state, log, i);
+        if (message) return message;
+      }
+      return "Revision " + row.revision + " · " + f.review.issue;
+    }
     if (!i) {
       if (row.type !== "booking.created" || row.state !== "ignored" || row.body ||
           row.meetingId !== m._id || (row.replayedDigest && row.replayedDigest !== f.review.delivery)) return checkChain;
@@ -219,6 +229,9 @@ async function reviewedChain(s: Scope, state: LinkedState, b: CalvanaBooking, ra
       return checkChain;
     }
   }
+  // A clock-only difference is for the transfer message above. It can
+  // never authorize a reconciliation plan.
+  if (!terminal) return checkChain;
   const prefix = steps.filter((step) => step.row.revision <= anchor);
   const original = prefix.at(-1)?.event.booking;
   const importedMove = !contact && prefix.length === 3;
@@ -438,7 +451,7 @@ export async function linkedPlan(
   sibling?: SiblingProof, contactExpiresAt?: number,
 ) {
   if (!state) return changedReview;
-  const chain = await reviewedChain(s, state, b, raw, log, !!sibling);
+  const chain = await reviewedChain(ctx, s, state, b, raw, log, !!sibling);
   if (typeof chain === "string") return chain;
   if (!await hasRoom(ctx)) return checkLimit;
   const local = await verifyLocal(ctx, s, state, b, chain, sibling);

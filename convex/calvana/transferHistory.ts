@@ -17,7 +17,7 @@ import { parseCalvanaEvent, type CalvanaBooking } from "./events";
 import { changedAfterImport, objectState } from "./inbox";
 import { readLinkedHistory, savedSlot, transitionIssue, type HistoryEntry } from "./linkedHistory";
 import { snapshotHash } from "./sync";
-import { importedPrefix, matchesImport, type ImportedPrefix } from "./transferImports";
+import { importedPrefix, importProposalMatches, matchesImport, type ImportedPrefix } from "./transferImports";
 import { outsideHostPool, transferEvidence } from "./transferProtection";
 
 type Connection = Doc<"calvanaConnections">;
@@ -191,7 +191,7 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
   const priorTransfer = originalImport ? obj.transferThrough : undefined;
   const needsPrefix = originalImport && priorTransfer === undefined;
   const imported = needsPrefix ? await importedPrefix(ctx, conn, obj, meeting, rows) : undefined;
-  if (needsPrefix && !imported) return;
+  if (typeof imported === "string") return;
   const start = imported?.through.revision ?? obj.applied;
   const queue = active.filter((r) => !r.baseline && !imported?.prefix.includes(r));
   // The first delivery may be the last revision. The earlier on-calendar
@@ -240,7 +240,11 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
   const stamp = await digest([conn._id, workspaceId, conn.generation, conn.approvedAt, conn.rosterAt, conn.keyId,
     conn.mappings, conn.catalog, tenant.bookingProviderVersion,
     { ...obj, checkedAt: undefined, transferAttempt: undefined }, meeting, deal,
-    lead._id, credits, paymentLinks, retained, commands.rows]);
+    lead._id, credits, paymentLinks, retained, commands.rows,
+    // A legacy applied proposal could exhaust its attempts in the former
+    // full-label comparison. Recheck only that newly supported format.
+    ...(imported && imported.copy.proposal?.attendance === undefined ? ["original-schedule-fields"] : []),
+  ]);
   return { stamp, obj, meeting, deal, lead, credits, rows, queue, anchor, copy, imported, priorTransfer, commands: commands.rows };
 }
 
@@ -272,9 +276,8 @@ async function agreesWithImport(conn: Connection, copy: Receipt, b: CalvanaBooki
   const calendar = conn.catalog.calendars.find(c => c.id === b.calendar?.id)?.name;
   const form = conn.catalog.forms.find(f => f.id === b.form?.id)?.name;
   return !!afterHost && !!calendar && (!b.form || !!form) && copy.snapshotHash === await snapshotHash(b) &&
-    canonical(copy.proposal) === canonical({
-      requiresOwner: false, after: b.startAt, afterHost, calendar, form, attendance: b.attendance, status: b.status,
-    });
+    !!b.startAt && b.status === "scheduled" && b.attendance === "upcoming" &&
+    importProposalMatches(copy, b.startAt, afterHost, calendar, form);
 }
 
 function sameFact(row: Receipt, fact: Proof["predecessor"]) {
