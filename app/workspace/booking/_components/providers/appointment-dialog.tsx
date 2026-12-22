@@ -18,6 +18,7 @@ const BookingCheckDialog = dynamic(() => import("./booking-check-dialog"));
 
 export type InboxRow = PaginatedQueryItem<typeof api.calvana.inboxQueue.list>;
 type Details = FunctionReturnType<typeof api.calvana.appointmentReview.details>;
+type FormHistory = FunctionReturnType<typeof api.calvana.formHistory.check>;
 
 function appointmentTime(at: number | undefined, zone: string) {
   return at ? new Intl.DateTimeFormat("en-US", {
@@ -84,6 +85,56 @@ function Evidence({ info, zone }: { info: Details; zone: string }) {
   );
 }
 
+// Read-only check of the form history behind one held booking. It runs only
+// when the admin asks, and a newer request replaces any earlier response.
+function FormHistoryCheck({ id, status }: { id: InboxRow["id"]; status?: string }) {
+  const check = useAction(api.calvana.formHistory.check);
+  const request = useRef(0);
+  const [result, setResult] = useState<FormHistory>();
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => () => { request.current += 1; }, []);
+
+  const run = async () => {
+    const current = ++request.current;
+    setLoading(true);
+    setError("");
+    setResult(undefined);
+    try {
+      const value = await check({ id });
+      if (current === request.current) setResult(value);
+    } catch (e) {
+      if (current === request.current) setError(getErrorMessage(e, "Couldn’t check the form history. Try again."));
+    } finally {
+      if (current === request.current) setLoading(false);
+    }
+  };
+
+  return (
+    <section className="grid justify-items-start gap-1.5" aria-labelledby="form-history" aria-busy={loading}>
+      <h3 id="form-history" className={LABEL}>Form history</h3>
+      <p className="text-xs text-muted-foreground">{status} Check the earlier updates in Calvana without changing the booking or linking a person.</p>
+      {result && <div className="grid w-full gap-1" role="status">
+        <p className="font-medium"><TranslatableText>{result.summary}</TranslatableText></p>
+        {result.checks.length > 0 && <dl className="grid gap-1.5">
+          {result.checks.map(({ label, value }) => (
+            <div key={label} className="grid gap-x-3 sm:grid-cols-[9rem_minmax(0,1fr)]">
+              <dt className="text-muted-foreground">{label}</dt>
+              <dd>{value}</dd>
+            </div>
+          ))}
+        </dl>}
+      </div>}
+      {error && <p role="alert" className="text-warning-ink">{error}</p>}
+      <p role="status" className="sr-only">{loading ? "Checking form history…" : ""}</p>
+      <Button variant="outline" size="sm" disabled={loading} onClick={() => void run()}>
+        {loading && <Spinner />}<TranslatableText>{result || error ? "Check again" : "Check form history"}</TranslatableText>
+      </Button>
+    </section>
+  );
+}
+
 // The dialog is mounted for one review. Contact data and any outstanding
 // response belong only to that instance and are discarded when it closes.
 export default function AppointmentDialog({ row, zone, version, close, match }: {
@@ -101,7 +152,7 @@ export default function AppointmentDialog({ row, zone, version, close, match }: 
   const [compare, setCompare] = useState(false);
   const compareButton = useRef<HTMLButtonElement>(null);
   const p = row.proposal;
-  const contact = row.contactReview;
+  const contact = row.contactReview ?? (info?.canCheckFormHistory ? "conflict" : undefined);
   // Retry must carry the proposal the admin saw, including an unstamped
   // proposal from before the first automatic change.
   const stamp = row.proposalRosterAt;
@@ -149,9 +200,10 @@ export default function AppointmentDialog({ row, zone, version, close, match }: 
               <Button variant="outline" size="sm" onClick={() => { setError(""); setAttempt((n) => n + 1); }}>Try again</Button>
             </div>
           ) : <p role="status" className="flex items-center gap-2"><Spinner /> Checking appointment and CRM matches…</p>}
+          {info?.canCheckFormHistory && !match && <FormHistoryCheck key={row.id} id={row.id} status={info.formHistoryStatus} />}
           {match ? (
             <p>Confirm that the person, time, calendar and host match the request. Magnus will process this invitation once. No new invitation will be sent.</p>
-          ) : contact ? (
+          ) : info?.canCheckFormHistory ? null : contact ? (
             <p>{contact === "phone"
               ? "The phone number matches someone in Magnus, but the email differs. The phone alone can’t confirm who booked."
               : "Magnus couldn’t verify the contact details on this update. Check the form and booking against the possible matches."}</p>

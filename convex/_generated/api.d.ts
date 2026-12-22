@@ -162,6 +162,7 @@ import type * as calvana_connections from "../calvana/connections.js";
 import type * as calvana_contactAnswers from "../calvana/contactAnswers.js";
 import type * as calvana_contacts from "../calvana/contacts.js";
 import type * as calvana_events from "../calvana/events.js";
+import type * as calvana_formHistory from "../calvana/formHistory.js";
 import type * as calvana_heldImport from "../calvana/heldImport.js";
 import type * as calvana_importReview from "../calvana/importReview.js";
 import type * as calvana_inbox from "../calvana/inbox.js";
@@ -923,6 +924,7 @@ declare const fullApi: ApiFromModules<{
   "calvana/contactAnswers": typeof calvana_contactAnswers;
   "calvana/contacts": typeof calvana_contacts;
   "calvana/events": typeof calvana_events;
+  "calvana/formHistory": typeof calvana_formHistory;
   "calvana/heldImport": typeof calvana_heldImport;
   "calvana/importReview": typeof calvana_importReview;
   "calvana/inbox": typeof calvana_inbox;

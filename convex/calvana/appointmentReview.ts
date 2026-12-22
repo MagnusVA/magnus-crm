@@ -11,7 +11,7 @@ import { requireIdentity } from "../requireIdentity";
 import { sha256Hex } from "../lib/secretBox";
 import { open, providerError, request } from "./api";
 import { submissionMismatch } from "./bookings";
-import { contactAnswers, contactHold, originalHandleQuestion } from "./contactAnswers";
+import { contactAnswers, contactHold, heldFormMismatch, originalHandleQuestion } from "./contactAnswers";
 import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking } from "./events";
 import { objectState, originalNeedsReview } from "./inbox";
 import { reviewPerson as personReviewReason } from "./inboxQueue";
@@ -21,7 +21,7 @@ import { repairContext, snapshotHash } from "./sync";
 const item = { id: v.id("calvanaReceipts") };
 const changed = () => new ConvexError("This review changed. Close it and open the appointment again.");
 
-async function current(ctx: QueryCtx, id: Id<"calvanaReceipts">) {
+export async function current(ctx: QueryCtx, id: Id<"calvanaReceipts">) {
   const { tenant, userId } = await requireBookingAdmin(ctx);
   const row = await ctx.db.get("calvanaReceipts", id);
   const conn = await getCalvana(ctx, tenant._id);
@@ -281,7 +281,15 @@ async function context(ctx: QueryCtx, args: ObjectType<typeof check>) {
   if (needsPerson && !active) stale = "This person needs individual review while Calvana is active.";
   else if (stale && !needsPerson)
     stale += " Resolve any pending updates, then use Check booking history for a range that includes this call. Review the latest entry.";
+  const canCheckFormHistory = active && !!conn.verifiedAt && !!conn.approvedAt && !conn.error && !obj?.meetingId &&
+    await heldFormMismatch(ctx, row);
+  const formHistoryStatus = !canCheckFormHistory ? undefined :
+    !submission || submission.deleted ? "The original form is no longer available in Magnus." :
+    submission.observed !== submission.applied ? "Magnus has not finished processing this form." :
+    invalid ? "The saved form still differs from the original invitation." :
+    "The saved form shows no conflicting references now. The earlier hold did not record which field differed.";
   return {
+    canCheckFormHistory, formHistoryStatus,
     ...people, contactEvidence, reviewPerson: active && needsPerson,
     rosterAt: conn.rosterAt, proposalRosterAt: row.proposalRosterAt,
     instagram,
