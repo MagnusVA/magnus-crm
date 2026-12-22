@@ -15,7 +15,10 @@ import { missedMeetingLoss, transitionOpportunity } from "../lib/opportunityActi
 import { systemLossReasonOf } from "../opportunities/stages";
 import { requestMeetingProjection } from "../operations/meetingStats";
 import { positionOf } from "../pipeline/bookingTargets";
-import { book, evidence, hold, mappedHost, safeTags, type ContactAnswer, type OriginalTarget, type ReviewedMove } from "./bookings";
+import {
+  book, evidence, hold, mappedHost, PROSPECT_MISMATCH, safeTags, SUBMISSION_ROUTE_MISMATCH,
+  type ContactAnswer, type OriginalTarget, type ReviewedMove,
+} from "./bookings";
 import { carriedReview } from "./trackedCredit";
 import { waitingForRoster } from "./rosterHistory";
 import { contact, parseCalvanaEvent, repeatedContactEmail, type CalvanaEvent } from "./events";
@@ -396,7 +399,8 @@ async function applyActivity(
           slot.tenantId !== conn.tenantId ||
           (sub.routedCalendar && slot.calvanaCalendarId !== sub.routedCalendar.id))
       )
-        hold("Submission and call do not match.");
+        hold(slot.tenantId === conn.tenantId && slot.calvanaProspectId && slot.calvanaProspectId !== prospectId
+          ? PROSPECT_MISMATCH : SUBMISSION_ROUTE_MISMATCH);
     }
     const submittedAt = sub.createdAt ?? object.submittedAt ?? sub.updatedAt ?? e.timestamp;
     if (!sub.bookingId) {

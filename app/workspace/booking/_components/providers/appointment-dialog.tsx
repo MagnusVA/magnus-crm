@@ -101,6 +101,7 @@ export default function AppointmentDialog({ row, zone, version, close, match }: 
   const [compare, setCompare] = useState(false);
   const compareButton = useRef<HTMLButtonElement>(null);
   const p = row.proposal;
+  const contact = row.contactReview;
   // Retry must carry the proposal the admin saw, including an unstamped
   // proposal from before the first automatic change.
   const stamp = row.proposalRosterAt;
@@ -136,7 +137,7 @@ export default function AppointmentDialog({ row, zone, version, close, match }: 
     <Dialog open onOpenChange={(open) => { if (!open && !busy) close(); }}>
       <DialogContent showCloseButton={!busy} className="ph-no-capture max-h-[90dvh] grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-xl">
         <DialogHeader className="pr-5">
-          <DialogTitle>{match ? "Match this invitation?" : repair ? "Review a change to an existing call" : p ? "Review before importing" : "Review a booking update"}</DialogTitle>
+          <DialogTitle>{match ? "Match this invitation?" : contact ? "Review a held booking" : repair ? "Review a change to an existing call" : p ? "Review before importing" : "Review a booking update"}</DialogTitle>
           <DialogDescription>{row.snapshot ? "Current booking in Calvana" : "Original Calvana update"} · Times in {zone}</DialogDescription>
         </DialogHeader>
         <div className="grid gap-4 overflow-y-auto pr-1 wrap-anywhere">
@@ -150,6 +151,10 @@ export default function AppointmentDialog({ row, zone, version, close, match }: 
           ) : <p role="status" className="flex items-center gap-2"><Spinner /> Checking appointment and CRM matches…</p>}
           {match ? (
             <p>Confirm that the person, time, calendar and host match the request. Magnus will process this invitation once. No new invitation will be sent.</p>
+          ) : contact ? (
+            <p>{contact === "phone"
+              ? "The phone number matches someone in Magnus, but the email differs. The phone alone can’t confirm who booked."
+              : "Magnus couldn’t verify the contact details on this update. Check the form and booking against the possible matches."}</p>
           ) : info?.reviewPerson ? (
             <p>Compare the booking history, person and deal before importing this appointment.</p>
           ) : replaced ? (
@@ -175,7 +180,7 @@ export default function AppointmentDialog({ row, zone, version, close, match }: 
           <Button variant="outline" disabled={busy} onClick={close}>Close</Button>
           {match ? <Button onClick={match.confirm} disabled={busy || !info}>
             {busy && <Spinner />}<TranslatableText>Confirm match</TranslatableText>
-          </Button> : info?.reviewPerson && row.mayReview && !row.waitingFor ?
+          </Button> : contact ? null : info?.reviewPerson && row.mayReview && !row.waitingFor ?
             <Button ref={compareButton} onClick={() => setCompare(true)}>Compare person and deal</Button> :
             row.mayReview && !row.waitingFor && !info?.stale && !replaced && <Button onClick={apply} disabled={busy || !info}>
             {busy && <Spinner />}<TranslatableText>{label}</TranslatableText>

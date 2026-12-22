@@ -1327,6 +1327,8 @@ it.each([false, true])("holds an ordinary Calvana email-shaped Instagram identit
   expect(receipts[0].meetingId).toBeUndefined();
   expect(after).toEqual(before);
   expect(await related()).toEqual(initialRelated);
+  expect(receipts[0].reason).toMatch(/independent email and phone/);
+  await expectProtectedContact(h, receipts[0]._id);
 });
 
 async function changedContactAnswer(h: Awaited<ReturnType<typeof contactAnswerHarness>>, bookedAt: number) {
@@ -1970,6 +1972,53 @@ it.each([
   expect(utmCredits.map((c) => c.meetingId)).toEqual([first._id, first._id]);
 });
 
+async function expectProtectedContact(h: Awaited<ReturnType<typeof harness>>, id: Id<"calvanaReceipts">) {
+  const before = await h.state();
+  const { page } = await h.admin.query(api.calvana.inboxQueue.list, {
+    group: "events", cutoff: now, paginationOpts: { cursor: null, numItems: 10 },
+  });
+  expect(page.find(row => row.id === id)).toMatchObject({ contactReview: "conflict", mayReview: false, canDismiss: false });
+  for (const decision of ["retry", "dismiss"] as const)
+    await expect(h.admin.mutation(api.calvana.inbox.review, { id, decision })).rejects.toThrow(/contact/i);
+  await expect(h.admin.mutation(api.calvana.inbox.dismissHistory, { ids: [id] })).rejects.toThrow();
+  expect(await h.state()).toEqual(before);
+}
+
+it.each([
+  ["submission.completed", "identity_conflict"],
+  ["submission.created", "invalid_identity_relationship"],
+  ["submission.abandoned", "Review conflicting form identifiers."],
+  ["booking.created", "The form and booking identify different people."],
+  ["booking.created", "This Calvana prospect is already linked to someone else. Review the contact details."],
+] as const)("keeps old clients from skipping a contact review on %s (%s)", async (type, reason) => {
+  const h = await harness();
+  const subject = type === "booking.created" ? booking : {
+    object: "submission", id: booking.submission_id, status: "partial", form: booking.form, prospect: booking.prospect,
+  };
+  const row = (await h.receive(delivery(type, 1, subject)))!;
+  const id = row._id;
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", id, { state: "held", reason }));
+  await expectProtectedContact(h, id);
+});
+
+it.each(["retry", "dismiss"] as const)("keeps %s available for form failures outside contact review", async decision => {
+  const h = await harness();
+  const row = (await h.receive(delivery("submission.completed", 1, {
+    object: "submission", id: booking.submission_id, status: "partial", form: booking.form, prospect: booking.prospect,
+  })))!;
+  const id = row._id;
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", id, {
+    state: "held", reason: "Processing failed. Check the connection and retry.",
+  }));
+  const { page } = await h.admin.query(api.calvana.inboxQueue.list, {
+    group: "events", cutoff: now, paginationOpts: { cursor: null, numItems: 10 },
+  });
+  expect(page[0]).toMatchObject({ id, mayReview: true, checkOnly: false });
+  expect(page[0].contactReview).toBeUndefined();
+  await h.admin.mutation(api.calvana.inbox.review, { id, decision });
+  expect((await h.state()).receipts[0].state).toBe(decision === "retry" ? "pending" : "ignored");
+});
+
 it.each(["contact", "legacy", "ordinary"] as const)(
   "only an ordinary undisputed retry can trigger a new historical Slack alert (%s)", async (source) => {
     const h = await harness();
@@ -1991,10 +2040,17 @@ it.each(["contact", "legacy", "ordinary"] as const)(
     }
 
     await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { connectedAt: now + 1000 }));
-    await h.admin.mutation(api.calvana.inbox.review, { id, decision: "retry" });
-    if (source === "legacy") {
-      // The old Retry cleared the reason but recorded no alert decision.
-      await h.t.run(({ db }) => db.patch("calvanaReceipts", id, { suppressHoldAlert: undefined }));
+    if (source === "ordinary") {
+      await h.admin.mutation(api.calvana.inbox.review, { id, decision: "retry" });
+    } else {
+      await expect(h.admin.mutation(api.calvana.inbox.review, { id, decision: "retry" }))
+        .rejects.toThrow(/contact/i);
+      // A retry already queued at deployment must still suppress its alert,
+      // including when an older client never recorded the original reason.
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", id, {
+        state: "pending", reviewedBy: h.adminId, reviewedAt: now, reason: undefined,
+        suppressHoldAlert: source === "contact" ? true : undefined,
+      }));
     }
     await h.t.mutation(internal.calvana.inbox.commit, { id, raw, generation: 1 });
     expect((await h.state()).receipts[0]).toMatchObject({ state: "held", proposal: { requiresOwner: false } });
@@ -3753,11 +3809,114 @@ it("records one form touch on an existing person and holds a conflicting booking
       prospect: { id: "pro_different", email: "different@example.org" },
     }),
   );
-  expect(receipt).toMatchObject({ state: "held", reason: "Submission and call do not match." });
+  expect(receipt).toMatchObject({ state: "held", reason: "The form and call identify different Calvana prospects." });
+  await expectProtectedContact(h, receipt!._id);
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", receipt!._id, { reason: "Submission and call do not match." }));
+  await expectProtectedContact(h, receipt!._id);
   const state = await h.state();
   expect(state.leads).toHaveLength(1);
   expect(state.meetings).toHaveLength(1);
   expect(state.credits.filter((c) => c.role === "dm_closer")).toHaveLength(1);
+});
+
+it.each([
+  ["retry", "current"], ["dismiss", "current"], ["retry", "legacy"], ["dismiss", "legacy"],
+  ["retry", "missing saved prospect"],
+] as const)("allows %s when only the calendar differs during contact review (%s)", async (decision, mode) => {
+  const h = await harness();
+  const form = await h.apply(delivery("submission.created", 1, {
+    object: "submission", id: booking.submission_id, status: "partial", form: booking.form,
+    prospect: booking.prospect, routed_calendar: booking.calendar,
+  }));
+  expect(form?.state).toBe("applied");
+  await h.t.run(async ctx => {
+    const saved = await objectState(ctx, h.tenantId, booking.submission_id);
+    await ctx.db.patch("calvanaObjects", saved!._id, {
+      routedCalendarId: "cal_previous", prospectId: mode === "missing saved prospect" ? undefined : booking.prospect.id,
+    });
+  });
+  const raw = delivery("booking.created", 2);
+  const receipt = (await h.receive(raw, { signed: true }))!;
+  expect(receipt.occurredAt).toBe(now);
+  await h.t.mutation(internal.calvana.inbox.commit, { id: receipt._id, raw, generation: 1 });
+  expect(await h.t.run(({ db }) => db.get("calvanaReceipts", receipt._id)))
+    .toMatchObject({ state: "held", reason: "Check the form, calendar and booking references." });
+  if (mode !== "current") await h.t.run(({ db }) =>
+    db.patch("calvanaReceipts", receipt._id, { reason: "Submission and call do not match." }));
+  const { page } = await h.admin.query(api.calvana.inboxQueue.list, {
+    group: "events", cutoff: now, paginationOpts: { cursor: null, numItems: 10 },
+  });
+  expect(page[0]).toMatchObject({ id: receipt._id, mayReview: true });
+  expect(page[0].contactReview).toBeUndefined();
+  await h.admin.mutation(api.calvana.inbox.review, { id: receipt._id, decision });
+  expect((await h.t.run(({ db }) => db.get("calvanaReceipts", receipt._id)))?.state)
+    .toBe(decision === "retry" ? "pending" : "ignored");
+});
+
+it.each([
+  ["prospect", "confirmation"], ["submission", "confirmation"], ["prospect", "move"], ["submission", "move"],
+] as const)("distinguishes a booked form's %s mismatch after %s during contact review", async (mismatch, update) => {
+  const h = await harness();
+  await h.apply(delivery("booking.created", 1));
+  const receipt = (await h.apply(delivery("submission.booked", 2, {
+    object: "submission", status: "booked", booking_id: booking.id, form: booking.form,
+    id: mismatch === "prospect" ? booking.submission_id : "sub_other",
+    prospect: mismatch === "prospect" ? { id: "pro_other" } : booking.prospect, routed_calendar: booking.calendar,
+  })))!;
+  expect(receipt.state).toBe("held");
+  const id = receipt._id;
+  const next = update === "confirmation"
+    ? delivery("booking.confirmed", 3, { ...booking, confirmation: { confirmed: true } }, { confirmation: booking.confirmation })
+    : delivery("booking.rescheduled", 3, { ...booking, ...slot(8) }, slot(24));
+  expect((await h.apply(next))?.state).toBe("applied");
+  if (mismatch === "prospect") {
+    expect(receipt.reason).toBe("The form and call identify different Calvana prospects.");
+    await expectProtectedContact(h, id);
+    await h.t.run(({ db }) => db.patch("calvanaReceipts", id, { reason: "Submission and call do not match." }));
+    await expectProtectedContact(h, id);
+  } else {
+    expect(receipt.reason).toBe("Check the form, calendar and booking references.");
+    await h.t.run(({ db }) => db.patch("calvanaReceipts", id, { reason: "Submission and call do not match." }));
+    const { page } = await h.admin.query(api.calvana.inboxQueue.list, {
+      group: "events", cutoff: now, paginationOpts: { cursor: null, numItems: 10 },
+    });
+    expect(page[0]).toMatchObject({ id, mayReview: true });
+    await h.admin.mutation(api.calvana.inbox.review, { id, decision: "dismiss" });
+    expect((await h.t.run(({ db }) => db.get("calvanaReceipts", id)))?.state).toBe("ignored");
+  }
+});
+
+it("keeps an older contact review protected after a later form update changes the saved prospect", async () => {
+  const h = await harness();
+  const form = {
+    object: "submission", id: booking.submission_id, status: "partial", form: booking.form,
+    prospect: { id: "pro_first" }, routed_calendar: booking.calendar,
+  };
+  expect((await h.apply(delivery("submission.created", 1, form)))?.state).toBe("applied");
+  const raw = delivery("booking.created", 2);
+  const receipt = (await h.receive(raw, { signed: true }))!;
+  await h.t.mutation(internal.calvana.inbox.commit, { id: receipt._id, raw, generation: 1 });
+  expect((await h.t.run(({ db }) => db.get("calvanaReceipts", receipt._id)))?.reason)
+    .toBe("The form and call identify different Calvana prospects.");
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", receipt._id, { reason: "Submission and call do not match." }));
+  await expectProtectedContact(h, receipt._id);
+  expect((await h.apply(delivery("submission.completed", 3, { ...form, prospect: booking.prospect })))?.state).toBe("applied");
+  expect((await h.t.run(ctx => objectState(ctx, h.tenantId, form.id)))?.prospectId).toBe(booking.prospect.id);
+  await expectProtectedContact(h, receipt._id);
+});
+
+it.each(["booking.rescheduled", "booking.brought_forward"])("keeps a %s prospect mismatch in contact review", async type => {
+  const h = await harness();
+  await h.apply(delivery("booking.created", 1));
+  await h.apply(delivery("submission.created", 2, {
+    object: "submission", id: booking.submission_id, status: "partial", form: booking.form,
+    prospect: { id: "pro_other" }, routed_calendar: booking.calendar,
+  }));
+  const moved = (await h.apply(delivery(type, 3, { ...booking, ...slot(8) }, slot(24))))!;
+  expect(moved).toMatchObject({ state: "held", reason: "The form and call identify different Calvana prospects." });
+  await expectProtectedContact(h, moved._id);
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", moved._id, { reason: "Submission and call do not match." }));
+  await expectProtectedContact(h, moved._id);
 });
 
 async function unbookedFormFixture(twoOwners = false) {

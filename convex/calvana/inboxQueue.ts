@@ -2,6 +2,7 @@ import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import { uncertainRoster } from "./rosterHistory";
+import { contactReview } from "./contactAnswers";
 import { query, type QueryCtx } from "../_generated/server";
 import { getCalvana, requireBookingAdmin } from "../lib/bookingProvider";
 import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
@@ -85,14 +86,18 @@ function requestRow(row: Doc<"bookingCommands">) {
   };
 }
 
-function reviewRow(row: Receipt, owner: boolean, checkOnly = !!row.protectedDelivery, linked = false) {
+function reviewRow(
+  row: Receipt, owner: boolean, contact: Awaited<ReturnType<typeof contactReview>>,
+  checkOnly = !!row.protectedDelivery, linked = false,
+) {
   checkOnly ||= linked || transferEvidence(row);
   const rosterReview = row.reason === uncertainRoster;
   return {
     id: row._id, type: row.type, subjectId: row.subjectId, receivedAt: row.receivedAt,
     waitingFor: row.waitingFor, proposal: row.proposal, proposalRosterAt: row.proposalRosterAt, snapshot: !!row.baseline,
     checkOnly: checkOnly || rosterReview, canSkipRoster: rosterReview && !checkOnly,
-    mayReview: !checkOnly && !rosterReview && (!row.proposal?.requiresOwner || owner),
+    contactReview: contact,
+    mayReview: !checkOnly && !rosterReview && !contact && (!row.proposal?.requiresOwner || owner),
     reason: row.protectedDelivery ? checkChange : linked ? checkLinkedCall : row.reason === WAITING_FOR_EARLIER_BOOKING
       ? "Waiting for an earlier booking for the same person. This will retry automatically."
       : row.reason,
@@ -131,7 +136,7 @@ export async function inboxSummary(ctx: QueryCtx, tenantId: Tenant, owner: boole
         break;
       }
       const linked = proposedImport(row) && linkedImport(row, await tracking(ctx, row));
-      held.push(reviewRow(row, owner, !!row.protectedDelivery, linked));
+      held.push(reviewRow(row, owner, await contactReview(ctx, row), !!row.protectedDelivery, linked));
     }
     if (budget.capped) break;
   }
@@ -206,7 +211,7 @@ export const list = query({
       const linked = linkedImport(row, obj);
       const checkOnly = linked || !!row.protectedDelivery || (!!conn && !!obj && await reviewOnly(ctx, conn, obj));
       return {
-        ...reviewRow(row, owner, checkOnly, linked), related, blocked,
+        ...reviewRow(row, owner, await contactReview(ctx, row), checkOnly, linked), related, blocked,
         canDismiss: history && !blocked && !related && !checkOnly && conn?.workspaceId === row.workspaceId &&
           !!optionalImport(row, Date.now() - historyAge),
       };
@@ -238,7 +243,7 @@ export const matches = query({
       .paginate({ ...paginationOpts, ...pageBounds });
     return { ...page, page: page.page.flatMap((row) =>
       row.tenantId === tenant._id && row.workspaceId === conn.workspaceId && row.state === "held" && row.type === "booking.created"
-        ? [reviewRow(row, false)] : []) };
+        ? [reviewRow(row, false, undefined)] : []) };
   },
 });
 
