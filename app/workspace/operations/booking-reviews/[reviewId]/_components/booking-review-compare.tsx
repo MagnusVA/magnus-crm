@@ -256,7 +256,9 @@ function BookingHead({ review }: { review: Review }) {
   return (
     <>
       <span className={cn(LABEL, "block")}>This booking</span>
-      <span className="block text-[13px] text-muted-foreground">From the Calendly form</span>
+      <span className="block text-[13px] text-muted-foreground">
+        {review.calvana === true ? "From a Calvana booking" : "From the Calendly form"}
+      </span>
       {review.booking.meetingId ? (
         <Link href={`/workspace/pipeline/meetings/${review.booking.meetingId}`} className={cn(detailLinkClass, "text-[13px]")}>
           Open the meeting
@@ -316,7 +318,7 @@ export function CompareCard({ review }: { review: Review }) {
 
   return (
     <section aria-label="The booking and the people it matched" className={cn(CARD, "@container/cmp")}>
-      {booking.payloadAvailable ? null : (
+      {booking.payloadAvailable || review.calvana === true ? null : (
         <p className="border-b border-border px-4 py-2 text-[13px] text-muted-foreground">
           The form is past its 30-day retention; only the identifiers remain.
         </p>

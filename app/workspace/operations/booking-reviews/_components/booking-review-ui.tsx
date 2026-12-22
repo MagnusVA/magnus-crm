@@ -15,17 +15,19 @@ export const REVIEW_WORD_CLASS = "font-condensed text-[13px] leading-none font-b
 export function ReviewStatusWord({
   kind,
   open,
+  calvana,
   className,
 }: {
   kind: "held" | "attached" | "identity_check";
   open: boolean;
+  calvana?: boolean;
   className?: string;
 }) {
   const [word, ink] = !open
     ? ["Resolved", "text-muted-foreground"]
     : kind !== "attached"
       ? ["Held", "text-danger-ink"]
-      : ["Decide", "text-warning-ink"];
+      : [calvana ? "Open" : "Decide", "text-warning-ink"];
   return <span className={cn(ink, className)}>{word}</span>;
 }
 

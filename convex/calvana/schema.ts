@@ -292,6 +292,8 @@ export const calvanaTables = {
     reason: v.optional(v.string()),
     reviewedBy: v.optional(v.id("users")),
     reviewedAt: v.optional(v.number()),
+    // A retry can turn an identity dispute into a historical proposal.
+    suppressHoldAlert: v.optional(v.boolean()),
     meetingId: v.optional(v.id("meetings")),
     waitingFor: v.optional(v.id("bookingCommands")),
     identityKey: v.optional(v.string()),

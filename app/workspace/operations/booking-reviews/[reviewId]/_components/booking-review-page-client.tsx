@@ -52,6 +52,7 @@ export function BookingReviewPageClient({
   const booked = review.people.find((person) => person.role === "booked");
   const matched = review.people.filter((person) => person.role === "matched");
   const open = review.status === "open";
+  const calvana = review.calvana === true;
   const { booking } = review;
   const subtitle = [
     `Received ${dayAndClock(review.createdAt, setting, now)}`,
@@ -64,16 +65,19 @@ export function BookingReviewPageClient({
       <PageBand
         back={BACK}
         title={
-          review.kind === "attached"
-            ? `Booking matched ${COUNT_WORDS[review.people.length] ?? review.people.length} people`
-            : review.kind === "identity_check"
-              ? "Is this the same person?"
-              : "Booking held for review"
+          calvana
+            ? "Calvana booking review"
+            : review.kind === "attached"
+              ? `Booking matched ${COUNT_WORDS[review.people.length] ?? review.people.length} people`
+              : review.kind === "identity_check"
+                ? "Is this the same person?"
+                : "Booking held for review"
         }
         description={subtitle.join(" · ")}
         actions={
           <ReviewStatusWord
             kind={review.kind}
+            calvana={calvana}
             open={open}
             className={cn(REVIEW_WORD_CLASS, "text-[17px]", !open && "text-board-muted")}
           />
@@ -91,6 +95,8 @@ export function BookingReviewPageClient({
         <aside aria-label="Decision" className="flex min-w-0 flex-col gap-3.5 @4xl:sticky @4xl:top-4">
           {!open ? (
             <ResolvedCard review={review} />
+          ) : calvana ? (
+            <CalvanaSourceCard review={review} />
           ) : review.kind === "identity_check" ? (
             <IdentityCheckPanel review={review} person={matched[0]} />
           ) : (
@@ -99,6 +105,30 @@ export function BookingReviewPageClient({
         </aside>
       </div>
     </div>
+  );
+}
+
+function CalvanaSourceCard({ review }: { review: Review }) {
+  const attached = review.kind === "attached";
+  const missing = attached && !review.booking.meetingId;
+  return (
+    <section aria-labelledby="calvana-title" className={CARD}>
+      <h2 id="calvana-title" className="border-b border-border px-4 py-2.5 text-[15px] font-semibold">
+        {missing ? "Call unavailable" : attached ? "Call added to Magnus" : "Call awaiting review"}
+      </h2>
+      <p className="px-4 py-2.5 text-[13px] text-foreground">
+        {missing
+          ? "Magnus can’t verify the original call. The contact review remains open."
+          : attached
+            ? "The call was added to Magnus. Each person keeps their existing contact details."
+            : "Magnus needs to confirm who booked this call before adding it. Check the original form answers in the Booking Inbox."}
+      </p>
+      <div className="flex min-h-10 items-center border-t border-border px-4">
+        <Link href={attached ? BACK.href : "/workspace/booking/inbox?setup=calvana"} className={cn(detailLinkClass, "text-[13px]")}>
+          {attached ? "Back to Booking Reviews" : "Open Booking Inbox"}
+        </Link>
+      </div>
+    </section>
   );
 }
 
@@ -132,7 +162,7 @@ function Summary({
       <>
         Its email is new to the CRM, and its phone belongs to <Name>{person ? personName(person) : "a person on file"}</Name>
         {person?.email ? <>, who has a different email</> : null}.
-        {open ? " The call stays out of the CRM until you say whether this is the same person." : null}
+        {open && !review.calvana ? " The call stays out of the CRM until you say whether this is the same person." : null}
       </>
     );
   }
@@ -155,6 +185,8 @@ function Summary({
     );
   });
 
+  if (review.calvana && review.kind === "attached" && !review.booking.meetingId)
+    return <>This review lists the people identified when Calvana sent the booking.</>;
   if (!opensSentence && booked) {
     return (
       <>
@@ -166,7 +198,7 @@ function Summary({
   return (
     <>
       {clauses.length ? clauses : "Its details name more than one person."}
-      {open ? " The call stays out of the CRM until you decide." : null}
+      {open && !review.calvana ? " The call stays out of the CRM until you decide." : null}
     </>
   );
 }

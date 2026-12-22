@@ -11,6 +11,7 @@ import { requireTenantUser } from "../requireTenantUser";
 import {
   closeKeptSeparateSiblings,
   PHONE_MATCH_NEW_EMAIL,
+  requireCalendlyReview,
   resolveBookingReview,
 } from "./bookingReviewRecords";
 import { earlierBookingWaiting } from "./holdOrder";
@@ -67,6 +68,7 @@ export async function readHeldBookingState(
   ctx: QueryCtx,
   review: Doc<"bookingReviews">,
 ): Promise<HeldBookingState> {
+  if (!("deliveryId" in review)) return { delivery: null, payloadAvailable: false };
   const delivery = await ctx.db.get("webhookDeliveries", review.deliveryId);
   const raw = delivery ? await ctx.db.get("rawWebhookEvents", delivery.rawEventId) : null;
   const waiting =
@@ -156,7 +158,8 @@ async function recordAnswer(
     userId: Id<"users">;
   },
 ) {
-  const { review, leadId, decision } = args;
+  const { leadId, decision } = args;
+  const review = requireCalendlyReview(args.review);
   const email = review.booking.email;
   const existing = email
     ? await ctx.db
@@ -197,7 +200,7 @@ async function requireReview(
   const review = await ctx.db.get("bookingReviews", reviewId);
   if (!review || review.tenantId !== tenantId) throw new Error("Booking review not found");
   if (review.status !== "open") throw new Error("This booking review is already resolved");
-  return review;
+  return requireCalendlyReview(review);
 }
 
 /**
@@ -259,7 +262,7 @@ export async function emailOwnerOfHeldReview(
   ctx: QueryCtx,
   review: Doc<"bookingReviews">,
 ): Promise<{ emailOwner: Id<"leads">; phoneOwner: Id<"leads"> } | undefined> {
-  if (review.kind !== "held" || !review.booking.email) return undefined;
+  if (!("deliveryId" in review) || review.kind !== "held" || !review.booking.email) return undefined;
   if (review.conflicts.some((c) => c.via === "social_handle")) return undefined;
   const byVia = async (via: "email" | "phone") => {
     const ids = new Set<Id<"leads">>();

@@ -23,6 +23,7 @@ import type { IdentityMatchVia } from "./blocked";
 import {
   closeKeptSeparateSiblings,
   closeMergedReviews,
+  requireCalendlyReview,
   resolveBookingReview,
   retryMergedHold,
   reviewIsOnePerson,
@@ -75,7 +76,8 @@ export type BookingReviewDetail = {
   resolvedAt?: number;
   resolvedByName?: string;
   createdAt: number;
-  deliveryId: Id<"webhookDeliveries">;
+  deliveryId?: Id<"webhookDeliveries">;
+  calvana?: true;
   deliveryStatus?: Doc<"webhookDeliveries">["status"];
   /** Why the booking is held now, which can differ from `reason` after a retry. */
   deliveryReason?: string;
@@ -253,12 +255,33 @@ function compareBookingWithPerson(
   return checks;
 }
 
+// A Calvana review links the independently saved call. Its sealed form
+// answers and contact details stay in the Booking Inbox.
+async function reviewedCalvanaCall(ctx: QueryCtx, review: Doc<"bookingReviews">) {
+  if (!("calvanaReceiptId" in review) || review.kind !== "attached" || !review.leadId) return;
+  const row = await ctx.db.get("calvanaReceipts", review.calvanaReceiptId);
+  if (row?.tenantId !== review.tenantId || row.type !== "booking.created" ||
+      row.state !== "applied" || row.baseline || !row.meetingId) return;
+  const call = await ctx.db.get("meetings", row.meetingId);
+  if (call?.tenantId !== review.tenantId || call.bookingProvider !== "calvana" ||
+      call.calvanaBookingId !== row.subjectId) return;
+  const deal = await ctx.db.get("opportunities", call.opportunityId);
+  if (deal?.tenantId !== review.tenantId) return;
+  const lead = await ctx.db.get("leads", review.leadId);
+  if (lead?.tenantId !== review.tenantId) return;
+  const owner = await followMergeChain(ctx, lead);
+  if (!owner || owner._id !== deal.leadId) return;
+  return call;
+}
+
 export async function loadBookingReviewDetail(
   ctx: QueryCtx,
   review: Doc<"bookingReviews">,
 ): Promise<BookingReviewDetail> {
-  const delivery = await ctx.db.get("webhookDeliveries", review.deliveryId);
+  const held = await readHeldBookingState(ctx, review);
+  const { delivery } = held;
   const payload = await readBookingPayload(ctx, delivery);
+  const call = await reviewedCalvanaCall(ctx, review);
   const matchedBy = new Map<Id<"leads">, IdentityMatchVia[]>();
   for (const conflict of review.conflicts)
     matchedBy.set(conflict.leadId, [...(matchedBy.get(conflict.leadId) ?? []), conflict.via]);
@@ -270,7 +293,13 @@ export async function loadBookingReviewDetail(
       loadPerson(ctx, review.tenantId, leadId, "matched", vias),
     ),
   ]);
-  const bookingDetail: BookingReviewDetail["booking"] = {
+  const bookingDetail: BookingReviewDetail["booking"] = "calvanaReceiptId" in review ? {
+    meetingId: call?._id,
+    opportunityId: call?.opportunityId,
+    startTime: call?.scheduledAt,
+    answers: [],
+    payloadAvailable: false,
+  } : {
     ...payload,
     inviteeName: payload?.inviteeName ?? review.booking.name,
     email: review.booking.email ?? payload?.email,
@@ -284,7 +313,6 @@ export async function loadBookingReviewDetail(
   const resolvedBy = review.resolvedByUserId
     ? await ctx.db.get("users", review.resolvedByUserId)
     : null;
-  const held = await readHeldBookingState(ctx, review);
   const separate = await emailOwnerOfHeldReview(ctx, review);
   const checkedPerson = review.kind === "identity_check" ? review.conflicts[0]?.leadId : undefined;
   const checkedNow = checkedPerson ? await ctx.db.get("leads", checkedPerson) : null;
@@ -296,9 +324,9 @@ export async function loadBookingReviewDetail(
     reason: review.reason,
     resolution: review.resolution,
     resolvedAt: review.resolvedAt,
-    resolvedByName: resolvedBy?.fullName ?? resolvedBy?.email,
+    resolvedByName: resolvedBy?.tenantId === review.tenantId ? resolvedBy.fullName ?? resolvedBy.email : undefined,
     createdAt: review.createdAt,
-    deliveryId: review.deliveryId,
+    ...("deliveryId" in review ? { deliveryId: review.deliveryId } : { calvana: true as const }),
     deliveryStatus: delivery?.status,
     deliveryReason: delivery?.reason,
     waitingOnDeliveryId: held.waitingOn,
@@ -322,7 +350,7 @@ async function requireReview(
 ) {
   const review = await ctx.db.get("bookingReviews", reviewId);
   if (!review || review.tenantId !== tenantId) throw new Error("Booking review not found");
-  return review;
+  return requireCalendlyReview(review);
 }
 
 /** Open reviews, newest first, a page at a time. */
@@ -357,7 +385,7 @@ export const list = query({
         names,
       );
       const nameOf = (id: Id<"leads">) => {
-        const lead = leads.find((l) => l._id === id);
+        const lead = leads.find((l) => l._id === id && l.tenantId === tenantId);
         return lead?.fullName ?? lead?.email;
       };
       rows.push({
@@ -365,7 +393,8 @@ export const list = query({
         kind: review.kind,
         reason: review.reason,
         createdAt: review.createdAt,
-        bookingName: review.booking.name,
+        calvana: "calvanaReceiptId" in review || undefined,
+        bookingName: "deliveryId" in review ? review.booking.name : undefined,
         bookedLeadName: review.leadId ? nameOf(review.leadId) : undefined,
         otherNames: [...new Set(review.conflicts.map((c) => c.leadId))].map(
           (id) => nameOf(id) ?? "Unnamed person",
@@ -405,7 +434,7 @@ export const getForAlert = internalQuery({
   args: { reviewId: v.id("bookingReviews") },
   handler: async (ctx, { reviewId }) => {
     const review = await ctx.db.get("bookingReviews", reviewId);
-    if (!review) return null;
+    if (!review || !("deliveryId" in review)) return null;
     return {
       tenantId: review.tenantId,
       alertPostedAt: review.alertPostedAt,

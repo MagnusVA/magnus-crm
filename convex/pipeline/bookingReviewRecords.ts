@@ -28,14 +28,20 @@ const KEPT_SEPARATE_LIMIT = 200;
 /** Open reviews read per page when one decision may settle others. */
 const OPEN_REVIEW_SWEEP_LIMIT = 200;
 
+export function requireCalendlyReview(review: Doc<"bookingReviews">) {
+  if (!("deliveryId" in review)) throw new Error("Calvana reviews can’t be changed here.");
+  return review;
+}
+
 async function reviewForDelivery(
   ctx: MutationCtx,
   deliveryId: Id<"webhookDeliveries">,
 ) {
-  return await ctx.db
+  const row = await ctx.db
     .query("bookingReviews")
     .withIndex("by_deliveryId", (q) => q.eq("deliveryId", deliveryId))
     .unique();
+  return row && requireCalendlyReview(row);
 }
 
 function sameConflicts(a: IdentityConflict[], b: IdentityConflict[]) {
@@ -80,7 +86,7 @@ export async function recordAttachedReview(
     .take(KEPT_SEPARATE_LIMIT);
   const keptSeparate = keptSeparateBefore.some(
     (review) =>
-      review.deliveryId !== delivery._id &&
+      "deliveryId" in review && review.deliveryId !== delivery._id &&
       sameConflicts(review.conflicts, args.conflicts),
   );
   if (keptSeparate) {
@@ -279,7 +285,7 @@ export async function resolveBookingReview(
   log.info("pipeline.booking_review.resolved", {
     tenantId: review.tenantId,
     reviewId: review._id,
-    deliveryId: review.deliveryId,
+    deliveryId: "deliveryId" in review ? review.deliveryId : undefined,
     kind: review.kind,
     resolution,
   });
@@ -303,7 +309,7 @@ export async function reviewPeople(
   for (const leadId of named) {
     const lead = await ctx.db.get("leads", leadId);
     const current = lead && (await followMergeChain(ctx, lead));
-    if (current) people.add(current._id);
+    if (lead?.tenantId === review.tenantId && current?.tenantId === review.tenantId) people.add(current._id);
     else complete = false;
   }
   return { people, complete };
@@ -332,7 +338,7 @@ export async function retryMergedHold(
   review: Doc<"bookingReviews">,
   userId: Id<"users">,
 ) {
-  if (review.kind !== "held") return;
+  if (!("deliveryId" in review) || review.kind !== "held") return;
   const delivery = await ctx.db.get("webhookDeliveries", review.deliveryId);
   if (delivery?.status !== "blocked") return;
   if (!(await ctx.db.get("rawWebhookEvents", delivery.rawEventId))) return;
@@ -372,6 +378,9 @@ export async function closeMergedReviews(
   const page = await openReviewsPage(ctx, tenantId, cursor);
   let closed = 0;
   for (const review of page.page) {
+    // A merge can settle a conflict on an attached Calvana call. It cannot
+    // settle a held receipt or answer a phone-only identity check.
+    if ("calvanaReceiptId" in review && review.kind !== "attached") continue;
     if (!(await reviewIsOnePerson(ctx, review))) continue;
     await resolveBookingReview(ctx, review, userId, "merged");
     await retryMergedHold(ctx, review, userId);
@@ -410,6 +419,7 @@ export async function closeKeptSeparateSiblings(
   userId: Id<"users">,
   cursor: string | null = null,
 ) {
+  if (!("deliveryId" in decided)) return 0;
   const keyOf = async (review: Doc<"bookingReviews">) => {
     const { people, complete } = await reviewPeople(ctx, review);
     return complete && people.size > 1 ? [...people].sort().join(",") : null;
@@ -419,7 +429,7 @@ export async function closeKeptSeparateSiblings(
   const page = await openReviewsPage(ctx, decided.tenantId, cursor);
   let closed = 0;
   for (const review of page.page) {
-    if (review._id === decided._id || review.kind !== "attached") continue;
+    if (!("deliveryId" in review) || review._id === decided._id || review.kind !== "attached") continue;
     if ((await keyOf(review)) !== decidedKey) continue;
     await resolveBookingReview(ctx, review, userId, "kept_separate");
     closed++;
