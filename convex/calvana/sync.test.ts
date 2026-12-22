@@ -1,9 +1,10 @@
+import migrationsTest from "@convex-dev/migrations/test";
 import { createHmac } from "node:crypto";
 import { getFunctionName } from "convex/server";
 import { ConvexError } from "convex/values";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { businessDateForInstant, businessDayRange } from "../../lib/businessDay";
-import { bookingHarness, qualifiedLifecycle, testLeadGenTeam } from "../../tests/bookingHarness";
+import { bookingHarness, bookingPayload, qualifiedLifecycle, testLeadGenTeam } from "../../tests/bookingHarness";
 import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
@@ -18,6 +19,8 @@ import { getTenantBusinessDay } from "../lib/tenantBusinessDay";
 import { bookedProgramPatch } from "../pipeline/bookedProgram";
 import { reconcileBookingFact, recordBookingFact } from "../pipeline/bookingFacts";
 import { recordInsertedBooking, syncLeadFromBooking } from "../pipeline/inviteeCreated";
+import { deliveryMetadata } from "../pipeline/receipts";
+import { earlierContactDispute } from "./contactOrder";
 import { insertMeetingAggregate } from "../reporting/writeHooks";
 import { expireStaleSlackOpportunity } from "../slack/staleExpiry";
 import { CatalogReservations, request, seal } from "./api";
@@ -115,6 +118,7 @@ afterEach(() => {
 
 async function fixture(leadGenTeam = false) {
   const { t, tenantId, admin, closer } = await bookingHarness({ transactionLimits: true, leadGenTeam });
+  migrationsTest.register(t);
   const scope = { tenantId, workspaceId };
   const [key, secret, routeHash] = await Promise.all([
     seal(scope, "key", apiKey),
@@ -2852,7 +2856,9 @@ it.each([
     },
     matches: expect.arrayContaining(matches.map((match) => ({ ...match, calls: [] }))),
   });
-  if (unavailable) expect(info.contactEvidence?.issues).toEqual([expect.stringMatching(unavailable)]);
+  if (unavailable) expect(info.contactEvidence?.issues).toEqual([
+    expect.stringMatching(unavailable), expect.stringMatching(/couldn.t verify.*earlier.*booking/i),
+  ]);
   expect(info.matches).toHaveLength(matches.length);
   expect.soft(info.instagram).toBe(hidden ? undefined : handle);
   expect(JSON.stringify(info)).not.toContain("@another_person");
@@ -2890,6 +2896,168 @@ it.each([
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(await recoveryState(h)).toEqual(before);
   }
+});
+
+it.each([
+  { booking: "an earlier Calvana invitation with the same Instagram", provider: "calvana", match: "handle",
+    issue: /earlier Calvana booking/i },
+  { booking: "an earlier Calvana invitation with the Instagram owner's email", provider: "calvana", match: "owner",
+    issue: /earlier Calvana booking/i },
+  { booking: "an earlier Calvana invitation without an optional handle", provider: "calvana", match: "blank" },
+  { booking: "an earlier Calvana invitation after clearing the mapped question", provider: "calvana", match: "cleared",
+    issue: /couldn.t verify.*earlier.*booking/i },
+  { booking: "an earlier Calvana invitation without its original answers", provider: "calvana", match: "handle",
+    missingBody: true, issue: /couldn.t verify.*earlier.*booking/i },
+  { booking: "a later Calvana invitation with the same Instagram", provider: "calvana", match: "handle", later: true },
+  { booking: "an unrelated earlier Calvana invitation", provider: "calvana", match: "neither" },
+  { booking: "an earlier blocked Calendly invitation with the Instagram owner's email", provider: "calendly",
+    status: "blocked", issue: /earlier Calendly booking/i },
+  { booking: "an earlier Calendly invitation linked only by an inferred handle", provider: "calendly",
+    status: "blocked", weak: "inferred", issue: /couldn.t verify.*earlier.*booking/i },
+  { booking: "an earlier Calendly invitation pointing at a polluted profile", provider: "calendly",
+    status: "blocked", weak: "polluted", issue: /couldn.t verify.*earlier.*booking/i },
+  { booking: "an earlier failed Calendly invitation with the same phone", provider: "calendly",
+    status: "failed", issue: /earlier Calendly booking/i },
+  { booking: "an earlier unprocessed Calendly invitation without a receipt", provider: "calendly",
+    status: "orphan", issue: /couldn.t verify.*earlier.*booking/i },
+] as const)("explains booking order during contact review for $booking", async (scenario) => {
+  const h = await fixture();
+  const intake = await withInstagramForm(h);
+  const conn = (await h.connection())!;
+  const [form] = conn.catalog.forms;
+  const questions = [
+    ...form.questions,
+    { id: "qst_email", text: "Email", type: "email", contact: "email", required: true, options: [] },
+    { id: "qst_phone", text: "Phone", type: "phone", contact: "none", required: true, options: [] },
+  ];
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+    catalog: { ...conn.catalog, forms: [{ ...form, questions }] },
+  }));
+  const ownerEmail = "instagram-owner@example.org";
+  const phone = "+12025551000";
+  const otherEmail = "earlier@example.org";
+  const otherPhone = "+12025552000";
+  const otherHandle = "earlier_private_profile";
+  await seedPerson(h, booking.prospect.email, "Submitted email owner");
+  const owner = await seedPerson(h, ownerEmail, "Instagram owner", handle);
+  const fetch = stubCalvana(() => { throw new Error("Unexpected network request"); });
+
+  function submission(key: string, at: number, email: string, phone: string, instagram: string) {
+    return {
+      ...linkedHistoryBooking(),
+      id: "bkg_" + key,
+      created_at: iso(at), booked_at: iso(at), updated_at: iso(at),
+      prospect: { id: "pro_" + key, email, phone },
+      form: intake.form, submission_id: "sub_" + key,
+      answers: questions.map(({ id, text, type }) => {
+        const value = type === "email" ? email : type === "phone" ? phone : "@" + instagram;
+        return { question_id: id, question_text: text, type, value, text: value, truncated: false };
+      }),
+    };
+  }
+
+  const bookedAt = now + 2_000;
+  vi.setSystemTime(bookedAt);
+  const original = submission("order_review", bookedAt, booking.prospect.email, phone, handle);
+  await h.receive(bookingHistoryEvent(4, "booking.created", original, null));
+  const [{ _id: id }] = (await h.state()).receipts;
+  await h.process(id);
+  expect((await h.state()).receipts).toMatchObject([{
+    _id: id, state: "held", reason: "The submitted identifiers match different people.",
+  }]);
+
+  // Receive the competing invitation after the hold. Its booking time still controls order.
+  const receivedAt = now + 4_000;
+  const earlierAt = now + 1_000;
+  vi.setSystemTime(receivedAt);
+  const privateValues = [
+    original.id, original.prospect.id, original.submission_id, original.prospect.email,
+    phone, ownerEmail, handle, otherEmail, otherPhone, otherHandle,
+  ];
+  if (scenario.provider === "calvana") {
+    await seedPerson(h, otherEmail, "Earlier email owner");
+    await seedPerson(h, "other-handle-owner@example.org", "Earlier Instagram owner", otherHandle);
+    const at = "later" in scenario ? now + 3_000 : earlierAt;
+    const other = submission("order_contender", at, scenario.match === "owner" ? ownerEmail : otherEmail,
+      otherPhone, scenario.match === "handle" || scenario.match === "cleared" ? handle : otherHandle);
+    if (scenario.match === "blank") other.answers = other.answers.filter(a => a.question_id !== "qst_handle");
+    if (scenario.match === "cleared") {
+      await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+        approvedAt: receivedAt, mappings: { ...conn.mappings!, forms: conn.mappings!.forms.map(
+          f => ({ ...f, handleQuestion: undefined })) },
+      }));
+    }
+    await h.receive(bookingHistoryEvent(5, "booking.created", other, null));
+    expect((await h.state()).receipts[1]).toMatchObject({
+      subjectId: other.id, state: "pending", occurredAt: at, receivedAt,
+    });
+    if ("missingBody" in scenario) {
+      const previous = (await h.state()).receipts[1];
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", previous._id, { body: undefined }));
+    }
+    privateValues.push(other.id, other.prospect.id, other.submission_id);
+  } else {
+    const status = scenario.status;
+    const invitee = bookingPayload("order-review-predecessor", status === "blocked" ? ownerEmail : otherEmail);
+    const textReminderNumber = status === "failed" ? "+1 (202) 555-1000" : otherPhone;
+    const eventType = "invitee.created";
+    await h.t.run(async ({ db }) => {
+      const raw = {
+        tenantId: h.tenantId, calendlyEventUri: invitee.uri, eventType, receivedAt, processed: false,
+        payload: JSON.stringify({
+          event: eventType, created_at: iso(earlierAt),
+          payload: { ...invitee, created_at: iso(earlierAt), text_reminder_number: textReminderNumber },
+        }),
+      };
+      const { key, eventUri, occurredAt } = await deliveryMetadata(raw);
+      const rawEventId = await db.insert("rawWebhookEvents", raw);
+      if ("weak" in scenario) {
+        if (scenario.weak === "inferred") {
+          const ig = await db.query("leadIdentifiers").withIndex("by_tenantId_and_type_and_value", q =>
+            q.eq("tenantId", h.tenantId).eq("type", "instagram").eq("value", handle)).unique();
+          await db.patch("leadIdentifiers", ig!._id, { confidence: "inferred", source: "calendly_booking" });
+        } else {
+          await db.insert("leadIdentifiers", { tenantId: h.tenantId, leadId: owner, type: "phone",
+            value: "000000", rawValue: "000000", confidence: "verified", source: "calendly_booking", createdAt: now });
+        }
+      }
+      if (status === "orphan") return;
+      await db.patch("rawWebhookEvents", rawEventId, { occurredAt });
+      await db.insert("webhookDeliveries", {
+        tenantId: h.tenantId, key, eventType, eventUri, inviteeUri: invitee.uri,
+        rawEventId, occurredAt, receivedAt, status, generation: 0,
+        reason: status === "blocked" ? "legacy_delivery_requires_review" : "processing_failed",
+      });
+    });
+    if ("weak" in scenario) {
+      // With the order reversed, the normal writer must still wait on a
+      // possible link. The admin view needs stronger proof to claim one.
+      const waiting = await h.t.run(async ctx => {
+        const later = (await ctx.db.query("webhookDeliveries").unique())!;
+        return earlierContactDispute(ctx, { ...later, occurredAt: receivedAt }, { email: ownerEmail });
+      });
+      expect(waiting).toBe(true);
+    }
+    privateValues.push(invitee.uri, invitee.scheduled_event.uri, invitee.name, textReminderNumber);
+  }
+
+  const before = await legacyCancellationState(h);
+  const details = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(details).toMatchObject({
+    reviewPerson: false,
+    contactEvidence: {
+      email: true, phone: true, instagram: scenario.provider !== "calvana" || scenario.match !== "cleared",
+      issues: "issue" in scenario && scenario.issue ? [expect.stringMatching(scenario.issue)] : [],
+    },
+  });
+  const issues = details.contactEvidence!.issues.join(" ").toLowerCase();
+  for (const { _id, eventId } of before.receipts) privateValues.push(_id, eventId);
+  for (const { _id, key } of before.deliveries) privateValues.push(_id, key);
+  for (const { _id } of before.rawEvents) privateValues.push(_id);
+  for (const { _id, fullName } of before.leads) privateValues.push(_id, ...(fullName ? [fullName] : []));
+  for (const value of privateValues) expect(issues).not.toContain(value.toLowerCase());
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await legacyCancellationState(h)).toEqual(before);
 });
 
 it("explains the held earlier form and waiting booked form without suggesting identity links", async () => {
@@ -2986,6 +3154,17 @@ it("explains the held earlier form and waiting booked form without suggesting id
   expect(fetch).not.toHaveBeenCalled();
   expect(await recoveryState(h)).toEqual(before);
 
+  // A blocked form update must not mask order evidence from the original creation.
+  const earlier = { ...remote, id: "bkg_prior_shared", submission_id: "sub_prior_shared",
+    prospect: { ...prospect, id: "pro_prior_shared" }, booked_at: iso(now - 1_000) };
+  await h.receive(bookingHistoryEvent(6, "booking.created", earlier, null));
+  const overlap = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(overlap.contactEvidence?.issues).toEqual(expect.arrayContaining([
+    expect.stringMatching(/earlier form.*phone/i), expect.stringMatching(/earlier Calvana booking/i),
+  ]));
+  const prior = (await h.state()).receipts.find(r => r.subjectId === earlier.id)!;
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", prior._id, { state: "ignored", body: undefined }));
+
   const heldForm = before.receipts[0];
   const bookedForm = before.receipts[3];
   await h.t.run(({ db }) => db.patch("calvanaReceipts", heldForm._id, { body: bookedForm.body }));
@@ -3069,7 +3248,8 @@ it("explains the held earlier form and waiting booked form without suggesting id
 
   const deleted = await h.admin.action(api.calvana.appointmentReview.details, { id });
   expect(deleted.contactEvidence).toEqual({
-    email: false, phone: false, instagram: false, issues: [expect.stringMatching(/form submission was deleted/i)],
+    email: false, phone: false, instagram: false,
+    issues: [expect.stringMatching(/form submission was deleted/i), expect.stringMatching(/couldn.t verify.*earlier.*booking/i)],
   });
   expect(deleted.instagram).toBeUndefined();
   expect(deleted.matches).toEqual(info.matches);

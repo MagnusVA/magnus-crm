@@ -11,6 +11,7 @@ import { requireIdentity } from "../requireIdentity";
 import { sha256Hex } from "../lib/secretBox";
 import { open, providerError, request } from "./api";
 import { submissionMismatch } from "./bookings";
+import { earlierBookingIssue } from "./contactOrder";
 import { contactAnswers, contactHold, heldFormMismatch, originalHandleQuestion } from "./contactAnswers";
 import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaBooking } from "./events";
 import { objectState, originalNeedsReview } from "./inbox";
@@ -271,6 +272,8 @@ async function context(ctx: QueryCtx, args: ObjectType<typeof check>) {
       }
     } else if (!unavailable && (submission?.leadId || prospect?.leadId))
       issues.push("Check the existing CRM links before deciding who booked this call.");
+    const order = await earlierBookingIssue(ctx, conn, row);
+    if (order) issues.push(order);
     contactEvidence = { ...answers, issues };
     links = unavailable ? {} : { submission: submission?.leadId, prospect: prospect?.leadId };
   }

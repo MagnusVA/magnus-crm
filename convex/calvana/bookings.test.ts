@@ -6736,6 +6736,52 @@ it.each([
 });
 
 it.each([
+  { shared: "instagram", email: calvanaDisputeHandleEmail },
+  { shared: "instagram", email: "other-handle-owner@example.org" },
+  { shared: "instagram", email: "email-alias@example.org" },
+  { shared: "instagram", email: "canonical-owner@example.org" },
+  { shared: "email", email: calvanaDisputeHandleEmail },
+] as const)(
+  "waits for an earlier Calvana booking with a shared $shared before booking $email", async ({ shared, email }) => {
+    const h = await calvanaContactDisputeHarness();
+    await h.seedContact(calvanaDisputeHandleEmail, "First owner", { withHandle: true });
+    const { leadId } = await h.seedContact("other-handle-owner@example.org", "Second owner");
+    if (email === "email-alias@example.org" || email === "canonical-owner@example.org") {
+      await h.t.run(async ({ db }) => {
+        const owner = await db.query("leads").withIndex("by_tenantId_and_email", q =>
+          q.eq("tenantId", h.tenantId).eq("email", booking.prospect.email)).unique();
+        await db.insert("leadIdentifiers", {
+          tenantId: h.tenantId, leadId: owner!._id, type: "email", value: email, rawValue: email,
+          source: "manual_entry", confidence: "verified", createdAt: Date.now(),
+        });
+        if (email === "canonical-owner@example.org") {
+          await db.patch("leads", owner!._id, { email });
+          await db.insert("leadIdentifiers", {
+            tenantId: h.tenantId, leadId: owner!._id, type: "phone", value: "000000", rawValue: "000000",
+            source: "manual_entry", confidence: "verified", createdAt: Date.now(),
+          });
+        }
+      });
+    }
+    vi.setSystemTime(now + 1_000);
+    await h.holdCalvanaDispute({ withHandle: true });
+    await h.t.run(({ db }) => db.insert("leadIdentifiers", {
+      tenantId: h.tenantId, leadId, type: shared,
+      value: shared === "instagram" ? "contact.order" : booking.prospect.email,
+      rawValue: shared === "instagram" ? "@Contact.Order" : booking.prospect.email,
+      source: "manual_entry", confidence: "verified", createdAt: Date.now(),
+    }));
+    await h.switchToCalendly();
+    vi.setSystemTime(now + 5_000);
+    const { rawEvent, calendlyReceipt } = await h.receiveCalendly(email, 3_000);
+    const before = await h.state();
+    await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId: rawEvent._id });
+    expect(await calendlyReceipt()).toMatchObject({ status: "blocked", reason: "waiting_for_calvana_contact_review" });
+    expect(await h.state()).toEqual(before);
+  },
+);
+
+it.each([
   { overlap: "the submitted phone", withHandle: false },
   { overlap: "the Instagram owner's current email", withHandle: true },
 ] as const)("keeps both Calendly answers locked when an earlier Calvana dispute shares $overlap", async ({ withHandle }) => {
