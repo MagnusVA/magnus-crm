@@ -35,6 +35,7 @@ const app = defineApp({
     CALVANA_TRANSFER_RECOVERY_DISABLED: v.optional(v.string()),
     CALVANA_TRANSFER_IMPORTS_DISABLED: v.optional(v.string()),
     CALVANA_QUALIFIED_IMPORT_REVIEW_DISABLED: v.optional(v.string()),
+    CALVANA_JOINED_MOVE_REVIEW_DISABLED: v.optional(v.string()),
     // The app's webhook secret from Fathom's app page (whsec_…). Fathom's API
     // docs only describe a secret per webhook; this one is used when a new
     // webhook comes back without its own, and to verify deliveries it signs.

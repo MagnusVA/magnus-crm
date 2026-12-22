@@ -362,7 +362,18 @@ export const calvanaTables = {
       key: v.string(),
       anchor: v.number(),
       through: v.number(),
-      effect: v.union(v.literal("cancel"), v.literal("attendance"), v.literal("move"), v.literal("cancelOnly")),
+      effect: v.union(v.literal("cancel"), v.literal("attendance"), v.literal("move"), v.literal("cancelOnly"),
+        v.literal("moveAttendance")),
+      // Keep the approved slots and event times available after a later change or provider outage.
+      joined: v.optional(v.object({
+        middle: v.id("meetings"),
+        expiresAt: v.number(),
+        times: v.object({
+          originalAt: v.number(), middleAt: v.number(), finalAt: v.number(),
+          firstMovedAt: v.number(), middleJoinedAt: v.number(), secondMovedAt: v.number(),
+          hostJoinedAt: v.number(), prospectJoinedAt: v.number(), recordedAt: v.number(),
+        }),
+      })),
       // The appointment kept at review time. Later moves have their own history.
       siblingAt: v.optional(v.number()),
       original: v.id("meetings"),
