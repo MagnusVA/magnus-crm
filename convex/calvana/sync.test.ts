@@ -3704,15 +3704,52 @@ type LinkedContactAnswerVariant = "submitted value" | "displayed value" | "case 
   "misleading second contact" | "unanswered required contact" | "campaign" | "channel" |
   "booked host cancellation" | "different move actor" | "outcome before import" | "outcome at import";
 
-async function heldLiveCopyFixture(reapprove = true) {
+type HeldLiveCopyVariant = "standard" | "tracked" | "new contact";
+const trackedCopyQuestion = {
+  id: "qst_booking_goal", text: "What would you like help with?", type: "text", required: true, options: [], contact: "",
+};
+const trackedCopyAnswer = "Build a consistent training schedule";
+
+async function heldLiveCopyFixture(reapprove = true, variant: HeldLiveCopyVariant = "standard") {
   vi.setSystemTime(now - 5 * 60_000);
   const h = await fixture();
-  const mappings = (await h.connection())!.mappings!;
+  const intake = variant !== "standard" ? await withInstagramForm(h) : undefined;
+  const registry = intake && await h.t.run((ctx) => seedCampaignRegistry(ctx, h, true));
+  const { catalog, mappings: savedMappings } = (await h.connection())!;
+  const mappings = registry ? {
+    ...savedMappings!,
+    forms: savedMappings!.forms.map((form) => ({ ...form, shared: false, teamIds: [registry.sourceTeamId] })),
+  } : savedMappings!;
+  if (variant === "tracked") {
+    // Independent contact evidence predates the real booking.
+    await h.t.run(ctx => resolveLeadIdentity(ctx, {
+      tenantId: h.tenantId, email: booking.prospect.email, phone: "+12025550000", fullName: "Ada Guest",
+      socialHandle: { platform: "instagram", handle }, identifierSource: "manual_entry",
+      createIdentifiers: true, createdAt: Date.now(), initialLifecycle: { stage: "qualified", at: Date.now() },
+    }));
+  }
+  if (intake) {
+    await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+      catalog: { ...catalog, forms: catalog.forms.map((form) =>
+        ({ ...form, questions: [...form.questions, trackedCopyQuestion] })) },
+    }));
+  }
   await saveHistorySetup(h, mappings, 0);
 
   const bookedAt = iso(now - 4 * 60_000);
-  const original = { ...linkedHistoryBooking(), booked_at: bookedAt, created_at: bookedAt, updated_at: bookedAt,
-    url_params: {} };
+  const original = {
+    ...linkedHistoryBooking(), booked_at: bookedAt, created_at: bookedAt, updated_at: bookedAt,
+    url_params: {},
+    ...(intake && {
+      form: { ...intake.form, name: "Intake" }, submission_id: "sub_tracked_live_copy",
+      url_params: reviewedCampaignParams,
+      answers: [
+        ...intake.answers.map((answer) => ({ ...answer, text: answer.value, truncated: false })),
+        { question_id: trackedCopyQuestion.id, question_text: trackedCopyQuestion.text, type: trackedCopyQuestion.type,
+          value: trackedCopyAnswer, text: trackedCopyAnswer, truncated: false },
+      ],
+    }),
+  };
   const ready = { ...original, updated_at: iso(now - 3 * 60_000), conferencing: { provider: "zoom", status: "ready" } };
   const confirmedAt = iso(now - 2 * 60_000);
   const current = { ...ready, updated_at: confirmedAt,
@@ -3722,8 +3759,10 @@ async function heldLiveCopyFixture(reapprove = true) {
   const confirmed = bookingHistoryEvent(7, "booking.confirmed", current, { confirmation: ready.confirmation });
   const events = [created, updated, confirmed];
 
-  vi.setSystemTime(now - 60_000);
-  await observeBooking(h, current);
+  const tracked = variant !== "standard";
+  vi.setSystemTime(now - (tracked ? 210_000 : 60_000));
+  const snapshot = tracked ? original : current;
+  await observeBooking(h, snapshot);
   const unlinked = await h.state();
   expect(unlinked.objects).toEqual([]);
   expect(unlinked.meetings).toEqual([]);
@@ -3734,7 +3773,7 @@ async function heldLiveCopyFixture(reapprove = true) {
     proposal: { requiresOwner: false, after: Date.parse(current.start_at), afterHost: "Closer", status: "scheduled",
       attendance: "upcoming" } });
   expect(copy.proposal?.fromId).toBeUndefined();
-  expect(copy.snapshotHash).toBe(await snapshotHash(parseCalvanaBooking(current)));
+  expect(copy.snapshotHash).toBe(await snapshotHash(parseCalvanaBooking(snapshot)));
   expect(copy.bindingHash).toMatch(/^[a-f0-9]{64}$/);
 
   // The saved mapping remains usable, but its new approval has a different binding.
@@ -3771,10 +3810,298 @@ async function heldLiveCopyFixture(reapprove = true) {
   expect(before.receipts.slice(1)).toMatchObject(events.map((delivery, index) => ({ eventId: delivery.id,
     revision: delivery.revision, state: "applied", fromLog: index === 0, meetingId: meeting._id })));
   expect(before.receipts.every(({ body }) => body === undefined)).toBe(true);
-  const lookup = (reviewLinkedHistory = true, reviewLinkedChanges = true) =>
-    h.admin.action(api.calvana.bookingCheck.lookup, { id: current.id, reviewLinkedHistory, reviewLinkedChanges });
-  return { h, current, events, before, lookup };
+  const lookup = (reviewLinkedHistory = true, reviewLinkedChanges = true, reviewHeldImport = false) =>
+    h.admin.action(api.calvana.bookingCheck.lookup, { id: current.id, reviewLinkedHistory, reviewLinkedChanges, reviewHeldImport });
+  return { h, current, events, before, lookup, registry };
 }
+
+async function retirementState(h: Fixture) {
+  return {
+    ...await recoveryState(h),
+    connection: await h.connection(),
+    jobs: await h.t.run(({ db }) => db.system.query("_scheduled_functions").take(100)),
+  };
+}
+
+async function previewLiveCopyRetirement(variant: HeldLiveCopyVariant = "standard") {
+  const f = await heldLiveCopyFixture(true, variant);
+  await f.h.t.run(({ db }) => db.insert("users", { tenantId: f.h.tenantId, workosUserId: "other_copy_admin",
+    role: "tenant_admin", email: "other-copy-admin@example.org", isActive: true }));
+  const other = f.h.t.withIdentity({ subject: "other_copy_admin", org_id: "org_test" });
+  const before = await retirementState(f.h);
+  const fetch = stubCalvana(historyResponses(f.current, f.events));
+  const checked = await f.lookup(true, true, true);
+  expect(checked.retirement?.key).toMatch(/^[a-f0-9]{64}$/);
+  expect(await retirementState(f.h)).toStrictEqual(before);
+  const approval = { id: f.current.id, key: checked.retirement!.key };
+  const retire = (key = approval.key) => f.h.admin.action(api.calvana.bookingCheck.retireImport,
+    { id: approval.id, key });
+  return { ...f, before, checked, approval, retire, fetch, other };
+}
+
+it("retires just the obsolete import and continues processing the live booking", async () => {
+  const { h, current, events, before, lookup, checked, approval, retire, fetch, other } = await previewLiveCopyRetirement();
+  const [copy, creation] = before.receipts;
+  const [meeting] = before.meetings;
+  expect(checked.recovery ?? checked.cancellation ?? checked.reconciliation).toBeUndefined();
+  expect(JSON.stringify([checked.retirement, checked.history.eventCheck])).toMatch(/earlier values cannot be compared/i);
+  expect((await lookup(true, true)).retirement).toBeUndefined();
+  expect(before.deals[0]).toMatchObject({ leadId: before.leads[0]._id, assignedCloserId: h.closerId });
+  expect(before.credits).toContainEqual(expect.objectContaining({
+    meetingId: meeting._id, source: { kind: "booking_closer", userId: h.closerId },
+  }));
+  fetch.mockClear();
+  const reviewedAt = now + 1_000;
+  vi.setSystemTime(reviewedAt);
+  await expect(retire()).resolves.toMatchObject({ applied: true });
+  const reads = fetch.mock.calls.map(([request]) => {
+    const url = new URL(request);
+    return [url.pathname, url.searchParams.get("cursor")];
+  });
+  expect(reads.slice(-3)).toEqual([
+    ["/v1/events", null], ["/v1/bookings/" + current.id, null], ["/v1/events", "history-end"],
+  ]);
+
+  const after = await retirementState(h);
+  const [retired, ...applied] = after.receipts;
+  const { importReview, reason, ...kept } = retired;
+  const { reason: priorReason, ...original } = copy;
+  expect([undefined, priorReason]).toContain(reason);
+  expect(importReview).toMatchObject({ key: approval.key });
+  expect(JSON.stringify(importReview)).not.toMatch(/@example|bkg_|evt_|utm_|prospect|answers|payload/i);
+  expect(kept).toStrictEqual({
+    ...original, state: "ignored", coveredBy: creation._id, reviewedBy: h.adminId, reviewedAt,
+  });
+  expect({ ...after, receipts: [copy, ...applied] }).toStrictEqual(before);
+
+  const visible = await lookup(true, true, true);
+  expect(visible.retirement).toBeUndefined();
+  expect(visible.history).toMatchObject({ held: 0, pending: 0, applied: 3, appliedRevision: 7, observedRevision: 7 });
+  expect(visible.history.receipts).toContainEqual(expect.objectContaining({
+    id: copy._id, state: "ignored", revision: -1, coveredBy: creation._id,
+  }));
+  expect(JSON.stringify(visible)).not.toMatch(/importReview|snapshotHash|bindingHash/);
+  expect(JSON.stringify(visible)).not.toContain(approval.key);
+  const offline = stubCalvana(() => Response.json({}, { status: 503 }));
+  const readback = { revision: 7, through: 7, reviewedAt };
+  expect(visible.history.retiredImport).toStrictEqual(readback);
+  await expect(h.admin.query(api.calvana.bookingCheck.retiredImportResult, { id: current.id })).resolves.toStrictEqual(readback);
+  await expect(h.closer.query(api.calvana.bookingCheck.retiredImportResult, { id: current.id })).rejects.toThrow();
+  await expect(retire()).resolves.toMatchObject({ applied: true });
+  expect(offline).not.toHaveBeenCalled();
+  const differentKey = (approval.key.startsWith("0") ? "1" : "0") + approval.key.slice(1);
+  await expect(retire(differentKey)).resolves.toMatchObject({ applied: false });
+  await expect(other.action(api.calvana.bookingCheck.retireImport, approval)).resolves.toMatchObject({ applied: false });
+  expect(await retirementState(h)).toStrictEqual(after);
+
+  const next = { ...current, updated_at: iso(now + 2_000),
+    confirmation: { confirmed: false, confirmed_at: null, source: null } };
+  const delivery = bookingHistoryEvent(8, "booking.unconfirmed", next, { confirmation: current.confirmation });
+  vi.setSystemTime(now + 2_000);
+  stubCalvana(historyResponses(next, [...events, delivery]));
+  await h.receive(delivery);
+  const receipt = (await h.state()).receipts.find(({ eventId }) => eventId === delivery.id)!;
+  await h.process(receipt._id);
+  const advanced = await recoveryState(h);
+  expect(advanced.receipts.slice(0, 4)).toStrictEqual(after.receipts);
+  expect(advanced.receipts[4]).toMatchObject({
+    _id: receipt._id, revision: 8, state: "applied", fromLog: false, meetingId: meeting._id,
+  });
+  expect(advanced.objects).toStrictEqual([{
+    ...after.objects[0], observed: 8, applied: 8, lastType: delivery.type, lastEventAt: Date.parse(delivery.timestamp),
+  }]);
+  expect(advanced.meetings).toStrictEqual([{
+    ...meeting, calvanaConfirmed: false, calvanaEvidence: { ...meeting.calvanaEvidence, updatedAt: now + 2_000 },
+  }]);
+  expect([advanced.leads, advanced.identifiers, advanced.deals, advanced.credits])
+    .toStrictEqual([after.leads, after.identifiers, after.deals, after.credits]);
+  const latest = await lookup(true, true, true);
+  expect(latest.retirement).toBeUndefined();
+  expect(latest.history).toMatchObject({ held: 0, applied: 4, observedRevision: 8, appliedRevision: 8,
+    retiredImport: readback });
+  await expect(retire()).resolves.toMatchObject({ applied: true });
+  expect(await recoveryState(h)).toStrictEqual(advanced);
+});
+
+it("keeps a copy on hold when the booking created its own Instagram evidence", async () => {
+  const { h, lookup, current, events, before } = await heldLiveCopyFixture(true, "new contact");
+  stubCalvana(historyResponses(current, events));
+  const preview = await lookup(true, true, true);
+  expect(preview.retirement).toBeUndefined();
+  expect(preview.warnings).toContain("Magnus recorded the handle after this call was booked.");
+  expect(await recoveryState(h)).toStrictEqual(before);
+});
+
+it.each(["same booking", "single-use request", "unconfirmed creation", "roster pending", "event replay"] as const)(
+  "rechecks %s evidence before closing an import proposal", async problem => {
+    const { h, before, lookup, current, retire } = await previewLiveCopyRetirement();
+    await h.t.run(async ({ db }) => {
+      if (problem === "roster pending") {
+        await db.patch("calvanaConnections", h.connectionId, {
+          rosterPending: { calendarIds: [current.calendar.id], attempts: 1, previousCheckedAt: now - 60_000, observedAt: now },
+        });
+      } else if (problem === "event replay") {
+        await db.patch("calvanaReceipts", before.receipts[1]._id, { replayedDigest: "different" });
+      } else {
+        await db.insert("bookingCommands", {
+          tenantId: h.tenantId, userId: h.adminId, requestId: "busy", key: "pending", fingerprint: "request",
+          version: 2, provider: "calvana", generation: 1, state: problem === "single-use request" ? "sent" : "uncertain",
+          operation: problem === "same booking" ? "reschedule" : "create",
+          lock: problem === "single-use request" ? "single-use:" + before.deals[0]._id : undefined,
+          providerBookingId: problem === "same booking" ? current.id : undefined, createdAt: now, updatedAt: now,
+        });
+      }
+    });
+    const changed = await retirementState(h);
+    expect((await lookup(true, true, true)).retirement).toBeUndefined();
+    await expect(retire()).resolves.toMatchObject({ applied: false });
+    expect(await retirementState(h)).toStrictEqual(changed);
+  },
+);
+
+it.each(["unknown creation", "log video", "log confirmation", "evidence clock"] as const)(
+  "requires the applied delivery evidence for import retirement (%s)", async problem => {
+    const { h, current, events, before, lookup } = await heldLiveCopyFixture();
+    const [, original, video, confirmation] = before.receipts;
+    const [meeting] = before.meetings;
+    await h.t.run(async ({ db }) => {
+      if (problem === "evidence clock") await db.patch("meetings", meeting._id, {
+        calvanaEvidence: { ...meeting.calvanaEvidence!, updatedAt: confirmation.receivedAt + 1 },
+      });
+      else if (problem === "unknown creation") await db.patch("calvanaReceipts", original._id, { fromLog: undefined });
+      else await db.patch("calvanaReceipts", (problem === "log video" ? video : confirmation)._id, { fromLog: true });
+    });
+    const changed = await retirementState(h);
+    stubCalvana(historyResponses(current, events));
+    const checked = await lookup(true, true, true);
+    expect(checked.retirement).toBeUndefined();
+    expect(checked.history.eventCheck?.message).toMatch(/delivery|evidence/);
+    expect(await retirementState(h)).toStrictEqual(changed);
+  },
+);
+
+it("retires the tracked copy captured at creation and preserves the original answers and credit", async () => {
+  const { h, current, before, checked, retire, registry } = await previewLiveCopyRetirement("tracked");
+  const [copy, creation, ...later] = before.receipts;
+  const [meeting] = before.meetings;
+  const [lead] = before.leads;
+  expect(checked.history.eventCheck?.changes).toContain("The saved booking fields, including the update time, match revision 5.");
+  expect(checked.history.eventCheck?.changes).toContain("The copy matches an earlier approved setup with no booking linked at capture.");
+  expect(lead).toMatchObject({ email: current.prospect.email, phone: current.prospect.phone });
+  expect(before.identifiers).toContainEqual(expect.objectContaining({ leadId: lead._id, type: "instagram", value: handle }));
+  expect(before.responses).toMatchObject(current.answers.map((answer) => ({
+    meetingId: meeting._id, opportunityId: meeting.opportunityId, leadId: lead._id,
+    questionLabelSnapshot: answer.question_text, answerText: answer.text,
+  })));
+  expect(meeting).toMatchObject({ attributionResolution: "mapped", utmParams: reviewedCampaignParams });
+  expect(before.credits).toMatchObject([
+    { meetingId: meeting._id, role: "dm_team", teamId: registry!.sourceTeamId, source: { kind: "booking_utm" } },
+    { meetingId: meeting._id, role: "dm_closer", teamMemberId: expect.any(String),
+      source: { kind: "booking_utm", dmCloserId: registry!.mediumId } },
+    { meetingId: meeting._id, role: "closer", teamMemberId: registry!.teamMemberId,
+      source: { kind: "booking_closer", userId: h.closerId } },
+  ]);
+  await expect(retire()).resolves.toMatchObject({ applied: true });
+  const after = await retirementState(h);
+  expect(after.receipts).toMatchObject([
+    { _id: copy._id, state: "ignored", coveredBy: creation._id, reviewedBy: h.adminId, reviewedAt: now,
+      importReview: { key: checked.retirement!.key } },
+    creation, ...later,
+  ]);
+  expect({ ...after, receipts: [copy, ...after.receipts.slice(1)] }).toStrictEqual(before);
+});
+
+it.each(["answer text", "DM credit link"] as const)(
+  "rejects tracked copy retirement when the saved %s changes after preview", async (change) => {
+    const { h, before, lookup, retire, registry } = await previewLiveCopyRetirement("tracked");
+    await h.t.run(async ({ db }) => {
+      if (change === "answer text") {
+        const response = before.responses.find(({ questionLabelSnapshot }) => questionLabelSnapshot === trackedCopyQuestion.text)!;
+        await db.patch("meetingFormResponses", response._id, { answerText: "Changed goal" });
+      } else {
+        const credit = before.credits.find(({ role }) => role === "dm_closer")!;
+        await db.patch("dealAttributions", credit._id, { teamMemberId: registry!.teamMemberId });
+      }
+    });
+    const changed = await retirementState(h);
+    expect((await lookup(true, true, true)).retirement).toBeUndefined();
+    await expect(retire()).resolves.toMatchObject({ applied: false });
+    expect(await retirementState(h)).toStrictEqual(changed);
+  },
+);
+
+it.each(["terminal unavailable", "nonquiet tail", "copy binding changed", "proof deadline", "expired history"] as const)(
+  "preserves every row when a fresh retirement check encounters %s", async (failure) => {
+    const { h, current, events, before, retire } = await previewLiveCopyRetirement();
+    const [copy] = before.receipts;
+    const change = { ...current, updated_at: iso(now),
+      confirmation: { confirmed: false, confirmed_at: null, source: null } };
+    const newTail = bookingHistoryEvent(8, "booking.unconfirmed", change, { confirmation: current.confirmation });
+    const serve = historyResponses(current, events, { tail: failure === "nonquiet tail" ? [newTail] : [] });
+    let afterDrift: typeof before | undefined;
+    if (failure === "expired history") {
+      vi.setSystemTime(now + 31 * day);
+      await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { checkedAt: Date.now() }));
+      afterDrift = await retirementState(h);
+    }
+    stubCalvana(async url => {
+      if (failure === "terminal unavailable" && url.pathname === "/v1/bookings/" + current.id)
+        return Response.json({ message: "private terminal error" }, { status: 503 });
+      if (url.searchParams.get("cursor") === "history-end") {
+        if (failure === "copy binding changed" && !afterDrift) {
+          await h.t.run(({ db }) => db.patch("calvanaReceipts", copy._id, { bindingHash: "different" }));
+          afterDrift = await retirementState(h);
+        }
+        if (failure === "proof deadline") vi.setSystemTime(now + 10 * 60_000);
+      }
+      return serve(url);
+    });
+    const result = await retire();
+    expect(result).toMatchObject({ applied: false });
+    expect(JSON.stringify(result)).not.toContain("private terminal error");
+    if (failure === "copy binding changed") expect(afterDrift).toBeDefined();
+    expect(await retirementState(h)).toStrictEqual(afterDrift ?? before);
+  },
+);
+
+it.each(["contact", "attribution", "missing creation"] as const)(
+  "withholds retirement on incomplete or contradictory %s evidence", async (failure) => {
+    const { h, current, events, before, lookup, retire } = await previewLiveCopyRetirement();
+    const changed = failure === "contact" ? {
+      prospect: { ...current.prospect, email: "different@example.org", phone: "+12025550199" },
+    } : failure === "attribution" ? {
+      url_params: { utm_source: "private-source", utm_medium: "dm", utm_campaign: "private-campaign" },
+    } : {};
+    const log = (failure === "missing creation" ? events.slice(1) : events).map(event => ({
+      ...event, data: { ...event.data, object: { ...event.data.object, ...changed } },
+    }));
+    const terminal = { ...current, ...changed };
+    if (failure === "attribution")
+      expect(await snapshotHash(parseCalvanaBooking(terminal))).toBe(before.receipts[0].snapshotHash);
+    stubCalvana(historyResponses(terminal, log));
+    const checked = await lookup(true, true, true);
+    expect(checked.retirement).toBeUndefined();
+    expect(JSON.stringify(checked.history.eventCheck ?? {})).not.toMatch(/different@example\.org|private-source|private-campaign/);
+    await expect(retire()).resolves.toMatchObject({ applied: false });
+    expect(await retirementState(h)).toStrictEqual(before);
+  },
+);
+
+it("ties retirement to the original approver and current setup", async () => {
+  const { h, lookup, approval, retire, before: untouched, other } = await previewLiveCopyRetirement();
+  await expect(h.closer.action(api.calvana.bookingCheck.retireImport, approval)).rejects.toThrow();
+  await expect(other.action(api.calvana.bookingCheck.retireImport, approval)).resolves.toMatchObject({ applied: false });
+  expect(await retirementState(h)).toStrictEqual(untouched);
+
+  vi.setSystemTime(now + 1_000);
+  await saveHistorySetup(h, (await h.connection())!.mappings!, 2);
+  const before = await retirementState(h);
+  const fresh = await lookup(true, true, true);
+  expect(fresh.retirement?.key).toMatch(/^[a-f0-9]{64}$/);
+  expect(fresh.retirement!.key).not.toBe(approval.key);
+  await expect(retire()).resolves.toMatchObject({ applied: false });
+  expect(await retirementState(h)).toStrictEqual(before);
+});
 
 it("checks the held import projection on a call applied from live events", async () => {
   const { h, current, events, before, lookup } = await heldLiveCopyFixture();

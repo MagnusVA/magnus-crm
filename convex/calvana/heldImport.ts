@@ -79,7 +79,7 @@ export async function heldImportState(ctx: QueryCtx, conn: Connection, id: strin
   const stamp = await sha256Hex(canonical([conn._id, conn.generation, conn.approvedAt,
     ...(conn.rosterAt === undefined ? [] : [conn.rosterAt]), conn.mappings, conn.catalog,
     obj, rows, capped, calls, deal, lead._id, binding]));
-  return { stamp, capped, obj, rows, copy, creation, meeting, unique: calls.length === 1, binding };
+  return { stamp, capped, obj, rows, copy, creation, meeting, deal, lead, unique: calls.length === 1, binding };
 }
 
 const context = {
@@ -93,9 +93,11 @@ const context = {
 
 export async function compareHeldImport(
   conn: Connection, b: CalvanaBooking, raw: unknown, log: LinkedLog, state: Awaited<ReturnType<typeof heldImportState>>,
-): Promise<EventCheck> {
+) {
   const changes: string[] = [];
-  const result = (message: string) => ({ verified: false, message, changes });
+  const result = (message: string, match?: { revision: number; through: number }) => ({
+    check: { verified: false, message, changes } satisfies EventCheck, match,
+  });
   if (!state || log.stamp !== state.stamp)
     return result("The saved booking history changed during this check. Check the booking again.");
   if (state.capped) return result(historyIssue("large"));
@@ -155,5 +157,6 @@ export async function compareHeldImport(
   changes.push("The proposal details match the current catalog and the linked call’s time and host.");
   if (!original || matches.length !== 1 || (binding !== "earlier" && binding !== "current" && binding !== "roster"))
     return result("The linked call has an unresolved import proposal. The copy stays on hold.");
-  return result("The booking event already linked this call. The earlier import proposal stays on hold. No changes were made.");
+  return result("The booking event already linked this call. The earlier import proposal stays on hold. No changes were made.",
+    { revision: matches[0].revision, through: obj.applied });
 }
