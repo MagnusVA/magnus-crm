@@ -20,7 +20,7 @@ type Deal = Doc<"opportunities">;
 // Count the retained invitation bodies against the same budget as the
 // index scans, including when a person has calls on several other deals.
 const limit = 2 * 1024 * 1024;
-function reads() {
+export function invitationReads() {
   const state = createLiveReadState();
   return {
     state,
@@ -33,7 +33,7 @@ function reads() {
     },
   };
 }
-type Reads = ReturnType<typeof reads>;
+type Reads = ReturnType<typeof invitationReads>;
 
 function boundTo(call: Meeting, deal: Deal, receipt: Doc<"webhookDeliveries">) {
   // Adoption recorded only the meeting. A normal delivery records all three.
@@ -72,6 +72,45 @@ async function otherCallsAgree(ctx: QueryCtx, read: Reads, earlier: Meeting, lea
   return !read.state.capped;
 }
 
+// The status check needs an untouched invitation. An attendance record
+// doesn't change the name or phone on the original creation, though.
+export async function retainedInvitation(
+  ctx: QueryCtx, read: Reads, call: Meeting, deal: Deal, bookedAt: number, purpose: "status" | "history",
+) {
+  const { tenantId, calendlyEventUri: event, calendlyInviteeUri: invitee } = call;
+  if (deal.tenantId !== tenantId || deal._id !== call.opportunityId ||
+      !event || !invitee || !sameInvitationUris(event, invitee)) return;
+  const status = purpose === "status";
+  const cap = status ? 1 : 8;
+  const relevant = (d: Doc<"webhookDeliveries">) => status ||
+    (d.eventType !== "invitee_no_show.created" && d.eventType !== "invitee_no_show.deleted");
+  const receipts = (await read.rows(ctx.db.query("webhookDeliveries").withIndex("by_tenantId_and_eventUri", q =>
+    q.eq("tenantId", tenantId).eq("eventUri", event)), cap)).filter(relevant);
+  const recipients = (await read.rows(ctx.db.query("webhookDeliveries")
+    .withIndex("by_tenantId_and_inviteeUri_and_status", q =>
+      q.eq("tenantId", tenantId).eq("inviteeUri", invitee)), cap)).filter(relevant);
+  const [receipt] = receipts;
+  // Adopted meetings used processing time instead of the webhook clock.
+  if (read.state.capped || receipts.length !== 1 || recipients.length !== 1 ||
+      receipt._id !== recipients[0]._id || !boundTo(call, deal, receipt) ||
+      !Number.isFinite(receipt.occurredAt) || receipt.occurredAt >= bookedAt || receipt.occurredAt > call.createdAt ||
+      (receipt.generation !== 0 && receipt.occurredAt !== call.createdAt)) return;
+  // Legacy payloads can be indexed by the event itself or any nested invitee.
+  const bodies = [];
+  const types = ["invitee.created", "invitee.canceled"];
+  if (status) types.push("invitee_no_show.created", "invitee_no_show.deleted");
+  for (const eventType of types) {
+    bodies.push(...await read.rows(ctx.db.query("rawWebhookEvents")
+      .withIndex("by_tenantId_and_eventType_and_calendlyEventUri", q =>
+        q.eq("tenantId", tenantId).eq("eventType", eventType)
+          .gte("calendlyEventUri", event).lt("calendlyEventUri", event + "0")), 1));
+  }
+  if (read.state.capped || bodies.length !== 1 || !bodies[0].processed) return;
+  const original = await verifiedDelivery(bodies[0], receipt, "invitee.created");
+  if (!original || original.old_invitee !== null || original.new_invitee != null || original.rescheduled === true) return;
+  return { receipt, raw: bodies[0], original };
+}
+
 async function originalInvitation(
   ctx: QueryCtx, read: Reads, call: Meeting, deal: Deal, email: string, bookedAt: number,
 ) {
@@ -88,27 +127,10 @@ async function originalInvitation(
         q.eq("rescheduledFromMeetingId", call._id)).first() ||
       await ctx.db.query("calendlyBookingFacts").withIndex("by_tenantId_and_eventUri_and_inviteeUri", q =>
         q.eq("tenantId", tenantId).eq("eventUri", event)).first()) return;
-  const [receipt] = await read.rows(ctx.db.query("webhookDeliveries").withIndex("by_tenantId_and_eventUri", q =>
-    q.eq("tenantId", tenantId).eq("eventUri", event)), 1);
-  const [recipient] = await read.rows(ctx.db.query("webhookDeliveries")
-    .withIndex("by_tenantId_and_inviteeUri_and_status", q => q.eq("tenantId", tenantId).eq("inviteeUri", invitee)), 1);
-  // Adopted meetings used processing time. Check for successors from the
-  // verified webhook's earlier timestamp, including the processing delay.
-  if (!receipt || receipt._id !== recipient?._id || !boundTo(call, deal, receipt) ||
-      !Number.isFinite(receipt.occurredAt) || receipt.occurredAt >= bookedAt || receipt.occurredAt > call.createdAt ||
-      (receipt.generation !== 0 && receipt.occurredAt !== call.createdAt)) return;
-  // Legacy payloads can be indexed by the event itself or any nested invitee.
-  const bodies = [];
-  for (const eventType of ["invitee.created", "invitee.canceled", "invitee_no_show.created", "invitee_no_show.deleted"]) {
-    bodies.push(...await read.rows(ctx.db.query("rawWebhookEvents")
-      .withIndex("by_tenantId_and_eventType_and_calendlyEventUri", q =>
-        q.eq("tenantId", tenantId).eq("eventType", eventType)
-          .gte("calendlyEventUri", event).lt("calendlyEventUri", event + "0")), 1));
-  }
-  if (read.state.capped || bodies.length !== 1 || !bodies[0].processed) return;
-  const original = await verifiedDelivery(bodies[0], receipt, "invitee.created");
-  if (!original || original.old_invitee !== null || original.new_invitee != null || original.rescheduled === true ||
-      typeof original.email !== "string" ||
+  const retained = await retainedInvitation(ctx, read, call, deal, bookedAt, "status");
+  if (!retained) return;
+  const { receipt, raw, original } = retained;
+  if (typeof original.email !== "string" ||
       normalizeEmail(original.email) !== email || !await otherCallsAgree(ctx, read, call, deal.leadId, receipt.occurredAt) ||
       await pendingReplacement(ctx, tenantId, event, invitee, { budget: read.state, byteBudget: limit })) return;
 
@@ -122,7 +144,7 @@ async function originalInvitation(
   return {
     event, invitee, ...host, emailHash: await sha256Hex(email), scheduledAt: call.scheduledAt,
     endAt: call.scheduledAt + call.durationMinutes * 60_000, recordedAt: call._creationTime,
-    evidence: [receipt, await sha256Hex(bodies[0].payload), latest._id],
+    evidence: [receipt, await sha256Hex(raw.payload), latest._id],
   };
 }
 
@@ -133,7 +155,7 @@ async function selectPair(ctx: QueryCtx, expected: ObjectType<typeof sameTimePai
   const { tenantId, workspaceId } = actor;
   const { id } = expected;
   if (!/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id)) return null;
-  const read = reads();
+  const read = invitationReads();
   const object = await objectState(ctx, tenantId, id);
   if (!object?.meetingId || object.workspaceId !== workspaceId || object.deleted || object.linkedReview ||
       object.baselineAt !== undefined || object.applied !== object.observed || !currentSlot(object)) return null;

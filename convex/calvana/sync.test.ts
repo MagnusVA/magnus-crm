@@ -3731,6 +3731,451 @@ type SameTimeCancellation = {
   reason?: string;
 };
 
+async function originalInvitationFixture() {
+  const h = await fixture();
+  const { tenantId } = h;
+  const intake = await withInstagramForm(h);
+  const conn = (await h.connection())!;
+  const [form] = conn.catalog.forms;
+  const contactQuestions = [
+    { id: "qst_email", text: "Email", type: "email", contact: "email", required: true, options: [] },
+    { id: "qst_phone", text: "Phone", type: "phone", contact: "none", required: true, options: [] },
+  ];
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+    catalog: { ...conn.catalog, forms: [{ ...form, questions: [...form.questions, ...contactQuestions] }] },
+  }));
+  const bookedAt = now - 60_000;
+  const earlierAt = bookedAt - 12 * day;
+  const priorStart = earlierAt + 2 * hour;
+  const phone = "+12025551000";
+  const phoneAnswer = "+1 (202) 555-1000";
+  const priorEmail = "invitation-guest@example.org";
+  const profileName = "Earlier CRM Profile";
+  const prospect = {
+    ...booking.prospect, first_name: "Ada", last_name: "Guest", email: "invitation-guest@example.com", phone,
+  };
+  const scheduledEvent = {
+    uri: legacyEventUri, name: "Prior strategy call", status: "active",
+    start_time: iso(priorStart), end_time: iso(priorStart + hour),
+    event_type: calendlyOrigin + "/event_types/0f1efbed-0c58-402f-b00b-5d2744ac1a68",
+    created_at: iso(earlierAt - 2_000), updated_at: iso(earlierAt - 1_000), event_guests: [],
+    event_memberships: [{ user: legacyHostUri, user_email: legacyHostEmail, user_name: "Prior Closer" }],
+    invitees_counter: { total: 1, active: 1, limit: 1 }, cancellation: null,
+  };
+  const invitee = {
+    uri: legacyInviteeUri, event: legacyEventUri, email: priorEmail, name: "Ada Guest", status: "active",
+    created_at: iso(earlierAt), updated_at: iso(earlierAt), scheduled_event: scheduledEvent,
+    rescheduled: false, old_invitee: null, new_invitee: null, cancellation: null, no_show: null,
+    questions_and_answers: [{ question: "Phone ", answer: phoneAnswer, position: 0 }],
+  };
+
+  vi.setSystemTime(earlierAt - day);
+  try {
+    const leadId = await h.t.run(async (ctx) => {
+      await ctx.db.patch("tenants", tenantId, { bookingProvider: "calendly" });
+      await ctx.db.patch("users", h.closerId, { calendlyUserUri: legacyHostUri });
+      await ctx.db.insert("calendlyOrgMembers", {
+        tenantId, calendlyUserUri: legacyHostUri, matchedUserId: h.closerId,
+        email: legacyHostEmail, lastSyncedAt: earlierAt - day,
+      });
+      const { leadId } = await resolveLeadIdentity(ctx, {
+        tenantId, email: priorEmail, phone, fullName: profileName, identifierSource: "manual_entry",
+        createIdentifiers: true, createdAt: Date.now(), initialLifecycle: { stage: "qualified", at: Date.now() },
+      });
+      return leadId;
+    });
+
+    vi.setSystemTime(earlierAt);
+    const rawId = (await h.t.mutation(internal.webhooks.calendlyMutations.persistRawEvent, {
+      tenantId, calendlyEventUri: legacyInviteeUri, eventType: "invitee.created",
+      payload: JSON.stringify({ event: "invitee.created", created_at: iso(earlierAt), payload: invitee }),
+    }))!;
+    await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId: rawId });
+
+    vi.setSystemTime(bookedAt - hour);
+    await h.t.run(async (ctx) => {
+      const tenant = (await ctx.db.get("tenants", tenantId))!;
+      await recordProviderChange(ctx, tenant, h.adminId, "switch", { selected: "calvana" });
+    });
+
+    const startedAt = iso(bookedAt - 60_000);
+    const completedAt = iso(bookedAt - 30_000);
+    const answers = [
+      ...intake.answers.map((answer) => ({ ...answer, text: answer.value, truncated: false })),
+      ...contactQuestions.map(({ id, text, type }) => {
+        const value = type === "email" ? prospect.email : phone;
+        return { question_id: id, question_text: text, type, value, text: value, truncated: false };
+      }),
+    ];
+    const remote = {
+      ...linkedHistoryBooking(), prospect, answers, form: intake.form, submission_id: "sub_original_invitation",
+      created_at: startedAt, booked_at: iso(bookedAt), updated_at: iso(bookedAt),
+    };
+    const started = {
+      object: "submission", id: remote.submission_id, status: "partial", booking_id: null,
+      prospect, answers, form: remote.form, routed_calendar: remote.calendar, qualified: true,
+      created_at: startedAt, completed_at: null, updated_at: startedAt,
+    };
+    const completed = { ...started, status: "completed", completed_at: completedAt, updated_at: completedAt };
+    const booked = { ...completed, status: "booked", booking_id: remote.id, updated_at: remote.booked_at };
+    const ready = { ...remote, updated_at: iso(bookedAt + 1_000), conferencing: { provider: "zoom", status: "ready" } };
+    const confirmedAt = iso(bookedAt + 2_000);
+    const confirmed = { ...ready, updated_at: confirmedAt,
+      confirmation: { confirmed: true, confirmed_at: confirmedAt, source: "email" } };
+    const transferred = { ...confirmed, updated_at: iso(bookedAt + 3_000), host: { ...remote.host, id: "mem_new_host" } };
+    const hostChange = bookingHistoryEvent(8, "booking.host_changed", transferred, { host: confirmed.host });
+    const createForm = bookingHistoryEvent(1, "submission.created", started, null);
+    const createBooking = bookingHistoryEvent(3, "booking.created", remote, null);
+    const events = [
+      createForm, bookingHistoryEvent(2, "submission.completed", completed, { status: started.status }),
+      createBooking, bookingHistoryEvent(4, "submission.booked", booked, { status: completed.status }),
+      bookingHistoryEvent(5, "booking.updated", ready, { conferencing: remote.conferencing }, "conferencing"),
+      bookingHistoryEvent(6, "booking.confirmed", confirmed, { confirmation: ready.confirmation }),
+      { ...hostChange, actor: { ...hostChange.actor, type: "member", member_id: transferred.host.id } },
+    ];
+
+    vi.setSystemTime(now);
+    for (const delivery of events) {
+      await h.receive(delivery);
+      if (delivery.revision <= 4) {
+        const receipt = (await h.state()).receipts.find((row) => row.eventId === delivery.id)!;
+        await h.process(receipt._id);
+      }
+    }
+
+    const state = await legacyCancellationState(h);
+    const [formReceipt, , bookingReceipt] = state.receipts;
+    const id = bookingReceipt._id;
+    const formReceiptId = formReceipt._id;
+    expect(state.receipts).toMatchObject([
+      { eventId: createForm.id, type: "submission.created", state: "held", reason: "phone_match_new_email" },
+      { type: "submission.completed", state: "pending" },
+      { eventId: createBooking.id, type: "booking.created", state: "held", reason: "phone_match_new_email", fromLog: false },
+      { type: "submission.booked", state: "pending" },
+      { type: "booking.updated", state: "pending" },
+      { type: "booking.confirmed", state: "pending" },
+      { type: "booking.host_changed", state: "pending" },
+    ]);
+    expect(bookingReceipt.meetingId).toBeUndefined();
+    expect(state.objects).toMatchObject([
+      { subjectId: remote.submission_id, applied: -1, observed: 4 },
+      { subjectId: remote.id, applied: -1, observed: 8 },
+    ]);
+
+    const [delivery] = state.deliveries;
+    const [call] = state.meetings;
+    const [raw] = state.rawEvents;
+    expect(state.meetings).toHaveLength(1);
+    expect(delivery).toMatchObject({ status: "applied", generation: 1, leadId, meetingId: call._id, rawEventId: rawId });
+    expect(raw).toMatchObject({ _id: rawId, processed: true, receivedAt: earlierAt });
+    expect(state.leads).toMatchObject([{ _id: leadId, fullName: profileName }]);
+    expect(state.responses).toMatchObject([{
+      tenantId, leadId, meetingId: call._id, opportunityId: call.opportunityId,
+      questionLabelSnapshot: "Phone", answerText: phoneAnswer, capturedAt: raw.receivedAt,
+    }]);
+    return { h, id, delivery, call, raw, formReceiptId, remote, events };
+  } finally {
+    vi.setSystemTime(now);
+  }
+}
+
+it("compares original invitations for a phone-only hold with pending form and booking updates", async () => {
+  const fetch = vi.fn(() => { throw new Error("Unexpected network request"); });
+  vi.stubGlobal("fetch", fetch);
+  const { h, id, delivery, call, raw, remote } = await originalInvitationFixture();
+  const before = await legacyCancellationState(h);
+  const details = await h.admin.action(api.calvana.appointmentReview.details, { id });
+
+  expect(details.matches).toEqual([{
+    name: "Earlier CRM Profile", via: ["Phone"],
+    calls: [{ id: call._id, at: call.scheduledAt, status: "scheduled", provider: "calendly", sameTime: false, linked: false }],
+  }]);
+  expect(details.originalInvitations).toEqual({
+    status: "compared", name: "same", profileName: "different", email: "username", phone: "same", phoneSource: "answer",
+  });
+  expect(details.contactEvidence).toEqual({
+    email: false, phone: false, instagram: false,
+    issues: expect.arrayContaining([expect.stringMatching(/earlier form.*phone/i), expect.stringMatching(/booked form.*waiting/i)]),
+  });
+  expect(details.instagram).toBeUndefined();
+  const comparison = JSON.stringify(details.originalInvitations);
+  for (const value of [remote.id, remote.submission_id, remote.prospect.email, remote.prospect.phone,
+    "Ada Guest", "Earlier CRM Profile", "invitation-guest@example.org", "+1 (202) 555-1000",
+    id, delivery._id, delivery.key, call._id, raw._id, legacyInviteeUri]) {
+    expect(comparison).not.toContain(value);
+  }
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await legacyCancellationState(h)).toEqual(before);
+}, 15_000);
+
+it.each([
+  ["a malformed route", "submission.completed", { routed_calendar: "cal_invalid" }],
+  ["a malformed earlier booking reference", "submission.created", { booking_id: 42 }],
+  ["a competing booking on the form", "submission.booked", { booking_id: "bkg_other" }],
+  ["another form contact", "submission.completed", { prospect: { id: "pro_other" } }],
+  ["a different slot on a host update", "booking.host_changed", { start_at: iso(now + 7 * day) }],
+  ["a different contact on a confirmation", "booking.confirmed", { prospect: { ...booking.prospect, phone: "+12025550197" } }],
+] as const)("keeps original invitations unavailable for %s", async (_, type, change) => {
+  const { h, id, events } = await originalInvitationFixture();
+  const update = events.find(e => e.type === type)!;
+  const row = (await h.state()).receipts.find(r => r.eventId === update.id)!;
+  const altered = { ...update, data: { ...update.data, object: { ...update.data.object, ...change } } };
+  const body = await seal((await h.connection())!, "event:" + row.eventId, JSON.stringify(altered));
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", row._id, { body }));
+  const result = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(result.originalInvitations).toEqual({ status: "unavailable", reason: "calvana" });
+  expect(result.instagram).toBeUndefined();
+});
+
+it.each(["pending contact", "spam", "marked", "form deleted", "missing last update", "wrong workspace",
+  "more than eight updates", "competing person", "competing form link"] as const)(
+  "keeps the existing appointment review usable without comparing original invitations for %s", async scenario => {
+    const { h, id, remote, formReceiptId } = await originalInvitationFixture();
+    const { objects, receipts, identifiers } = await h.state();
+    const [form, original] = objects;
+    if (scenario === "more than eight updates") {
+      for (let i = 9; i <= 13; i++)
+        await h.receive(bookingHistoryEvent(i, "booking.updated", { ...remote, updated_at: iso(now + i) }, null));
+    } else if (scenario === "competing person" || scenario === "competing form link") {
+      const other = await seedPerson(h, "another-phone-candidate@example.org");
+      await h.t.run(async ({ db }) => {
+        if (scenario === "competing person") {
+          const hit = identifiers.find(i => i.type === "phone")!;
+          await db.insert("leadIdentifiers", { tenantId: h.tenantId, leadId: other, type: hit.type,
+            value: hit.value, rawValue: hit.rawValue, confidence: hit.confidence, source: hit.source, createdAt: now });
+        } else await db.patch("calvanaObjects", form._id, { leadId: other });
+      });
+    } else await h.t.run(async ({ db }) => {
+      if (scenario === "pending contact")
+        await db.insert("calvanaObjects", { tenantId: h.tenantId, workspaceId, subjectId: remote.prospect.id,
+          observed: 2, applied: 1 });
+      else if (scenario === "wrong workspace") await db.patch("calvanaReceipts", formReceiptId, { workspaceId: "wsp_elsewhere" });
+      else if (scenario === "missing last update") await db.delete("calvanaReceipts", receipts.at(-1)!._id);
+      else if (scenario === "marked") await db.patch("calvanaObjects", original._id, { contactReviewReceiptId: id });
+      else await db.patch("calvanaObjects", form._id, scenario === "spam" ? { spam: true } : { deleted: true });
+    });
+    const details = await h.admin.action(api.calvana.appointmentReview.details, { id });
+    expect(details.originalInvitations?.status).toBe("unavailable");
+    expect(details.contactEvidence).toMatchObject({ email: false, phone: false, instagram: false });
+  },
+);
+
+it("compares original invitations across mixed sources and later attendance without replaying portal links", async () => {
+  const { h, id, remote } = await originalInvitationFixture();
+  const joined = { ...remote, attendance: "joined", updated_at: iso(now), links: { manage: null } };
+  await h.receive(bookingHistoryEvent(10, "booking.prospect_joined", joined, null, "attendance"));
+  const last = (await h.state()).receipts.at(-1)!;
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", last._id, { fromLog: true }));
+  const result = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(result.originalInvitations?.status).toBe("compared");
+});
+
+it("keeps original invitations subject to booking admin access and the checked creation body", async () => {
+  const { h, id, remote } = await originalInvitationFixture();
+  await expect(h.closer.action(api.calvana.appointmentReview.details, { id })).rejects.toThrow();
+  const { row, conn, userId, version } = await h.admin.query(internal.calvana.appointmentReview.source, { id });
+  const args = {
+    id, tenantId: conn.tenantId, userId, version, generation: conn.generation, workspaceId: conn.workspaceId,
+    rosterAt: conn.rosterAt, eventId: row.eventId, bookingId: remote.id, formId: remote.form.id,
+    submissionId: remote.submission_id, prospectId: remote.prospect.id, phone: remote.prospect.phone,
+    digest: await sha256Hex(row.body!), submitted: { email: true, phone: true, instagram: true },
+  };
+  await expect(h.admin.query(internal.calvana.appointmentReview.verify, { ...args, digest: "changed" }))
+    .rejects.toThrow(/review changed/);
+  await h.t.run(({ db }) => db.patch("users", h.adminId, { role: "closer" }));
+  await expect(h.admin.query(internal.calvana.appointmentReview.verify, args)).rejects.toThrow();
+});
+
+type OriginalInvitationFixture = Awaited<ReturnType<typeof originalInvitationFixture>>;
+
+async function originalInvitationMeetingEvent(db: MutationCtx["db"], call: OriginalInvitationFixture["call"]) {
+  const events = await db.query("domainEvents")
+    .withIndex("by_tenantId_and_entityType_and_entityId_and_occurredAt", q =>
+      q.eq("tenantId", call.tenantId).eq("entityType", "meeting").eq("entityId", call._id))
+    .take(8);
+  return events.find(e => e.eventType === "meeting.created")!;
+}
+
+it.each([
+  ["the creation receipt is missing", ({ db }, { delivery }) =>
+    db.delete("webhookDeliveries", delivery._id)],
+  ["the creation body was purged", ({ db }, { raw }) =>
+    db.delete("rawWebhookEvents", raw._id)],
+  ["the creation body is unreadable", ({ db }, { raw }) =>
+    db.patch("rawWebhookEvents", raw._id, { payload: "" })],
+  ["the creation body belongs to another tenant", async ({ db }, { raw }) => {
+    const tenantId = await db.insert("tenants", {
+      companyName: "Other workspace", contactEmail: "other-workspace@example.com", workosOrgId: "org_other",
+      status: "active", inviteExpiresAt: 0, createdBy: "test",
+    });
+    await db.patch("rawWebhookEvents", raw._id, { tenantId });
+  }],
+  ["its original event URI disagrees", ({ db }, { raw }) => {
+    const envelope = JSON.parse(raw.payload);
+    envelope.payload.event = otherEventUri;
+    return db.patch("rawWebhookEvents", raw._id, { payload: JSON.stringify(envelope) });
+  }],
+  ["the retained invitation names a predecessor", ({ db }, { raw }) => {
+    const envelope = JSON.parse(raw.payload);
+    envelope.payload.old_invitee = otherInviteeUri;
+    return db.patch("rawWebhookEvents", raw._id, { payload: JSON.stringify(envelope) });
+  }],
+  ["the recorded slot moved", ({ db }, { call }) =>
+    db.patch("meetings", call._id, { scheduledAt: call.scheduledAt + hour })],
+  ["the meeting was canceled", ({ db }, { call }) =>
+    db.patch("meetings", call._id, { status: "canceled", canceledAt: now })],
+] satisfies [string, (ctx: MutationCtx, f: OriginalInvitationFixture) => Promise<void>][])(
+  "original invitations are unavailable when %s", async (_, change) => {
+    const f = await originalInvitationFixture();
+    await f.h.t.run(ctx => change(ctx, f));
+    const details = await f.h.admin.action(api.calvana.appointmentReview.details, { id: f.id });
+    expect(details.originalInvitations?.status).toBe("unavailable");
+  },
+);
+
+it.each(["deal metadata", "lead"] as const)(
+  "original invitations are unavailable when the earlier meeting creation names another %s", async field => {
+    const { h, id, call } = await originalInvitationFixture();
+    const otherLead = await seedPerson(h, "other-original-invitation@example.org");
+    await h.t.run(async ({ db }) => {
+      const creation = await originalInvitationMeetingEvent(db, call);
+      await db.patch("domainEvents", creation._id, field === "lead" ? { leadId: otherLead }
+        : { metadata: JSON.stringify({ opportunityId: otherLead }) });
+    });
+    const details = await h.admin.action(api.calvana.appointmentReview.details, { id });
+    expect(details.originalInvitations?.status).toBe("unavailable");
+  },
+);
+
+it.each(["the same deal", "a separate deal after the new booking"] as const)(
+  "original invitations are unavailable with a competing Calendly call on %s", async scenario => {
+    const { h, id, call, delivery, raw, remote } = await originalInvitationFixture();
+    await h.t.run(async ({ db }) => {
+      const { tenantId, assignedCloserId, durationMinutes } = call;
+      const leadId = delivery.leadId!;
+      const sameDeal = scenario === "the same deal";
+      const createdAt = (sameDeal ? delivery.occurredAt : Date.parse(remote.booked_at)) + 1_000;
+      const scheduledAt = sameDeal ? call.scheduledAt - hour : Date.parse(remote.start_at) + hour;
+      const opportunityId = sameDeal ? call.opportunityId : await db.insert("opportunities", {
+        tenantId, leadId, assignedCloserId, calendlyEventUri: otherEventUri,
+        stage: "booked", outcome: "open", source: "calendly", createdAt, updatedAt: createdAt,
+      });
+      const meetingId = await db.insert("meetings", {
+        tenantId, opportunityId, assignedCloserId, scheduledAt, durationMinutes, createdAt,
+        calendlyEventUri: otherEventUri, calendlyInviteeUri: otherInviteeUri, status: "scheduled",
+      });
+      const envelope = JSON.parse(raw.payload);
+      envelope.created_at = iso(createdAt);
+      Object.assign(envelope.payload, { uri: otherInviteeUri, event: otherEventUri, created_at: iso(createdAt),
+        old_invitee: sameDeal ? null : raw.calendlyEventUri });
+      Object.assign(envelope.payload.scheduled_event, {
+        uri: otherEventUri, start_time: iso(scheduledAt), end_time: iso(scheduledAt + durationMinutes * 60_000),
+      });
+      const secondRaw = {
+        tenantId, calendlyEventUri: otherInviteeUri, eventType: "invitee.created", processed: true,
+        receivedAt: createdAt, occurredAt: createdAt, payload: JSON.stringify(envelope),
+      };
+      const { key } = await deliveryMetadata(secondRaw);
+      const rawEventId = await db.insert("rawWebhookEvents", secondRaw);
+      await db.insert("webhookDeliveries", {
+        tenantId, key, rawEventId, eventUri: otherEventUri, inviteeUri: otherInviteeUri, eventType: secondRaw.eventType,
+        generation: 1, occurredAt: createdAt, receivedAt: createdAt, status: "applied", meetingId, opportunityId, leadId,
+      });
+      await db.insert("domainEvents", {
+        tenantId, entityType: "meeting", entityId: meetingId, eventType: "meeting.created", occurredAt: createdAt,
+        leadId, source: "pipeline", toStatus: "scheduled", metadata: JSON.stringify({ opportunityId }),
+      });
+    });
+    const details = await h.admin.action(api.calvana.appointmentReview.details, { id });
+    expect(details.originalInvitations?.status).toBe("unavailable");
+  },
+);
+
+it("original invitations can be compared after a lagged generation-zero adoption", async () => {
+  const { h, id, call, delivery, raw } = await originalInvitationFixture();
+  await h.t.run(async ctx => {
+    await ctx.db.delete("webhookDeliveries", delivery._id);
+    const createdAt = raw.receivedAt + day;
+    await ctx.db.patch("meetings", call._id, { createdAt });
+    const creation = await originalInvitationMeetingEvent(ctx.db, call);
+    await ctx.db.patch("domainEvents", creation._id, { occurredAt: createdAt });
+    const adopted = await adoptRawDelivery(ctx, raw);
+    expect(adopted).toMatchObject({ generation: 0, status: "applied", meetingId: call._id });
+    expect(adopted.opportunityId).toBeUndefined();
+    expect(adopted.leadId).toBeUndefined();
+  });
+  const details = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(details.originalInvitations?.status).toBe("compared");
+});
+
+it.each([
+  ["a no-show", ["invitee_no_show.created"], "no_show", "compared"],
+  ["a withdrawn no-show", ["invitee_no_show.created", "invitee_no_show.deleted"], "scheduled", "compared"],
+  ["a cancellation", ["invitee.canceled"], "canceled", "unavailable"],
+] as const)("original invitations keep their historical boundary after %s", async (_, events, status, expected) => {
+  const { h, id, call, raw } = await originalInvitationFixture();
+  const { payload } = JSON.parse(raw.payload);
+  const at = Math.max(now, call.scheduledAt + call.durationMinutes * 60_000);
+  for (const [index, eventType] of events.entries()) {
+    vi.setSystemTime(at + index * 1_000);
+    const rawEventId = (await h.t.mutation(internal.webhooks.calendlyMutations.persistRawEvent, {
+      tenantId: h.tenantId, eventType, calendlyEventUri: raw.calendlyEventUri,
+      payload: JSON.stringify({
+        event: eventType, created_at: iso(Date.now()),
+        payload: eventType === "invitee.canceled" ? {
+          ...payload, status: "canceled", cancellation: { created_at: iso(Date.now()), reason: "Schedule conflict" },
+        } : payload,
+      }),
+    }))!;
+    await h.t.mutation(internal.pipeline.processor.processRawEvent, { rawEventId });
+  }
+  expect(await h.t.run(({ db }) => db.get("meetings", call._id))).toMatchObject({ status });
+  const details = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(details.originalInvitations?.status).toBe(expected);
+});
+
+it.each([
+  ["a different invitation name", { name: "Different Invitee" }, { name: "different" }],
+  ["the CRM profile name on the earlier invitation", { name: "Earlier CRM Profile" },
+    { name: "different", profileName: "same" }],
+  ["a missing invitation name", { name: undefined }, { name: "unknown", profileName: "unknown" }],
+  ["the same normalized email", { email: " INVITATION-GUEST@EXAMPLE.COM " }, { email: "same" }],
+  ["a different email username", { email: "other-invitee@example.org" }, { email: "different" }],
+  ["a placeholder email", { email: "email@gmail.com" }, { email: "unknown" }],
+  ["an inconsistent saved phone answer", {}, { phone: "unknown", phoneSource: undefined }],
+  ["a corroborated fake phone", {}, { phone: "unknown", phoneSource: undefined }],
+  ["a phone without a country code", {}, { phone: "unknown", phoneSource: undefined }],
+  ["ambiguous Phone answers", {}, { phone: "unknown", phoneSource: undefined }],
+  ["only a reminder number", { questions_and_answers: [], text_reminder_number: "+1 (202) 555-1000" },
+    { phone: "same", phoneSource: "reminder" }],
+] as const)("original invitations expose only comparison labels for %s", async (scenario, change, expected) => {
+  const { h, id, call, raw } = await originalInvitationFixture();
+  await h.t.run(async ({ db }) => {
+    const envelope = JSON.parse(raw.payload);
+    Object.assign(envelope.payload, change);
+    if (scenario === "an inconsistent saved phone answer" || scenario === "a corroborated fake phone" ||
+        scenario === "a phone without a country code" || scenario === "only a reminder number") {
+      const response = (await db.query("meetingFormResponses").withIndex("by_meetingId", q =>
+        q.eq("meetingId", call._id)).unique())!;
+      if (scenario === "only a reminder number") await db.delete("meetingFormResponses", response._id);
+      else {
+        const phone = scenario === "a corroborated fake phone" ? "+1 123 456 7890"
+          : scenario === "a phone without a country code" ? "(202) 555-1000" : "+1 202 555 0197";
+        if (scenario !== "an inconsistent saved phone answer") envelope.payload.questions_and_answers[0].answer = phone;
+        await db.patch("meetingFormResponses", response._id, { answerText: phone });
+      }
+    }
+    if (scenario === "ambiguous Phone answers")
+      envelope.payload.questions_and_answers.push({ question: "Phone", answer: "+1 202 555 0197", position: 1 });
+    await db.patch("rawWebhookEvents", raw._id, { payload: JSON.stringify(envelope) });
+  });
+  const details = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(details.originalInvitations).toEqual({
+    status: "compared", name: "same", profileName: "different", email: "username",
+    phone: "same", phoneSource: "answer", ...expected,
+  });
+});
+
 async function sameTimeFixture(fromLog = false) {
   const at = Date.parse(booking.start_at);
   const bookedAt = Date.parse(booking.booked_at);
