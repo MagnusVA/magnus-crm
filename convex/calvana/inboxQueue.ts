@@ -14,6 +14,27 @@ type Tenant = Id<"tenants">;
 export const historyAge = 24 * 60 * 60_000;
 export const originalImport = "Untracked call. Retry to verify and import the current booking without sending invitations.";
 export const reviewPerson = "Check this booking against the existing person before importing.";
+export const checkLinkedCall = "A call is already linked. Use Check booking to compare this earlier import proposal.";
+
+// An original import is a proposal to create a call. Once a live event links
+// the call, ordinary Retry and Skip can no longer resolve that proposal.
+// Proving how the two relate is a separate, stricter check.
+function proposedImport(row: Receipt) {
+  return row.type === "booking.snapshot" && !!row.baseline && row.revision === -1 &&
+    row.proposal?.requiresOwner === false && !row.proposal.fromId && !row.meetingId &&
+    !row.waitingFor && !row.identityKey && !row.coveredBy;
+}
+
+export function linkedImport(row: Receipt, obj: Doc<"calvanaObjects"> | null) {
+  return !!(proposedImport(row) && obj?.meetingId && obj.baselineAt === undefined &&
+    obj.tenantId === row.tenantId && obj.workspaceId === row.workspaceId && obj.subjectId === row.subjectId);
+}
+
+function tracking(ctx: QueryCtx, row: Receipt) {
+  return ctx.db.query("calvanaObjects").withIndex("by_tenantId_and_subjectId", q =>
+    q.eq("tenantId", row.tenantId).eq("subjectId", row.subjectId)).unique();
+}
+
 const attention = ["events", "owner", "recent", "reviewed", "unknown", "incomplete", "waiting"] as const;
 type Group = (typeof attention)[number] | "history";
 const group = v.union(...[...attention, "history" as const].map((key) => v.literal(key)));
@@ -64,15 +85,15 @@ function requestRow(row: Doc<"bookingCommands">) {
   };
 }
 
-function reviewRow(row: Receipt, owner: boolean, checkOnly = !!row.protectedDelivery) {
-  checkOnly ||= transferEvidence(row);
+function reviewRow(row: Receipt, owner: boolean, checkOnly = !!row.protectedDelivery, linked = false) {
+  checkOnly ||= linked || transferEvidence(row);
   const rosterReview = row.reason === uncertainRoster;
   return {
     id: row._id, type: row.type, subjectId: row.subjectId, receivedAt: row.receivedAt,
     waitingFor: row.waitingFor, proposal: row.proposal, proposalRosterAt: row.proposalRosterAt, snapshot: !!row.baseline,
     checkOnly: checkOnly || rosterReview, canSkipRoster: rosterReview && !checkOnly,
     mayReview: !checkOnly && !rosterReview && (!row.proposal?.requiresOwner || owner),
-    reason: row.protectedDelivery ? checkChange : row.reason === WAITING_FOR_EARLIER_BOOKING
+    reason: row.protectedDelivery ? checkChange : linked ? checkLinkedCall : row.reason === WAITING_FOR_EARLIER_BOOKING
       ? "Waiting for an earlier booking for the same person. This will retry automatically."
       : row.reason,
   };
@@ -109,7 +130,8 @@ export async function inboxSummary(ctx: QueryCtx, tenantId: Tenant, owner: boole
         budget.capped = true;
         break;
       }
-      held.push(reviewRow(row, owner));
+      const linked = proposedImport(row) && linkedImport(row, await tracking(ctx, row));
+      held.push(reviewRow(row, owner, !!row.protectedDelivery, linked));
     }
     if (budget.capped) break;
   }
@@ -180,11 +202,11 @@ export const list = query({
     const rows = await Promise.all(page.page.map(async (row) => {
       if (await represented(ctx, row)) return null;
       const related = history && await hasRelatedWork(ctx, row);
-      const checkOnly = !!row.protectedDelivery || (!!conn && row.subjectId.startsWith("bkg_") &&
-        await reviewOnly(ctx, conn, await ctx.db.query("calvanaObjects").withIndex("by_tenantId_and_subjectId",
-          (q) => q.eq("tenantId", tenant._id).eq("subjectId", row.subjectId)).unique()));
+      const obj = row.subjectId.startsWith("bkg_") ? await tracking(ctx, row) : null;
+      const linked = linkedImport(row, obj);
+      const checkOnly = linked || !!row.protectedDelivery || (!!conn && !!obj && await reviewOnly(ctx, conn, obj));
       return {
-        ...reviewRow(row, owner, checkOnly), related, blocked,
+        ...reviewRow(row, owner, checkOnly, linked), related, blocked,
         canDismiss: history && !blocked && !related && !checkOnly && conn?.workspaceId === row.workspaceId &&
           !!optionalImport(row, Date.now() - historyAge),
       };

@@ -787,65 +787,213 @@ it("holds a late cancellation from before an approved baseline without canceling
   expect(after.deals).toEqual(imported.deals);
 });
 
-it("applies a signed creation while an unreviewed snapshot remains held", async () => {
+it("only offers Check booking when a signed creation links a historical import proposal", async () => {
   const h = await fixture();
-  stubCalvana((url) => {
+  const historical = {
+    ...booking, start_at: iso(now - 3 * day), end_at: iso(now - 3 * day + hour),
+  };
+  const unrelated = {
+    ...historical, id: "bkg_unrelated_snapshot",
+    prospect: { id: "pro_unrelated_snapshot", email: "unrelated@example.com" },
+  };
+  const fetch = stubCalvana((url) => {
     if (url.pathname === "/v1/events") return page([], "tail");
     expect(url.pathname).toBe("/v1/bookings");
-    return page([booking]);
+    return page([historical, unrelated]);
   });
+  const list = async () => (await h.admin.query(api.calvana.inboxQueue.list, {
+    group: "history", cutoff: now - day, paginationOpts: { cursor: null, numItems: 10 },
+  })).page;
 
   await h.pull();
-  await h.receive(event(4, "booking.created"));
-  const [, signed] = (await h.state()).receipts;
-  await h.process(signed._id);
+  const unlinked = await recoveryState(h);
+  expect(unlinked.meetings).toEqual([]);
+  expect(unlinked.objects).toEqual([]);
+  expect(unlinked.receipts).toHaveLength(2);
+  const saved = unlinked.receipts.find(({ subjectId }) => subjectId === historical.id)!;
+  expect(saved).toMatchObject({ state: "held", type: "booking.snapshot", revision: -1,
+    baseline: true, proposal: { requiresOwner: false }, snapshotHash: expect.any(String) });
+  const loaded = await list();
+  const stale = loaded.find(({ subjectId }) => subjectId === historical.id)!;
+  const other = loaded.find(({ subjectId }) => subjectId === unrelated.id)!;
+  expect(stale).toMatchObject({ id: saved._id, checkOnly: false, mayReview: true, canDismiss: true });
+  expect(other).toMatchObject({ checkOnly: false, mayReview: true, canDismiss: true });
 
-  expect(await h.state()).toMatchObject({
-    receipts: [
-      { baseline: true, state: "held" },
-      { _id: signed._id, state: "applied" },
-    ],
-    objects: [{ subjectId: booking.id, observed: 4, applied: 4 }],
-    meetings: [{ calvanaBookingId: booking.id }],
+  const created = event(4, "booking.created", historical);
+  await h.receive(created);
+  const real = (await h.state()).receipts.find(({ eventId }) => eventId === created.id)!;
+  await h.process(real._id);
+  const before = await recoveryState(h);
+  const [meeting] = before.meetings;
+  expect(before.receipts.find(({ _id }) => _id === saved._id)).toEqual(saved);
+  expect(before.receipts.find(({ _id }) => _id === real._id)).toMatchObject({
+    state: "applied", type: "booking.created", meetingId: meeting._id,
   });
+  expect(before.objects).toMatchObject([{ subjectId: historical.id, observed: 4, applied: 4, meetingId: meeting._id }]);
+  expect(before.objects[0].baselineAt).toBeUndefined();
+  expect(before.credits).toContainEqual(expect.objectContaining({ role: "closer", meetingId: meeting._id }));
+  const connection = await h.connection();
+  fetch.mockClear();
+
+  const current = await list();
+  expect(current.find(({ id }) => id === stale.id)).toMatchObject({
+    proposal: stale.proposal, related: true, checkOnly: true, mayReview: false, canSkipRoster: false, canDismiss: false,
+  });
+  expect(current.find(({ id }) => id === other.id)).toEqual(other);
+  await expect(h.admin.mutation(api.calvana.inbox.review, {
+    id: stale.id, decision: "retry", setupVersion: stale.proposal?.setupVersion, proposalRosterAt: stale.proposalRosterAt,
+  })).rejects.toThrow(/check (?:the )?booking/i);
+  await expect(h.admin.mutation(api.calvana.inbox.review, { id: stale.id, decision: "dismiss" }))
+    .rejects.toThrow(/check (?:the )?booking/i);
+  await expect(h.admin.mutation(api.calvana.inbox.dismissHistory, { ids: [other.id, stale.id] }))
+    .rejects.toThrow(/nothing was dismissed/i);
+
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await recoveryState(h)).toEqual(before);
+  expect(await h.connection()).toEqual(connection);
 });
 
-it("applies a signed receipt while the reviewed snapshot for that booking is being reread", async () => {
+it.each([
+  "before a queued worker reads",
+  "during a successful read",
+  "during a failed read",
+  "before a scheduled retry",
+] as const)("preserves the original import after a real creation links the call %s", async (timing) => {
   const h = await fixture();
-  const read = deferred<void>();
+  await observeBooking(h, booking);
+  const [copy] = (await h.state()).receipts;
+  const id = copy._id;
+  expect(copy).toMatchObject({ state: "held", baseline: true, revision: -1, proposal: { requiresOwner: false } });
+  await h.admin.mutation(api.calvana.inbox.review, {
+    id, decision: "retry", proposalRosterAt: copy.proposalRosterAt, setupVersion: copy.proposal?.setupVersion,
+  });
+
+  const inFlight = timing === "during a successful read" || timing === "during a failed read";
+  const started = deferred<void>();
   const response = deferred<Response>();
-  stubCalvana((url) => {
-    if (url.pathname === "/v1/events") return page([], "tail");
-    if (url.pathname === "/v1/bookings") return page([booking]);
-    expect(url.pathname).toBe(`/v1/bookings/${booking.id}`);
-    read.resolve();
+  const failed = () => Response.json({ code: "unavailable" }, { status: 503 });
+  const fetch = stubCalvana((url) => {
+    expect(url.pathname).toBe("/v1/bookings/" + booking.id);
+    if (timing === "before a scheduled retry") return failed();
+    if (!inFlight) return Response.json(booking);
+    started.resolve();
     return response.promise;
   });
-
-  await h.pull();
-  const [baseline] = (await h.state()).receipts;
-  expect(baseline).toMatchObject({ state: "held", revision: -1 });
-  await h.admin.mutation(api.calvana.inbox.review, { id: baseline._id, decision: "retry" });
-  const worker = h.process(baseline._id);
-  await read.promise;
-  try {
-    const created = event(4, "booking.created");
-    await h.receive(created);
-    const receipt = (await h.state()).receipts.find((row) => row.eventId === created.id)!;
-    await h.process(receipt._id);
-    const during = await h.state();
-    expect(during.receipts).toMatchObject([{ state: "pending" }, { state: "applied" }]);
-    expect(during.meetings).toMatchObject([{ calvanaBookingId: booking.id }]);
-  } finally {
-    response.resolve(Response.json(booking));
-    await worker;
+  if (timing === "before a scheduled retry") {
+    await h.process(id);
+    const retried = await recoveryState(h);
+    expect(retried.receipts[0]).toMatchObject({ _id: id, state: "pending", attempts: 1 });
+    expect(retried.outgoingJobs).toContainEqual(expect.objectContaining({
+      name: "calvana/inbox:process", args: [{ id }], scheduledTime: now + 30_000, state: { kind: "pending" },
+    }));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    fetch.mockClear();
   }
 
-  expect(await h.state()).toMatchObject({
-    receipts: [{ _id: baseline._id, state: "ignored" }, { state: "applied" }],
-    objects: [{ subjectId: booking.id, observed: 4, applied: 4 }],
-    meetings: [{ calvanaBookingId: booking.id }],
-  });
+  const worker = inFlight ? h.process(id) : null;
+  let before: Awaited<ReturnType<typeof recoveryState>>;
+  try {
+    if (worker) {
+      await expect(Promise.race([started.promise.then(() => true), worker.then(() => false)])).resolves.toBe(true);
+    }
+    const created = event(4, "booking.created");
+    await h.receive(created);
+    const real = (await h.state()).receipts.find(({ eventId }) => eventId === created.id)!;
+    await h.process(real._id);
+    if (timing === "during a failed read") {
+      await h.receive(event(5, "booking.confirmed", {
+        ...booking, updated_at: iso(now),
+        confirmation: { confirmed: true, confirmed_at: iso(now), source: "email" },
+      }));
+    }
+    before = await recoveryState(h);
+    const [meeting] = before.meetings;
+    expect(before.receipts.find(({ _id }) => _id === real._id)).toMatchObject({
+      state: "applied", type: "booking.created", revision: 4, meetingId: meeting._id,
+    });
+    expect(before.objects).toMatchObject([{
+      subjectId: booking.id, applied: 4, observed: timing === "during a failed read" ? 5 : 4, meetingId: meeting._id,
+    }]);
+    expect(before.objects[0].baselineAt).toBeUndefined();
+    expect(before.credits).toContainEqual(expect.objectContaining({ role: "closer", meetingId: meeting._id }));
+    expect(before.receipts.find(({ _id }) => _id === id)).toMatchObject({
+      state: "pending", reviewedBy: h.adminId, reviewedAt: now,
+    });
+    if (timing === "during a failed read") {
+      expect(before.receipts.find(({ revision }) => revision === 5)).toMatchObject({ state: "pending" });
+    }
+  } finally {
+    if (worker) {
+      response.resolve(timing === "during a failed read" ? failed() : Response.json(booking));
+      await worker;
+    }
+  }
+  if (!worker) {
+    const obsolete = { id, connection: { connectionId: h.connectionId, generation: 0 } };
+    expect(await h.t.mutation(internal.calvana.inbox.prepareImportRead, {
+      ...obsolete, reviewedBy: h.adminId, reviewedAt: now,
+    })).toBe(false);
+    await h.t.mutation(internal.calvana.inbox.failed, obsolete);
+    expect(await recoveryState(h)).toEqual(before);
+    await h.process(id);
+  }
+
+  const after = await recoveryState(h);
+  const held = after.receipts.find(({ _id }) => _id === id)!;
+  const queued = before.receipts.find(({ _id }) => _id === id)!;
+  expect(held.reason).toMatch(/check (?:the )?booking/i);
+  expect(held.reason).not.toBe(copy.reason);
+  expect(held.attempts).toBe(queued.attempts);
+  expect({ ...held, reason: copy.reason, attempts: copy.attempts }).toEqual(copy);
+  expect({ ...after, receipts: after.receipts.filter(({ _id }) => _id !== id) })
+    .toEqual({ ...before, receipts: before.receipts.filter(({ _id }) => _id !== id) });
+  expect(fetch).toHaveBeenCalledTimes(inFlight ? 1 : 0);
+
+  await h.process(id);
+  expect(fetch).toHaveBeenCalledTimes(inFlight ? 1 : 0);
+  expect(await recoveryState(h)).toEqual(after);
+});
+
+it("rechecks a queued import after reserving a provider read and before dispatch", async () => {
+  const h = await fixture();
+  await observeBooking(h, booking);
+  const [copy] = (await h.state()).receipts;
+  await h.admin.mutation(api.calvana.inbox.review, { id: copy._id, decision: "retry" });
+  const reserved = deferred<void>();
+  const proceed = deferred<void>();
+  const fetch = stubCalvana(() => Response.json(booking));
+  const provider = await import("./api");
+  const send = provider.request;
+  const spy = vi.spyOn(provider, "request").mockImplementationOnce((ctx, conn, path, options) =>
+    send({ ...ctx, runMutation: async (ref, ...args) => {
+      const result = await ctx.runMutation(ref, ...args);
+      if (getFunctionName(ref) === "calvana/api:reserve") {
+        reserved.resolve();
+        await proceed.promise;
+      }
+      return result;
+    } }, conn, path, options));
+  const worker = h.process(copy._id);
+  try {
+    await expect(Promise.race([reserved.promise.then(() => true), worker.then(() => false)])).resolves.toBe(true);
+    const created = event(4, "booking.created");
+    await h.receive(created);
+    const real = (await h.state()).receipts.find(r => r.eventId === created.id)!;
+    await h.process(real._id);
+    expect((await h.state()).objects[0]).toMatchObject({ applied: 4, meetingId: expect.any(String) });
+  } finally {
+    proceed.resolve();
+    await worker;
+    spy.mockRestore();
+  }
+  expect(fetch).not.toHaveBeenCalled();
+  const after = await recoveryState(h);
+  const held = after.receipts.find(r => r._id === copy._id)!;
+  expect(held).toMatchObject({ state: "held", reason: expect.stringMatching(/check booking/i),
+    attempts: 0, proposal: copy.proposal, snapshotHash: copy.snapshotHash, bindingHash: copy.bindingHash });
+  expect(held.reviewedBy).toBeUndefined();
+  expect(held.reviewedAt).toBeUndefined();
+  expect(after.meetings).toHaveLength(1);
 });
 
 const movedBooking = {
@@ -3632,6 +3780,17 @@ it("checks the held import projection on a call applied from live events", async
   const { h, current, events, before, lookup } = await heldLiveCopyFixture();
   const connection = await h.connection();
   const fetch = stubCalvana(historyResponses(current, events));
+  const preview = await h.admin.query(api.calvana.settings.status, {});
+  expect(preview.held.find(({ id }) => id === before.receipts[0]._id)).toMatchObject({
+    checkOnly: true, mayReview: false, canSkipRoster: false, reason: expect.stringMatching(/check booking/i),
+  });
+  const recent = await h.admin.query(api.calvana.inboxQueue.list, {
+    group: "recent", cutoff: now - day, paginationOpts: { cursor: null, numItems: 10 },
+  });
+  expect(recent.page.find(({ id }) => id === before.receipts[0]._id)).toMatchObject({
+    checkOnly: true, mayReview: false, canSkipRoster: false, canDismiss: false,
+  });
+  expect(fetch).not.toHaveBeenCalled();
   const ordinary = await lookup(false, false);
   expect(ordinary.history.eventCheck).toBeUndefined();
   expect(fetch).toHaveBeenCalledTimes(1);

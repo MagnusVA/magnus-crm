@@ -174,7 +174,8 @@ export async function request(
   ctx: ActionCtx,
   conn: Doc<"calvanaConnections">,
   path: string,
-  { history, catalog, ...options }: NonNullable<Parameters<typeof calvanaRequest>[2]> & {
+  { history, catalog, beforeRead, ...options }: NonNullable<Parameters<typeof calvanaRequest>[2]> & {
+    beforeRead?: () => Promise<boolean>;
     history?: boolean;
     catalog?: CatalogReservations;
   } = {},
@@ -197,7 +198,11 @@ export async function request(
   if (delay) throw new CalvanaError(429, "rate_limited", delay);
   let cooldown = 0;
   try {
-    return await calvanaRequest(await open(conn, "key", conn.key), path, {
+    const key = await open(conn, "key", conn.key);
+    // A reservation can retry. Recheck a queued import at dispatch, after
+    // the last wait. Only a canceled read returns undefined.
+    if (get && beforeRead && !await beforeRead()) return;
+    return await calvanaRequest(key, path, {
       ...options,
       onRateLimit: ({ remaining, resetAfterMs }) => {
         if (remaining === 0) {

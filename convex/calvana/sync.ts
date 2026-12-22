@@ -24,7 +24,7 @@ import { originalImport, reviewPerson } from "./inboxQueue";
 import { outsidePool, transferCopy, transferEvidence, transferOutstanding } from "./transferProtection";
 import { inspectBookingIdentity } from "../leads/identityResolution";
 import { outsideInitialWindow } from "./routeHistory";
-import { ingest, objectState } from "./inbox";
+import { holdLinkedImport, ingest, objectState } from "./inbox";
 import { bookingFields, canonical, checkChange, linkedHold, observeAfterCancellation, reviewOnly } from "./cancellation";
 
 const minute = 60_000;
@@ -467,6 +467,7 @@ export async function adoptSnapshot(ctx: MutationCtx, args: ObjectType<typeof ad
   )
     hold("Check booking import permissions.");
   const state = await objectState(ctx, conn.tenantId, b.id);
+  if (await holdLinkedImport(ctx, row, state)) return;
   if (transferEvidence(row) || (state && await transferOutstanding(ctx, state))) {
     await ctx.db.patch("calvanaReceipts", row._id, { state: "held", reason: checkChange });
     return;
