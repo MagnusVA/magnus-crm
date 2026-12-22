@@ -327,7 +327,7 @@ async function priorLoss(ctx: QueryCtx, deal: Deal, handle: string, before: numb
   return { deal, proof, call, fact, summary: { dealId: deal._id, lostAt, canceledAt: call?.canceledAt } };
 }
 
-export async function slotIssue(ctx: QueryCtx, s: Scope, closerId: Id<"users">, start: number, end: number,
+export async function slotIssue(ctx: QueryCtx, s: Pick<Scope, "conn" | "setup">, closerId: Id<"users">, start: number, end: number,
   elapsed?: true, replacing?: Id<"meetings">) {
   const { tenantId } = s.conn;
   const busy = "Another call or a pending calendar change may overlap this slot. Check the closer’s schedule.";

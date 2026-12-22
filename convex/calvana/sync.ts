@@ -60,6 +60,8 @@ export const tick = internalMutation({
       if (env.CALVANA_TRANSFER_RECOVERY_DISABLED !== "1") {
         await ctx.scheduler.runAfter(30_000, internal.calvana.transferRecovery.sweep, { ...scope, state: "held" });
         await ctx.scheduler.runAfter(60_000, internal.calvana.transferRecovery.sweep, { ...scope, state: "pending" });
+        if (env.CALVANA_TRANSFER_IMPORTS_DISABLED !== "1")
+          await ctx.scheduler.runAfter(90_000, internal.calvana.transferRecovery.sweep, { ...scope, state: "moves" });
       }
     }
     if (!batch.isDone)
@@ -319,6 +321,9 @@ export const observe = internalMutation({
       return;
     }
     if (obj && (obj.checkedAt ?? 0) > args.at) return;
+    // A later receipt can advance the revision in the same millisecond as
+    // verification. It cannot make an older schedule read authoritative.
+    if (obj?.transferThrough !== undefined && obj.checkedAt === args.at) return;
     const m = obj?.meetingId && (await ctx.db.get("meetings", obj.meetingId));
     const unresolved = obj && obj.applied !== obj.observed && obj.reviewedThrough !== obj.observed;
     if (m && obj) {
@@ -381,8 +386,10 @@ export const observe = internalMutation({
     const sameTime = !!m && m.status === "scheduled" &&
       sameSlot({ ...m, calvanaHostId: b.host?.id }, b);
     let snapshotInvitation: string | undefined;
-    if (sameTime) {
-      // A scan can see the return to the original host before its receipt.
+    const sameHostMove = m?.status === "scheduled" && b.status === "scheduled" &&
+      b.host?.id === m.calvanaHostId && b.startAt !== m.scheduledAt;
+    if (sameTime || sameHostMove) {
+      // A scan can see a move or return to the original host before its receipt.
       // A malformed link must not stop the schedule scan or look like an
       // older proposal that predates full invitation fingerprints.
       try {

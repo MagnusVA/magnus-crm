@@ -372,7 +372,11 @@ export type ReviewedTarget = OriginalTarget | {
 
 // Only the verified linked-history transaction supplies this evidence.
 // A time change is not a new submission, including after answer deletion.
-export type ReviewedMove = { storedAnswers: Doc<"meetingFormResponses">[] };
+export type ReviewedMove = {
+  storedAnswers: Doc<"meetingFormResponses">[];
+  verifiedAssignment?: Id<"users">;
+};
+export const checkCalendarHost = "Check the actual calendar, form and host against the approved route.";
 
 export async function book(
   ctx: MutationCtx,
@@ -455,13 +459,18 @@ export async function book(
   const route = setup.forms.find((f) => f.formId === b.form?.id);
   const cal = conn.catalog.calendars.find((c) => c.id === calendar.id);
   const form = conn.catalog.forms.find((f) => f.id === b.form?.id);
+  const verified = review && "storedAnswers" in review ? review.verifiedAssignment : undefined;
+  // Only the history verifier can carry the same assignment outside the
+  // current pool. New bookings, restores and host changes still need it.
+  const retained = verified && move?.assignedCloserId === verified && move.calvanaHostId === host.id &&
+    cal?.active && receipt.type === "booking.rescheduled" && !receipt.baseline && !!receipt.body;
   // A retired intake form cannot invalidate an invitation already accepted.
   // checkSlot verified the original form, calendar, host and person on moves.
   if (
-    !cal?.hosts.includes(host.id) ||
+    !cal || (!retained && !cal.hosts.includes(host.id)) ||
     (!move && b.form && (!route || !form?.calendars.includes(calendar.id)))
   ) {
-    hold("Check the actual calendar, form and host against the approved route.");
+    hold(checkCalendarHost);
   }
   if (!move && route) {
     const issue = routeIssue(conn.catalog, setup, await roster(ctx, tenantId), route);

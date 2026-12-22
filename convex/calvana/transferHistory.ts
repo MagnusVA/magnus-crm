@@ -9,7 +9,7 @@ import { positionOf } from "../pipeline/bookingTargets";
 import { open, request } from "./api";
 import { originalCloser } from "./apply";
 import { difference, fingerprint, retention } from "./bookingHistory";
-import { evidence, mappedHost } from "./bookings";
+import { checkCalendarHost, evidence, mappedHost } from "./bookings";
 import { bookingFields, canonical, deliveryDigest } from "./cancellation";
 import { approved } from "./catalog";
 import { matchesCommand } from "./commands";
@@ -17,6 +17,7 @@ import { parseCalvanaEvent, type CalvanaBooking } from "./events";
 import { changedAfterImport, objectState } from "./inbox";
 import { readLinkedHistory, savedSlot, transitionIssue, type HistoryEntry } from "./linkedHistory";
 import { snapshotHash } from "./sync";
+import { prepareMove } from "./transferMoves";
 import { importedPrefix, importProposalMatches, matchesImport, type ImportedPrefix } from "./transferImports";
 import { outsideHostPool, transferEvidence } from "./transferProtection";
 
@@ -73,7 +74,7 @@ function transferStep(conn: Connection, prior: HistoryEntry, next: HistoryEntry,
 
 export async function readTransferHistory(
   ctx: ActionCtx, conn: Connection, id: string, applied: number, deadline: number, reviewedThrough = applied,
-  bounds?: ImportedPrefix["bounds"],
+  bounds?: ImportedPrefix["bounds"], move = false,
 ): Promise<Proof | undefined> {
   const entries: HistoryEntry[] = [];
   const current = () => request(ctx, conn, "/bookings/" + encodeURIComponent(id), {
@@ -95,7 +96,14 @@ export async function readTransferHistory(
     if (ids.has(event.id) || (i && event.revision <= entries[i - 1].event.revision)) return;
     ids.add(event.id);
     if (i <= initial) continue;
-    if (i > anchor || event.type === "booking.host_changed") {
+    if (move && i > anchor) {
+      const prior = entries[i - 1];
+      if (i !== anchor + 1 || i !== entries.length - 1 || !scheduled(entry) ||
+          event.type !== "booking.rescheduled" || event.actor?.type !== "member" ||
+          event.actor.memberId !== prior.event.booking.host?.id || event.timestamp <= prior.event.timestamp ||
+          transitionIssue(event, entry.actor, entry.fields, entry.previous, prior) ||
+          difference(prior.fields, entry.fields).some(k => !["updated_at", "start_at", "end_at"].includes(k))) return;
+    } else if (i > anchor || event.type === "booking.host_changed") {
       if (!transferStep(conn, entries[i - 1], entry, i <= anchor)) return;
       // A completed staff command may be part of the prior assignment
       // history. It cannot authorize a transfer waiting in the queue.
@@ -121,7 +129,7 @@ export async function readTransferHistory(
   // publishing an event. No outcome or other field may change with it.
   const elapsed = delta.length === 1 && delta[0] === "attendance" && fresh.attendance === "unknown" &&
     last.event.booking.endAt! <= Date.now();
-  if (delta.length && !elapsed) return;
+  if (delta.length && (move || !elapsed)) return;
   const facts = log.events.map(({ id, revision, type, occurredAt, hash, review }) =>
     ({ id, revision, type, occurredAt, hash, delivery: review!.delivery, request: requests.get(id) }));
   return {
@@ -131,9 +139,16 @@ export async function readTransferHistory(
   };
 }
 
-// A scheduled meeting keeps its provider after a tenant switches providers.
-// Read the actual tenant, invitation, credit and all outstanding work for this
-// booking. Neither a host match alone nor today's calendar pool proves a move.
+// The history check must corroborate an independently signed move. A log
+// receipt qualifies only after an exact webhook replay on the other channel.
+export function moveCandidate(row: Receipt) {
+  return row.type === "booking.rescheduled" && row.state === "held" &&
+    (row.fromLog === false || (row.fromLog === true && row.transferCorroborated === true)) &&
+    (row.reason === checkCalendarHost || row.reason === changedAfterImport);
+}
+
+// Read the actual tenant, invitation, credit and all outstanding work for
+// this booking. A host match alone cannot establish a move.
 export async function transferState(ctx: QueryCtx, conn: Connection, id: string) {
   const { tenantId, workspaceId } = conn;
   if (!approved(conn)) return;
@@ -146,8 +161,7 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
   const originalImport = !audit && obj.baselineAt !== undefined;
   if (originalImport && env.CALVANA_TRANSFER_IMPORTS_DISABLED === "1") return;
   if (audit || obj.reviewedThrough !== undefined) {
-    if (!audit || audit.effect !== "move" || audit.final !== obj.meetingId ||
-        audit.through > obj.applied || !audit.terminal) return;
+    if (!audit || audit.effect !== "move" || audit.through > obj.applied || !audit.terminal) return;
   }
   const meeting = await ctx.db.get("meetings", obj.meetingId);
   if (!meeting || meeting.tenantId !== tenantId || meeting.bookingProvider !== "calvana" ||
@@ -184,12 +198,26 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
       q.eq("tenantId", tenantId).eq("providerBookingId", id)), 50);
   if (commands.capped || commands.rows.some((c) => c.state === "sending" || c.state === "uncertain")) return;
   const active = rows.filter((r) => r.state === "pending" || r.state === "held");
+  // A verified replacement starts a new slot. Keep the human decision
+  // on the earlier slot immutable and require the new move's own seal.
+  const [moved, duplicateMove] = rows.filter(r => r.meetingId === meeting._id &&
+    r.type === "booking.rescheduled" && r.state === "applied" && r.transferAudit?.invitation);
+  if (duplicateMove || (audit && audit.final !== meeting._id && !moved)) return;
+  if (moved) {
+    const source = rows.find(r => r._id === moved.transferAudit!.anchor);
+    if (!source || !meeting.rescheduledFromMeetingId || source.meetingId !== meeting.rescheduledFromMeetingId ||
+        source.state !== "applied" || source.revision !== moved.revision - 1 || moved.revision > obj.applied ||
+        moved.protectedDelivery?.kind !== "transfer" || (audit && moved.revision <= audit.through)) return;
+  }
+  const move = active.some(moveCandidate);
+  if (move && (env.CALVANA_TRANSFER_IMPORTS_DISABLED === "1" || obj.transferReceiptId ||
+      (!audit && obj.transferThrough === undefined) || position !== "booked")) return;
   const copies = active.filter((r) => r.baseline);
   const [copy] = copies;
   if (copies.length > 1 || obj.driftReceiptId !== copy?._id ||
-      (copy && !untouchedCopy(copy, meeting))) return;
-  const priorTransfer = originalImport ? obj.transferThrough : undefined;
-  const needsPrefix = originalImport && priorTransfer === undefined;
+      (copy && !untouchedCopy(copy, meeting, move))) return;
+  const priorTransfer = (originalImport || (move && !audit)) && !moved ? obj.transferThrough : undefined;
+  const needsPrefix = originalImport && !moved && priorTransfer === undefined;
   const imported = needsPrefix ? await importedPrefix(ctx, conn, obj, meeting, rows) : undefined;
   if (typeof imported === "string") return;
   const start = imported?.through.revision ?? obj.applied;
@@ -198,11 +226,12 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
   // leg of a reviewed replacement can have failed its individual live GET
   // because the subsequent transfer was already visible in Calvana.
   const tracked = obj.transferReceiptId ? queue.find((r) => r._id === obj.transferReceiptId) : queue.find(transferEvidence);
-  if ((!imported || obj.transferReceiptId) && (!tracked || !transferEvidence(tracked))) return;
+  if (move ? queue.length !== 1 || !moveCandidate(queue[0]) :
+      (!imported || obj.transferReceiptId) && (!tracked || !transferEvidence(tracked))) return;
   if (!queue.length || queue.length !== obj.observed - start || queue.some((r, i) =>
-        r.type !== "booking.host_changed" || r.revision !== start + i + 1 || !r.body || r.waitingFor ||
+        (!move && r.type !== "booking.host_changed") || r.revision !== start + i + 1 || !r.body || r.waitingFor ||
         r.reviewedBy || r.reviewedAt !== undefined || r.proposal || r.protectedDelivery || r.coveredBy ||
-        (r.state === "held" && !(r.reason === outsideHostPool && transferEvidence(r)) &&
+        (!move && r.state === "held" && !(r.reason === outsideHostPool && transferEvidence(r)) &&
           !(audit && tracked && r.reason === changedAfterImport && r.revision < tracked.revision)))) return;
   const receipts = rows.filter((r) => r.revision >= start && r.protectedDelivery?.kind !== "alias");
   const [anchor] = receipts;
@@ -219,7 +248,9 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
         r.protectedDelivery?.kind !== "alias");
       if (!intervening.length || intervening.length !== anchor.revision - priorTransfer + 1 ||
           !intervening[0].transferAudit || intervening[0].protectedDelivery?.kind !== "transfer" ||
-          intervening.some((r, i) => r.revision !== priorTransfer + i || r.type !== "booking.host_changed" ||
+          intervening.some((r, i) => r.revision !== priorTransfer + i ||
+            (r.type !== "booking.host_changed" && !(move && i > 0 && ["booking.updated", "booking.confirmed",
+              "booking.host_joined", "booking.prospect_joined"].includes(r.type))) ||
             r.state !== "applied" || r.meetingId !== meeting._id || r.baseline || r.reviewedBy || r.reviewedAt ||
             r.coveredBy || (i > 0 && (r.protectedDelivery || r.transferAudit)))) return;
     }
@@ -245,20 +276,23 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
     // full-label comparison. Recheck only that newly supported format.
     ...(imported && imported.copy.proposal?.attendance === undefined ? ["original-schedule-fields"] : []),
   ]);
-  return { stamp, obj, meeting, deal, lead, credits, rows, queue, anchor, copy, imported, priorTransfer, commands: commands.rows };
+  return { stamp, obj, meeting, deal, lead, credits, rows, queue, anchor, copy, imported, priorTransfer,
+    commands: commands.rows, move, moved, through: moved?.revision ?? audit?.through ?? priorTransfer ?? obj.applied };
 }
 
-function untouchedCopy(row: Receipt, m: Doc<"meetings">) {
+function untouchedCopy(row: Receipt, m: Doc<"meetings">, move: boolean) {
   const p = row.proposal;
   return row.state === "held" && row.type === "booking.snapshot" && row.revision === -1 &&
     !row.reviewedBy && row.reviewedAt === undefined && !row.attempts && !row.waitingFor &&
     !row.coveredBy && !row.protectedDelivery && !!row.snapshotHash && !!row.bindingHash &&
     row.eventId === "snapshot:" + row.subjectId + ":" + row.snapshotHash + ":" + row.bindingHash &&
     p?.requiresOwner && p.fromId === m._id && p.status === "scheduled" &&
-    p.before === m.scheduledAt && p.after === m.scheduledAt;
+    p.before === m.scheduledAt && (move ? p.after !== m.scheduledAt && !transferEvidence(row) &&
+      !row.body && !row.meetingId && !row.transferAudit && !row.identityKey :
+      p.after === m.scheduledAt);
 }
 
-type TransferState = NonNullable<Awaited<ReturnType<typeof transferState>>>;
+export type TransferState = NonNullable<Awaited<ReturnType<typeof transferState>>>;
 async function agreesWithCopy(conn: Connection, state: TransferState, b: CalvanaBooking) {
   const { copy, meeting } = state;
   if (!copy || copy.snapshotHash !== await snapshotHash(b)) return false;
@@ -319,7 +353,7 @@ export async function verifiedTransfers(
   if (proof.slot !== await savedSlot(meeting) || queue.length !== proof.changes.length ||
       !meeting.calvanaEvidence || (proof.elapsed && meeting.scheduledAt + meeting.durationMinutes * 60_000 > Date.now()))
     return;
-  const through = audit?.through ?? state.priorTransfer ?? obj.applied;
+  const { through } = state;
   if (previous.revision !== anchor.revision || proof.intervening.length !== anchor.revision - through) return;
   const facts = [...proof.intervening, previous];
   const prefix = [];
@@ -351,7 +385,12 @@ export async function verifiedTransfers(
       continue;
     }
     if (row.state !== "applied" || row.meetingId !== meeting._id) return;
-    if (audit && !i) {
+    if (state.moved && !i) {
+      const prior = row.protectedDelivery;
+      if (row._id !== state.moved._id || row.transferAudit?.invitation !== proof.invitation ||
+          prior?.kind !== "transfer" || prior.providerId !== fact.id ||
+          prior.revision !== fact.revision || prior.digest !== fact.delivery) return;
+    } else if (audit && !i) {
       if (audit.terminal !== proof.invitation || row.protectedDelivery?.kind !== "reviewed" ||
           row.protectedDelivery.digest !== fact.delivery ||
           !audit.events.some((e) => e.receipt === row._id && e.action === "applied")) return;
@@ -372,7 +411,7 @@ export async function verifiedTransfers(
   }
   // Exact replay aliases are history, not another leg of the transfer.
   for (const r of rows) {
-    if (r.protectedDelivery?.kind !== "alias" || r.revision < (state.priorTransfer ?? obj.applied)) continue;
+    if (r.protectedDelivery?.kind !== "alias" || r.revision < (imported ? obj.applied : through)) continue;
     const i = r.revision - anchor.revision - 1;
     const fact = i < 0 ? facts[r.revision - through] : proof.changes[i];
     const original = i >= 0 ? queue[i] : rows.find(other => other.revision === r.revision &&
@@ -388,6 +427,7 @@ export async function verifiedTransfers(
     let closer = meeting.assignedCloserId!;
     const booked = await originalCloser(ctx, meeting, queue[0]);
     const legs = [];
+    let replacement: Awaited<ReturnType<typeof prepareMove>>;
     let covered: Receipt | undefined;
     let obsolete = false;
     for (const [i, row] of queue.entries()) {
@@ -396,8 +436,21 @@ export async function verifiedTransfers(
       const delivery = await readDelivery(conn, row, fact);
       if (!delivery) return;
       const { event, fields } = delivery;
-      if (event.type !== "booking.host_changed" || event.previous?.host?.id !== host || !event.booking.host ||
-          commands.some((c) => c.eventId === event.id || matchesCommand(c, event))) return;
+      if (commands.some((c) => c.eventId === event.id || matchesCommand(c, event))) return;
+      if (state.move) {
+        if (proof.elapsed || await assignment(ctx, conn, host) !== closer ||
+            (copy && (copy.occurredAt !== event.booking.bookedAt || event.timestamp > copy.receivedAt ||
+              !await agreesWithCopy(conn, state, event.booking)))) return;
+        const invitation = await digest(fields);
+        if (copy?.snapshotInvitation !== undefined) {
+          if (copy.snapshotInvitation !== invitation) return;
+          covered = row;
+        } else if (copy) obsolete = true;
+        replacement = await prepareMove(ctx, conn, state, event, invitation, fact.delivery);
+        if (!replacement) return;
+        continue;
+      }
+      if (event.type !== "booking.host_changed" || event.previous?.host?.id !== host || !event.booking.host) return;
       if (!i) {
         // The slot and authenticated predecessor establish who held the
         // invitation. Deactivating that user can remove their mapping.
@@ -425,7 +478,7 @@ export async function verifiedTransfers(
       closer = next;
     }
     if (copy && !covered && !obsolete) return;
-    return { state, legs, booked, covered, obsolete, prefix };
+    return { state, legs, booked, covered, obsolete, prefix, replacement };
   } catch (error) {
     if (!(error instanceof ConvexError && String(error.data).startsWith("Hold: "))) throw error;
   }
