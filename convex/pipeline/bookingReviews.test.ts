@@ -592,6 +592,24 @@ it("\"Different people\" on a held review books the call for the email's person,
   const detail = await harness.admin.query(api.pipeline.bookingReviews.get, { reviewId: review._id });
   expect(detail?.separateBooksForLeadId).toBe(emailPerson.leadId);
 
+  // An older Calvana invitation can arrive while the admin is reading this review.
+  const earlier = await harness.t.run(async ({ db }) => {
+    const next = await db.query("webhookDeliveries").unique();
+    if (!next?.holdKey) throw new Error("Expected one keyed invitation");
+    return db.insert("calvanaReceipts", {
+      tenantId: next.tenantId, workspaceId: "ws_main", eventId: "evt_earlier", subjectId: "bkg_earlier",
+      type: "booking.created", revision: 1, occurredAt: next.occurredAt - 1,
+      receivedAt: next.receivedAt + 1, identityKey: next.holdKey, state: "pending",
+    });
+  });
+  await expect(harness.admin.mutation(api.pipeline.bookingReviews.keepSeparate, {
+    reviewId: review._id, bookForEmailOwner: true,
+  })).rejects.toThrow(/earlier booking/i);
+  expect(await harness.t.run(({ db }) => db.query("bookingIdentityDecisions").take(1))).toEqual([]);
+  expect(await reviews(harness)).toEqual([review]);
+  await harness.t.run(({ db }) => db.patch("calvanaReceipts", earlier, { state: "ignored" }));
+  expect(await harness.admin.query(api.pipeline.bookingReviews.get, { reviewId: review._id })).toEqual(detail);
+
   // A page loaded before this behavior sends no flag and is told to refresh.
   await expect(
     harness.admin.mutation(api.pipeline.bookingReviews.keepSeparate, { reviewId: review._id }),

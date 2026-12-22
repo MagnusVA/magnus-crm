@@ -50,12 +50,16 @@ async function seedPhonePerson({ t, tenantId }: Harness) {
 async function deliver(
   { t, tenantId }: Harness,
   key: string,
-  args: { email: string; minute?: number; phone?: string },
+  args: { email: string; minute?: number; phone?: string; group?: boolean },
 ) {
+  const booking = bookingPayload(key, args.email);
   const payload = {
-    ...bookingPayload(key, args.email),
+    ...booking,
     name: "Jordan Example",
     text_reminder_number: args.phone ?? PHONE,
+    ...(args.group && {
+      scheduled_event: { ...booking.scheduled_event, invitees_counter: { limit: 2 } },
+    }),
   };
   const createdAt = new Date(Date.parse("2026-11-10T10:00:00Z") + (args.minute ?? 0) * 60_000);
   await t.mutation(internal.webhooks.calendlyMutations.persistRawEvent, {
@@ -210,6 +214,110 @@ it("a new booking waits while an earlier one from its email is held, and the ear
   expect(first.status).toBe("applied");
   expect(await receiptFor(harness, "late-2")).toMatchObject({ status: "applied", leadId: first.leadId });
 });
+
+it("an earlier booking leaves a separate identity check and its later waiters for the admin to settle", async () => {
+  const harness = await setup();
+  await seedPhonePerson(harness);
+  const email = "partner@example.com";
+  // The later booking arrives first, so it opens its own identity check.
+  await deliver(harness, "independent-check", { email, minute: 10 });
+  const independent = await receiptFor(harness, "independent-check");
+  const [review] = await reviews(harness);
+  expect(independent).toMatchObject({ status: "blocked", reason: "phone_match_new_email" });
+  expect(review).toMatchObject({ deliveryId: independent._id, kind: "identity_check", status: "open" });
+
+  await deliver(harness, "before-check", { email, minute: 0, phone: "" });
+  const earlier = await receiptFor(harness, "before-check");
+  expect(earlier.status).toBe("applied");
+  expect(await receiptFor(harness, "independent-check")).toEqual(independent);
+  expect(await reviews(harness)).toEqual([review]);
+
+  // Both waiters see the open check, even when the newest arrives first.
+  await deliver(harness, "newest-waiter", { email, minute: 30, phone: "" });
+  await deliver(harness, "next-waiter", { email, minute: 20, phone: "" });
+  const waiters = [
+    await receiptFor(harness, "next-waiter"),
+    await receiptFor(harness, "newest-waiter"),
+  ];
+  for (const waiter of waiters) {
+    expect(waiter).toMatchObject({
+      status: "blocked",
+      reason: "waiting_for_earlier_booking",
+      hold: { waitingOnDeliveryId: independent._id },
+    });
+  }
+
+  await answer(harness, review._id, "different_person");
+
+  const applied = [
+    await receiptFor(harness, "independent-check"),
+    await receiptFor(harness, "next-waiter"),
+    await receiptFor(harness, "newest-waiter"),
+  ];
+  expect(applied).toMatchObject([independent, ...waiters].map((before) => ({
+    status: "applied", leadId: earlier.leadId, generation: before.generation + 1,
+  })));
+  expect(await harness.t.run(async (ctx) =>
+    (await ctx.db.query("meetings").take(5)).map((meeting) => meeting._id),
+  )).toEqual([earlier, ...applied].map((receipt) => receipt.meetingId));
+});
+
+it("ignoring a later booking leaves older work waiting on its own blocker", async () => {
+  const harness = await setup();
+  await seedPhonePerson(harness);
+  const email = "partner@example.com";
+  await deliver(harness, "older-check", { email, minute: 0 });
+  await deliver(harness, "older-waiter", { email, minute: 5, phone: "" });
+
+  const blocker = await receiptFor(harness, "older-check");
+  const waiter = await receiptFor(harness, "older-waiter");
+  expect(blocker).toMatchObject({ status: "blocked", reason: "phone_match_new_email" });
+  expect(waiter).toMatchObject({
+    status: "blocked",
+    reason: "waiting_for_earlier_booking",
+    hold: { waitingOnDeliveryId: blocker._id },
+  });
+
+  // Group events are ignored before the booking-order check.
+  await deliver(harness, "later-group", { email, minute: 10, phone: "", group: true });
+
+  expect(await receiptFor(harness, "later-group")).toMatchObject({ status: "ignored", reason: "group_event" });
+  expect(await receiptFor(harness, "older-check")).toEqual(blocker);
+  expect(await receiptFor(harness, "older-waiter")).toEqual(waiter);
+});
+
+it.each(["pending", "held", "mixed", "oversized tie"] as const)(
+  "keeps the Calendly answer locked behind an earlier Calvana booking (%s)", async scenario => {
+    const harness = await setup();
+    await seedPhonePerson(harness);
+    const email = "partner@example.com";
+    await deliver(harness, "later-check", { email, minute: 20 });
+    const [review] = await reviews(harness);
+    const later = await receiptFor(harness, "later-check");
+    expect(later).toMatchObject({ status: "blocked", reason: "phone_match_new_email" });
+    if (scenario === "mixed") await deliver(harness, "middle-check", { email, minute: 10 });
+    await harness.t.run(async ({ db }) => {
+      for (let i = 0; i < (scenario === "oversized tie" ? 17 : 1); i++) {
+        await db.insert("calvanaReceipts", {
+          tenantId: harness.tenantId, workspaceId: "ws_main", eventId: "evt_first_" + i,
+          subjectId: "bkg_first_" + i, type: "booking.created", revision: 1,
+          occurredAt: later.occurredAt - 20 * 60_000, receivedAt: later.receivedAt + 1,
+          identityKey: later.holdKey, state: scenario === "pending" ? "pending" : "held",
+        });
+      }
+    });
+    const before = await reviews(harness);
+    const detail = await harness.admin.query(api.pipeline.bookingReviews.get, { reviewId: review._id });
+    expect(detail?.waitingOnDeliveryId).toBeUndefined();
+    for (const decision of ["same_person", "different_person"] as const) {
+      await expect(answer(harness, review._id, decision)).rejects.toThrow(/earlier booking/i);
+      expect(await receiptFor(harness, "later-check")).toEqual(later);
+      expect(await reviews(harness)).toEqual(before);
+      expect(await harness.t.run(({ db }) => db.query("bookingIdentityDecisions").take(1))).toEqual([]);
+    }
+    expect(detail).toMatchObject({ waitingForEarlierBooking: true });
+  },
+);
 
 it("an earlier booking held for good doesn't hold later ones back", async () => {
   const harness = await setup();

@@ -12,6 +12,7 @@ import { parseCalvanaEvent } from "./events";
 import { objectState } from "./inbox";
 import { approvedRoutes, reviewedOriginalRoute, routeStillMatches } from "./routeHistory";
 import { reconcileBookingFact, recordBookingFact } from "../pipeline/bookingFacts";
+import { earlierBookingWaiting, holdKeyFor, releaseNextHeldBooking, WAITING_FOR_EARLIER_BOOKING } from "../pipeline/holdOrder";
 
 const now = Date.parse("2026-12-14T15:00:00Z");
 const iso = (millis: number) => new Date(millis).toISOString();
@@ -2269,6 +2270,178 @@ it("waits for an earlier queued Calendly booking from before the provider switch
   expect(after.meetings.map((m) => m.status)).toEqual(["scheduled", "no_show"]);
   expect(after.deals[0]).toMatchObject({ stage: "closed", outcome: "lost", lostAt: lost.lostAt });
 });
+
+type MixedBookingReceipt = Doc<"calvanaReceipts"> | Doc<"webhookDeliveries">;
+type BookingProvider = "calvana" | "calendly";
+
+async function mixedBookingQueue() {
+  const h = await harness();
+  const holdKey = (await holdKeyFor(h.tenantId, booking.prospect.email))!;
+  let sequence = 0;
+
+  async function receive(provider: BookingProvider, occurredAt: number, receivedAt: number, reason?: string) {
+    const revision = ++sequence;
+    if (provider === "calvana") {
+      const event = delivery("booking.created", revision, {
+        ...booking,
+        id: "bkg_order_" + revision,
+        submission_id: "sub_order_" + revision,
+        booked_at: iso(occurredAt),
+      });
+      const row = (await h.receive(event, { signed: true }))!;
+      expect(row.identityKey).toBe(holdKey);
+      return h.t.run(async ({ db }) => {
+        await db.patch("calvanaReceipts", row._id, {
+          receivedAt, state: reason ? "held" : "pending", reason,
+        });
+        return (await db.get("calvanaReceipts", row._id))!;
+      });
+    }
+
+    const payload = bookingPayload("order-" + revision, booking.prospect.email);
+    const rawEventId = (await h.t.mutation(internal.webhooks.calendlyMutations.persistRawEvent, {
+      tenantId: h.tenantId,
+      calendlyEventUri: payload.uri,
+      eventType: "invitee.created",
+      payload: JSON.stringify({ created_at: iso(occurredAt), payload }),
+    }))!;
+    return h.t.run(async ({ db }) => {
+      const row = (await db.query("webhookDeliveries")
+        .withIndex("by_rawEventId", q => q.eq("rawEventId", rawEventId)).unique())!;
+      expect(row.holdKey).toBe(holdKey);
+      await db.patch("webhookDeliveries", row._id, {
+        receivedAt, status: reason ? "blocked" : "queued", reason,
+      });
+      return (await db.get("webhookDeliveries", row._id))!;
+    });
+  }
+
+  const read = (row: MixedBookingReceipt) => h.t.run<MixedBookingReceipt | null>(({ db }) => "state" in row
+    ? db.get("calvanaReceipts", row._id)
+    : db.get("webhookDeliveries", row._id));
+  const settle = (row: MixedBookingReceipt) => h.t.run(async (ctx) => {
+    if ("state" in row) await ctx.db.patch("calvanaReceipts", row._id, {
+      state: "ignored", reason: undefined, identityKey: undefined,
+    });
+    else await ctx.db.patch("webhookDeliveries", row._id, {
+      status: "ignored", reason: undefined, holdKey: undefined,
+    });
+    await releaseNextHeldBooking(ctx, row, holdKey);
+  });
+
+  async function expectReleased(row: MixedBookingReceipt) {
+    const result = await read(row);
+    expect(result?.reason).toBeUndefined();
+    if ("state" in row) expect(result).toMatchObject({ state: "pending" });
+    else expect(result).toMatchObject({ status: "queued", generation: row.generation + 1 });
+  }
+
+  const waiting = (row: MixedBookingReceipt) => h.t.run(ctx => earlierBookingWaiting(ctx, row, holdKey));
+  return { receive, read, settle, expectReleased, waiting, h };
+}
+
+it.each([
+  { clock: "occurrence", calendlyAt: 2, calendlyArrival: 2, calvanaArrival: 3, savedFirst: "calendly", winner: "calvana" },
+  { clock: "arrival", calendlyAt: 1, calendlyArrival: 3, calvanaArrival: 2, savedFirst: "calendly", winner: "calvana" },
+  { clock: "Calendly receipt creation", calendlyAt: 1, calendlyArrival: 2, calvanaArrival: 2, savedFirst: "calendly", winner: "calendly" },
+  { clock: "Calvana receipt creation", calendlyAt: 1, calendlyArrival: 2, calvanaArrival: 2, savedFirst: "calvana", winner: "calvana" },
+] as const)("releases only the next mixed-provider waiter by $clock", async ({
+  calendlyAt, calendlyArrival, calvanaArrival, savedFirst, winner,
+}) => {
+  const { receive, read, settle, expectReleased } = await mixedBookingQueue();
+  const settled = await receive("calvana", now, now);
+  const providers = {
+    calvana: () => receive("calvana", now + 1, now + calvanaArrival, WAITING_FOR_EARLIER_BOOKING),
+    calendly: () => receive("calendly", now + calendlyAt, now + calendlyArrival, WAITING_FOR_EARLIER_BOOKING),
+  };
+  const savedSecond = savedFirst === "calvana" ? "calendly" : "calvana";
+  const first = await providers[savedFirst]();
+  const second = await providers[savedSecond]();
+  expect(first._creationTime).toBeLessThan(second._creationTime);
+
+  await settle(settled);
+
+  const [next, later] = winner === savedFirst ? [first, second] : [second, first];
+  await expectReleased(next);
+  expect(await read(later)).toEqual(later);
+});
+
+it("leaves earlier waiters alone across both providers", async () => {
+  const { receive, read, settle } = await mixedBookingQueue();
+  const earlierCalvana = await receive("calvana", now, now, WAITING_FOR_EARLIER_BOOKING);
+  const earlierCalendly = await receive("calendly", now, now, WAITING_FOR_EARLIER_BOOKING);
+  const settled = await receive("calendly", now, now);
+
+  await settle(settled);
+
+  expect(await read(earlierCalvana)).toEqual(earlierCalvana);
+  expect(await read(earlierCalendly)).toEqual(earlierCalendly);
+});
+
+it("leaves independently held bookings alone across both providers", async () => {
+  const { receive, read, settle } = await mixedBookingQueue();
+  const settled = await receive("calendly", now, now);
+  const disputeCalvana = await receive("calvana", now + 1, now + 2, "phone_match_new_email");
+  const disputeCalendly = await receive("calendly", now + 1, now + 2, "phone_match_new_email");
+
+  await settle(settled);
+
+  expect(await read(disputeCalvana)).toEqual(disputeCalvana);
+  expect(await read(disputeCalendly)).toEqual(disputeCalendly);
+});
+
+it.each(["calvana", "calendly"] as const)(
+  "keeps a mixed-provider waiter held while an earlier %s booking is still pending",
+  async (provider) => {
+    const { receive, read, settle, expectReleased } = await mixedBookingQueue();
+    const other = provider === "calvana" ? "calendly" : "calvana";
+    const settled = await receive(other, now + 1, now + 4);
+    const pending = await receive(provider, now + 2, now + 4);
+    const waiter = await receive(other, now + 2, now + 4, WAITING_FOR_EARLIER_BOOKING);
+
+    await settle(settled);
+    expect(await read(pending)).toEqual(pending);
+    expect(await read(waiter)).toEqual(waiter);
+
+    await settle(pending);
+    await expectReleased(waiter);
+  },
+);
+
+it.each(["calvana", "calendly"] as const)(
+  "keeps an incomplete group of %s ties waiting without hiding a strictly earlier booking", async provider => {
+    const { receive, settle, read, waiting, expectReleased } = await mixedBookingQueue();
+    const other = provider === "calvana" ? "calendly" : "calvana";
+    const settled = await receive(other, now, now);
+    const first = await receive(other, now + 1, now + 1, WAITING_FOR_EARLIER_BOOKING);
+    const ties: MixedBookingReceipt[] = [];
+    for (let i = 0; i < 17; i++) {
+      // The last insert has the earliest arrival in the group.
+      ties.push(await receive(provider, now + 2, now + 20 - i, WAITING_FOR_EARLIER_BOOKING));
+    }
+    await settle(settled);
+    await expectReleased(first);
+    await settle(first);
+    expect(await waiting(ties[0])).toEqual({ overflow: true });
+    for (const waiter of ties) expect(await read(waiter)).toEqual(waiter);
+  },
+);
+
+it.each(["expired", "already processed", "other invitation"] as const)(
+  "does not queue a Calendly waiter with an unavailable payload (%s)", async state => {
+    const { h, receive, read, settle } = await mixedBookingQueue();
+    const settled = await receive("calvana", now, now);
+    const next = await receive("calendly", now + 1, now + 1, WAITING_FOR_EARLIER_BOOKING);
+    if (!("rawEventId" in next)) throw new Error("Expected Calendly");
+    await h.t.run(async ({ db }) => {
+      if (state === "expired") await db.delete("rawWebhookEvents", next.rawEventId);
+      else await db.patch("rawWebhookEvents", next.rawEventId, state === "already processed" ?
+        { processed: true } : { calendlyEventUri: "other" });
+    });
+    await settle(settled);
+    expect(await read(next)).toEqual(next);
+  },
+);
 
 it("orders a bring-forward before confirmation even if the confirmation worker runs first", async () => {
   const h = await harness();
