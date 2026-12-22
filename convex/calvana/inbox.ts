@@ -582,9 +582,21 @@ export const commit = internalMutation({
         });
         return;
       }
+      if (row.reviewedBy && !row.proposal && event.kind === "booking" && row.reviewRosterAt !== conn.rosterAt) {
+        await ctx.db.patch("calvanaReceipts", id, {
+          state: "held", reason: "Calendar hosts changed. Review the booking again.",
+          reviewedBy: undefined, reviewedAt: undefined, reviewRosterAt: undefined, identityKey: undefined,
+        });
+        if (row.identityKey) await releaseNextHeldBooking(ctx, row, row.identityKey);
+        return;
+      }
+      // A retry can only refresh the proposal if the roster changed. In
+      // particular, don't correlate a staff request under stale consent.
+      const refreshOnly = row.reviewedBy && row.proposal && !object.meetingId &&
+        event.kind === "booking" && event.type === "booking.created" && row.proposalRosterAt !== conn.rosterAt;
       // A review queued before a deploy or provider switch needs the same
       // guard. Keep the original proposal and body intact for comparison.
-      if (!importUpcoming && row.reviewedBy && row.proposal && event.kind === "booking" &&
+      if (!refreshOnly && !importUpcoming && row.reviewedBy && row.proposal && event.kind === "booking" &&
           event.type === "booking.created" && !object.meetingId &&
           await originalNeedsReview(ctx, conn, row, { completed: event.booking })) {
         await ctx.db.patch("calvanaReceipts", id, { state: "held", reason: reviewPerson });
@@ -593,12 +605,12 @@ export const commit = internalMutation({
       // An earlier creation may already have a cancellation queued. Preserve
       // the historical proposal without correlating a staff request or alerting.
       const canceled = guard === checkCancellation;
-      const match = !canceled && event.kind === "booking" ? await correlate(ctx, row, event) : undefined;
+      const match = !canceled && !refreshOnly && event.kind === "booking" ? await correlate(ctx, row, event) : undefined;
       if (match?.waiting) return;
       // Competing echoes of the same staff create must all reach correlation,
       // so an operator can attach the verified response without a queue cycle.
       if (
-        !canceled && !match?.command &&
+        !canceled && !refreshOnly && !match?.command &&
         row.identityKey &&
         row.type === "booking.created" &&
         (await earlierBookingWaiting(ctx, row, row.identityKey))
@@ -610,6 +622,7 @@ export const commit = internalMutation({
       // guard holds the booking. The parent still records the reason.
       try {
         if (canceled) throw new ConvexError("Hold: " + OUTSIDE_BOOKING_WINDOW);
+        if (refreshOnly) throw new ConvexError("Hold: " + CHANGED_ROUTE);
         const applied: {
           meetingId?: Id<"meetings">;
           leadId?: Id<"leads">;
@@ -640,6 +653,7 @@ export const commit = internalMutation({
           await ctx.db.patch("calvanaReceipts", id, {
             reviewedAt: undefined,
             reviewedBy: undefined,
+            proposalRosterAt: conn.rosterAt,
             proposal: {
               after: b.startAt,
               afterHost: b.host?.name ?? conn.catalog.members.find((m) => m.id === b.host?.id)?.name ?? "Unknown host",
@@ -685,9 +699,9 @@ export const heldAlert = internalQuery({
 export const review = mutation({
   args: {
     ...receiptArg, decision: v.union(v.literal("retry"), v.literal("dismiss")),
-    setupVersion: v.optional(v.number()),
+    setupVersion: v.optional(v.number()), proposalRosterAt: v.optional(v.number()), rosterAt: v.optional(v.number()),
   },
-  handler: async (ctx, { id, decision, setupVersion }) => {
+  handler: async (ctx, { id, decision, setupVersion, proposalRosterAt, rosterAt }) => {
     const { tenant, userId } = await requireBookingAdmin(ctx);
     const row = await ctx.db.get("calvanaReceipts", id);
     if (!row || row.tenantId !== tenant._id || row.state !== "held" || tenant.status !== "active") {
@@ -704,8 +718,11 @@ export const review = mutation({
     const retry = decision === "retry";
     if (retry && row.baseline && row.reason === reviewPerson) throw new ConvexError(reviewPerson);
     const original = row.baseline || (row.type === "booking.created" && row.proposal);
-    if (original || row.subjectId.startsWith("bkg_")) {
+    const update = !row.proposal && row.type.startsWith("booking.");
+    if (original || update || row.subjectId.startsWith("bkg_")) {
       const conn = await getCalvana(ctx, tenant._id);
+      if (retry && update && rosterAt !== conn?.rosterAt)
+        throw new ConvexError("The booking details changed. Open the appointment again before approving it.");
       const guard = await reviewGuard(ctx, conn, await objectState(ctx, tenant._id, row.subjectId));
       if (guard) throw new ConvexError(guard);
       if (original) {
@@ -713,12 +730,16 @@ export const review = mutation({
         if (await originalNeedsReview(ctx, conn, row, { dismiss: !retry })) throw new ConvexError(reviewPerson);
       }
     }
-    if (retry && row.proposal?.setupVersion !== setupVersion) {
+    if (retry && (row.proposal?.setupVersion !== setupVersion || row.proposalRosterAt !== proposalRosterAt)) {
       throw new ConvexError("The booking details changed. Open the appointment again before approving it.");
     }
     if (!retry) return dismiss(ctx, row, userId);
     await ctx.db.patch("calvanaReceipts", id, {
-      state: "pending", attempts: 0, reviewedBy: userId, reviewedAt: Date.now(), reason: undefined,
+      state: "pending", attempts: 0, reviewedBy: userId, reviewedAt: Date.now(),
+      reviewRosterAt: update ? rosterAt : undefined,
+      // Only a previously untouched copy may return to ordinary import if
+      // this queued confirmation expires before the worker sees it.
+      reason: row.baseline && optionalImport(row, Infinity) ? row.reason : undefined,
     });
     await schedule(ctx, id);
   },

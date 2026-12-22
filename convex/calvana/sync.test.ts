@@ -9454,3 +9454,224 @@ it.each(["move", "restore"])("shows the actual closer after a remap for a %s", a
   expect(after.meetings.find((m) => m.status === "scheduled")?.assignedCloserId)
     .toBe(restore ? mapped : original.assignedCloserId);
 });
+
+const additionalConsentHost = {
+  id: "mem_consent_closer", email: "consent-closer@example.com", name: "Consent fixture closer",
+  active: true, takesCalls: true, pickable: true,
+};
+
+async function approveConsentHosts(h: Fixture, version: number) {
+  const conn = (await h.connection())!;
+  const userId = await h.t.run(async (ctx) => {
+    const id = await ctx.db.insert("users", {
+      tenantId: h.tenantId, workosUserId: "user_consent_closer", email: additionalConsentHost.email,
+      fullName: additionalConsentHost.name, role: "closer", isActive: true,
+    });
+    await ensureUserTeamMember(ctx, id);
+    await ctx.db.patch("calvanaConnections", h.connectionId, {
+      catalog: { ...conn.catalog, members: [...conn.catalog.members, additionalConsentHost] },
+    });
+    return id;
+  });
+  await saveHistorySetup(h, {
+    ...conn.mappings!, hosts: [...conn.mappings!.hosts, { memberId: additionalConsentHost.id, userId }],
+  }, version);
+}
+
+// Seed the accepted observation and catalog update together, as the writer will.
+async function acceptConsentRoster(h: Fixture, hosts: string[]) {
+  const acceptedAt = Date.now() + 10;
+  vi.setSystemTime(acceptedAt);
+  await h.t.run(async ({ db }) => {
+    const conn = (await db.get("calvanaConnections", h.connectionId))!;
+    const setup = (await db.query("bookingProviderChanges")
+      .withIndex("by_tenantId_and_reason_and_changedAt", (q) =>
+        q.eq("tenantId", h.tenantId).eq("reason", "setup")).order("desc").first())!;
+    const calendar = conn.catalog.calendars.find(({ id }) => id === booking.calendar.id)!;
+    expect(setup.changedAt).toBe(conn.approvedAt);
+    const checkedAt = acceptedAt - 1;
+    expect(conn.checkedAt).toBeLessThan(checkedAt);
+    await db.insert("calvanaRosterChanges", {
+      tenantId: conn.tenantId, workspaceId: conn.workspaceId, calendarId: calendar.id,
+      generation: conn.generation, setupId: setup._id, setupVersion: setup.version,
+      previousCheckedAt: conn.checkedAt, checkedAt, acceptedAt, previousHosts: calendar.hosts, hosts,
+    });
+    await db.patch("calvanaConnections", h.connectionId, {
+      checkedAt, rosterAt: acceptedAt, catalog: {
+        ...conn.catalog, calendars: conn.catalog.calendars.map((entry) =>
+          entry.id === calendar.id ? { ...entry, hosts } : entry),
+      },
+    });
+  });
+  return acceptedAt;
+}
+
+async function upcomingRosterFixture() {
+  const remote = booking;
+  vi.setSystemTime(Date.parse(remote.booked_at) - hour);
+  const h = await fixture();
+  await h.t.run(({ db }) => db.patch("tenants", h.tenantId, { bookingProvider: "calendly" }));
+  await approveConsentHosts(h, 0);
+  vi.setSystemTime(now);
+  await h.t.run(async (ctx) => {
+    const tenant = (await ctx.db.get("tenants", h.tenantId))!;
+    await recordProviderChange(ctx, tenant, h.adminId, "switch", { selected: "calvana" });
+    await ctx.db.patch("calvanaConnections", h.connectionId, { checkedAt: now });
+  });
+  const conn = (await h.connection())!;
+  const serve = (url: URL) => url.pathname.endsWith("/" + remote.id) ? Response.json(remote) : page([remote]);
+  stubCalvana(serve);
+  const preview = async () => (await h.admin.action(api.calvana.upcoming.preview, {})).rows[0];
+  const apply = (key: string) => h.admin.action(api.calvana.upcoming.applyOne, { id: remote.id, key });
+  return { h, conn, serve, preview, apply, remote };
+}
+
+it("requires a fresh upcoming approval after a roster change and reversal during confirmation", async () => {
+  const { h, conn, serve, preview, apply, remote } = await upcomingRosterFixture();
+  const before = await h.state();
+  const first = await preview();
+  expect(first).toMatchObject({ id: remote.id, key: expect.any(String) });
+
+  let restoredAt: number | undefined;
+  stubCalvana(async (url) => {
+    if (url.searchParams.has("prospect_id") && restoredAt === undefined) {
+      await acceptConsentRoster(h, [booking.host.id, additionalConsentHost.id]);
+      restoredAt = await acceptConsentRoster(h, [booking.host.id]);
+    }
+    return serve(url);
+  });
+  await expect(apply(first.key!)).resolves.toMatchObject({ imported: false });
+  expect(restoredAt).toEqual(expect.any(Number));
+  expect(await h.connection()).toMatchObject({
+    rosterAt: restoredAt, catalog: conn.catalog, mappings: conn.mappings, approvedAt: conn.approvedAt,
+  });
+  expect(await h.state()).toEqual(before);
+  const fresh = await preview();
+  expect(fresh).toEqual({ ...first, key: expect.any(String) });
+  expect(fresh.key).not.toBe(first.key);
+  await expect(apply(fresh.key!)).resolves.toEqual({ imported: true });
+});
+
+it.each([0, 1])("covers a stale queued copy only with fresh roster consent after %i fetch failures", async (failures) => {
+  const { h, preview, apply, remote } = await upcomingRosterFixture();
+  const raw = JSON.stringify(remote);
+  const id = (await h.t.mutation(internal.calvana.sync.observe, {
+    tenantId: h.tenantId, generation: 1, raw, at: Date.now(),
+  }))!;
+  await h.admin.mutation(api.calvana.inbox.review, { id, decision: "retry" });
+  if (failures) await h.t.mutation(internal.calvana.inbox.failed, { id });
+  expect((await h.state()).receipts[0]).toMatchObject({ state: "pending", attempts: failures });
+  const adopted = await acceptConsentRoster(h, [booking.host.id, additionalConsentHost.id]);
+  await h.t.mutation(internal.calvana.sync.adopt, { id, generation: 1, raw });
+  expect((await h.state()).meetings).toHaveLength(0);
+  const current = await preview();
+  expect(current.key, current.issue).toBeTruthy();
+  await expect(apply(current.key!)).resolves.toEqual({ imported: true });
+  const { meetings, receipts } = await h.state();
+  expect(meetings).toHaveLength(1);
+  expect(receipts).toHaveLength(2);
+  expect(receipts.find((r) => r._id === id)).toMatchObject({ state: "ignored", coveredBy: receipts[1]._id });
+  expect(receipts[1]).toMatchObject({ state: "applied", meetingId: meetings[0]._id, proposalRosterAt: adopted });
+});
+
+it("requires fresh linked move consent after a roster change and reversal", async () => {
+  const f = await linkedReconciliationFixture("prospect move");
+  const conn = (await f.h.connection())!;
+  const originalHosts = conn.catalog.calendars.find(({ id }) => id === booking.calendar.id)!.hosts;
+  expect(originalHosts).toHaveLength(2);
+  stubCalvana(f.respond);
+  const first = await f.lookup(true, true);
+  expect(first.reconciliation, first.reconciliationIssue).toMatchObject({ effect: "move", key: expect.any(String) });
+
+  await acceptConsentRoster(f.h, [booking.host.id]);
+  await acceptConsentRoster(f.h, originalHosts);
+  expect(await f.h.connection()).toMatchObject({
+    catalog: conn.catalog, mappings: conn.mappings, approvedAt: conn.approvedAt,
+  });
+  await expect(f.reconcile(first.reconciliation!.key)).resolves.toMatchObject({ applied: false });
+  expect(await f.readResult(true)).toBeNull();
+  expect(await recoveryState(f.h)).toEqual(f.before);
+  const fresh = await f.lookup(true, true);
+  expect(fresh.reconciliation, fresh.reconciliationIssue).toEqual({
+    ...first.reconciliation, key: expect.any(String),
+  });
+  expect(fresh.reconciliation!.key).not.toBe(first.reconciliation!.key);
+  await expect(f.reconcile(fresh.reconciliation!.key)).resolves.toEqual({ applied: true });
+});
+
+it.each(["before the change", "after the change"] as const)(
+  "verifies a held copy inserted %s under the same manual approval after roster reversal", async (insertion) => {
+    vi.setSystemTime(now - 5 * 60_000);
+    const h = await fixture();
+    await approveConsentHosts(h, 0);
+    const approved = (await h.connection())!;
+    const bookedAt = iso(now - 4 * 60_000);
+    const original = { ...linkedHistoryBooking(), booked_at: bookedAt, created_at: bookedAt, updated_at: bookedAt, url_params: {} };
+    const ready = { ...original, updated_at: iso(now - 3 * 60_000), conferencing: { provider: "zoom", status: "ready" } };
+    const confirmedAt = iso(now - 2 * 60_000);
+    const current = { ...ready, updated_at: confirmedAt,
+      confirmation: { confirmed: true, confirmed_at: confirmedAt, source: "email" } };
+    const created = bookingHistoryEvent(5, "booking.created", original, null);
+    const updated = bookingHistoryEvent(6, "booking.updated", ready, { conferencing: original.conferencing }, "conferencing");
+    const confirmed = bookingHistoryEvent(7, "booking.confirmed", current, { confirmation: ready.confirmation });
+    const events = [created, updated, confirmed];
+    const readAt = now - 60_000;
+    vi.setSystemTime(readAt);
+    await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { checkedAt: readAt }));
+    const expand = () => acceptConsentRoster(h, [booking.host.id, additionalConsentHost.id]);
+    const capturedRosterAt = insertion === "after the change" ? await expand() : undefined;
+    if (capturedRosterAt !== undefined) vi.setSystemTime(capturedRosterAt + 10);
+    const copyId = await h.t.mutation(internal.calvana.sync.observe, {
+      tenantId: h.tenantId, generation: 1, raw: JSON.stringify(current), at: readAt,
+    });
+    const [copy] = (await h.state()).receipts;
+    expect(copy).toMatchObject({ _id: copyId, receivedAt: readAt, state: "held", baseline: true });
+    expect(copy.proposalRosterAt).toBe(capturedRosterAt);
+    if (capturedRosterAt !== undefined) expect(copy._creationTime).toBeGreaterThan(copy.receivedAt);
+
+    vi.setSystemTime(now - 30_000);
+    if (capturedRosterAt === undefined) await expand();
+    await acceptConsentRoster(h, [booking.host.id]);
+    vi.setSystemTime(now);
+    expect(await h.connection()).toMatchObject({
+      catalog: approved.catalog, mappings: approved.mappings, approvedAt: approved.approvedAt,
+    });
+    stubCalvana((url) => url.pathname === "/v1/events"
+      ? page(url.searchParams.has("object_id") ? events : [created], "sync-tail") : page());
+    await h.pull();
+    for (const delivery of events) {
+      if (delivery !== created) await h.receive(delivery);
+      const row = (await h.state()).receipts.find(({ eventId }) => eventId === delivery.id)!;
+      await h.process(row._id);
+    }
+
+    const before = await recoveryState(h);
+    expect(before.receipts).toEqual([copy, ...events.map(({ id }) => expect.objectContaining({ eventId: id, state: "applied" }))]);
+    stubCalvana(historyResponses(current, events));
+    const checked = await h.admin.action(api.calvana.bookingCheck.lookup, {
+      id: current.id, reviewLinkedHistory: true, reviewLinkedChanges: true,
+    });
+    expect(checked.history.eventCheck).toMatchObject({ verified: false,
+      message: expect.stringContaining("The booking event already linked this call"),
+      changes: expect.arrayContaining([expect.stringMatching(/copy matches an earlier/i)]),
+    });
+    expect(checked.reconciliation ?? checked.recovery ?? checked.cancellation).toBeUndefined();
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+it("requires fresh cancellation acknowledgement after a roster change and reversal", async () => {
+  const history = await canceledBeforeImportHistory();
+  const { h, acknowledge } = history;
+  await approveConsentHosts(h, 1);
+  const first = await cancellationKey(history);
+  const before = await recoveryState(h);
+  await acceptConsentRoster(h, [booking.host.id, additionalConsentHost.id]);
+  await acceptConsentRoster(h, [booking.host.id]);
+
+  await expect(acknowledge(first)).resolves.toMatchObject({ reviewed: false });
+  expect(await recoveryState(h)).toEqual(before);
+  const fresh = await cancellationKey(history);
+  expect(fresh).not.toBe(first);
+  await expect(acknowledge(fresh)).resolves.toEqual({ reviewed: true });
+});

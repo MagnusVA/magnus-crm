@@ -56,7 +56,8 @@ export async function linkedState(ctx: QueryCtx, conn: Connection, id: string) {
   const receipts = await Promise.all(rows.map(async ({ body, ...r }) => [r, body && await sha256Hex(body)]));
   // A refresh can change the membership used to identify an event actor
   // without invalidating the approved host mappings.
-  const stamp = await digest([conn._id, conn.generation, conn.approvedAt, conn.mappings, conn.catalog.members, obj, receipts,
+  const stamp = await digest([conn._id, conn.generation, conn.approvedAt,
+    ...(conn.rosterAt === undefined ? [] : [conn.rosterAt]), conn.mappings, conn.catalog.members, obj, receipts,
     capped, meeting, validOriginal, deal, lead._id]);
   return { rows, obj, meeting, original: validOriginal, stamp, capped, baselineAt: obj.baselineAt, lead, deal };
 }

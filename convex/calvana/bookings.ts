@@ -392,7 +392,8 @@ export async function book(
   if (!move && !receipt.baseline) {
     // Approval is for the displayed assignment only. A later edit can
     // restore an earlier mapping while a different proposal is on screen.
-    if (reviewed && receipt.proposal?.setupVersion !== (tenant.bookingProviderVersion ?? 0)) {
+    if (reviewed && (receipt.proposal?.setupVersion !== (tenant.bookingProviderVersion ?? 0) ||
+        receipt.proposalRosterAt !== conn.rosterAt)) {
       hold(CHANGED_ROUTE);
     }
     if (!reviewed && !staffCreate && !isInternalUtm(tags) &&

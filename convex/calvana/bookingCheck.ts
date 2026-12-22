@@ -495,7 +495,7 @@ type Comparison = Awaited<ReturnType<typeof compare>>["details"];
 
 type ComparisonInput = {
   tenantId: Id<"tenants">; userId: Id<"users">; workspaceId: string; generation: number;
-  version: number; approvedAt?: number; id: string; raw: string;
+  version: number; approvedAt?: number; rosterAt?: number; id: string; raw: string;
 };
 
 async function readCase(ctx: QueryCtx, args: ComparisonInput & {
@@ -503,7 +503,7 @@ async function readCase(ctx: QueryCtx, args: ComparisonInput & {
   reviewReceiptId?: Id<"calvanaReceipts">; reviewLinkedContactAnswers?: boolean;
 }) {
   const s = await scope(ctx, args);
-  if (s.version !== args.version || s.conn.approvedAt !== args.approvedAt) throw changed();
+  if (s.version !== args.version || s.conn.approvedAt !== args.approvedAt || s.conn.rosterAt !== args.rosterAt) throw changed();
   const data = JSON.parse(args.raw);
   const b = parseCalvanaBooking(data);
   if (b.id !== args.id || (data.workspace_id !== undefined && data.workspace_id !== args.workspaceId)) throw changed();
@@ -591,7 +591,7 @@ async function recheckAccess(ctx: ActionCtx, { actor, conn, version }: Pick<Scop
   const current = await ctx.runQuery(internal.calvana.upcoming.source, {});
   if (current.actor.tenantId !== actor.tenantId || current.actor.userId !== actor.userId ||
       current.actor.generation !== actor.generation || current.actor.workspaceId !== actor.workspaceId ||
-      current.version !== version || current.conn.approvedAt !== conn.approvedAt) throw changed();
+      current.version !== version || current.conn.approvedAt !== conn.approvedAt || current.conn.rosterAt !== conn.rosterAt) throw changed();
 }
 
 // Details are requested for one appointment at a time, never in the batch
@@ -761,7 +761,7 @@ async function commitOriginal(
   // of the hold. Only the booking writer needs the newly approved mapping.
   const review = { reviewedBy: s.actor.userId, reviewedAt: Date.now(), reason: undefined };
   const approved = {
-    ...creation, ...review, state: "pending" as const,
+    ...creation, ...review, state: "pending" as const, proposalRosterAt: s.conn.rosterAt,
     proposal: { ...creation.proposal, afterCloser: assignment.closer, program: assignment.program, setupVersion: s.version },
   };
   await ctx.db.patch("calvanaReceipts", creation._id, review);
@@ -1029,7 +1029,8 @@ export const linkedApprovalSource = internalQuery({
     const saved = await localReview(ctx, id, await requireBookingAdmin(ctx));
     if (saved?.audit.key === key && saved.audit.reviewedBy === saved.userId) return null;
     const { conn, actor, version } = await scope(ctx, afterRead);
-    if (afterRead && (version !== afterRead.version || conn.approvedAt !== afterRead.approvedAt)) throw changed();
+    if (afterRead && (version !== afterRead.version || conn.approvedAt !== afterRead.approvedAt ||
+        conn.rosterAt !== afterRead.rosterAt)) throw changed();
     const state = afterRead ? undefined : await linkedState(ctx, conn, id);
     return { conn, actor, version, stamp: state?.stamp, capped: state?.capped,
       sibling: await siblingSource(ctx, state) };
@@ -1045,7 +1046,7 @@ export const commitLinked = internalMutation({
     const prior = await objectState(ctx, s.conn.tenantId, id);
     if (prior?.workspaceId === s.conn.workspaceId && prior.linkedReview?.key === key &&
         prior.linkedReview.reviewedBy === s.actor.userId) return { applied: true };
-    if (s.version !== args.version || s.conn.approvedAt !== args.approvedAt) throw changed();
+    if (s.version !== args.version || s.conn.approvedAt !== args.approvedAt || s.conn.rosterAt !== args.rosterAt) throw changed();
     const raw = JSON.parse(args.raw);
     const b = parseCalvanaBooking(raw);
     if (b.id !== id || (raw.workspace_id !== undefined && raw.workspace_id !== s.conn.workspaceId)) throw changed();

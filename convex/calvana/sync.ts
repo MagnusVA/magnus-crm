@@ -255,6 +255,7 @@ export async function repairContext(
     JSON.stringify([
       conn.generation,
       conn.approvedAt,
+      ...(conn.rosterAt === undefined ? [] : [conn.rosterAt]),
       conn.mappings,
       obj?.observed,
       obj?.applied,
@@ -374,6 +375,7 @@ export const observe = internalMutation({
       type: "booking.snapshot",
       snapshotHash: digest,
       bindingHash: binding,
+      proposalRosterAt: conn.rosterAt,
       revision: -1,
       occurredAt: b.bookedAt ?? args.at,
       receivedAt: args.at,
@@ -437,6 +439,17 @@ export async function adoptSnapshot(ctx: MutationCtx, args: ObjectType<typeof ad
     });
     return;
   }
+  if (row.proposalRosterAt !== conn.rosterAt) {
+    await ctx.db.patch("calvanaReceipts", row._id, {
+      state: "held", reviewedBy: undefined, reviewedAt: undefined,
+      // Only untouched imports retain this reason when queued. Failed
+      // fetches since then spent this approval's own retry allowance.
+      ...(!state && row.reason === originalImport
+        ? { reason: originalImport, attempts: 0 }
+        : { reason: "The local history changed. Check bookings again before applying a repair." }),
+    });
+    return;
+  }
   if (row.snapshotHash !== (await snapshotHash(b))) {
     await ctx.db.patch("calvanaReceipts", row._id, {
       state: "held",
@@ -447,7 +460,7 @@ export async function adoptSnapshot(ctx: MutationCtx, args: ObjectType<typeof ad
   if (target && state) hold("The reviewed booking changed.");
   const { meeting, held, blocked, binding } = await repairContext(ctx, conn, b, state);
   if (state && meeting && sameSlot(meeting, b) && state.applied === state.observed) {
-    await ctx.db.patch("calvanaReceipts", row._id, { state: "ignored" });
+    await ctx.db.patch("calvanaReceipts", row._id, { state: "ignored", reason: undefined });
     if (state.driftReceiptId === row._id)
       await ctx.db.patch("calvanaObjects", state._id, { driftReceiptId: undefined });
     return;
@@ -556,7 +569,7 @@ export async function adoptSnapshot(ctx: MutationCtx, args: ObjectType<typeof ad
       ...applied,
     });
   }
-  await ctx.db.patch("calvanaReceipts", row._id, { state: "applied", meetingId: result.meetingId });
+  await ctx.db.patch("calvanaReceipts", row._id, { state: "applied", reason: undefined, meetingId: result.meetingId });
 }
 
 export async function pullPage(ctx: ActionCtx, c: Connection, which: "events" | "snapshot" | "scan") {

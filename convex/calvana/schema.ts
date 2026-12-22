@@ -222,6 +222,10 @@ export const calvanaTables = {
       revision: v.number(),
       digest: v.string(),
     })),
+    // Kept outside the proposal so earlier snapshots retain their exact projection.
+    proposalRosterAt: v.optional(v.number()),
+    // A booking update can be retried without a saved import proposal.
+    reviewRosterAt: v.optional(v.number()),
     proposal: v.optional(
       v.object({
         fromId: v.optional(v.id("meetings")),

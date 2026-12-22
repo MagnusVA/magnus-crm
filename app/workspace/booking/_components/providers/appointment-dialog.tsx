@@ -88,14 +88,20 @@ export default function AppointmentDialog({ row, zone, version, close, match }: 
   const [compare, setCompare] = useState(false);
   const compareButton = useRef<HTMLButtonElement>(null);
   const p = row.proposal;
-  const outdated = !row.snapshot && !!p?.program && p.setupVersion !== version;
+  // Retry must carry the proposal the admin saw, including an unstamped
+  // proposal from before the first automatic change.
+  const stamp = row.proposalRosterAt;
+  const setupChanged = p?.setupVersion !== version;
+  const replaced = !!info && info.proposalRosterAt !== stamp;
+  const outdated = !row.snapshot && !!p?.program && (setupChanged || (!!info && info.rosterAt !== stamp));
   const repair = row.snapshot && !!(info ? info.meetingId : p?.fromId);
   const label = outdated ? "Refresh details" : repair ? "Verify and repair" : p ? "Verify and import" : "Retry update";
 
   const apply = async () => {
     setBusy(true);
     try {
-      await decide({ id: row.id, decision: "retry", setupVersion: p?.setupVersion });
+      await decide({ id: row.id, decision: "retry", setupVersion: p?.setupVersion,
+        proposalRosterAt: stamp, rosterAt: info?.rosterAt });
       toast.success(outdated ? "Refreshing the proposal. Review it again before importing." : "Sent for verification. Check the Inbox for any remaining issues.");
       close();
     } catch (e) {
@@ -133,10 +139,12 @@ export default function AppointmentDialog({ row, zone, version, close, match }: 
             <p>Confirm that the person, time, calendar and host match the request. Magnus will process this invitation once. No new invitation will be sent.</p>
           ) : info?.reviewPerson ? (
             <p>Compare the booking history, person and deal before importing this appointment.</p>
+          ) : replaced ? (
+            <p className="text-warning-ink">The proposal changed. Close this window and open the appointment again.</p>
           ) : info?.stale ? (
             <p className="text-warning-ink">{info.stale}</p>
           ) : outdated && info ? (
-            <p className="text-warning-ink">Booking setup changed. Refresh the proposal, then open it again to confirm the closer and program. Refreshing won’t import anything.</p>
+            <p className="text-warning-ink">{setupChanged ? "Booking setup changed." : "Calendar hosts changed."} Refresh the proposal, then open it again to confirm the closer and program. Refreshing won’t import anything.</p>
           ) : (
             <div className="rounded-lg bg-muted/60 p-3">
               <h3 className="font-semibold">What changes in Magnus</h3>
@@ -156,7 +164,7 @@ export default function AppointmentDialog({ row, zone, version, close, match }: 
             {busy && <Spinner />}<TranslatableText>Confirm match</TranslatableText>
           </Button> : info?.reviewPerson && row.mayReview && !row.waitingFor ?
             <Button ref={compareButton} onClick={() => setCompare(true)}>Compare person and deal</Button> :
-            row.mayReview && !row.waitingFor && !info?.stale && <Button onClick={apply} disabled={busy || !info}>
+            row.mayReview && !row.waitingFor && !info?.stale && !replaced && <Button onClick={apply} disabled={busy || !info}>
             {busy && <Spinner />}<TranslatableText>{label}</TranslatableText>
           </Button>}
         </DialogFooter>

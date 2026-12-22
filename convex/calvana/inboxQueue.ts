@@ -65,7 +65,7 @@ function requestRow(row: Doc<"bookingCommands">) {
 function reviewRow(row: Receipt, owner: boolean, checkOnly = !!row.protectedDelivery) {
   return {
     id: row._id, type: row.type, subjectId: row.subjectId, receivedAt: row.receivedAt,
-    waitingFor: row.waitingFor, proposal: row.proposal, snapshot: !!row.baseline,
+    waitingFor: row.waitingFor, proposal: row.proposal, proposalRosterAt: row.proposalRosterAt, snapshot: !!row.baseline,
     checkOnly, mayReview: !checkOnly && (!row.proposal?.requiresOwner || owner),
     reason: row.protectedDelivery ? checkChange : row.reason === WAITING_FOR_EARLIER_BOOKING
       ? "Waiting for an earlier booking for the same person. This will retry automatically."
