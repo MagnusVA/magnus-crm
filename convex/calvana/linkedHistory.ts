@@ -84,7 +84,7 @@ type Fact = Infer<typeof fact>;
 export const linkedLog = v.object({
   stamp: v.string(), events: v.optional(v.array(fact)), endpoint: v.string(), terminal: v.optional(v.string()),
   contactForm: v.optional(v.string()), elapsedTransfer: v.optional(v.string()),
-  inspection: v.optional(v.union(v.literal("joinedMove"), v.literal("taggedCancellation"))),
+  inspection: v.optional(v.union(v.literal("joinedMove"), v.literal("blockedMove"), v.literal("taggedCancellation"))),
 });
 export type LinkedLog = Infer<typeof linkedLog>;
 
@@ -251,9 +251,10 @@ function validateTransition(
       return "The move does not match the preceding time, host and invitation.";
     if (afterJoin) {
       const join = prior!.event;
-      if (join.type !== "booking.host_joined" || join.timestamp < old.startAt ||
-          b.updatedAt <= join.timestamp || timestamp >= Math.min(old.endAt, b.startAt))
-        return moveTimingIssue(join, event);
+      if (join.type !== "booking.host_joined" || join.timestamp < old.startAt || b.updatedAt <= join.timestamp)
+        return "The host must join during the middle slot before the booking update.";
+      if (timestamp >= b.startAt) return "Calvana recorded the move at or after the new slot started.";
+      if (timestamp >= old.endAt) return "Calvana recorded the move at or after the end of the middle slot.";
     } else if (timestamp >= Math.min(old.startAt, b.startAt)) {
       return moveTimingIssue(prior!.event, event);
     }
@@ -323,8 +324,8 @@ function taggedContact(fields: Fields, question?: string) {
 
 export function inspectedStep(
   conn: Connection, kind: Inspection, i: number, event: BookingEvent, actor: unknown, fields: Fields,
-  previous: unknown, prior?: Entry,
-) {
+  previous: unknown, prior?: Entry, previousAt = prior?.event.timestamp,
+): { issue?: string } | undefined {
   const b = event.booking;
   const who = actorName(actor, b);
   const routes = conn.mappings?.forms.filter(f => f.formId === b.form?.id);
@@ -337,28 +338,53 @@ export function inspectedStep(
     : ["prospect", "video service", "prospect", "prospect", "other member"];
   if (event.type !== types[i] || who !== actors[i] ||
       (event.actor?.memberId && !conn.catalog.members.some(m => m.id === event.actor?.memberId)) ||
-      bookingFieldIssue(fields, b, joined ? question : undefined) ||
-      // The transaction starts at the retained video. Only the action
-      // can compare it with the full, metadata-only creation.
-      ((i !== 1 || prior) && validateTransition(event, actor, fields, previous, prior, joined && i === 4)))
-    return false;
+      bookingFieldIssue(fields, b, joined ? question : undefined)) return;
+  // The transaction starts at the retained video. Only the action
+  // can compare it with the full, metadata-only creation.
+  const issue = i === 1 && !prior ? undefined :
+    validateTransition(event, actor, fields, previous, prior, joined && i === 4);
   if (!joined) {
-    if (!taggedContact(fields, question)) return false;
+    if (issue || !taggedContact(fields, question)) return;
     if (i === 2 && (!prior || canonical(prior.fields.host) !== canonical(fields.host) ||
-        canonical(prior.fields.confirmation) !== canonical(fields.confirmation))) return false;
-    return i !== 4 || conn.catalog.members.some(m => m.id === event.actor?.memberId && m.active);
+        canonical(prior.fields.confirmation) !== canonical(fields.confirmation))) return;
+    if (i === 4 && !conn.catalog.members.some(m => m.id === event.actor?.memberId && m.active)) return;
+    return {};
   }
   if (!b.startAt || !b.endAt || b.confirmation?.confirmed !== false ||
-      (prior && event.timestamp <= prior.event.timestamp)) return false;
+      (prior && prior.event.booking.host?.id !== b.host?.id)) return;
+  if ((i < 2 && issue) || (previousAt !== undefined && event.timestamp < previousAt)) return;
+  // A recognizable sequence can still fail a clock or field check. The
+  // action records only that distinction. Replay the sealed events to
+  // derive the explanation and withhold it if a later receipt disagrees.
+  if (event.timestamp === previousAt)
+    return { issue: "Calvana recorded this event at the same time as the previous one." };
+  if (i < 2) return {};
+  if (!prior) return;
   if (i === 2 || i === 4) {
-    return !!prior && !!b.updatedAt && b.updatedAt > prior.event.timestamp &&
-      difference(prior.fields, fields).every(k => ["start_at", "end_at", "updated_at"].includes(k));
+    if (!b.updatedAt || b.updatedAt <= prior.event.timestamp)
+      return { issue: "The booking update time for this move must follow the preceding event." };
+    if (difference(prior.fields, fields).some(k => !["start_at", "end_at", "updated_at"].includes(k)))
+      return { issue: "The move changed more than the scheduled time." };
+  } else if (i === 3 || i === 5 || i === 6) {
+    const join = i === 6 ? "the prospect joining" : "the host joining";
+    const slot = i === 3 ? "middle" : "new";
+    if (event.timestamp < b.startAt)
+      return { issue: `Calvana recorded ${join} before the ${slot} slot started.` };
+    if (event.timestamp >= b.endAt)
+      return { issue: `Calvana recorded ${join} at or after the end of the ${slot} slot.` };
+    const changed = difference(prior.fields, fields);
+    if (changed.length === 1 && changed[0] === "updated_at")
+      return { issue: "The join changed only the booking update time." };
+    if (changed.length) return { issue: "The invitation changed when someone joined the call." };
+  } else {
+    const recorded = b.outcome?.recordedAt;
+    if (b.attendance !== "conducted" || !recorded) return;
+    if (recorded < b.endAt)
+      return { issue: "Calvana recorded attendance before the new slot ended." };
+    if (recorded <= prior.event.timestamp)
+      return { issue: "The attendance report must follow the prospect’s join." };
   }
-  if (i === 3 || i === 5 || i === 6)
-    return !!prior && event.timestamp >= b.startAt && event.timestamp < b.endAt &&
-      !difference(prior.fields, fields).length;
-  return i !== 7 || (b.attendance === "conducted" && !!b.outcome?.recordedAt &&
-    b.outcome.recordedAt >= b.endAt && b.outcome.recordedAt > prior!.event.timestamp);
+  return { issue };
 }
 
 function describeChange({ event, fields, complete }: Entry, actor: unknown, previous: unknown, prior?: Entry) {
@@ -413,6 +439,7 @@ export async function readLinkedHistory(
   const events: Fact[] = [];
   const contact: { issue?: string; description: string }[] = [];
   let joined = review;
+  let blockedMove = false;
   let tagged = review && reviewContactAnswers;
   const fail = (message: string) => ({ log: { stamp, endpoint: message } });
   const large = () => fail(historyIssue("large"));
@@ -445,8 +472,12 @@ export async function readLinkedHistory(
         const entry = { event, fields, complete: !issue };
         inspect?.({ ...entry, actor: item.actor, previous });
         const description = describeChange(entry, item.actor, previous, prior);
-        joined &&= inspectedStep(conn, "joinedMove", events.length, event, item.actor, fields, previous, prior);
-        tagged &&= inspectedStep(conn, "taggedCancellation", events.length, event, item.actor, fields, previous, prior);
+        if (joined) {
+          const step = inspectedStep(conn, "joinedMove", events.length, event, item.actor, fields, previous, prior);
+          joined = !!step;
+          if (step?.issue) blockedMove = true;
+        }
+        tagged &&= !!inspectedStep(conn, "taggedCancellation", events.length, event, item.actor, fields, previous, prior);
         // Keep the ordinary diagnosis until the entire event sequence is
         // known. No other history gets the contact-answer interpretation.
         if (review && reviewContactAnswers && events.length < contactHistory.length &&
@@ -503,8 +534,8 @@ export async function readLinkedHistory(
       const elapsedTransfer = review && prior?.event.type === "booking.host_changed" &&
         delta?.length === 1 && delta[0] === "attendance" && prior.fields.attendance === "upcoming" &&
         b.attendance === "unknown" && b.endAt !== undefined && b.endAt <= Date.now();
-      const inspection: Inspection | undefined = delta?.length !== 0 ? undefined :
-        joined && events.length === joinedHistory.length ? "joinedMove" :
+      const inspection: LinkedLog["inspection"] = delta?.length !== 0 ? undefined :
+        joined && events.length === joinedHistory.length ? (blockedMove ? "blockedMove" : "joinedMove") :
         tagged && events.length === contactHistory.length ? "taggedCancellation" : undefined;
       const log = { stamp, events, endpoint,
         ...(inspection ? { inspection } : {}),

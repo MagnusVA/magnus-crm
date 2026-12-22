@@ -4901,7 +4901,7 @@ async function linkedReconciliationFixture(
   const secondContact = {
     id: "qst_contact_email", text: "Contact email", type: "email", required: true, contact: "email", options: [],
   };
-  if (future || staff || memberMove || contactAnswer) await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+  if (future || staff || memberMove || contactAnswer || conductedAfterMoves) await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
     catalog: { ...connection.catalog,
       members: [...connection.catalog.members, otherMember, ...(prospectMove ? [secondHost] : [])],
       calendars: prospectMove ? connection.catalog.calendars.map((calendar) => ({
@@ -5176,7 +5176,7 @@ async function linkedReconciliationFixture(
   expect(before.objects).toMatchObject([{ baselineAt: now, applied: created.revision, observed: last.revision,
     meetingId: meeting._id, leadId: lead._id }]);
   expect(before.receipts.filter((row) => !row.baseline).sort((a, b) => a.revision - b.revision)).toMatchObject(events.map((item, index) => ({
-    eventId: item.id, revision: item.revision, occurredAt: Date.parse(item.timestamp),
+    eventId: item.id, revision: item.revision, occurredAt: index === 0 ? bookedAt : Date.parse(item.timestamp),
     state: index === 0 ? "ignored" : index === 1 || (item === last && processingFailed) ? "held" : "pending",
   })));
   expect(before.receipts.find(({ _id }) => _id === createdRow._id)?.body).toBeUndefined();
@@ -5187,8 +5187,8 @@ async function linkedReconciliationFixture(
   const driftId = before.objects[0].driftReceiptId;
   if (drift) expect(before.receipts.find(({ _id }) => _id === driftId)).toMatchObject({ state: "held", baseline: true,
     proposal: { requiresOwner: true, fromId: meeting._id, after: Date.parse(terminal.start_at), status: terminal.status } });
-  expect(Date.parse(created.timestamp)).toBe(bookedAt);
   if (!amendHistory) {
+    expect(Date.parse(created.timestamp)).toBe(bookedAt);
     expect(Date.parse(prefix.at(-1)!.timestamp)).toBeLessThan(copy.receivedAt);
     expect(suffix.every(({ timestamp }) => Date.parse(timestamp) > now)).toBe(true);
   }
@@ -5778,9 +5778,6 @@ it.each([
   ["the update at the middle join", (events: HistoryDelivery[]) => {
     events[4].data.object = { ...events[4].data.object, updated_at: events[3].timestamp };
   }],
-  ["the move recorded at the middle slot end", (events: HistoryDelivery[]) => {
-    events[4].timestamp = iso(parseCalvanaBooking(events[3].data.object).endAt!);
-  }],
   ["the final host joining before the destination starts", (events: HistoryDelivery[]) => {
     events[5].timestamp = iso(parseCalvanaBooking(events[5].data.object).startAt! - 1_000);
   }],
@@ -5794,6 +5791,126 @@ it.each([
   expect(await f.readResult(true)).toBeNull();
   expect(await recoveryState(f.h)).toEqual(f.before);
 });
+
+it("keeps a different booked member out of the joined-history timing check", async () => {
+  const f = await linkedReconciliationFixture("two host moves and conducted", false, undefined, events => {
+    const host = { id: "mem_operator", email: "operator@example.com", name: "Operator" };
+    for (const event of events.slice(4)) {
+      Object.assign(event.data.object, { host });
+      if (event.actor.type === "member") event.actor = { ...event.actor, member_id: host.id };
+    }
+  });
+  expect((await f.h.connection())!.catalog.members.some(m => m.id === "mem_operator")).toBe(true);
+  stubCalvana(f.respond);
+  const result = await f.lookup(true, true);
+  expect(result.reconciliationIssue).toMatch(/^Revision 6 · The move does not match the preceding time, host and invitation/);
+  expect(result.reconciliation).toBeUndefined();
+  expect(await recoveryState(f.h)).toEqual(f.before);
+});
+
+function joinBeforeFinalSlot(events: HistoryDelivery[]) {
+  const host = events[5];
+  host.timestamp = iso(parseCalvanaBooking(host.data.object).startAt! - 1);
+}
+
+function conductBeforeFinalSlotEnds(events: HistoryDelivery[]) {
+  const outcome = events[7];
+  const { endAt } = parseCalvanaBooking(outcome.data.object);
+  // Keep the outcome event, retained body, and terminal GET on the same payload.
+  Object.assign(outcome.data.object, {
+    outcome: { status: "conducted", recorded_at: iso(endAt! - 1), recorded_by: "system", cancel_reasons: [] },
+  });
+}
+
+it.each([
+  ["a creation recorded at the same time as the video update", 1, /same time/i,
+    (events: HistoryDelivery[]) => { events[0].timestamp = events[1].timestamp; }],
+  ["the first move updated at the previous event", 2, /booking update time/i,
+    (events: HistoryDelivery[]) => {
+      events[2].data.object = { ...events[2].data.object, updated_at: events[1].timestamp };
+    }],
+  ["a middle host join that changes only the booking update time", 3, /booking update time/i,
+    (events: HistoryDelivery[]) => {
+      const join = events[3];
+      const { updatedAt } = parseCalvanaBooking(join.data.object);
+      join.data.object = { ...join.data.object, updated_at: iso(updatedAt! + 1) };
+    }],
+  ["the second move at the middle slot end", 4, /at or after the end of the middle slot/i,
+    (events: HistoryDelivery[]) => { events[4].timestamp = iso(parseCalvanaBooking(events[3].data.object).endAt!); }],
+  ["the second move at the destination start", 4, /at or after the new slot started/i,
+    (events: HistoryDelivery[]) => { events[4].timestamp = iso(parseCalvanaBooking(events[4].data.object).startAt!); }],
+  ["the final joins recorded at the same time", 6, /same time/i,
+    (events: HistoryDelivery[]) => { events[6].timestamp = events[5].timestamp; }],
+  ["the final prospect joining at the slot end", 6, /at or after the end of the new slot/i,
+    (events: HistoryDelivery[]) => {
+      events[6].timestamp = iso(parseCalvanaBooking(events[6].data.object).endAt!);
+    }],
+  ["attendance recorded before the new slot ended", 7, /before the new slot ended/i, conductBeforeFinalSlotEnds],
+  ["a nonstandard system outcome", 7, /automatic attendance check/i,
+    (events: HistoryDelivery[]) => {
+      const { outcome } = events[7].data.object as { outcome: object };
+      Object.assign(outcome, { unrecognized: "private_profile" });
+    }],
+  ["an early final host join followed by an early attendance record", 5, /before the new slot started/i,
+    (events: HistoryDelivery[]) => {
+      joinBeforeFinalSlot(events);
+      conductBeforeFinalSlotEnds(events);
+    }],
+] as const)("reports the first joined-history timing problem with %s", async (_change, index, hint, amend) => {
+  const f = await linkedReconciliationFixture("two host moves and conducted", false, undefined, amend);
+  const events = [...f.prefix, ...f.suffix];
+  expect(events.at(-1)!.data.object).toEqual(f.terminal);
+  const connection = await f.h.connection();
+  const fetch = stubCalvana(f.respond);
+
+  const result = await f.lookup(true, true);
+  expect(result.reconciliationIssue).toMatch(new RegExp(`^Revision ${events[index].revision} · `));
+  expect(result.reconciliationIssue).toMatch(hint);
+  expect(result.reconciliationIssue).not.toMatch(/bkg_|evt_|mem_|@example|private_profile|[a-f0-9]{64}|\d{4}-\d{2}-\d{2}T/i);
+  expect(result.history.eventCheck?.verified).toBe(false);
+  expect(result.reconciliation ?? result.recovery ?? result.cancellation).toBeUndefined();
+  expect(await f.readResult(true)).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(4);
+  expect(await recoveryState(f.h)).toEqual(f.before);
+  expect(await f.h.connection()).toEqual(connection);
+});
+
+it.each(["later retained body", "terminal GET", "log tail"] as const)(
+  "withholds the joined-history timing detail when the %s disagrees", async (change) => {
+    const f = await linkedReconciliationFixture("two host moves and conducted", false, undefined, joinBeforeFinalSlot);
+    const events = [...f.prefix, ...f.suffix];
+    const connection = await f.h.connection();
+    if (change === "later retained body") {
+      const prospectJoin = events[6];
+      const row = f.before.receipts.find(({ eventId }) => eventId === prospectJoin.id)!;
+      const different = { ...prospectJoin, data: { ...prospectJoin.data, previous: { attendance: "upcoming" } } };
+      const body = await seal(connection!, "event:" + prospectJoin.id, JSON.stringify(different));
+      await f.h.t.run(({ db }) => db.patch("calvanaReceipts", row._id, { body }));
+    }
+    const before = await recoveryState(f.h);
+    const serve = historyResponses(f.terminal, events, { tail: change === "log tail" ? [f.last] : [] });
+    let bookingReads = 0;
+    const fetch = stubCalvana((url) => {
+      if (change === "terminal GET" && url.pathname === `/v1/bookings/${f.id}` && ++bookingReads === 2) {
+        return Response.json({ ...f.terminal, updated_at: iso(f.reviewedAt) });
+      }
+      return serve(url);
+    });
+
+    const result = await f.lookup(true, true);
+    expect(result.reconciliationIssue ?? "").not.toMatch(/before the new slot started/i);
+    expect(result.history.eventCheck?.verified).toBe(false);
+    expect(result.reconciliation ?? result.recovery ?? result.cancellation).toBeUndefined();
+    expect(await f.readResult(true)).toBeNull();
+    expect(fetch.mock.calls.map(([requestUrl]) => {
+      const url = new URL(requestUrl);
+      return [url.pathname, url.searchParams.get("cursor")];
+    })).toEqual([[`/v1/bookings/${f.id}`, null], ["/v1/events", null],
+      [`/v1/bookings/${f.id}`, null], ["/v1/events", "history-end"]]);
+    expect(await recoveryState(f.h)).toEqual(before);
+    expect(await f.h.connection()).toEqual(connection);
+  },
+);
 
 it.each(["different join", "missing join", "changed terminal", "nonempty tail"] as const)(
   "keeps a conducted two-move history held after a %s in the provider read", async (change) => {
