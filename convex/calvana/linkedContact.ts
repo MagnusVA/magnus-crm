@@ -111,7 +111,7 @@ async function materialized(ctx: QueryCtx, conn: Connection, command: Doc<"booki
 
 // A response can precede its webhook. Even a create with an assigned
 // booking ID can still affect this person through the same phone number.
-async function outstanding(ctx: QueryCtx, conn: Connection, state: LinkedState, rawEmail: string, phone: string) {
+export async function outstandingContactRequest(ctx: QueryCtx, conn: Connection, state: LinkedState, rawEmail: string, phone: string) {
   const { tenantId } = conn;
   const { obj, meeting, deal } = state;
   const calendars = conn.mappings!.calendars;
@@ -202,6 +202,6 @@ export async function contactEvidence(ctx: QueryCtx, conn: Connection, state: Li
         q.eq("tenantId", tenantId).eq("opportunityId", deal._id)).first() ||
       await ctx.db.query("leadGenProspects").withIndex("by_tenantId_and_leadId", (q) =>
         q.eq("tenantId", tenantId).eq("leadId", lead._id)).first()) return checkIdentity;
-  if (await outstanding(ctx, conn, state, raw, phone)) return checkWork;
+  if (await outstandingContactRequest(ctx, conn, state, raw, phone)) return checkWork;
   return { identifiers, email, phone, setup };
 }

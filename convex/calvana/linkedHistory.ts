@@ -1,4 +1,6 @@
 import { ConvexError, v, type Infer } from "convex/values";
+import { normalizeInstagramHandle } from "../../lib/lead-gen/instagram-handle";
+import { isPlaceholderEmail, normalizeEmail } from "../lib/normalization";
 import type { Doc } from "../_generated/dataModel";
 import type { ActionCtx, QueryCtx } from "../_generated/server";
 import { readLiveQueryRows } from "../lib/liveQueryBounds";
@@ -82,6 +84,7 @@ type Fact = Infer<typeof fact>;
 export const linkedLog = v.object({
   stamp: v.string(), events: v.optional(v.array(fact)), endpoint: v.string(), terminal: v.optional(v.string()),
   contactForm: v.optional(v.string()), elapsedTransfer: v.optional(v.string()),
+  inspection: v.optional(v.union(v.literal("joinedMove"), v.literal("taggedCancellation"))),
 });
 export type LinkedLog = Infer<typeof linkedLog>;
 
@@ -172,6 +175,12 @@ function moveTimingIssue(prior: BookingEvent, move: BookingEvent) {
 export function transitionIssue(
   event: BookingEvent, actor: unknown, fields: Fields, previous: unknown, prior?: Entry,
 ) {
+  return validateTransition(event, actor, fields, previous, prior, false);
+}
+
+function validateTransition(
+  event: BookingEvent, actor: unknown, fields: Fields, previous: unknown, prior: Entry | undefined, afterJoin: boolean,
+) {
   const { booking: b, type, timestamp } = event;
   const before = prior?.fields;
   const who = actorName(actor, b);
@@ -240,8 +249,14 @@ export function transitionIssue(
         keys.some((k) => !["start_at", "end_at", "updated_at", "host", "confirmation", "reschedule_count"].includes(k)) ||
         canonical(previous) !== canonical(Object.fromEntries(expected.map((k) => [k, before[k]]))))
       return "The move does not match the preceding time, host and invitation.";
-    if (timestamp >= Math.min(old.startAt, b.startAt))
+    if (afterJoin) {
+      const join = prior!.event;
+      if (join.type !== "booking.host_joined" || join.timestamp < old.startAt ||
+          b.updatedAt <= join.timestamp || timestamp >= Math.min(old.endAt, b.startAt))
+        return moveTimingIssue(join, event);
+    } else if (timestamp >= Math.min(old.startAt, b.startAt)) {
       return moveTimingIssue(prior!.event, event);
+    }
     const prospect = who === "prospect";
     if ((!prospect && !member) || fields.reschedule_count !== Number(before.reschedule_count) + (prospect ? 1 : 0) ||
         (keys.includes("host") && (!prospect || !old.host || !b.host || old.host.id === b.host.id)) ||
@@ -276,6 +291,74 @@ export function contactTransitionIssue(
   if (event.type === "booking.cancelled" &&
       !conn.catalog.members.some((m) => m.id === event.actor?.memberId && m.active))
     return "Verify the member who canceled this call in the connected workspace.";
+}
+
+// These checks explain two histories outside the ordinary approval rules.
+// They never replace an ordinary event issue or supply an approval key.
+const joinedHistory = [
+  "booking.created", "booking.updated", "booking.rescheduled", "booking.host_joined",
+  "booking.rescheduled", "booking.host_joined", "booking.prospect_joined", "booking.outcome_recorded",
+];
+type Inspection = "joinedMove" | "taggedCancellation";
+
+function taggedContact(fields: Fields, question?: string) {
+  if (!question || !Array.isArray(fields.answers) || !isRecord(fields.prospect) ||
+      !isRecord(fields.url_params) || fields.setter !== null || fields.booked_by !== null || fields.channel !== null)
+    return false;
+  const params = fields.url_params;
+  const email = fields.prospect.email;
+  const normalized = typeof email === "string" && normalizeEmail(email);
+  const answers = fields.answers.filter(a => isRecord(a) && a.question_id === question);
+  const [answer] = answers;
+  // Classify a mismatch for display only. No normalized value is used to
+  // match a person, validate the configured handle or waive campaign checks.
+  return typeof email === "string" && !!normalized && !isPlaceholderEmail(normalized) &&
+    email === email.trim() && !normalizeInstagramHandle(email) &&
+    answers.length === 1 && answer.type === "text" && answer.truncated === false &&
+    typeof answer.value === "string" && answer.value === answer.text && answer.value !== email &&
+    answer.value.toLowerCase() === email.toLowerCase() && !normalizeInstagramHandle(answer.value) &&
+    Object.keys(params).length === 3 && ["utm_source", "utm_medium", "utm_campaign"].every(k =>
+      typeof params[k] === "string" && params[k].trim().length > 0);
+}
+
+export function inspectedStep(
+  conn: Connection, kind: Inspection, i: number, event: BookingEvent, actor: unknown, fields: Fields,
+  previous: unknown, prior?: Entry,
+) {
+  const b = event.booking;
+  const who = actorName(actor, b);
+  const routes = conn.mappings?.forms.filter(f => f.formId === b.form?.id);
+  const question = routes?.length === 1 ? routes[0].handleQuestion : undefined;
+  const joined = kind === "joinedMove";
+  const types = joined ? joinedHistory : contactHistory;
+  const actors = joined
+    ? ["prospect", "video service", "booked host", "booked host", "booked host",
+      "booked host", "prospect", "attendance service"]
+    : ["prospect", "video service", "prospect", "prospect", "other member"];
+  if (event.type !== types[i] || who !== actors[i] ||
+      (event.actor?.memberId && !conn.catalog.members.some(m => m.id === event.actor?.memberId)) ||
+      bookingFieldIssue(fields, b, joined ? question : undefined) ||
+      // The transaction starts at the retained video. Only the action
+      // can compare it with the full, metadata-only creation.
+      ((i !== 1 || prior) && validateTransition(event, actor, fields, previous, prior, joined && i === 4)))
+    return false;
+  if (!joined) {
+    if (!taggedContact(fields, question)) return false;
+    if (i === 2 && (!prior || canonical(prior.fields.host) !== canonical(fields.host) ||
+        canonical(prior.fields.confirmation) !== canonical(fields.confirmation))) return false;
+    return i !== 4 || conn.catalog.members.some(m => m.id === event.actor?.memberId && m.active);
+  }
+  if (!b.startAt || !b.endAt || b.confirmation?.confirmed !== false ||
+      (prior && event.timestamp <= prior.event.timestamp)) return false;
+  if (i === 2 || i === 4) {
+    return !!prior && !!b.updatedAt && b.updatedAt > prior.event.timestamp &&
+      difference(prior.fields, fields).every(k => ["start_at", "end_at", "updated_at"].includes(k));
+  }
+  if (i === 3 || i === 5 || i === 6)
+    return !!prior && event.timestamp >= b.startAt && event.timestamp < b.endAt &&
+      !difference(prior.fields, fields).length;
+  return i !== 7 || (b.attendance === "conducted" && !!b.outcome?.recordedAt &&
+    b.outcome.recordedAt >= b.endAt && b.outcome.recordedAt > prior!.event.timestamp);
 }
 
 function describeChange({ event, fields, complete }: Entry, actor: unknown, previous: unknown, prior?: Entry) {
@@ -329,6 +412,8 @@ export async function readLinkedHistory(
 ): Promise<{ log: LinkedLog; raw?: string; cursor?: string }> {
   const events: Fact[] = [];
   const contact: { issue?: string; description: string }[] = [];
+  let joined = review;
+  let tagged = review && reviewContactAnswers;
   const fail = (message: string) => ({ log: { stamp, endpoint: message } });
   const large = () => fail(historyIssue("large"));
   const incomplete = () => fail(historyIssue("unavailable"));
@@ -360,6 +445,8 @@ export async function readLinkedHistory(
         const entry = { event, fields, complete: !issue };
         inspect?.({ ...entry, actor: item.actor, previous });
         const description = describeChange(entry, item.actor, previous, prior);
+        joined &&= inspectedStep(conn, "joinedMove", events.length, event, item.actor, fields, previous, prior);
+        tagged &&= inspectedStep(conn, "taggedCancellation", events.length, event, item.actor, fields, previous, prior);
         // Keep the ordinary diagnosis until the entire event sequence is
         // known. No other history gets the contact-answer interpretation.
         if (review && reviewContactAnswers && events.length < contactHistory.length &&
@@ -416,7 +503,11 @@ export async function readLinkedHistory(
       const elapsedTransfer = review && prior?.event.type === "booking.host_changed" &&
         delta?.length === 1 && delta[0] === "attendance" && prior.fields.attendance === "upcoming" &&
         b.attendance === "unknown" && b.endAt !== undefined && b.endAt <= Date.now();
+      const inspection: Inspection | undefined = delta?.length !== 0 ? undefined :
+        joined && events.length === joinedHistory.length ? "joinedMove" :
+        tagged && events.length === contactHistory.length ? "taggedCancellation" : undefined;
       const log = { stamp, events, endpoint,
+        ...(inspection ? { inspection } : {}),
         ...(elapsedTransfer ? { elapsedTransfer: await digest(bookingFields(latest)) } : {}),
         ...(checkContact ? { contactForm: await contactFormDigest(conn, b) } : {}),
         ...(review && delta?.length === 0 ? { terminal: await digest(prior!.fields) } : {}) };
