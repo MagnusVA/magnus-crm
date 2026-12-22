@@ -234,6 +234,9 @@ export const calvanaTables = {
     snapshotInvitation: v.optional(v.string()),
     bindingHash: v.optional(v.string()),
     coveredBy: v.optional(v.id("calvanaReceipts")),
+    // Only an original unlinked proposal superseded by a live creation.
+    // The matching schedule revision and last event checked at approval.
+    importReview: v.optional(v.object({ key: v.string(), revision: v.number(), through: v.number() })),
     replayedDigest: v.optional(v.string()),
     // A schedule snapshot or sealed transfer that still needs provider history.
     // False distinguishes ordinary new rows from pre-deployment receipts.

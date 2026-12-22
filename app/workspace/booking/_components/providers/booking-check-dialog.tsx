@@ -27,6 +27,8 @@ type Cancellation = NonNullable<Check["cancellation"]>;
 type CanceledBeforeImport = NonNullable<Check["history"]["canceledBeforeImport"]>;
 type Reconciliation = NonNullable<Check["reconciliation"]>;
 type Reconciled = NonNullable<Check["history"]["reconciled"]>;
+type Retirement = NonNullable<Check["retirement"]>;
+type RetiredImport = NonNullable<Check["history"]["retiredImport"]>;
 // What one confirmed import or cancellation review returned. Once set, the
 // comparison it was based on is no longer shown; only a fresh check can offer
 // another attempt.
@@ -39,7 +41,10 @@ type Outcome =
   | { kind: "reviewUnconfirmed"; detail: string }
   | { kind: "reconciled" }
   | { kind: "reconcileDeclined"; issue?: string }
-  | { kind: "reconcileUnconfirmed"; detail: string };
+  | { kind: "reconcileUnconfirmed"; detail: string }
+  | { kind: "retired" }
+  | { kind: "retireDeclined"; issue?: string }
+  | { kind: "retireUnconfirmed"; detail: string };
 
 const schema = z.object({
   id: z.string().trim()
@@ -185,13 +190,15 @@ function Result({ id, zone, receiptId, retry, busy, lock }: {
   const [error, setError] = useState("");
   // Changes already applied to the linked call, read from Magnus when Calvana can't be reached.
   const [saved, setSaved] = useState<Reconciled | null>(null);
+  // An earlier import proposal already marked resolved, read from Magnus when Calvana can't be reached.
+  const [retired, setRetired] = useState<RetiredImport | null>(null);
   useEffect(() => {
     let active = true;
     void Promise.resolve().then(() => active ? lookup({
       id, reviewOriginals: true, reviewRouteGaps: true, reviewLegacyCancellation: true,
       reviewTrackedOriginals: true, reviewElapsedOriginals: true, reviewCancellations: true, reviewLinkedHistory: true,
       reviewLinkedChanges: true, reviewLinkedMoves: true, reviewLinkedCancellations: true, reviewLinkedContactAnswers: true,
-      reviewReceiptId: receiptId,
+      reviewHeldImport: true, reviewReceiptId: receiptId,
     }) : undefined).then((value) => {
       if (active && value) setInfo(value);
     }, (e) => {
@@ -205,6 +212,10 @@ function Result({ id, zone, receiptId, retry, busy, lock }: {
     convex.query(api.calvana.bookingCheck.linkedResult, { id, reviewLinkedMoves: true, reviewLinkedCancellations: true }).then((value) => {
       if (active) setSaved(value ?? null);
     }, () => undefined);
+    // Read separately so either readback can show when the other fails.
+    convex.query(api.calvana.bookingCheck.retiredImportResult, { id }).then((value) => {
+      if (active) setRetired(value ?? null);
+    }, () => undefined);
     return () => { active = false; };
   }, [convex, error, id]);
 
@@ -215,6 +226,7 @@ function Result({ id, zone, receiptId, retry, busy, lock }: {
         <Button variant="outline" size="sm" onClick={retry}>Try again</Button>
       </div>
       {saved && <ReconciledReadback reconciled={saved} zone={zone} />}
+      {retired && <RetiredImportReadback retired={retired} zone={zone} />}
     </>
   );
   if (!info) return <p role="status" className="flex items-center gap-2"><Spinner /> Checking Calvana and Magnus…</p>;
@@ -234,6 +246,9 @@ function Evidence({ info, zone, retry, busy, lock }: {
   const reconcile = useAction(api.calvana.bookingCheck.reconcileLinked);
   // Only a linked call can take the reviewed Calvana changes.
   const reconciliation = linked ? info.reconciliation : undefined;
+  const retireImport = useAction(api.calvana.bookingCheck.retireImport);
+  // Only a linked call can resolve an earlier import proposal for the same booking.
+  const retirement = linked ? info.retirement : undefined;
   const [outcome, setOutcome] = useState<Outcome>();
   // One attempt per comparison. A second import or review needs a fresh check and key.
   const sent = useRef(false);
@@ -283,6 +298,23 @@ function Evidence({ info, zone, retry, busy, lock }: {
         : { kind: "reconcileDeclined", issue: result.issue });
     } catch (error) {
       setOutcome({ kind: "reconcileUnconfirmed", detail: error instanceof ConvexError ? getErrorMessage(error, "") : "" });
+    } finally {
+      lock(false);
+    }
+  };
+
+  // Marks only the earlier import proposal resolved. It never changes the call.
+  const resolveProposal = async (key: string) => {
+    if (sent.current) return;
+    sent.current = true;
+    lock(true);
+    try {
+      const result = await retireImport({ id: info.id, key });
+      setOutcome(result.applied
+        ? { kind: "retired" }
+        : { kind: "retireDeclined", issue: result.issue });
+    } catch (error) {
+      setOutcome({ kind: "retireUnconfirmed", detail: error instanceof ConvexError ? getErrorMessage(error, "") : "" });
     } finally {
       lock(false);
     }
@@ -481,6 +513,7 @@ function Evidence({ info, zone, retry, busy, lock }: {
 
       {canceled && <CanceledReadback canceled={canceled} zone={zone} />}
       {history.reconciled && <ReconciledReadback reconciled={history.reconciled} zone={zone} />}
+      {history.retiredImport && <RetiredImportReadback retired={history.retiredImport} zone={zone} />}
 
       {reconciliation ? (
         <LinkedChanges info={info} plan={reconciliation} zone={zone} busy={busy} run={applyChanges} />
@@ -490,6 +523,10 @@ function Evidence({ info, zone, retry, busy, lock }: {
           <p className="text-warning-ink">{info.reconciliationIssue}</p>
         </section>
       ) : null}
+
+      {retirement && (
+        <ImportRetirement info={info} plan={retirement} busy={busy} run={resolveProposal} />
+      )}
 
       {cancellation ? (
         <CancellationReview info={info} cancellation={cancellation} zone={zone} busy={busy} run={markReviewed} />
@@ -768,6 +805,79 @@ function LinkedChanges({ info, plan, zone, busy, run }: {
   );
 }
 
+// An earlier import proposal for a booking whose booking event already created
+// the linked call, then a second step to mark only that proposal resolved.
+function ImportRetirement({ info, plan, busy, run }: {
+  info: Check; plan: Retirement; busy: boolean; run: (key: string) => void;
+}) {
+  const [review, setReview] = useState(false);
+  const reviewButton = useRef<HTMLButtonElement>(null);
+  const prompt = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (review) prompt.current?.focus();
+  }, [review]);
+
+  return (
+    <section className="grid gap-2 border-t pt-3" aria-labelledby="booking-check-retire">
+      <h3 id="booking-check-retire" className={LABEL}>Earlier import proposal</h3>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 [&>dt]:text-muted-foreground">
+        <dt>Schedule copy</dt><dd>Matches {revision(plan.revision)}</dd>
+        <dt>Booking events</dt><dd>Through {revision(plan.through)}</dd>
+      </dl>
+      <p>
+        Calvana’s booking event already created this call in Magnus. The earlier schedule copy still offers to import it.
+      </p>
+      <p id="booking-check-retire-effect" className="font-medium">
+        Resolving this proposal keeps its history. The call, booking credit, deal owner and Calvana stay unchanged.
+      </p>
+      <p className="text-[13px] text-muted-foreground">
+        Magnus checked the live booking’s contact details, answers and credit. The schedule copy lacks the full answers, tracking, guest list, video and confirmation, so earlier values can’t be verified.
+      </p>
+      {review ? (
+        <div ref={prompt} tabIndex={-1} role="group" aria-labelledby="booking-check-retire-confirm booking-check-retire-effect"
+          className="grid gap-2 rounded-lg border p-3 outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          <p id="booking-check-retire-confirm" className="font-medium">
+            Resolve the earlier import proposal for booking <span className="font-mono">{info.id}</span>? The saved fields match {revision(plan.revision)}.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" disabled={busy} onClick={() => run(plan.key)}>
+              {busy && <Spinner />}
+              <TranslatableText>{busy ? "Saving review…" : "Confirm and resolve proposal"}</TranslatableText>
+            </Button>
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => {
+              setReview(false);
+              requestAnimationFrame(() => reviewButton.current?.focus());
+            }}>
+              Back
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <Button ref={reviewButton} size="sm" variant="outline" className="justify-self-start"
+          disabled={busy} onClick={() => setReview(true)}>
+          Review earlier proposal
+        </Button>
+      )}
+    </section>
+  );
+}
+
+// An earlier import proposal already marked resolved, read back from Magnus.
+function RetiredImportReadback({ retired, zone }: { retired: RetiredImport; zone: string }) {
+  return (
+    <section className="grid gap-1.5 border-t pt-3" aria-labelledby="booking-check-retired">
+      <h3 id="booking-check-retired" className={LABEL}>Earlier import proposal resolved</h3>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 [&>dt]:text-muted-foreground">
+        <dt>Schedule copy</dt><dd>Matched {revision(retired.revision)}</dd>
+        <dt>Booking events</dt><dd>Through {revision(retired.through)}</dd>
+        <dt>Reviewed</dt><dd>{when(retired.reviewedAt, zone)}</dd>
+      </dl>
+      <p className="text-[13px] text-muted-foreground">Its record is kept. The review didn’t change the call, its credit, the deal owner or Calvana.</p>
+    </section>
+  );
+}
+
 // Calvana changes already applied to the linked call, read back from Magnus.
 function ReconciledReadback({ reconciled, zone }: { reconciled: Reconciled; zone: string }) {
   return (
@@ -810,11 +920,30 @@ function Attempt({ outcome, id, name, retry }: {
 }) {
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => { box.current?.focus(); }, []);
-  const done = outcome.kind === "imported" || outcome.kind === "reviewed" || outcome.kind === "reconciled";
+  const done = outcome.kind === "imported" || outcome.kind === "reviewed" || outcome.kind === "reconciled"
+    || outcome.kind === "retired";
   return (
     <div ref={box} tabIndex={-1} role={done ? "status" : "alert"}
       className="grid justify-items-start gap-2 outline-none">
-      {outcome.kind === "reconciled" ? (
+      {outcome.kind === "retired" ? (
+        <>
+          <p className="font-medium">Earlier import proposal resolved</p>
+          <p>Magnus kept the proposal’s history. The call, booking credit, deal owner and Calvana stayed unchanged.</p>
+          <p className="text-muted-foreground">Check the booking again to see the saved review.</p>
+        </>
+      ) : outcome.kind === "retireDeclined" ? (
+        <>
+          <p className="font-medium">Magnus didn’t resolve the earlier import proposal.</p>
+          {outcome.issue && <p>{outcome.issue}</p>}
+          <p className="text-muted-foreground">Check the booking again for its current status before retrying.</p>
+        </>
+      ) : outcome.kind === "retireUnconfirmed" ? (
+        <>
+          <p className="font-medium">Magnus couldn’t confirm whether the earlier import proposal was resolved.</p>
+          <p>Check the booking again before retrying.</p>
+          {outcome.detail && <p className="text-muted-foreground">{outcome.detail}</p>}
+        </>
+      ) : outcome.kind === "reconciled" ? (
         <>
           <p className="font-medium">Changes applied</p>
           <p>Check the booking again to verify the call and deal.</p>

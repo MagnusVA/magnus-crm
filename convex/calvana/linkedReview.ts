@@ -336,7 +336,7 @@ function profile(lead: Doc<"leads">) {
   return [lead._id, lead.tenantId, lead.fullName, lead.email, lead.phone, lead.customFields, lead.customFieldLabels];
 }
 
-async function verifiedMapping(ctx: QueryCtx, s: Scope, m: Doc<"meetings">) {
+export async function verifiedMapping(ctx: QueryCtx, s: Scope, m: Doc<"meetings">) {
   const { tenantId } = s.conn;
   const host = s.conn.catalog.members.find((r) => r.id === m.calvanaHostId);
   const calendar = s.conn.catalog.calendars.find((r) => r.id === m.calvanaCalendarId);

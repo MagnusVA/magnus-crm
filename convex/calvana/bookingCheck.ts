@@ -20,7 +20,8 @@ import { bookingFields, canonical, checkChange, matchesCancellation, predatesImp
 import { sha256Hex } from "../lib/secretBox";
 import { CalvanaError, CalvanaResponseTooLarge } from "./client";
 import { CALVANA_EVENT_TYPES, parseCalvanaBooking, repeatedContactEmail, type CalvanaBooking } from "./events";
-import { compareHeldImport, heldImportState } from "./heldImport";
+import { heldImportState } from "./heldImport";
+import { checkImport, importReadback, savedImport, type ImportPlan } from "./importReview";
 import { objectState, recordApplied, resumeQueue } from "./inbox";
 import { uncertainRoster } from "./rosterHistory";
 import { originalImport, reviewPerson } from "./inboxQueue";
@@ -385,6 +386,7 @@ async function compare(
   const checkHere = !!tracking?.linkedConflict || (!!tracking?.meetingId && held.some((r) => r.reason === predatesImport));
   const history = {
     reconciled: await linkedReadback(tracking, data),
+    retiredImport: importReadback(rows.find(r => r.importReview)),
     canceledBeforeImport: audit && {
       canceledAt: audit.canceledAt, reviewedAt: audit.reviewedAt, revision: audit.revision,
       previousMatches: selected ? !truncated && await matchesCancellation(s.conn, tracking, selected, data) : undefined,
@@ -478,6 +480,7 @@ async function compare(
       id: b.id, checkedAt: Date.now(), current, history, linked: link?.linked, previous, person, warnings: [...warnings],
       cancellation: cancellation?.consent,
       reconciliation: undefined as LinkedPlan | undefined,
+      retirement: undefined as ImportPlan | undefined,
       reconciliationIssue: undefined as string | undefined,
       recovery, recoveryIssue: decision && "issue" in decision ? decision.issue : missingQuestion ? noInstagramQuestion : undefined,
     },
@@ -535,7 +538,7 @@ export const verify = internalQuery({
     sibling: v.optional(siblingProof), contactExpiresAt: v.optional(v.number()),
     reviewLinkedChanges: v.optional(v.boolean()),
     reviewLinkedMoves: v.optional(v.boolean()), reviewLinkedCancellations: v.optional(v.boolean()),
-    reviewLinkedContactAnswers: v.optional(v.boolean()),
+    reviewLinkedContactAnswers: v.optional(v.boolean()), reviewHeldImport: v.optional(v.boolean()),
     reviewReceiptId: v.optional(v.id("calvanaReceipts")),
     legacy: v.optional(v.union(v.literal("inspect"), legacyProof)) },
   handler: async (ctx, args) => {
@@ -547,8 +550,10 @@ export const verify = internalQuery({
       if (details.recovery || details.cancellation || needsLog || args.linkedLog) throw changed();
       // Keep the ordinary link warning if the relationship broke during the read.
       if (details.linked) {
-        const copy = await heldImportState(ctx, s.conn, b.id);
-        details.history.eventCheck = await compareHeldImport(s.conn, b, JSON.parse(args.raw), args.heldImportLog, copy);
+        const result = await checkImport(ctx, s, b, JSON.parse(args.raw), args.heldImportLog,
+          !!args.reviewHeldImport && !details.warnings.length);
+        details.history.eventCheck = result.check;
+        details.retirement = result.plan;
       }
     } else if (args.linkedLog) {
       if (!details.linked || details.recovery || details.cancellation || needsLog) throw changed();
@@ -607,12 +612,12 @@ export const lookup = action({
     reviewElapsedOriginals: v.optional(v.boolean()), reviewCancellations: v.optional(v.boolean()),
     reviewLinkedHistory: v.optional(v.boolean()), reviewLinkedChanges: v.optional(v.boolean()),
     reviewLinkedMoves: v.optional(v.boolean()), reviewLinkedCancellations: v.optional(v.boolean()),
-    reviewLinkedContactAnswers: v.optional(v.boolean()),
+    reviewLinkedContactAnswers: v.optional(v.boolean()), reviewHeldImport: v.optional(v.boolean()),
     reviewReceiptId: v.optional(v.id("calvanaReceipts")) },
   handler: async (ctx, { id: idText, reviewOriginals, reviewRouteGaps, reviewLegacyCancellation,
     reviewTrackedOriginals, reviewElapsedOriginals, reviewCancellations, reviewLinkedHistory,
     reviewLinkedChanges, reviewLinkedMoves, reviewLinkedCancellations, reviewLinkedContactAnswers,
-    reviewReceiptId }): Promise<Comparison> => {
+    reviewHeldImport, reviewReceiptId }): Promise<Comparison> => {
     await requireIdentity(ctx);
     const id = idText.trim();
     if (!/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id)) throw new ConvexError("Enter a Calvana booking ID.");
@@ -658,7 +663,7 @@ export const lookup = action({
         const copy = await readLinkedHistory(ctx, conn, id, copyStamp,
           () => request(ctx, conn, path, { history: true, maxResponseBytes: 768 * 1024 }), true);
         const final = await ctx.runQuery(internal.calvana.bookingCheck.verify, {
-          ...input, raw: copy.raw ?? input.raw, heldImportLog: copy.log,
+          ...input, raw: copy.raw ?? input.raw, heldImportLog: copy.log, reviewHeldImport,
         });
         return final.details;
       }
@@ -1105,6 +1110,92 @@ export const reconcileLinked = action({
       if (await completed()) return { applied: true };
       if (error instanceof ConvexError && error.data?.kind === "linked_review_changed")
         return { applied: false, issue: changedReview };
+      throw error;
+    }
+  },
+});
+
+// Read the copy's own decision even when Calvana is unreachable. This
+// describes only the checked revisions, never subsequent activity.
+export const retiredImportResult = query({
+  args: { id: v.string() },
+  handler: async (ctx, { id }) => {
+    const { tenant } = await requireBookingAdmin(ctx);
+    if (tenant.status !== "active" || !/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id)) return null;
+    const conn = await getCalvana(ctx, tenant._id);
+    return conn ? importReadback(await savedImport(ctx, conn, id)) ?? null : null;
+  },
+});
+
+export const importApprovalSource = internalQuery({
+  args: { ...linkedApproval, afterRead: v.optional(v.object({
+    ...connection, version: v.number(), approvedAt: v.optional(v.number()),
+  })) },
+  handler: async (ctx, { id, key, afterRead }) => {
+    const { tenant, userId } = await requireBookingAdmin(ctx);
+    const current = await getCalvana(ctx, tenant._id);
+    const prior = current && tenant.status === "active" && await savedImport(ctx, current, id);
+    if (prior && prior.importReview?.key === key && prior.reviewedBy === userId) return null;
+    const { conn, actor, version } = await scope(ctx, afterRead);
+    if (afterRead && (version !== afterRead.version || conn.approvedAt !== afterRead.approvedAt ||
+        conn.rosterAt !== afterRead.rosterAt)) throw changed();
+    const state = afterRead ? undefined : await heldImportState(ctx, conn, id);
+    return { conn, actor, version, stamp: !state?.capped ? state?.stamp : undefined };
+  },
+});
+
+export const commitImportReview = internalMutation({
+  args: { ...comparison, key: v.string(), log: linkedLog, expiresAt: v.number() },
+  handler: async (ctx, args): Promise<LinkedResult> => {
+    const { id, key, log, expiresAt } = args;
+    const { s, b, details } = await readCase(ctx, { ...args, log: undefined });
+    const prior = await savedImport(ctx, s.conn, id);
+    if (prior?.importReview?.key === key && prior.reviewedBy === s.actor.userId) return { applied: true };
+    if (!details.linked || details.warnings.length || details.cancellation || details.recovery || Date.now() >= expiresAt)
+      return { applied: false, issue: changedReview };
+    const { copy, plan, check, creation } = await checkImport(ctx, s, b, JSON.parse(args.raw), log, true);
+    if (!copy || !plan || !creation) return { applied: false, issue: check.message };
+    const reviewedAt = Date.now();
+    if (plan.key !== key || reviewedAt >= expiresAt) return { applied: false, issue: changedReview };
+    await ctx.db.patch("calvanaReceipts", copy._id, {
+      state: "ignored", reason: undefined, coveredBy: creation,
+      importReview: plan, reviewedAt, reviewedBy: s.actor.userId,
+    });
+    return { applied: true };
+  },
+});
+
+export const retireImport = action({
+  args: linkedApproval,
+  handler: async (ctx, { id, key }): Promise<LinkedResult> => {
+    await requireIdentity(ctx);
+    if (!/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id) || !/^[a-f0-9]{64}$/.test(key))
+      throw new ConvexError("Check the booking before resolving the proposal.");
+    const api = internal.calvana.bookingCheck;
+    const source = await ctx.runQuery(api.importApprovalSource, { id, key });
+    if (!source) return { applied: true };
+    const { conn, actor, version, stamp } = source;
+    if (!stamp) return { applied: false, issue: changedReview };
+    const afterRead = { ...actor, version, approvedAt: conn.approvedAt };
+    const completed = async () => (await ctx.runQuery(api.importApprovalSource, { id, key, afterRead })) === null;
+    const expiresAt = Date.now() + 60_000;
+    const fresh = await readLinkedHistory(ctx, conn, id, stamp, () =>
+      request(ctx, conn, "/bookings/" + encodeURIComponent(id), { history: true, maxResponseBytes: 768 * 1024 }),
+      true, expiresAt).catch(async (error: unknown) => {
+      if (await completed()) return null;
+      throw providerError(error);
+    });
+    if (!fresh) return { applied: true };
+    if (!fresh.raw || !fresh.log.terminal) {
+      if (await completed()) return { applied: true };
+      return { applied: false, issue: fresh.log.endpoint };
+    }
+    try {
+      return await ctx.runMutation(api.commitImportReview, {
+        ...afterRead, id, key, raw: fresh.raw, log: fresh.log, expiresAt,
+      });
+    } catch (error) {
+      if (await completed()) return { applied: true };
       throw error;
     }
   },
