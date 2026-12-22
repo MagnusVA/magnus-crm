@@ -869,6 +869,34 @@ const preConnectionBooking = {
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 const handle = "private_profile";
 
+it.each(["inside the gap", "before a host addition"])("keeps a pre-setup booking out of a batch %s (roster)", async (when) => {
+  const h = await fixture();
+  const conn = (await h.connection())!;
+  const bookedAt = connectedAt - (when === "inside the gap" ? 500 : 2_000);
+  const remote = { ...preConnectionBooking, booked_at: iso(bookedAt), updated_at: iso(bookedAt) };
+  stubCalvana((url) => url.pathname.endsWith("/" + remote.id) ? Response.json(remote) : page([remote]));
+  const { rows: [first] } = await h.admin.action(api.calvana.upcoming.preview, {});
+  expect(first.key).toEqual(expect.any(String));
+  await h.t.run(async ({ db }) => {
+    const setupId = await db.insert("bookingProviderChanges", {
+      tenantId: h.tenantId, userId: h.adminId, version: 1, selected: "calvana", previous: "calvana",
+      reason: "setup", changedAt: connectedAt, mappings: conn.mappings, paused: false,
+    });
+    await db.insert("calvanaRosterChanges", {
+      tenantId: h.tenantId, workspaceId, calendarId: booking.calendar.id, generation: 1, setupId, setupVersion: 1,
+      previousCheckedAt: connectedAt - 600, checkedAt: connectedAt + 100, acceptedAt: connectedAt + 200,
+      previousHosts: when === "inside the gap" ? [booking.host.id, "mem_old"] : ["mem_old"], hosts: [booking.host.id],
+    });
+    await db.patch("calvanaConnections", h.connectionId, { rosterAt: connectedAt + 200 });
+  });
+  const { rows: [held] } = await h.admin.action(api.calvana.upcoming.preview, {});
+  expect(held.issue).toMatch(/host list/i);
+  expect(held.key).toBeUndefined();
+  await expect(h.admin.action(api.calvana.upcoming.applyOne, { id: remote.id, key: first.key! }))
+    .resolves.toMatchObject({ imported: false, issue: held.issue });
+  expect((await h.state()).meetings).toHaveLength(0);
+});
+
 async function withInstagramForm(h: Fixture) {
   const conn = (await h.connection())!;
   const form = {
@@ -4094,6 +4122,46 @@ async function linkedContactAnswerFixture(variant?: LinkedContactAnswerVariant) 
   ]));
   return { ...f, check };
 }
+
+it("requires roster evidence tied to the preserved approval after rotation in a linked contact review", async () => {
+  const f = await linkedContactAnswerFixture();
+  const { h } = f;
+  stubCalvana(f.respond);
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { generation: 2 }));
+  expect((await f.check()).reconciliation).toBeUndefined();
+  await h.t.run(async ({ db }) => {
+    const setup = (await db.query("bookingProviderChanges")
+      .withIndex("by_tenantId_and_reason_and_changedAt", (q) =>
+        q.eq("tenantId", h.tenantId).eq("reason", "setup")).order("desc").first())!;
+    const acceptedAt = now - 30_000;
+    await db.insert("calvanaRosterChanges", {
+      tenantId: h.tenantId, workspaceId, calendarId: booking.calendar.id, generation: 2,
+      setupId: setup._id, setupVersion: setup.version, previousCheckedAt: acceptedAt - 1_000,
+      checkedAt: acceptedAt - 100, acceptedAt, previousHosts: [booking.host.id], hosts: [booking.host.id],
+    });
+    await db.patch("calvanaConnections", h.connectionId, { rosterAt: acceptedAt });
+  });
+  const restored = await f.check();
+  expect(restored.reconciliation?.effect, restored.reconciliationIssue ?? restored.history.eventCheck?.message).toBe("cancel");
+  // The next admin re-saved a cached list. Discovery of drift later
+  // invalidated the cached setup as far back as the check before import.
+  await h.t.run(async ({ db }) => {
+    const saved = (await db.query("bookingProviderChanges")
+      .withIndex("by_tenantId_and_reason_and_changedAt", (q) =>
+        q.eq("tenantId", h.tenantId).eq("reason", "setup")).order("desc").first())!;
+    const { _id, _creationTime, ...data } = saved;
+    const routes = { ...saved.routes!, generation: 2 };
+    await db.insert("bookingProviderChanges", {
+      ...data, routes, version: saved.version + 1, changedAt: now + 5_000, invalidatedAt: now - 30_100,
+    });
+    await db.insert("bookingProviderChanges", {
+      ...data, routes, version: saved.version + 2, changedAt: now + 6_000,
+    });
+    await db.patch("calvanaConnections", h.connectionId, { approvedAt: now + 6_000 });
+    await db.patch("tenants", h.tenantId, { bookingProviderVersion: saved.version + 2 });
+  });
+  expect((await f.check()).reconciliation).toBeUndefined();
+});
 
 it("reconciles a linked contact answer only with the current client and applies only the cancellation", async () => {
   const f = await linkedContactAnswerFixture();

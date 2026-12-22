@@ -19,7 +19,8 @@ import { CalvanaError } from "./client";
 import { parseCalvanaBooking, type CalvanaBooking } from "./events";
 import { objectState, retainedCreation } from "./inbox";
 import { optionalImport, outstandingCreate } from "./inboxQueue";
-import { firstCalvanaActivation, reviewedOriginalRoute, routeStillMatches, setupAt } from "./routeHistory";
+import { firstCalvanaActivation, reviewedOriginalRoute, rosterAllowsOriginal, routeStillMatches, setupAt } from "./routeHistory";
+import { uncertainRoster } from "./rosterHistory";
 import type { BookingTimeExclusion } from "./trackedCredit";
 import { adoptSnapshot, page } from "./sync";
 
@@ -244,6 +245,8 @@ export async function assess(ctx: QueryCtx, s: Scope, b: CalvanaBooking,
     : undefined;
   if (typeof assignment === "string") return review(assignment);
   const hasPriorSetup = assignment?.hasPriorSetup ?? !!await setupAt(ctx, conn, bookedAt);
+  if (!assignment && !hasPriorSetup && !await rosterAllowsOriginal(ctx, conn, calendar.id, member.id, bookedAt))
+    return review(uncertainRoster);
   if (!assignment && hasPriorSetup && !await routeStillMatches(ctx, conn, destination, bookedAt))
     return review("The original host or program assignment may have changed.");
   // Older times can already have passed after a move. Eligibility depends

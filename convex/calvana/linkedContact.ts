@@ -10,7 +10,8 @@ import { createLock } from "./commands";
 import { repeatedContactEmail, type CalvanaBooking } from "./events";
 import { objectState, retainedCreation } from "./inbox";
 import type { LinkedState } from "./linkedHistory";
-import { setupAt } from "./routeHistory";
+import { cutoffAt, setupAt } from "./routeHistory";
+import { effectiveHosts, rosterWindow } from "./rosterHistory";
 
 type Connection = Doc<"calvanaConnections">;
 type Fields = Record<string, unknown>;
@@ -159,15 +160,24 @@ export async function contactEvidence(ctx: QueryCtx, conn: Connection, state: Li
   const { lead, deal, meeting: m, baselineAt } = state;
   const { tenantId } = conn;
   const setup = await setupAt(ctx, conn, baselineAt);
+  if (!m.calvanaCalendarId || !b.calendar || !b.host) return checkForm;
+  const window = await rosterWindow(ctx, conn, m.calvanaCalendarId, baselineAt);
   const route = conn.mappings?.forms.find((f) => f.formId === m.calvanaFormId);
   const routes = setup?.mappings?.forms.filter((f) => f.formId === m.calvanaFormId);
   if (!route?.handleQuestion || !setup || setup.selected !== "calvana" || setup.paused ||
       (setup.invalidatedAt !== undefined && setup.invalidatedAt <= baselineAt) ||
-      setup.routes?.workspaceId !== conn.workspaceId || setup.routes.generation !== conn.generation ||
+      setup.routes?.workspaceId !== conn.workspaceId ||
+      (setup.routes.generation !== conn.generation &&
+        (window?.before?.generation !== conn.generation || window.before.setupId !== setup._id)) ||
       routes?.length !== 1 || routes[0].handleQuestion !== route.handleQuestion ||
       !setup.routes.forms.some((f) => f.id === m.calvanaFormId && f.calendars.includes(b.calendar!.id)) ||
-      !setup.routes.calendars.some((c) => c.id === m.calvanaCalendarId && c.hosts.includes(b.host!.id)))
+      !window || ((window.before || window.after) && b.calendar.id !== m.calvanaCalendarId) ||
+      !effectiveHosts(setup, m.calvanaCalendarId, window.before)?.includes(b.host.id))
     return checkForm;
+  if (window.before || window.after) {
+    const cutoff = await cutoffAt(ctx, conn, baselineAt);
+    if (cutoff && cutoff.version >= setup.version) return checkForm;
+  }
   const raw = b.prospect?.email;
   const email = raw && normalizeEmail(raw);
   const phone = b.prospect?.phone && normalizePhone(b.prospect.phone);

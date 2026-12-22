@@ -12,6 +12,7 @@ import { SYSTEM_ADMIN_ORG_ID } from "../lib/constants";
 import schema from "../schema";
 import { convexTestModules } from "../test.setup";
 import { open } from "./api";
+import { readCatalog } from "./catalog";
 import { inspectCatalog } from "./connections";
 import { approvalReview, compareApproval } from "./approvalReview";
 import { approvedRoutes } from "./routeHistory";
@@ -41,6 +42,28 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
+});
+
+it("keeps calendar policy aligned with sorted members only for complete observations", async () => {
+  const complete = {
+    id: "cal_all", name: "All", active: true, duration_minutes: 30, health: null,
+    hosts: [{ member: { id: "mem_z" }, cap: 4 }, { member: { id: "mem_a" }, cap: 1 }],
+    host_assignment: "round_robin", form_id: null, buffer_before_minutes: 5, buffer_after_minutes: 10,
+    minimum_notice_minutes: 0, booking_window_days: 14,
+  };
+  const { calendars } = await readCatalog(async (path) => ({
+    has_more: false, next_cursor: null, data: path === "/calendars" ? [
+      complete, { ...complete, id: "cal_legacy", form_id: undefined },
+      { ...complete, id: "cal_partial", hosts: [{ member: { id: "mem_a" } }] },
+      { ...complete, id: "cal_repeat", hosts: [complete.hosts[0], complete.hosts[0]] },
+    ] : [],
+  }));
+  expect(calendars[0]).toMatchObject({
+    hosts: ["mem_a", "mem_z"],
+    policy: { assignment: "round_robin", formId: null, bufferBefore: 5, bufferAfter: 10,
+      minimumNotice: 0, windowDays: 14, capacities: [1, 4] },
+  });
+  expect(calendars.slice(1).every((c) => c.policy === undefined)).toBe(true);
 });
 
 function fakeCalvana({ loseCreationResponse = false, rollKey = false, disappearOnDelete = false } = {}) {

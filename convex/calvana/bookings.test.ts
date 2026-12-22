@@ -3593,3 +3593,237 @@ it("records one form touch on an existing person and holds a conflicting booking
   expect(state.meetings).toHaveLength(1);
   expect(state.credits.filter((c) => c.role === "dm_closer")).toHaveLength(1);
 });
+
+async function rosterHistoryFixture(singleHost = true) {
+  const h = await harness({ singleHost });
+  const calendarId = booking.calendar.id;
+  const spareId = "cal_spare";
+  await h.t.run(async ({ db }) => {
+    const conn = (await db.get("calvanaConnections", h.connectionId))!;
+    const spare = { ...conn.catalog.calendars[0], id: spareId, name: "Spare", hosts: [host.id] };
+    await db.patch("calvanaConnections", conn._id, {
+      catalog: {
+        ...conn.catalog,
+        calendars: [...conn.catalog.calendars, spare],
+        forms: conn.catalog.forms.map((form) => ({ ...form, calendars: [...form.calendars, spareId] })),
+      },
+      mappings: {
+        ...conn.mappings!,
+        calendars: [...conn.mappings!.calendars, { calendarId: spareId, programId: h.programId }],
+      },
+    });
+  });
+
+  async function save() {
+    const version = await h.saveMappings();
+    return (await h.t.run(({ db }) => db.query("bookingProviderChanges")
+      .withIndex("by_tenantId_and_reason_and_version", (q) =>
+        q.eq("tenantId", h.tenantId).eq("reason", "setup").eq("version", version)).unique()))!;
+  }
+
+  const approval = await save();
+  const at = (offset: number) => approval.changedAt + offset;
+  vi.setSystemTime(at(2_000));
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+    checkedAt: at(2_000), lastGoodCatalogAt: at(2_000),
+  }));
+
+  async function accept(hosts: string[], checkedAt: number, acceptedAt: number, setup = approval) {
+    vi.setSystemTime(acceptedAt);
+    await h.t.run(async ({ db }) => {
+      const conn = (await db.get("calvanaConnections", h.connectionId))!;
+      const previousHosts = conn.catalog.calendars.find((c) => c.id === calendarId)!.hosts;
+      await db.insert("calvanaRosterChanges", {
+        tenantId: h.tenantId, workspaceId: conn.workspaceId, calendarId, generation: conn.generation,
+        setupId: setup._id, setupVersion: setup.version,
+        previousCheckedAt: conn.lastGoodCatalogAt!, checkedAt, acceptedAt, previousHosts, hosts,
+      });
+      await db.patch("calvanaConnections", conn._id, {
+        checkedAt, lastGoodCatalogAt: checkedAt, rosterAt: acceptedAt,
+        catalog: {
+          ...conn.catalog,
+          calendars: conn.catalog.calendars.map((c) => c.id === calendarId ? { ...c, hosts } : c),
+        },
+      });
+    });
+  }
+
+  function matches(bookedAt: number, hostId = host.id, id = calendarId, commandVersion?: number) {
+    return h.t.run(async (ctx) => {
+      const conn = (await ctx.db.get("calvanaConnections", h.connectionId))!;
+      return routeStillMatches(ctx, conn, { calendarId: id, formId: booking.form.id, hostId }, bookedAt, commandVersion);
+    });
+  }
+
+  return { h, approval, at, save, accept, matches, spareId };
+}
+
+it.each([
+  { change: "added", removal: false, pool: [host.id, nextHost.id] },
+  { change: "removed", removal: true, pool: [host.id] },
+])("checks the roster interval when a mapped host is $change", async ({ removal, pool }) => {
+  const { at, accept, matches, spareId } = await rosterHistoryFixture(!removal);
+  await accept(pool, at(4_000), at(5_000));
+  vi.setSystemTime(at(7_000));
+
+  const cases = [
+    { label: "retained host before the last observation", time: 1_000, member: host.id, expected: true },
+    { label: "retained host at the last observation", time: 2_000, member: host.id, expected: false },
+    { label: "retained host inside the gap", time: 3_000, member: host.id, expected: false },
+    { label: "retained host at acceptance", time: 5_000, member: host.id, expected: false },
+    { label: "retained host after acceptance", time: 6_000, member: host.id, expected: true },
+    { label: "changed host before the gap", time: 1_000, member: nextHost.id, expected: false },
+    { label: "changed host inside the gap", time: 3_000, member: nextHost.id, expected: false },
+    { label: "changed host after acceptance", time: 6_000, member: nextHost.id, expected: !removal },
+  ];
+  for (const { label, time, member, expected } of cases) {
+    expect(await matches(at(time), member), label).toBe(expected);
+  }
+  expect(await matches(at(3_000), host.id, spareId)).toBe(true);
+});
+
+it("preserves a known roster gap after rotation in the same workspace", async () => {
+  const { h, approval, at, accept, matches, spareId } = await rosterHistoryFixture();
+  await accept([host.id, nextHost.id], at(4_000), at(5_000));
+
+  vi.setSystemTime(at(7_000));
+  await h.t.run(async ({ db }) => {
+    await db.patch("calvanaConnections", h.connectionId, {
+      generation: 2, verifiedAt: at(7_000), checkedAt: at(7_000), lastGoodCatalogAt: at(7_000),
+    });
+    const version = approval.version + 1;
+    await db.patch("tenants", h.tenantId, { bookingProviderVersion: version });
+    await db.insert("bookingProviderChanges", {
+      tenantId: h.tenantId, userId: h.adminId, version, changedAt: at(7_000),
+      previous: "calvana", selected: "calvana", paused: false, reason: "connection",
+    });
+  });
+  expect(await matches(at(3_000))).toBe(false);
+  expect(await matches(at(3_000), host.id, spareId)).toBe(true);
+  await accept([nextHost.id], at(9_000), at(10_000));
+  vi.setSystemTime(at(12_000));
+  expect(await matches(at(11_000), nextHost.id)).toBe(true);
+  expect(await matches(at(11_000), host.id)).toBe(false);
+});
+
+it.each(["signed", "snapshot", "withdrawn setup"])("a reviewed %s original cannot bypass a known roster gap", async (kind) => {
+  const { h, at, approval, accept } = await rosterHistoryFixture();
+  await accept([host.id, nextHost.id], at(4_000), at(5_000));
+  if (kind === "withdrawn setup") {
+    await h.t.run(({ db }) => db.patch("bookingProviderChanges", approval._id, { invalidatedAt: at(6_000) }));
+    vi.setSystemTime(at(7_000));
+    await h.saveMappings();
+  }
+  vi.setSystemTime(at(8_000));
+  const booked = iso(at(kind === "withdrawn setup" ? 6_500 : 3_000));
+  const remote = { ...booking, booked_at: booked, updated_at: booked };
+  if (kind === "signed") {
+    const raw = delivery("booking.created", 106, remote);
+    const row = (await h.receive(raw, { signed: true }))!;
+    const commit = () => h.t.mutation(internal.calvana.inbox.commit, { id: row._id, generation: 1, raw });
+    await commit();
+    await h.admin.mutation(api.calvana.inbox.review, { id: row._id, decision: "retry", setupVersion: approval.version });
+    await commit();
+    expect((await h.state()).receipts[0]).toMatchObject({ state: "held", fromLog: false });
+  } else {
+    const raw = JSON.stringify(remote);
+    const id = (await h.t.mutation(internal.calvana.sync.observe, {
+      tenantId: h.tenantId, generation: 1, at: Date.now(), raw,
+    }))!;
+    await h.admin.mutation(api.calvana.inbox.review, { id, decision: "retry" });
+    await expect(h.t.mutation(internal.calvana.sync.adopt, { id, generation: 1, raw })).rejects.toThrow(/route|host list/i);
+  }
+  expect((await h.state()).meetings).toHaveLength(0);
+});
+
+it("uses both roster gaps after a swap-back and rejects the earlier staff reservation", async () => {
+  const { at, approval, accept, matches, spareId } = await rosterHistoryFixture();
+  const reservedAt = at(1_000);
+  const matchesReservation = (id: string) => matches(reservedAt, host.id, id, approval.version);
+  expect(await matchesReservation(booking.calendar.id)).toBe(true);
+
+  await accept([host.id, nextHost.id], at(4_000), at(5_000));
+  expect(await matchesReservation(booking.calendar.id)).toBe(false);
+  await accept([host.id], at(7_000), at(8_000));
+  vi.setSystemTime(at(10_000));
+  // The first gap is [2s, 5s]. The second starts at the first observation and ends at 8s.
+  for (const time of [2_000, 3_000, 4_000, 5_000, 6_000, 8_000]) {
+    expect(await matches(at(time)), `booking at ${time} ms`).toBe(false);
+  }
+  expect(await matches(reservedAt)).toBe(true);
+  expect(await matches(at(9_000))).toBe(true);
+  expect(await matchesReservation(booking.calendar.id)).toBe(false);
+  expect(await matchesReservation(spareId)).toBe(true);
+});
+
+it("preserves the roster gap across a cached re-save and a later manual approval", async () => {
+  const { at, save, accept, matches, spareId } = await rosterHistoryFixture();
+  vi.setSystemTime(at(3_000));
+  const cachedApproval = await save();
+  await accept([host.id, nextHost.id], at(4_000), at(5_000), cachedApproval);
+  expect(await matches(at(3_500))).toBe(false);
+
+  vi.setSystemTime(at(7_000));
+  await save();
+  expect(await matches(at(1_000))).toBe(true);
+  expect(await matches(at(2_500))).toBe(false);
+  expect(await matches(at(3_500))).toBe(false);
+  expect(await matches(at(3_500), host.id, spareId)).toBe(true);
+  expect(await matches(at(6_000), nextHost.id)).toBe(true);
+});
+
+it("checks roster membership at the original booking even after a second manual save", async () => {
+  const { h, at, accept, save } = await rosterHistoryFixture();
+  await accept([host.id, nextHost.id], at(4_000), at(5_000));
+  vi.setSystemTime(at(7_000));
+  const latest = await save();
+  vi.setSystemTime(at(10_000));
+  async function review(time: number) {
+    return h.t.run(async (ctx) => {
+      const conn = (await ctx.db.get("calvanaConnections", h.connectionId))!;
+      return reviewedOriginalRoute(ctx, conn, {
+        calendarId: booking.calendar.id, formId: booking.form.id, hostId: nextHost.id,
+      }, at(time), {
+        receivedAt: at(8_000), fromLog: false, proposal: { setupVersion: latest.version, requiresOwner: false },
+      }, latest.version, { hasTracking: false });
+    });
+  }
+  expect(await review(1_000)).toMatch(/wasn’t on the calendar/);
+  expect(await review(3_000)).toMatch(/host list/);
+  expect(await review(6_000)).toMatchObject({ hasPriorSetup: true });
+});
+
+it.each(["duplicate time", "duplicate host", "invalid clock", "wrong setup", "future generation"] as const)(
+  "rejects ambiguous roster history (%s) without blocking another calendar", async (problem) => {
+    const { h, at, accept, matches, spareId } = await rosterHistoryFixture();
+    await accept([host.id, nextHost.id], at(4_000), at(5_000));
+    await h.t.run(async ({ db }) => {
+      const entry = (await db.query("calvanaRosterChanges").unique())!;
+      const { _id, _creationTime, ...fields } = entry;
+      if (problem === "duplicate time") await db.insert("calvanaRosterChanges", fields);
+      if (problem === "duplicate host") await db.patch("calvanaRosterChanges", _id, { hosts: [host.id, host.id] });
+      if (problem === "invalid clock") await db.patch("calvanaRosterChanges", _id, { checkedAt: at(6_000) });
+      if (problem === "wrong setup") await db.patch("calvanaRosterChanges", _id, { setupVersion: 40 });
+      if (problem === "future generation") await db.patch("calvanaRosterChanges", _id, { generation: 3 });
+    });
+    vi.setSystemTime(at(8_000));
+    expect(await matches(at(7_000))).toBe(false);
+    expect(await matches(at(7_000), host.id, spareId)).toBe(true);
+  },
+);
+
+it("checks the actual booking time against roster history on a reviewed staff receipt", async () => {
+  const { h, at, approval, accept } = await rosterHistoryFixture();
+  await accept([host.id, nextHost.id], at(4_000), at(5_000));
+  vi.setSystemTime(at(8_000));
+  const id = await staffRequest(h);
+  await h.t.run(({ db }) => db.patch("bookingCommands", id, { createdAt: at(6_000), version: approval.version }));
+  await h.t.mutation(internal.calvana.scheduling.finish, { id, state: "sent", bookingId: booking.id });
+  const raw = delivery("booking.created", 108, { ...booking, booked_at: iso(at(3_000)) }, null, staffActor);
+  const row = (await h.apply(raw))!;
+  expect(row.state).toBe("held");
+  expect(row.proposal?.setupVersion).toBe(approval.version);
+  await h.admin.mutation(api.calvana.inbox.review, { id: row._id, decision: "retry", setupVersion: approval.version });
+  expect((await h.apply(raw))?.state).toBe("held");
+  expect((await h.state()).meetings).toHaveLength(0);
+});

@@ -25,6 +25,17 @@ export const catalog = v.object({
       hosts: v.array(v.string()),
       duration: v.number(),
       health: v.optional(v.string()),
+      // A partial provider response or a pre-upgrade snapshot has no policy proof.
+      policy: v.optional(v.object({
+        assignment: v.string(),
+        formId: v.union(v.string(), v.null()),
+        bufferBefore: v.number(),
+        bufferAfter: v.number(),
+        minimumNotice: v.number(),
+        windowDays: v.number(),
+        // Same order as the sorted host IDs above.
+        capacities: v.array(v.number()),
+      })),
     }),
   ),
   forms: v.array(
@@ -121,6 +132,7 @@ export const calvanaTables = {
     verifiedAt: v.optional(v.number()),
     checkedAt: v.number(),
     lastGoodCatalogAt: v.optional(v.number()),
+    rosterAt: v.optional(v.number()),
     error: v.optional(v.string()),
     catalog,
     mappings: v.optional(mappings),
@@ -140,6 +152,24 @@ export const calvanaTables = {
     .index("by_tenantId", ["tenantId"])
     .index("by_workspaceId", ["workspaceId"])
     .index("by_routeHash", ["routeHash"]),
+
+  // Calendar observations are separate from settings saved by a person.
+  // A new approval never erases an earlier interval of uncertain membership.
+  calvanaRosterChanges: defineTable({
+    tenantId: v.id("tenants"),
+    workspaceId: v.string(),
+    calendarId: v.string(),
+    generation: v.number(),
+    setupId: v.id("bookingProviderChanges"),
+    setupVersion: v.number(),
+    previousCheckedAt: v.number(),
+    checkedAt: v.number(),
+    acceptedAt: v.number(),
+    previousHosts: v.array(v.string()),
+    hosts: v.array(v.string()),
+  })
+    .index("by_tenantId_and_workspaceId_and_calendarId_and_acceptedAt", ["tenantId", "workspaceId", "calendarId", "acceptedAt"])
+    .index("by_tenantId_and_workspaceId_and_acceptedAt", ["tenantId", "workspaceId", "acceptedAt"]),
 
   bookingProviderChanges: defineTable({
     tenantId: v.id("tenants"),
