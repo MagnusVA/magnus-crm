@@ -179,7 +179,9 @@ export async function protectDelivery(
   // or a different event at a verified revision, still needs the exact digest.
   // A confirmation may already have applied by the time a conflicting
   // move arrives. Compare all observed revisions after this assignment.
-  const assignedAt = obj.transferThrough ?? (obj.linkedReview?.effect === "move" ? obj.linkedReview.through : undefined);
+  const review = obj.linkedReview;
+  const assignedAt = obj.transferThrough ??
+    (review?.effect === "move" || review?.effect === "moveAttendance" ? review.through : undefined);
   const checkMove = !!obj.meetingId && assignedAt !== undefined && revision > assignedAt && revision <= obj.observed;
   const prior = checkMove || (obj.transferThrough !== undefined && revision <= obj.transferThrough)
     ? await ctx.db.query("calvanaReceipts").withIndex("by_tenantId_and_subjectId_and_revision", (q) =>

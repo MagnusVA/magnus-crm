@@ -32,6 +32,14 @@ type Retirement = NonNullable<Check["retirement"]>;
 type RetiredImport = NonNullable<Check["history"]["retiredImport"]>;
 // Sent only to confirm a proposal on a Slack-qualified deal.
 type QualifiedConsent = { version: "qualified-v1"; expiresAt: number };
+type JoinedConsent = NonNullable<Reconciliation["joinedConsent"]>;
+type JoinedTimes = NonNullable<Reconciliation["joined"]>;
+const JOINED_KEYS = [
+  "originalAt", "middleAt", "finalAt", "firstMovedAt", "secondMovedAt",
+  "middleJoinedAt", "hostJoinedAt", "prospectJoinedAt", "recordedAt",
+] as const satisfies readonly (keyof JoinedTimes)[];
+const joinedComplete = (joined: Partial<JoinedTimes> | undefined): joined is JoinedTimes =>
+  !!joined && JOINED_KEYS.every((key) => Number.isFinite(joined[key]));
 // What one confirmed import or cancellation review returned. Once set, the
 // comparison it was based on is no longer shown; only a fresh check can offer
 // another attempt.
@@ -55,9 +63,9 @@ const schema = z.object({
     .regex(/^bkg_[A-Za-z0-9_-]{1,128}$/, "Enter the booking ID that starts with bkg_."),
 });
 
-function when(at: number | undefined, zone: string) {
+function when(at: number | undefined, zone: string, seconds = false) {
   return at ? new Intl.DateTimeFormat("en-US", {
-    timeZone: zone, dateStyle: "medium", timeStyle: "short",
+    timeZone: zone, dateStyle: "medium", timeStyle: seconds ? "medium" : "short",
   }).format(at) : "Time unavailable";
 }
 
@@ -68,6 +76,7 @@ const revision = (value: number | undefined) =>
 const receiptType = (type: string) => type === "booking.snapshot" ? "Schedule copy" : type;
 const SAME = "Contact details, deal owner and credit stay the same. Nothing will be sent to Calvana.";
 const MOVE_SAME = "Each replacement records its phone closer. Existing credit and contact details stay the same. No DM credit will be added. Nothing will be sent to Calvana.";
+const JOINED_SAME = "The deal stays open with the same owner and closer. The original answers and booking credit stay intact. Each replacement gets closer credit only. Magnus adds no acquisition credit and sends nothing to Calvana.";
 const HANDOFF = "The new host takes the call in Calvana. The deal owner stays the same. The call stays in admin review in Magnus until an authorized handoff.";
 const effectPlan = (effect: Reconciliation["effect"]) => effect === "cancel"
   ? "Magnus will mark this call canceled, close the deal as lost and update the person’s activity history."
@@ -75,14 +84,18 @@ const effectPlan = (effect: Reconciliation["effect"]) => effect === "cancel"
     ? "Magnus will cancel only this call. The other call stays scheduled and the deal stays open."
     : effect === "move"
       ? "Magnus will mark each earlier slot as moved and add the replacement on the same deal. The deal stays open."
-      : "Magnus will save Calvana’s attendance evidence. The closer still needs to record the result.";
+      : effect === "moveAttendance"
+        ? "Magnus will mark the first two slots as moved and save Calvana’s attendance for the final call. The closer still needs to record the result."
+        : "Magnus will save Calvana’s attendance evidence. The closer still needs to record the result.";
 const effectDone = (effect: Reconciled["effect"]) => effect === "cancel"
   ? "Call canceled · deal closed as lost"
   : effect === "cancelOnly"
     ? "Call canceled · other call kept · deal stayed open"
     : effect === "move"
       ? "Call moved · deal stayed open"
-      : "Calvana attendance saved · no CRM result added";
+      : effect === "moveAttendance"
+        ? "Call moved twice · Calvana attendance saved · deal stayed open · no CRM result added"
+        : "Calvana attendance saved · no CRM result added";
 // One move is the call time; two are labeled in order.
 const moveLabel = (index: number, count: number) =>
   count === 1 ? "Call time" : ["First move", "Second move"][index] ?? `Move ${index + 1}`;
@@ -201,7 +214,8 @@ function Result({ id, zone, receiptId, retry, busy, lock }: {
       id, reviewOriginals: true, reviewRouteGaps: true, reviewLegacyCancellation: true,
       reviewTrackedOriginals: true, reviewElapsedOriginals: true, reviewCancellations: true, reviewLinkedHistory: true,
       reviewLinkedChanges: true, reviewLinkedMoves: true, reviewLinkedCancellations: true, reviewLinkedContactAnswers: true,
-      reviewHeldImport: true, reviewQualifiedImport: "qualified-v1" as const, reviewReceiptId: receiptId,
+      reviewHeldImport: true, reviewQualifiedImport: "qualified-v1" as const, reviewJoinedMoves: "joined-v1" as const,
+      reviewReceiptId: receiptId,
     }) : undefined).then((value) => {
       if (active && value) setInfo(value);
     }, (e) => {
@@ -212,7 +226,9 @@ function Result({ id, zone, receiptId, retry, busy, lock }: {
   useEffect(() => {
     if (!error) return;
     let active = true;
-    convex.query(api.calvana.bookingCheck.linkedResult, { id, reviewLinkedMoves: true, reviewLinkedCancellations: true }).then((value) => {
+    convex.query(api.calvana.bookingCheck.linkedResult, {
+      id, reviewLinkedMoves: true, reviewLinkedCancellations: true, reviewJoinedMoves: "joined-v1" as const,
+    }).then((value) => {
       if (active) setSaved(value ?? null);
     }, () => undefined);
     // Read separately so either readback can show when the other fails.
@@ -290,12 +306,12 @@ function Evidence({ info, zone, retry, busy, lock }: {
   };
 
   // Applies the reviewed Calvana changes to the linked call. It never imports.
-  const applyChanges = async (key: string) => {
+  const applyChanges = async (key: string, joinedConsent?: JoinedConsent) => {
     if (sent.current) return;
     sent.current = true;
     lock(true);
     try {
-      const result = await reconcile({ id: info.id, key });
+      const result = await reconcile(joinedConsent ? { id: info.id, key, joinedConsent } : { id: info.id, key });
       setOutcome(result.applied
         ? { kind: "reconciled" }
         : { kind: "reconcileDeclined", issue: result.issue });
@@ -519,7 +535,7 @@ function Evidence({ info, zone, retry, busy, lock }: {
       {history.retiredImport && <RetiredImportReadback retired={history.retiredImport} zone={zone} />}
 
       {reconciliation ? (
-        <LinkedChanges info={info} plan={reconciliation} zone={zone} busy={busy} run={applyChanges} />
+        <LinkedChanges info={info} plan={reconciliation} zone={zone} busy={busy} run={applyChanges} retry={retry} />
       ) : linked && info.reconciliationIssue ? (
         <section className="grid gap-1.5 border-t pt-3" aria-labelledby="booking-check-changes">
           <h3 id="booking-check-changes" className={LABEL}>Changes to this call</h3>
@@ -743,13 +759,27 @@ function CancellationReview({ info, cancellation, zone, busy, run }: {
 }
 
 // Verified Calvana changes for a linked call, then a second step to confirm them.
-function LinkedChanges({ info, plan, zone, busy, run }: {
-  info: Check; plan: Reconciliation; zone: string; busy: boolean; run: (key: string) => void;
+function LinkedChanges({ info, plan, zone, busy, run, retry }: {
+  info: Check; plan: Reconciliation; zone: string; busy: boolean;
+  run: (key: string, joinedConsent?: JoinedConsent) => void; retry: () => void;
 }) {
   const [review, setReview] = useState(false);
   const reviewButton = useRef<HTMLButtonElement>(null);
   const prompt = useRef<HTMLDivElement>(null);
   const moves = plan.moves ?? [];
+  const [expired, setExpired] = useState(false);
+  const mixed = plan.effect === "moveAttendance";
+  const joined = mixed && joinedComplete(plan.joined) ? plan.joined : undefined;
+  const consent = mixed && plan.joinedConsent?.version === "joined-v1" && Number.isFinite(plan.joinedConsent.expiresAt)
+    ? plan.joinedConsent : undefined;
+  const ready = !mixed || (!!joined && !!consent && moves.length === 2 &&
+    moves[0].from === joined.originalAt && moves[0].to === joined.middleAt &&
+    moves[1].from === joined.middleAt && moves[1].to === joined.finalAt && moves.every(m => !m.hostChanged));
+  useEffect(() => {
+    if (!consent) return;
+    const timer = window.setTimeout(() => setExpired(true), Math.max(0, consent.expiresAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [consent]);
 
   useEffect(() => {
     if (review) prompt.current?.focus();
@@ -760,7 +790,9 @@ function LinkedChanges({ info, plan, zone, busy, run }: {
       <h3 id="booking-check-changes" className={LABEL}>Changes to this call</h3>
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 [&>dt]:text-muted-foreground">
         <dt>Revisions</dt><dd>{revision(plan.anchor)} → {revision(plan.through)}</dd>
-        {plan.effect === "move" ? moves.map((move, i) => (
+        {mixed ? (
+          consent && <><dt>Confirm by</dt><dd>{when(consent.expiresAt, zone, true)}</dd></>
+        ) : plan.effect === "move" ? moves.map((move, i) => (
           <Fragment key={i}>
             <dt>{moveLabel(i, moves.length)}</dt><dd>{when(move.from, zone)} → {when(move.to, zone)}</dd>
           </Fragment>
@@ -771,6 +803,7 @@ function LinkedChanges({ info, plan, zone, busy, run }: {
           </>
         )}
       </dl>
+      {joined && <JoinedTimeline joined={joined} zone={zone} />}
       {plan.decisions.length > 0 && (
         <ul className="grid list-disc gap-0.5 pl-5 text-[13px]">
           {plan.decisions.map((decision, i) => <li key={i}>{decision}</li>)}
@@ -778,15 +811,26 @@ function LinkedChanges({ info, plan, zone, busy, run }: {
       )}
       <p id="booking-check-changes-effect" className="font-medium">{effectPlan(plan.effect)}</p>
       {plan.effect === "move" && moves.some((move) => move.hostChanged) && <p>{HANDOFF}</p>}
-      <p className="text-[13px] text-muted-foreground">{plan.effect === "move" ? MOVE_SAME : SAME}</p>
-      {review ? (
+      {mixed && (
+        <p>The host joined the middle slot. Magnus keeps that join in the history and leaves the result blank.</p>
+      )}
+      <p className="text-[13px] text-muted-foreground">{mixed ? JOINED_SAME : plan.effect === "move" ? MOVE_SAME : SAME}</p>
+      {(!ready || expired) && !busy ? (
+        <div className="grid justify-items-start gap-2">
+          <p role="status" className="text-warning-ink">
+            {expired ? "This review expired. Check the booking again." : "Magnus couldn’t verify both moves and all join times."}
+          </p>
+          <Button size="sm" variant="outline" onClick={retry}>Check again</Button>
+        </div>
+      ) : review ? (
         <div ref={prompt} tabIndex={-1} role="group" aria-labelledby="booking-check-changes-confirm booking-check-changes-effect"
           className="grid gap-2 rounded-lg border p-3 outline-none focus-visible:ring-2 focus-visible:ring-ring">
           <p id="booking-check-changes-confirm" className="font-medium">
             Booking <span className="font-mono">{info.id}</span> · {revision(plan.through)}
+            {consent && ` · Confirm by ${when(consent.expiresAt, zone, true)}`}
           </p>
           <div className="flex flex-wrap gap-2">
-            <Button size="sm" disabled={busy} onClick={() => run(plan.key)}>
+            <Button size="sm" disabled={busy || !ready} onClick={() => run(plan.key, consent)}>
               {busy && <Spinner />}
               <TranslatableText>Confirm changes</TranslatableText>
             </Button>
@@ -800,7 +844,7 @@ function LinkedChanges({ info, plan, zone, busy, run }: {
         </div>
       ) : (
         <Button ref={reviewButton} size="sm" variant="outline" className="justify-self-start"
-          disabled={busy} onClick={() => setReview(true)}>
+          disabled={busy || !ready} onClick={() => setReview(true)}>
           Review changes
         </Button>
       )}
@@ -929,8 +973,31 @@ function ReconciledReadback({ reconciled, zone }: { reconciled: Reconciled; zone
         <dt>Effect</dt><dd>{effectDone(reconciled.effect)}</dd>
         {reconciled.effect === "cancelOnly" && <><dt>Kept at review</dt><dd>{when(reconciled.siblingAt, zone)}</dd></>}
       </dl>
+      {reconciled.effect === "moveAttendance" && (joinedComplete(reconciled.joined)
+        ? <JoinedTimeline joined={reconciled.joined} zone={zone} />
+        : <p className="text-muted-foreground">Magnus couldn’t show the approved times for this change.</p>)}
       {reconciled.changed && <p className="text-warning-ink">The invitation changed again. Check the latest details.</p>}
     </section>
+  );
+}
+
+function JoinedTimeline({ joined, zone }: { joined: JoinedTimes; zone: string }) {
+  return (
+    <div className="grid gap-1.5 rounded-lg bg-muted/60 p-3 text-[13px] leading-5">
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 [&>dt]:text-muted-foreground">
+        <dt>Original slot</dt><dd>{when(joined.originalAt, zone)}</dd>
+        <dt>Middle slot</dt><dd>{when(joined.middleAt, zone)}</dd>
+        <dt>Final slot</dt><dd>{when(joined.finalAt, zone)}</dd>
+      </dl>
+      <ol className="grid list-decimal gap-0.5 pl-5" aria-label="Calvana timeline">
+        <li>First move · {when(joined.firstMovedAt, zone, true)}</li>
+        <li>Host joined the middle slot · {when(joined.middleJoinedAt, zone, true)}</li>
+        <li>Second move · {when(joined.secondMovedAt, zone, true)}</li>
+        <li>Host joined the final slot · {when(joined.hostJoinedAt, zone, true)}</li>
+        <li>Prospect joined the final slot · {when(joined.prospectJoinedAt, zone, true)}</li>
+        <li>Calvana marked the final call conducted · {when(joined.recordedAt, zone, true)}</li>
+      </ol>
+    </div>
   );
 }
 

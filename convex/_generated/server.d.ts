@@ -35,6 +35,7 @@ type Env = {
   readonly AUTHKIT_DOMAIN: string | undefined;
   readonly CALENDLY_CLIENT_ID: string;
   readonly CALENDLY_CLIENT_SECRET: string;
+  readonly CALVANA_JOINED_MOVE_REVIEW_DISABLED: string | undefined;
   readonly CALVANA_QUALIFIED_IMPORT_REVIEW_DISABLED: string | undefined;
   readonly CALVANA_TOKEN_KEY: string | undefined;
   readonly CALVANA_TRANSFER_IMPORTS_DISABLED: string | undefined;
