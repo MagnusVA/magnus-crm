@@ -121,13 +121,14 @@ async function noPriorRecord(ctx: QueryCtx, call: Doc<"meetings">, event: string
     f._creationTime <= Math.max(call._creationTime, call.canceledAt!))) return legacyIssue;
   if (facts.rows.some((f) => f.eventUri === event || f.inviteeUri === invitee)) return collision;
 
-  return pendingReplacement(ctx, tenantId, event, invitee);
+  const pending = await pendingReplacement(ctx, tenantId, event, invitee);
+  if (pending) return pending === "pendingConflict" ? collision : incomplete;
 }
 
 export async function pendingReplacement(
   ctx: QueryCtx, tenantId: Id<"tenants">, event: string, invitee: string,
   statusRead?: { budget: LiveReadState; byteBudget: number },
-) {
+): Promise<"pendingLimit" | "pendingIncomplete" | "pendingConflict" | undefined> {
   // A replacement names this invitation in old_invitee, not in either
   // indexed URI. Read from both sides. A create without its receipt or
   // a pending receipt without a body leaves the history incomplete.
@@ -135,31 +136,31 @@ export async function pendingReplacement(
     .withIndex("by_tenantId_and_processed_and_eventType", (q) =>
       q.eq("tenantId", tenantId).eq("processed", false).eq("eventType", "invitee.created")),
     48, statusRead?.budget, statusRead?.byteBudget);
-  if (bodies.capped) return incomplete;
+  if (bodies.capped) return "pendingLimit";
   const remaining = new Map(bodies.rows.map((row) => [row._id, row]));
   for (const status of ["queued", "blocked", "failed"] as const) {
     const pending = await readLiveQueryRows(ctx.db.query("webhookDeliveries")
       .withIndex("by_tenantId_and_status_and_receivedAt", (q) => q.eq("tenantId", tenantId).eq("status", status)),
       48, statusRead?.budget, statusRead?.byteBudget);
-    if (pending.capped) return incomplete;
+    if (pending.capped) return "pendingLimit";
     for (const receipt of pending.rows) {
       if (receipt.eventType !== "invitee.created") continue;
       const row = remaining.get(receipt.rawEventId);
-      if (!row || row.calendlyEventUri !== receipt.inviteeUri) return incomplete;
+      if (!row || row.calendlyEventUri !== receipt.inviteeUri) return "pendingIncomplete";
       remaining.delete(row._id);
       let raw: unknown;
-      try { raw = JSON.parse(row.payload); } catch { return incomplete; }
-      if (!isRecord(raw) || !isRecord(raw.payload) || raw.event !== "invitee.created") return incomplete;
+      try { raw = JSON.parse(row.payload); } catch { return "pendingIncomplete"; }
+      if (!isRecord(raw) || !isRecord(raw.payload) || raw.event !== "invitee.created") return "pendingIncomplete";
       const { old_invitee: previous, uri, scheduled_event: scheduled, event: parent } = raw.payload;
       if (previous === invitee || uri === invitee || parent === event ||
-          (isRecord(scheduled) && scheduled.uri === event)) return collision;
+          (isRecord(scheduled) && scheduled.uri === event)) return "pendingConflict";
       if (uri !== receipt.inviteeUri || !isRecord(scheduled) || scheduled.uri !== receipt.eventUri ||
           typeof scheduled.uri !== "string" || (parent !== undefined && parent !== scheduled.uri) ||
           (previous !== null && (typeof previous !== "string" || (statusRead && !canonicalInvitee(previous)))))
-        return incomplete;
+        return "pendingIncomplete";
     }
   }
-  if (remaining.size) return incomplete;
+  if (remaining.size) return "pendingIncomplete";
 }
 
 export async function invitationHost(ctx: QueryCtx, deal: Doc<"opportunities">, call: Doc<"meetings">) {

@@ -9,7 +9,7 @@ import { requireIdentity } from "../requireIdentity";
 import {
   grantIssue, legacyInvitation, legacyIssue, lookupTimeout, sameInvitationUris, sameTimePair, type LegacyProof,
 } from "./legacyCancellation";
-import type { InvitationRead } from "./sameTime";
+import type { InvitationRead, SelectionIssue } from "./sameTime";
 
 const instant = z.iso.datetime({ offset: true }).transform(Date.parse);
 const cancellation = z.object({ created_at: instant });
@@ -32,6 +32,10 @@ const canceledInvitee = z.object({
 const api = "https://api.calendly.com";
 type Result = { issue: string } | { proof: LegacyProof };
 
+// A broken stream and invalid UTF-8 can both throw TypeError. Distinguish
+// them where decoding happens, without retaining any provider text.
+class InvalidResponse extends Error {}
+
 // Each comparison has one deadline and byte limit across all its GETs.
 function reader(token: string, reserve = 0) {
   let quota = Infinity;
@@ -48,19 +52,23 @@ function reader(token: string, reserve = 0) {
       quota = left === null ? quota - 1 : Number(left);
       if (Number.isNaN(quota)) quota = 0;
     }
-    if (!response.body) throw new Error("Missing response");
+    if (!response.body) throw new InvalidResponse();
     const reader = response.body.getReader();
     const text = new TextDecoder("utf-8", { fatal: true });
     let json = "";
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) return JSON.parse(json + text.decode());
-      remaining -= value.byteLength;
+      if (!done) remaining -= value.byteLength;
       if (remaining < 0) {
         await reader.cancel();
-        throw new Error("Calendly response too large");
+        throw new InvalidResponse();
       }
-      json += text.decode(value, { stream: true });
+      try {
+        if (done) return JSON.parse(json + text.decode());
+        json += text.decode(value, { stream: true });
+      } catch {
+        throw new InvalidResponse();
+      }
     }
   };
 }
@@ -128,56 +136,80 @@ const inviteeStatus = canceledInvitee.extend({
   status, rescheduled: z.boolean(), new_invitee: z.string().nullable(), cancellation: cancellation.nullish(),
 });
 const eventList = listing.extend({
-  collection: z.array(z.object({ uri: z.string(), status })).max(20),
+  collection: z.array(z.looseObject({ uri: z.string(), status })).max(20),
 });
-type Observation = { status: "active" | "canceled" | "rescheduled" | "unverified"; checkedAt: number };
+type Status = "active" | "canceled" | "rescheduled";
+type Step = "listing" | "event" | "invitee";
+type ProviderIssue = Step | "notListed" | "disagreement" | "access" | "quota" | "missing" | "unavailable";
+type Observation =
+  | { status: Status; checkedAt: number }
+  | { status: "unverified"; checkedAt: number; reason: SelectionIssue | ProviderIssue | "changed" };
 
-async function observeInvitation({ invitation: i, token }: InvitationRead): Promise<Observation["status"]> {
-  if (!sameInvitationUris(i.event, i.invitee)) return "unverified";
-  const get = reader(token, 5);
+async function compareInvitation(
+  i: InvitationRead["invitation"], get: (step: Step, url: string) => Promise<unknown>,
+): Promise<Status | "notListed" | "disagreement"> {
+  if (!sameInvitationUris(i.event, i.invitee)) return "disagreement";
   const find = async (filter: "active" | "canceled") => {
     const query = new URLSearchParams({
       organization: i.organization, user: i.host, status: filter, count: "20",
       min_start_time: new Date(i.scheduledAt - 1000).toISOString(),
       max_start_time: new Date(i.scheduledAt + 1000).toISOString(),
     });
-    const page = await get(api + "/scheduled_events?" + query);
+    const page = await get("listing", api + "/scheduled_events?" + query);
     const { collection, pagination } = eventList.parse(page);
     if (pagination.count !== collection.length || collection.some(item => item.status !== filter) ||
         new Set(collection.map(item => item.uri)).size !== collection.length)
-      throw new Error("Incomplete invitation list");
+      throw new InvalidResponse();
     const index = collection.findIndex(item => item.uri === i.event);
-    if (index >= 0) return eventStatus.parse(page.collection[index]);
+    if (index >= 0) return eventStatus.parse(collection[index]);
   };
   const listed = await find("active") ?? await find("canceled");
-  if (!listed || listed.start_time !== i.scheduledAt || listed.end_time !== i.endAt ||
-      listed.event_memberships[0].user !== i.host) return "unverified";
-  const event = eventStatus.parse((await get(i.event)).resource);
+  if (!listed) return "notListed";
+  if (listed.start_time !== i.scheduledAt || listed.end_time !== i.endAt ||
+      listed.event_memberships[0].user !== i.host) return "disagreement";
+  const { resource: event } = z.object({ resource: eventStatus }).parse(await get("event", i.event));
   const active = event.status === "active";
   if (listed.uri !== event.uri || listed.status !== event.status || listed.created_at !== event.created_at ||
       listed.start_time !== event.start_time || listed.end_time !== event.end_time ||
       listed.event_memberships[0].user !== event.event_memberships[0].user ||
       listed.invitees_counter.active !== event.invitees_counter.active ||
       listed.cancellation?.created_at !== event.cancellation?.created_at ||
-      event.invitees_counter.active !== (active ? 1 : 0) || (active && event.cancellation)) return "unverified";
+      event.invitees_counter.active !== (active ? 1 : 0) || (active && event.cancellation)) return "disagreement";
 
-  const guest = inviteeStatus.parse((await get(i.invitee)).resource);
+  const { resource: guest } = z.object({ resource: inviteeStatus }).parse(await get("invitee", i.invitee));
   const email = normalizeEmail(guest.email);
   const created = Math.max(event.created_at, guest.created_at);
   if (!email || await sha256Hex(email) !== i.emailHash || guest.uri !== i.invitee ||
       guest.event !== i.event || guest.status !== event.status || !Number.isFinite(created) ||
-      created > i.recordedAt || created > Date.now() || created >= i.bookedAt) return "unverified";
-  if (active) return !guest.cancellation && !guest.rescheduled && guest.new_invitee === null ? "active" : "unverified";
+      created > i.recordedAt || created > Date.now() || created >= i.bookedAt) return "disagreement";
+  if (active) return !guest.cancellation && !guest.rescheduled && guest.new_invitee === null ? "active" : "disagreement";
 
   const canceledAt = guest.cancellation?.created_at;
   const now = Date.now();
   if (!canceledAt || !Number.isFinite(canceledAt) || canceledAt < created || canceledAt > now ||
       (event.cancellation && (!Number.isFinite(event.cancellation.created_at) ||
-        event.cancellation.created_at < created || event.cancellation.created_at > now))) return "unverified";
-  if (!guest.rescheduled) return guest.new_invitee === null ? "canceled" : "unverified";
+        event.cancellation.created_at < created || event.cancellation.created_at > now))) return "disagreement";
+  if (!guest.rescheduled) return guest.new_invitee === null ? "canceled" : "disagreement";
   const next = guest.new_invitee;
   const parent = next?.split("/invitees/")[0];
-  return next && parent && parent !== i.event && sameInvitationUris(parent, next) ? "rescheduled" : "unverified";
+  return next && parent && parent !== i.event && sameInvitationUris(parent, next) ? "rescheduled" : "disagreement";
+}
+
+async function observeInvitation({ invitation, token }: InvitationRead): Promise<Status | ProviderIssue> {
+  let stage: Step = "listing";
+  try {
+    const get = reader(token, 5);
+    return await compareInvitation(invitation, (step, url) => {
+      stage = step;
+      return get(url);
+    });
+  } catch (error) {
+    if (error instanceof InvalidResponse || error instanceof z.ZodError) return stage;
+    if (error === 401 || error === 403) return "access";
+    if (error === 429) return "quota";
+    if (error === 404 && stage !== "listing") return "missing";
+    return "unavailable";
+  }
 }
 
 export const checkSameTime = action({
@@ -186,15 +218,15 @@ export const checkSameTime = action({
     await requireIdentity(ctx);
     const query = internal.calvana.sameTime.source;
     const before = await ctx.runQuery(query, args);
-    if (!before) return { status: "unverified", checkedAt: Date.now() };
-    let result: Observation["status"];
-    try {
-      result = await observeInvitation(before);
-    } catch {
-      result = "unverified";
-    }
+    if (!before || "reason" in before)
+      return { status: "unverified", reason: before?.reason ?? "selection", checkedAt: Date.now() };
+    const result = await observeInvitation(before);
     const checkedAt = Date.now();
-    const after = await ctx.runQuery(query, args);
-    return { status: before.stamp === after?.stamp ? result : "unverified", checkedAt };
+    const after = await ctx.runQuery(query, { ...args, recheck: true });
+    if (!after || !("stamp" in after) || before.stamp !== after.stamp)
+      return { status: "unverified", reason: "changed", checkedAt };
+    return result === "active" || result === "canceled" || result === "rescheduled"
+      ? { status: result, checkedAt }
+      : { status: "unverified", reason: result, checkedAt };
   },
 });

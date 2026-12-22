@@ -60,9 +60,17 @@ export async function activeSetup(ctx: QueryCtx, tenant: Doc<"tenants">) {
 }
 
 export async function scope(ctx: QueryCtx, expected?: ObjectType<typeof connection>) {
+  const current = await availableScope(ctx, expected);
+  if (!current) throw new ConvexError("Check the Calvana connection and confirm the setup in Booking before continuing.");
+  return current;
+}
+
+// A check already in flight can lose its setup. Losing Booking access
+// still throws, even if the setup also changed.
+export async function availableScope(ctx: QueryCtx, expected?: ObjectType<typeof connection>) {
   const { tenant, userId } = await requireBookingAdmin(ctx);
   const active = await activeSetup(ctx, tenant);
-  if (!active) throw new ConvexError("Check the Calvana connection and confirm the setup in Booking before continuing.");
+  if (!active) return null;
   const { conn, setup } = active;
   if (expected && (expected.userId !== userId || expected.tenantId !== tenant._id ||
       expected.workspaceId !== conn.workspaceId || expected.generation !== conn.generation)) {
