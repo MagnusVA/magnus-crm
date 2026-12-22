@@ -5723,8 +5723,18 @@ it("keeps a host move held after a middle-slot join when the linked contact answ
   expect(await recoveryState(f.h)).toEqual(f.before);
 });
 
-it("diagnoses both host moves and conducted attendance without offering reconciliation", async () => {
-  const f = await linkedReconciliationFixture("two host moves and conducted");
+function updateOnJoin(join: HistoryDelivery) {
+  join.data.object = { ...join.data.object, updated_at: join.timestamp };
+}
+
+it.each(["no joins", "the middle join", "all joins"] as const)("diagnoses both host moves with booking timestamp changes on %s", async (clock) => {
+  const f = await linkedReconciliationFixture("two host moves and conducted", false, undefined, events => {
+    if (clock !== "no joins") updateOnJoin(events[3]);
+    if (clock === "all joins") {
+      updateOnJoin(events[5]);
+      updateOnJoin(events[6]);
+    }
+  });
   const [earlierMove, middleJoin, laterMove, hostJoin, prospectJoin, outcome] = f.suffix;
   const middleStart = Date.parse(f.middle.start_at);
   const middleEnd = Date.parse(f.middle.end_at);
@@ -5829,11 +5839,25 @@ it.each([
     (events: HistoryDelivery[]) => {
       events[2].data.object = { ...events[2].data.object, updated_at: events[1].timestamp };
     }],
-  ["a middle host join that changes only the booking update time", 3, /booking update time/i,
+  ["a join with unexpected previous values", 6, /unexpected booking change/i,
+    (events: HistoryDelivery[]) => {
+      updateOnJoin(events[6]);
+      events[6].data.previous = { attendance: "upcoming" };
+    }],
+  ["a join update before the preceding booking update", 6, /update time/i,
+    (events: HistoryDelivery[]) => {
+      updateOnJoin(events[5]);
+      events[6].data.object = { ...events[6].data.object, updated_at: iso(Date.parse(events[5].timestamp) - 1) };
+    }],
+  ["a booking update after the join event", 3, /update time/i,
     (events: HistoryDelivery[]) => {
       const join = events[3];
-      const { updatedAt } = parseCalvanaBooking(join.data.object);
-      join.data.object = { ...join.data.object, updated_at: iso(updatedAt! + 1) };
+      join.data.object = { ...join.data.object, updated_at: iso(Date.parse(join.timestamp) + 1) };
+    }],
+  ["a join changing the time zone as well as the booking update time", 5, /invitation changed/i,
+    (events: HistoryDelivery[]) => {
+      updateOnJoin(events[5]);
+      events[5].data.object = { ...events[5].data.object, timezone: "America/New_York" };
     }],
   ["the second move at the middle slot end", 4, /at or after the end of the middle slot/i,
     (events: HistoryDelivery[]) => { events[4].timestamp = iso(parseCalvanaBooking(events[3].data.object).endAt!); }],
@@ -5912,7 +5936,7 @@ it.each(["later retained body", "terminal GET", "log tail"] as const)(
   },
 );
 
-it.each(["different join", "missing join", "changed terminal", "nonempty tail"] as const)(
+it.each(["different join", "join timestamp updated only in the log", "missing join", "changed terminal", "nonempty tail"] as const)(
   "keeps a conducted two-move history held after a %s in the provider read", async (change) => {
     const f = await linkedReconciliationFixture("two host moves and conducted");
     const events = [...f.prefix, ...f.suffix];
@@ -5921,6 +5945,7 @@ it.each(["different join", "missing join", "changed terminal", "nonempty tail"] 
     if (change === "different join") {
       events[5] = { ...events[5], timestamp: iso(Date.parse(events[5].timestamp) + 1) };
     }
+    if (change === "join timestamp updated only in the log") updateOnJoin(events[3]);
     if (change === "missing join") events.splice(5, 1);
     stubCalvana(historyResponses(terminal, events, { tail }));
     const result = await f.lookup(true, true);

@@ -372,10 +372,10 @@ export function inspectedStep(
       return { issue: `Calvana recorded ${join} before the ${slot} slot started.` };
     if (event.timestamp >= b.endAt)
       return { issue: `Calvana recorded ${join} at or after the end of the ${slot} slot.` };
-    const changed = difference(prior.fields, fields);
-    if (changed.length === 1 && changed[0] === "updated_at")
-      return { issue: "The join changed only the booking update time." };
-    if (changed.length) return { issue: "The invitation changed when someone joined the call." };
+    // A join can advance updated_at. validateTransition checks that clock
+    // and the join's previous values against the actual event above.
+    if (difference(prior.fields, fields).some(key => key !== "updated_at"))
+      return { issue: "The invitation changed when someone joined the call." };
   } else {
     const recorded = b.outcome?.recordedAt;
     if (b.attendance !== "conducted" || !recorded) return;
