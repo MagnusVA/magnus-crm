@@ -11,7 +11,7 @@ import { requireTenantUser } from "../requireTenantUser";
 import { extractHostMembership } from "./bookingHost";
 import { holdNextStep, type HoldExplanation } from "./holdNextStep";
 import type { IdentityMatchVia } from "./blocked";
-import { WAITING_FOR_EARLIER_BOOKING } from "./holdOrder";
+import { WAITING_FOR_CALVANA_REVIEW, WAITING_FOR_EARLIER_BOOKING } from "./holdOrder";
 
 /**
  * Held and failed bookings as people read them: who booked, when the call
@@ -198,7 +198,7 @@ export const getForAlert = internalQuery({
   args: { deliveryId: v.id("webhookDeliveries") },
   handler: async (ctx, { deliveryId }) => {
     const receipt = await ctx.db.get("webhookDeliveries", deliveryId);
-    if (!receipt) return null;
+    if (!receipt || receipt.reason === WAITING_FOR_CALVANA_REVIEW) return null;
     return {
       tenantId: receipt.tenantId,
       heldAlertedAt: receipt.heldAlertedAt,
@@ -227,7 +227,8 @@ export async function scheduleHeldBookingAlert(
   receipt: Doc<"webhookDeliveries">,
   reason: string,
 ) {
-  if (receipt.eventType !== "invitee.created" || reason === WAITING_FOR_EARLIER_BOOKING) return;
+  if (receipt.eventType !== "invitee.created" || reason === WAITING_FOR_EARLIER_BOOKING ||
+      reason === WAITING_FOR_CALVANA_REVIEW) return;
   if (receipt.heldAlertedAt !== undefined) return;
   const review = await ctx.db
     .query("bookingReviews")

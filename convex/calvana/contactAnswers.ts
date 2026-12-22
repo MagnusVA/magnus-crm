@@ -13,6 +13,21 @@ import { parseCalvanaEvent, receiptOccurredAt, type CalvanaBooking } from "./eve
 import { contactReviewRequired } from "./objects";
 import { cutoffAt, setupAt } from "./routeHistory";
 
+/** A retained create can be inspected only inside its original workspace. */
+export async function retainedCreation(conn: Doc<"calvanaConnections">, row: Doc<"calvanaReceipts">) {
+  if (row.tenantId !== conn.tenantId || row.workspaceId !== conn.workspaceId || !row.body ||
+      row.baseline || row.type !== "booking.created") return;
+  try {
+    const raw = await open(conn, "event:" + row.eventId, row.body);
+    const event = parseCalvanaEvent(JSON.parse(raw));
+    if (event.kind === "booking" && !event.test && event.type === row.type && event.id === row.eventId &&
+        event.workspaceId === row.workspaceId && event.subjectId === row.subjectId && event.revision === row.revision)
+      return { raw, booking: event.booking, occurredAt: receiptOccurredAt(event) };
+  } catch {
+    // Missing or unreadable evidence must never be interpreted as a new person.
+  }
+}
+
 function disputedIdentity(reason?: string) {
   return reason === "phone_match_new_email" || reason === "identity_conflict" ||
     reason === "The submitted identifiers match different people.";

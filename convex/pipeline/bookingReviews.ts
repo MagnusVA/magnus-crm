@@ -81,7 +81,7 @@ export type BookingReviewDetail = {
   deliveryStatus?: Doc<"webhookDeliveries">["status"];
   /** Why the booking is held now, which can differ from `reason` after a retry. */
   deliveryReason?: string;
-  /** The earlier booking from the same email this one waits behind. */
+  /** An earlier booking must settle before an administrator can answer. */
   waitingForEarlierBooking?: true;
   waitingOnDeliveryId?: Id<"webhookDeliveries">;
   /** Made through a CRM booking link, which already names a deal and its person. */
@@ -470,6 +470,8 @@ export const mergePeople = mutation({
     const review = await requireReview(ctx, tenantId, reviewId);
     requireOpen(review);
     requireTwoPersonReview(review);
+    if (review.kind === "held" && (await readHeldBookingState(ctx, review)).waitingForEarlierBooking)
+      throw new Error("Resolve the earlier booking before answering this review.");
     const named = [review.leadId, ...review.conflicts.map((c) => c.leadId)].filter(
       (id): id is Id<"leads"> => id !== undefined,
     );

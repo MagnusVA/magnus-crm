@@ -1,4 +1,6 @@
 import { v } from "convex/values";
+import { earlierContactDispute } from "../calvana/contactOrder";
+import { inviteeFields } from "./inviteeCreated";
 import type { Doc, Id } from "../_generated/dataModel";
 import { mutation, type MutationCtx, type QueryCtx } from "../_generated/server";
 import {
@@ -34,24 +36,27 @@ const ANSWER_WORDS: Record<Answer, string> = {
   different_person: "Different person",
 };
 
-/** The deal a CRM booking link names, when the booking came from one. */
-async function bookingLinkTarget(
-  ctx: QueryCtx,
-  raw: Doc<"rawWebhookEvents">,
-): Promise<Doc<"opportunities"> | "unknown" | null> {
-  let envelope: unknown;
+function invitation(raw: Doc<"rawWebhookEvents">) {
   try {
-    envelope = JSON.parse(raw.payload);
+    const envelope: unknown = JSON.parse(raw.payload);
+    return isRecord(envelope) && isRecord(envelope.payload) ? envelope.payload : null;
   } catch {
     return null;
   }
-  const payload = isRecord(envelope) && isRecord(envelope.payload) ? envelope.payload : {};
+}
+
+/** The deal a CRM booking link names, when the booking came from one. */
+async function bookingLinkTarget(
+  ctx: QueryCtx,
+  tenantId: Id<"tenants">,
+  payload: Record<string, unknown>,
+): Promise<Doc<"opportunities"> | "unknown" | null> {
   const tracking = isRecord(payload.tracking) ? payload.tracking : {};
   const campaign = getString(tracking, "utm_campaign");
   if (getString(tracking, "utm_source") !== "ptdom" || !campaign) return null;
   const id = ctx.db.normalizeId("opportunities", campaign);
   const deal = id ? await ctx.db.get("opportunities", id) : null;
-  return deal && deal.tenantId === raw.tenantId ? deal : "unknown";
+  return deal && deal.tenantId === tenantId ? deal : "unknown";
 }
 
 /** Who a held booking's review decides about, as they are now, and why it can or can't be decided. */
@@ -74,7 +79,18 @@ export async function readHeldBookingState(
   const raw = delivery ? await ctx.db.get("rawWebhookEvents", delivery.rawEventId) : null;
   const waiting =
     delivery?.holdKey ? await earlierBookingWaiting(ctx, delivery, delivery.holdKey) : null;
-  const link = raw ? await bookingLinkTarget(ctx, raw) : null;
+  const payload = raw?.tenantId === review.tenantId ? invitation(raw) : null;
+  const link = payload ? await bookingLinkTarget(ctx, review.tenantId, payload) : null;
+  let waitingForEarlierBooking = waiting !== null;
+  // Retrying leaves a held review open while its delivery is queued or failed.
+  if (!waiting && delivery && delivery.tenantId === review.tenantId &&
+      (delivery.status === "blocked" || delivery.status === "queued" || delivery.status === "failed") &&
+      payload && !getString(payload, "old_invitee")) {
+    const { effectivePhone, extractedIdentifiers } = await inviteeFields(ctx, review.tenantId, payload);
+    waitingForEarlierBooking = await earlierContactDispute(ctx, delivery, {
+      email: getString(payload, "email"), phone: effectivePhone, socialHandle: extractedIdentifiers.socialHandle,
+    });
+  }
   let linkDealLeadId: HeldBookingState["linkDealLeadId"];
   if (link === "unknown") linkDealLeadId = "unknown";
   else if (link) {
@@ -83,8 +99,8 @@ export async function readHeldBookingState(
   }
   return {
     delivery,
-    payloadAvailable: raw !== null,
-    waitingForEarlierBooking: waiting !== null,
+    payloadAvailable: payload !== null,
+    waitingForEarlierBooking,
     waitingOn: waiting?.waitingOn,
     ...(linkDealLeadId && { linkDealLeadId }),
   };
@@ -101,7 +117,7 @@ function requireActionable(state: HeldBookingState, reason?: string) {
   if (!state.payloadAvailable)
     throw new Error("The booking's original data is gone, so it can't be applied from here");
   if (state.waitingForEarlierBooking)
-    throw new Error("Check earlier bookings with this email before answering. This booking is still waiting.");
+    throw new Error("Resolve the earlier booking before answering this review.");
   if (reason && delivery.reason !== reason)
     throw new Error("This booking is now held for another reason. Check it in Booked Calls → Diagnostics.");
   return delivery;

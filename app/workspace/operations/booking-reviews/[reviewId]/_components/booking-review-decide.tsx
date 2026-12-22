@@ -31,7 +31,7 @@ import { holdNextStep } from "@/convex/pipeline/holdNextStep";
 import { MATCH_LABELS, RESOLUTION_LABELS } from "../../_components/booking-review-labels";
 import { dayAndClock, personName, type Person, type Review } from "./booking-review-compare";
 
-const orderBlocker = "Check earlier bookings with this email before answering. This booking is still waiting.";
+const orderBlocker = "Resolve the earlier booking before answering this review.";
 
 function waitingForEarlierBooking(review: Review) {
   return review.waitingForEarlierBooking || !!review.waitingOnDeliveryId;
@@ -93,13 +93,15 @@ export function DecidePanel({
     }
   }
 
-  const canMerge = mergeable.length > 1 && keepLeadId !== undefined;
+  const waiting = review.kind === "held" && waitingForEarlierBooking(review);
+  const canMerge = !waiting && mergeable.length > 1 && keepLeadId !== undefined;
+  if (confirmMerge && !canMerge) setConfirmMerge(false);
   // Merged on another review or the Leads page: one person is left, and
   // closing records the merge.
   const alreadyOne = review.alreadyOnePerson;
   // A held booking is retried only while its original Calendly payload is kept.
   const retriesBooking = review.kind === "held" && review.booking.payloadAvailable;
-  const mergeLine = alreadyOne
+  const mergeLine = waiting && !alreadyOne ? orderBlocker : alreadyOne
     ? `Already merged elsewhere. Closing records it${
         review.kind !== "held" ? "." : retriesBooking ? " and retries the booking." : "; the booking's data is gone, so it stays held."
       }`
@@ -115,7 +117,6 @@ export function DecidePanel({
   // matched by phone only; any other mix needs a merge or a fix first.
   const bookFor = review.people.find((person) => person.leadId === review.separateBooksForLeadId);
   const phoneKeeper = review.people.filter((person) => person.leadId !== review.separateBooksForLeadId);
-  const waiting = review.kind === "held" && waitingForEarlierBooking(review);
   const separateLine = waiting ? orderBlocker :
     review.kind === "attached" && booked
       ? `${personName(booked)} keeps the call; ${matched.map(personName).join(" and ")} keeps the ${vias}.`
@@ -243,10 +244,10 @@ export function DecidePanel({
           <AlertDialogFooter>
             <AlertDialogCancel disabled={pending !== null}>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              disabled={pending !== null || !keepLeadId}
+              disabled={pending !== null || !canMerge}
               onClick={(event) => {
                 event.preventDefault();
-                if (!keepLeadId) return;
+                if (!canMerge || !keepLeadId) return;
                 void run(
                   "merge",
                   () => mergePeople({ reviewId: review.reviewId, keepLeadId }),
