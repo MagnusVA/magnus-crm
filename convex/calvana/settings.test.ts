@@ -1103,6 +1103,25 @@ it("avoids a second roster read when a simultaneous form edit already requires a
   expect((await f.connection())?.approvedAt).toBeUndefined();
 });
 
+it("hides links affected by a pending roster and refuses a setup save from the cached catalog", async () => {
+  const { f, prior } = await rosterInspectionFixture();
+  await f.activateCloser();
+  const before = await f.status();
+  expect(before.calvana?.portalForms.map((form) => form.formId)).toEqual(["frm_strategy"]);
+  const rosterPending = {
+    calendarIds: ["cal_primary"], previousCheckedAt: prior.checkedAt, observedAt: Date.now(), attempts: 1,
+  };
+  await f.t.run(({ db }) => db.patch("calvanaConnections", prior._id, { rosterPending }));
+  expect(await inspectionStamp({ ...prior, rosterPending })).not.toBe(await inspectionStamp(prior));
+  const pending = await f.status();
+  expect(pending.calvana).toMatchObject({
+    portalForms: [], pendingCalendars: 1, approvedAt: prior.approvedAt, checkedAt: prior.checkedAt,
+  });
+  await expect(f.save()).rejects.toThrow("Refresh Calvana");
+  expect((await f.status()).version).toBe(before.version);
+  expect((await f.connection())?.mappings).toEqual(prior.mappings);
+});
+
 it("binds inspection to the reviewed setup, catalog and host changes without pinning the sync cursor", async () => {
   const { prior } = await rosterInspectionFixture();
   const stamp = await inspectionStamp(prior);

@@ -11,14 +11,14 @@ type Reader = Pick<QueryCtx, "db">;
 export async function formLinks(ctx: Reader, tenantId: Id<"tenants">) {
   const conn = await getCalvana(ctx, tenantId);
   if (!conn?.mappings || !approved(conn)) return [];
-  return eligibleForms(conn.catalog, conn.mappings, await roster(ctx, tenantId));
+  return eligibleForms(conn.catalog, conn.mappings, await roster(ctx, tenantId), conn.rosterPending?.calendarIds);
 }
 
-export function eligibleForms(catalog: Catalog, mappings: Mappings, people: Roster) {
+export function eligibleForms(catalog: Catalog, mappings: Mappings, people: Roster, pending: string[] = []) {
   return mappings.forms.flatMap((route) => {
     if (routeIssue(catalog, mappings, people, route)) return [];
     const form = catalog.forms.find((f) => f.id === route.formId);
-    if (!form?.url) return [];
+    if (!form?.url || form.calendars.some((id) => pending.includes(id))) return [];
     const programs = new Set(
       mappings.calendars.filter((c) => form.calendars.includes(c.calendarId)).map((c) => c.programId),
     );

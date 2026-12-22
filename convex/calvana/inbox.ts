@@ -28,7 +28,7 @@ import { blockedReason } from "../pipeline/blocked";
 import { inspectBookingIdentity } from "../leads/identityResolution";
 import { bookingInputs, CHANGED_ROUTE, LATE_BOOKING, latestProspectMeeting, OUTSIDE_BOOKING_WINDOW } from "./bookings";
 import { outsideInitialWindow } from "./routeHistory";
-import { uncertainRoster } from "./rosterHistory";
+import { uncertainRoster, waitingForRoster } from "./rosterHistory";
 import {
   earlierBookingWaiting,
   releaseNextHeldBooking,
@@ -648,6 +648,9 @@ export const commit = internalMutation({
             ? error.data.slice(6, 206)
             : undefined);
         if (!reason) throw error;
+        // The verified staff echo can resolve an uncertain request now.
+        // Leave the transfer pending for the bounded sweep to retry in order.
+        if (reason === waitingForRoster) return;
         const rosterReview = reason === uncertainRoster;
         const historical = rosterReview || reason === OUTSIDE_BOOKING_WINDOW || reason === LATE_BOOKING || reason === CHANGED_ROUTE;
         if (historical && event.kind === "booking") {

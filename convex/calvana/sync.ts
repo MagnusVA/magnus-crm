@@ -439,6 +439,7 @@ export async function adoptSnapshot(ctx: MutationCtx, args: ObjectType<typeof ad
     });
     return;
   }
+  if (b.status !== "cancelled" && b.calendar && conn.rosterPending?.calendarIds.includes(b.calendar.id)) return;
   if (row.proposalRosterAt !== conn.rosterAt) {
     await ctx.db.patch("calvanaReceipts", row._id, {
       state: "held", reviewedBy: undefined, reviewedAt: undefined,

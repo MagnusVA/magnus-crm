@@ -9675,3 +9675,30 @@ it("requires fresh cancellation acknowledgement after a roster change and revers
   expect(fresh).not.toBe(first);
   await expect(acknowledge(fresh)).resolves.toEqual({ reviewed: true });
 });
+
+it("preserves a verified cancellation without any host choice during a pending roster check", async () => {
+  const f = await linkedReconciliationFixture("elapsed cancellation");
+  stubCalvana(f.respond);
+  const { key } = (await f.lookup()).reconciliation!;
+  const conn = (await f.h.connection())!;
+  await f.h.t.run(({ db }) => db.patch("calvanaConnections", conn._id, {
+    rosterPending: {
+      calendarIds: [f.meeting.calvanaCalendarId!], previousCheckedAt: conn.checkedAt,
+      observedAt: Date.now(), attempts: 1,
+    },
+  }));
+  expect(await f.reconcile(key)).toEqual({ applied: true });
+});
+
+it.each([false, true])("uses only a proven historical host list for contact cancellation (inside check: %s)", async (inside) => {
+  const f = await linkedContactAnswerFixture();
+  stubCalvana(f.respond);
+  const checkedAt = now + (inside ? 0 : 1);
+  await f.h.t.run(({ db }) => db.patch("calvanaConnections", f.h.connectionId, {
+    rosterPending: {
+      calendarIds: [f.meeting.calvanaCalendarId!], previousCheckedAt: checkedAt, observedAt: Date.now(), attempts: 1,
+    },
+  }));
+  const result = await f.check();
+  expect(!!result.reconciliation).toBe(!inside);
+});

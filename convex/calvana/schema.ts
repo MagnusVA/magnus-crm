@@ -133,6 +133,13 @@ export const calvanaTables = {
     checkedAt: v.number(),
     lastGoodCatalogAt: v.optional(v.number()),
     rosterAt: v.optional(v.number()),
+    rosterPending: v.optional(v.object({
+      calendarIds: v.array(v.string()),
+      previousCheckedAt: v.number(),
+      observedAt: v.number(),
+      attempts: v.number(),
+    })),
+    rosterRecheckAt: v.optional(v.number()),
     error: v.optional(v.string()),
     catalog,
     mappings: v.optional(mappings),

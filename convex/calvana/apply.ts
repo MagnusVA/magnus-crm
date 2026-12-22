@@ -12,6 +12,7 @@ import { requestMeetingProjection } from "../operations/meetingStats";
 import { positionOf } from "../pipeline/bookingTargets";
 import { book, evidence, hold, mappedHost, safeTags, type ContactAnswer, type OriginalTarget, type ReviewedMove } from "./bookings";
 import { carriedReview } from "./trackedCredit";
+import { waitingForRoster } from "./rosterHistory";
 import { contact, parseCalvanaEvent, repeatedContactEmail, type CalvanaEvent } from "./events";
 import { resolveExistingLeadIdentity } from "../leads/identityResolution";
 import { assertContactMatches } from "./contacts";
@@ -145,6 +146,12 @@ export async function applySlot(
   ) {
     hold("The call has a result, payment or later decision. Review it before applying this change.");
   }
+  // A verified change of time keeps the existing assignment. Process it
+  // while the live invitation still confirms this exact move, including
+  // after an import. A new host or a restored booking has to wait.
+  if ((restore || type === "booking.host_changed" || (move && b.host?.id !== m.calvanaHostId)) &&
+      m.calvanaCalendarId && conn.rosterPending?.calendarIds.includes(m.calvanaCalendarId))
+    hold(waitingForRoster);
   const siblings = await hasOtherScheduledCall(ctx, m);
   const tasks = await hasPendingWork(ctx, deal._id);
   if (restore) {

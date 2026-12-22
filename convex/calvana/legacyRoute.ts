@@ -24,7 +24,8 @@ function expectedRoute(conn: Connection, b: CalvanaBooking) {
   const calendar = conn.catalog.calendars.find((c) => c.id === b.calendar?.id);
   const handle = conn.mappings?.forms.find((f) => f.formId === form?.id)?.handleQuestion;
   const q = form?.questions.find((question) => question.id === handle);
-  if (!form?.live || !calendar?.active || !q || !b.submissionId || !b.prospect || !b.host ||
+  if (!form?.live || !calendar?.active || conn.rosterPending?.calendarIds.includes(calendar.id) ||
+      !q || !b.submissionId || !b.prospect || !b.host ||
       !b.channel || !b.setterId || !b.urlParams || !conn.approvedAt ||
       !unique(form.calendars) || !form.calendars.includes(calendar.id) ||
       !unique(form.questions.map((question) => question.id)) ||

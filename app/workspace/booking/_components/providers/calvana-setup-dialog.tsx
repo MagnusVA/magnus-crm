@@ -315,6 +315,7 @@ export default function CalvanaSetupDialog({
     else setDiscard(true);
   };
   const submit = async () => {
+    if (conn.pendingCalendars) return;
     setSaving(true);
     setError(null);
     try {
@@ -741,6 +742,11 @@ export default function CalvanaSetupDialog({
             A form, calendar or host changed in Calvana. Check the latest assignments before saving.
           </NoteLine>
         )}
+        {!!conn.pendingCalendars && !stale && (
+          <NoteLine role="status" tone="warning" className="border-t px-5 py-2">
+            Magnus is checking calendar hosts with Calvana. Wait for the check to finish before saving.
+          </NoteLine>
+        )}
         {(stale || error) && (
           <NoteLine role="alert" className="border-t px-5 py-2" tone="danger">
             {stale
@@ -795,7 +801,7 @@ export default function CalvanaSetupDialog({
                     {reviewing ? "Accept changes" : "Review changes"}
                   </Button>
                 ) : reviewing ? (
-                  <Button size="sm" onClick={submit} disabled={saving || stale || !routes.length || !!removed.length}>
+                  <Button size="sm" onClick={submit} disabled={saving || stale || !!conn.pendingCalendars || !routes.length || !!removed.length}>
                     {saving ? <Spinner data-icon="inline-start" /> : <CheckIcon aria-hidden />}
                     <TranslatableText>
                       {saving ? "Saving…" : incomplete ? "Save mappings" : "Confirm setup"}

@@ -164,6 +164,8 @@ export const status = query({
             issue,
             checkedAt: conn.checkedAt,
             approvedAt: conn.approvedAt,
+            ...(conn.rosterPending && { pendingCalendars: conn.rosterPending.calendarIds.length }),
+            ...(conn.rosterAt !== undefined && { rosterAt: conn.rosterAt }),
             ...(review && { approvalReview: review }),
             lastScanAt: conn.lastScanAt,
             scanning: conn.scanFrom !== undefined,
@@ -171,7 +173,7 @@ export const status = query({
             syncError: conn.syncError,
             analytics: !!conn.mappings?.analytics,
             portalForms: conn.mappings && approved(conn)
-              ? portalLabels(eligibleForms(conn.catalog, conn.mappings, people))
+              ? portalLabels(eligibleForms(conn.catalog, conn.mappings, people, conn.rosterPending?.calendarIds))
               : [],
           }
         : null,
@@ -218,7 +220,7 @@ export const saveMappings = mutation({
     const { tenant, userId } = await requireBookingAdmin(ctx);
     checkVersion(tenant, args.expectedVersion);
     const [conn, people] = await Promise.all([getCalvana(ctx, tenant._id), roster(ctx, tenant._id)]);
-    if (!conn || !conn.verifiedAt || conn.checkedAt !== args.checkedAt || conn.error) {
+    if (!conn || !conn.verifiedAt || conn.checkedAt !== args.checkedAt || conn.error || conn.rosterPending) {
       throw new ConvexError("Refresh Calvana before confirming the setup.");
     }
     const setup: Mappings = args.mappings;

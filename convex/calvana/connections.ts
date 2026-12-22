@@ -532,8 +532,8 @@ export async function inspectCatalog(
   // may first be visible only after we have read the new calendar hosts.
   let forms: "same" | "changed" | "interrupted" | undefined;
   if (!failures.length && snapshot && conn.mappings && approved(conn, checkedAt) &&
-      needsApproval(conn, snapshot) &&
-      rosterCandidates(conn.catalog, snapshot, conn.mappings).kind === "candidate") {
+      (conn.rosterPending || needsApproval(conn, snapshot)) &&
+      rosterCandidates(conn.catalog, snapshot, conn.mappings, conn.rosterPending?.calendarIds).kind === "candidate") {
     try {
       const repeated = await readCatalogForms(read, snapshot);
       forms = sameForms(snapshot.forms, repeated, conn.mappings) ? "same" : "changed";
