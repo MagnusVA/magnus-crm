@@ -80,8 +80,12 @@ function compareFields(
   };
 }
 
-type Comparison = ReturnType<typeof compareFields> |
-  { status: "unavailable"; reason: "calvana" | "candidate" | "calendly" };
+type Detail =
+  | "limit" | "projection" | "creation" | "selection" | "bookingHistory" | "bookingUpdate"
+  | "contactChange" | "slotChange" | "linked" | "formHistory" | "formUpdate" | "formContact"
+  | "formRoute" | "formStatus" | "formOrder" | "candidate" | "event" | "record" | "delivery" | "slot" | "answers";
+type Unavailable = { status: "unavailable"; reason: "calvana" | "candidate" | "calendly"; detail: Detail };
+type Comparison = (ReturnType<typeof compareFields> & { resumed?: true }) | Unavailable;
 
 // Revisions can skip. Check each retained row against its own sealed event,
 // including the last update observed on each of the two independent queues.
@@ -97,76 +101,96 @@ async function pendingEvent(conn: Connection, row: Receipt) {
 
 async function waitingForm(
   ctx: QueryCtx, conn: Connection, read: Read, form: Projection, b: CalvanaBooking,
-) {
+): Promise<{ resumed: boolean } | Detail> {
   const rows = await read.rows(ctx.db.query("calvanaReceipts")
     .withIndex("by_tenantId_and_subjectId_and_revision", q => q.eq("tenantId", conn.tenantId)
       .eq("subjectId", form.subjectId).gt("revision", form.applied)), 16);
   if (read.state.capped || rows.length < 2 || rows.at(-1)?.revision !== form.observed ||
-      rows[0].state !== "held" || rows[0].reason !== "phone_match_new_email") return false;
+      rows[0].state !== "held" || rows[0].reason !== "phone_match_new_email") return "formHistory";
+  let abandonedAt: number | undefined;
   for (const [i, row] of rows.entries()) {
-    if (i && (row.state !== "pending" || row.revision === rows[i - 1].revision)) return false;
-    const entry = await pendingEvent(conn, row);
-    if (entry?.event.kind !== "submission") return false;
+    if (i && (row.state !== "pending" || row.revision === rows[i - 1].revision)) return "formHistory";
+    const entry = await pendingEvent(conn, row).catch(() => undefined);
+    if (entry?.event.kind !== "submission") return "formUpdate";
     const { submission: s } = entry.event;
     const { routed_calendar: route, booking_id: booking } = entry.object;
-    if (s.deleted || s.prospectId !== b.prospect?.id || s.form?.id !== b.form?.id ||
-        (route != null && (!isRecord(route) || route.id !== b.calendar?.id || s.routedCalendar?.id !== b.calendar?.id)))
-      return false;
-    if (i === rows.length - 1)
-      return row.type === "submission.booked" && s.status === "booked" && booking === b.id && s.bookingId === b.id;
+    if (s.deleted || s.prospectId !== b.prospect?.id || s.form?.id !== b.form?.id) return "formContact";
+    if (route != null && (!isRecord(route) || route.id !== b.calendar?.id || s.routedCalendar?.id !== b.calendar?.id))
+      return "formRoute";
+    if (i === rows.length - 1) {
+      if (row.type !== "submission.booked" || s.status !== "booked" || booking !== b.id || s.bookingId !== b.id)
+        return "formStatus";
+      if (abandonedAt !== undefined && abandonedAt >= entry.event.timestamp) return "formOrder";
+      return { resumed: abandonedAt !== undefined };
+    }
+    // Calvana can mark an idle form abandoned once, then book that same
+    // submission. Receipt arrival times do not order these two subjects.
+    if (row.type === "submission.abandoned") {
+      if (booking !== null || s.status !== "partial") return "formStatus";
+      if (route === undefined) return "formRoute";
+      if (abandonedAt !== undefined || b.bookedAt === undefined || entry.event.timestamp >= b.bookedAt)
+        return "formOrder";
+      abandonedAt = entry.event.timestamp;
+      continue;
+    }
     if (booking != null || (row.type !== "submission.created" && row.type !== "submission.completed") ||
-        (s.status !== "partial" && s.status !== "completed")) return false;
+        (s.status !== "partial" && s.status !== "completed")) return "formStatus";
   }
-  return false;
+  return "formHistory";
 }
 
 // This checks the original contacts and references only. Changes in host,
 // video, attendance and portal link visibility do not rewrite the original.
 async function originalContact(
   ctx: QueryCtx, conn: Connection, read: Read, row: Receipt, object: Projection, form: Projection, prospect: Projection | null,
-) {
+): Promise<Detail | { contact: Record<string, unknown>; phone: string; resumed: boolean }> {
   const { tenantId } = conn;
   if (object.applied >= 0 || object.baselineAt !== undefined || object.meetingId || row.meetingId ||
       object.subjectId !== row.subjectId || form.meetingId ||
-      row.fromLog === undefined || row.waitingFor || row.importReview || row.reviewedBy ||
       [object, form, prospect].some(o => o && (o.workspaceId !== conn.workspaceId || o.deleted || o.spam ||
-        o.contactReviewReceiptId)) || (prospect && prospect.observed !== prospect.applied)) return;
+        o.contactReviewReceiptId)) || (prospect && prospect.observed !== prospect.applied)) return "projection";
+  if (row.fromLog === undefined || row.waitingFor || row.importReview || row.reviewedBy) return "creation";
   const history = await read.rows(ctx.db.query("calvanaReceipts")
     .withIndex("by_tenantId_and_subjectId_and_revision", q => q.eq("tenantId", tenantId)
       .eq("subjectId", row.subjectId)), 8);
-  if (read.state.capped || history[0]?._id !== row._id || history.at(-1)?.revision !== object.observed) return;
+  if (read.state.capped || history[0]?._id !== row._id || history.at(-1)?.revision !== object.observed)
+    return "bookingHistory";
   const creation = await retainedCreation(conn, row);
-  if (!creation || creation.occurredAt !== row.occurredAt) return;
+  if (!creation || creation.occurredAt !== row.occurredAt) return "creation";
   const b = creation.booking;
   if (!b.prospect?.phone || !b.calendar || !b.form || b.submissionId !== form.subjectId ||
       b.bookedAt !== row.occurredAt || b.bookedAt < conn.connectedAt || b.status !== "scheduled" ||
       !b.startAt || !b.endAt || b.endAt <= b.startAt ||
       (prospect && prospect.subjectId !== b.prospect.id) ||
-      (object.prospectId && object.prospectId !== b.prospect.id)) return;
+      (object.prospectId && object.prospectId !== b.prospect.id)) return "creation";
   const [tenant] = await read.documents([tenantId], id => ctx.db.get("tenants", id));
-  if (!tenant || !await issuedWhileSelected(ctx, tenant, "calvana", b.bookedAt)) return;
+  if (!tenant || !await issuedWhileSelected(ctx, tenant, "calvana", b.bookedAt)) return "selection";
   const contact: unknown = JSON.parse(creation.raw).data.object.prospect;
-  if (!isRecord(contact)) return;
+  const phone = normalizePhone(b.prospect.phone);
+  if (!isRecord(contact) || !phone) return "creation";
   for (let i = 1; i < history.length; i++) {
     const update = history[i];
     if (update.revision === history[i - 1].revision || update.state !== "pending" ||
         ["booking.created", "booking.rescheduled", "booking.brought_forward", "booking.cancelled", "booking.restored"]
-          .includes(update.type)) return;
-    const entry = await pendingEvent(conn, update);
-    if (entry?.event.kind !== "booking") return;
+          .includes(update.type)) return "bookingUpdate";
+    const entry = await pendingEvent(conn, update).catch(() => undefined);
+    if (entry?.event.kind !== "booking") return "bookingUpdate";
     const next = entry.event.booking;
     const person = entry.object.prospect;
     if (next.status !== b.status || next.bookedAt !== b.bookedAt || next.startAt !== b.startAt ||
         next.endAt !== b.endAt || next.submissionId !== b.submissionId || next.form?.id !== b.form.id ||
-        next.calendar?.id !== b.calendar.id || !isRecord(person) ||
-        ["id", "first_name", "last_name", "email", "phone"].some(key => person[key] !== contact[key])) return;
+        next.calendar?.id !== b.calendar.id) return "slotChange";
+    if (!isRecord(person) ||
+        ["id", "first_name", "last_name", "email", "phone"].some(key => person[key] !== contact[key]))
+      return "contactChange";
   }
   if ((await read.rows(ctx.db.query("meetings").withIndex("by_tenantId_and_calvanaBookingId", q =>
       q.eq("tenantId", tenantId).eq("calvanaBookingId", b.id)), 1)).length ||
       (await read.rows(ctx.db.query("meetings").withIndex("by_tenantId_and_calvanaSubmissionId", q =>
-        q.eq("tenantId", tenantId).eq("calvanaSubmissionId", form.subjectId)), 1)).length ||
-      !await waitingForm(ctx, conn, read, form, b)) return;
-  return { contact, phone: normalizePhone(b.prospect.phone) };
+        q.eq("tenantId", tenantId).eq("calvanaSubmissionId", form.subjectId)), 1)).length) return "linked";
+  const trail = await waitingForm(ctx, conn, read, form, b);
+  if (typeof trail === "string") return trail;
+  return { contact, phone, resumed: trail.resumed };
 }
 
 // Choose the call before inspecting body retention. A missing webhook must
@@ -204,12 +228,12 @@ async function earlierCall(
 async function compareEarlier(
   ctx: QueryCtx, read: Read, prior: NonNullable<Awaited<ReturnType<typeof earlierCall>>>,
   bookedAt: number, contact: Record<string, unknown>,
-) {
+): Promise<ReturnType<typeof compareFields> | Detail> {
   const { person, deal, call } = prior;
   const { tenantId, calendlyEventUri: event, calendlyInviteeUri: invitee } = call;
   if (!event || !invitee || call.status === "canceled" || call.canceledAt !== undefined ||
       call.rescheduledFromMeetingId || (await read.rows(ctx.db.query("meetings")
-        .withIndex("by_rescheduledFromMeetingId", q => q.eq("rescheduledFromMeetingId", call._id)), 1)).length) return;
+        .withIndex("by_rescheduledFromMeetingId", q => q.eq("rescheduledFromMeetingId", call._id)), 1)).length) return "record";
   const [byEvent] = await read.rows(ctx.db.query("meetings").withIndex("by_tenantId_and_calendlyEventUri", q =>
     q.eq("tenantId", tenantId).eq("calendlyEventUri", event)), 1);
   const [byInvitee] = await read.rows(ctx.db.query("meetings").withIndex("by_tenantId_and_calendlyInviteeUri", q =>
@@ -217,7 +241,7 @@ async function compareEarlier(
   const [fact] = await read.rows(ctx.db.query("calendlyBookingFacts")
     .withIndex("by_tenantId_and_eventUri_and_inviteeUri", q => q.eq("tenantId", tenantId).eq("eventUri", event)), 1);
   if (byEvent?._id !== call._id || byInvitee?._id !== call._id ||
-      (fact && (fact.inviteeUri !== invitee || fact.canceledAt !== undefined || fact.rescheduled))) return;
+      (fact && (fact.inviteeUri !== invitee || fact.canceledAt !== undefined || fact.rescheduled))) return "record";
 
   // A later merge or repoint can rewrite a delivery's lead and deal.
   const history = await read.rows(ctx.db.query("domainEvents")
@@ -226,22 +250,27 @@ async function compareEarlier(
   const creations = history.filter(e => e.eventType === "meeting.created");
   const [created] = creations;
   if (creations.length !== 1 || created.leadId !== person._id || created.source !== "pipeline" ||
-      !created.metadata || JSON.parse(created.metadata)?.opportunityId !== deal._id) return;
+      !created.metadata) return "event";
+  try {
+    if (JSON.parse(created.metadata)?.opportunityId !== deal._id) return "event";
+  } catch {
+    return "event";
+  }
   const retained = await retainedInvitation(ctx, read, call, deal, bookedAt, "history");
-  if (!retained) return;
+  if (!retained) return "delivery";
   const { original, raw } = retained;
   const slot = original.scheduled_event;
   if (!isRecord(slot) || typeof slot.start_time !== "string" || typeof slot.end_time !== "string" ||
       original.status !== "active" || slot.status !== "active" || original.rescheduled !== false || original.cancellation != null ||
-      slot.cancellation != null) return;
+      slot.cancellation != null) return "slot";
   const start = Date.parse(slot.start_time);
   const end = Date.parse(slot.end_time);
   if (start !== call.scheduledAt || !(end > start) ||
-      Math.max(1, Math.round((end - start) / 60_000)) !== call.durationMinutes) return;
+      Math.max(1, Math.round((end - start) / 60_000)) !== call.durationMinutes) return "slot";
   const saved = await read.rows(ctx.db.query("meetingFormResponses")
     .withIndex("by_meetingId", q => q.eq("meetingId", call._id)), 50);
   if (read.state.capped || saved.some(s => s.tenantId !== tenantId || s.opportunityId !== deal._id ||
-      s.leadId !== person._id || s.capturedAt !== raw.receivedAt)) return;
+      s.leadId !== person._id || s.capturedAt !== raw.receivedAt)) return "answers";
   return compareFields(contact, original, person.fullName, saved);
 }
 
@@ -249,25 +278,30 @@ export async function originalInvitations(
   ctx: QueryCtx, conn: Connection, row: Receipt, people: People, object: Projection | null,
   form: Projection | null, prospect: Projection | null,
 ): Promise<Comparison> {
-  let reason: "calvana" | "candidate" | "calendly" = "calvana";
+  const read = invitationReads();
+  let reason: Unavailable["reason"] = "calvana";
+  const unavailable = (detail: Detail): Unavailable => ({
+    status: "unavailable", reason, detail: read.state.capped ? "limit" : detail,
+  });
   try {
     // Reserve room for the fixed 2 MiB read budget, one final document and
     // the rest of the review. Reading evidence must not break the dialog.
     const room = await ctx.meta.getTransactionMetrics();
-    if (!object || !form || room.bytesRead.remaining < 5 * 1024 * 1024 ||
+    if (!object || !form) return unavailable("projection");
+    if (room.bytesRead.remaining < 5 * 1024 * 1024 ||
         room.documentsRead.remaining < 300 || room.databaseQueries.remaining < 100)
-      return { status: "unavailable", reason };
-    const read = invitationReads();
+      return unavailable("limit");
     const current = await originalContact(ctx, conn, read, row, object, form, prospect);
-    if (!current?.phone) return { status: "unavailable", reason };
+    if (typeof current === "string") return unavailable(current);
     reason = "candidate";
     const prior = await earlierCall(ctx, read, conn, people, current.phone, [object, form, prospect]);
-    if (!prior) return { status: "unavailable", reason };
+    if (!prior) return unavailable("candidate");
     reason = "calendly";
     const result = await compareEarlier(ctx, read, prior, row.occurredAt, current.contact);
-    if (result) return result;
+    if (typeof result === "string") return unavailable(result);
+    return current.resumed ? { ...result, resumed: true } : result;
   } catch {
     // Unreadable original evidence leaves the existing review available.
+    return unavailable(reason === "calvana" ? "creation" : reason === "candidate" ? "candidate" : "delivery");
   }
-  return { status: "unavailable", reason };
 }

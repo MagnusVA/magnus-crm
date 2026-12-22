@@ -33,12 +33,43 @@ const UNAVAILABLE = {
   candidate: "Magnus couldn’t identify a single earlier Calendly call for this phone match.",
   calendly: "Magnus couldn’t verify the earlier Calendly invitation. Original records may expire after 30 days.",
 };
+type UnavailableDetail = Extract<OriginalInvitations, { status: "unavailable" }>["detail"];
+const UNAVAILABLE_DETAIL: Record<UnavailableDetail, string> = {
+  limit: "Magnus reached the read limit for this comparison.",
+  projection: "The saved Calvana booking, contact or form isn’t available for comparison.",
+  creation: "Magnus couldn’t verify the original Calvana invitation.",
+  selection: "Magnus couldn’t confirm Calvana was in use when this call was booked.",
+  bookingHistory: "The retained booking updates don’t cover the latest Calvana revision.",
+  bookingUpdate: "Magnus couldn’t verify a later booking update.",
+  contactChange: "A later booking update has different contact details.",
+  slotChange: "A later update changed the booking status, time or form references.",
+  linked: "A meeting already refers to this booking or submission.",
+  formHistory: "The form history doesn’t show the expected phone hold followed by a booked submission.",
+  formUpdate: "Magnus couldn’t verify a saved form update.",
+  formContact: "A form update refers to a different form or contact, or is missing a reference.",
+  formRoute: "The form’s route is missing or doesn’t match the calendar.",
+  formStatus: "A form update has an unexpected status or booking reference.",
+  formOrder: "The form updates don’t establish when the form was abandoned relative to the booking.",
+  candidate: "Magnus couldn’t isolate one person and one earlier Calendly call from the phone match.",
+  event: "Magnus couldn’t trace the earlier Calendly meeting to its original deal and person.",
+  record: "The earlier Calendly meeting or its linked invitation has changed or can’t be verified.",
+  delivery: "Magnus couldn’t verify the original Calendly delivery. Saved invitations may expire after 30 days.",
+  slot: "The original Calendly event and the earlier meeting don’t show the same scheduled call.",
+  answers: "Magnus couldn’t match the saved answers to the earlier Calendly invitation.",
+};
+
+function unavailableText(value: Extract<OriginalInvitations, { status: "unavailable" }>) {
+  const { detail } = value;
+  return typeof detail === "string" && Object.hasOwn(UNAVAILABLE_DETAIL, detail)
+    ? UNAVAILABLE_DETAIL[detail]
+    : UNAVAILABLE[value.reason];
+}
 
 function InvitationComparison({ value }: { value: OriginalInvitations }) {
   return (
     <section className="grid gap-1" aria-labelledby="original-invitations">
       <h3 id="original-invitations" className={LABEL}>Original invitations</h3>
-      {value.status === "unavailable" ? <p className="text-muted-foreground">{UNAVAILABLE[value.reason]}</p> : <>
+      {value.status === "unavailable" ? <p className="text-muted-foreground">{unavailableText(value)}</p> : <>
         <p className="text-sm">How the original Calvana booking compares with the earlier Calendly invitation</p>
         <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 [&>dt]:text-muted-foreground">
           <dt>Full name</dt><dd>{MATCH[value.name]}</dd>
@@ -48,6 +79,7 @@ function InvitationComparison({ value }: { value: OriginalInvitations }) {
         {value.profileName !== "unknown" && <p className="text-sm">{value.profileName === "same"
           ? "The Magnus profile name matches the name on the Calendly invitation."
           : "The Magnus profile name differs from the name on the Calendly invitation."}</p>}
+        {value.resumed === true && <p className="text-sm">Calvana marked this form as abandoned before it was booked.</p>}
         <p className="text-xs text-muted-foreground">Calvana uses the contact’s email. These original details exclude later changes and can’t confirm who booked on their own.</p>
       </>}
     </section>
