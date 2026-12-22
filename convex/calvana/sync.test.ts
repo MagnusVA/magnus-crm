@@ -2121,6 +2121,547 @@ it("reads the signed event locally and warns of a same-time Calendly call", asyn
   expect(fetch).not.toHaveBeenCalled();
 });
 
+async function legacyFormHistoryFixture(
+  difference: "prospect" | "calendar",
+  variant?: "no update" | "unknown link",
+) {
+  const h = await fixture();
+  const intake = await withInstagramForm(h);
+  const conn = (await h.connection())!;
+  const priorCalendar = { id: "cal_legacy_form_previous", name: "Previous routing", duration_minutes: 60 };
+  const mappings = {
+    ...conn.mappings!,
+    calendars: [...conn.mappings!.calendars, { calendarId: priorCalendar.id, programId: h.programId }],
+  };
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+    catalog: {
+      ...conn.catalog,
+      calendars: [...conn.catalog.calendars, { ...conn.catalog.calendars[0], id: priorCalendar.id, name: priorCalendar.name }],
+      forms: conn.catalog.forms.map((form) => ({ ...form, calendars: [...form.calendars, priorCalendar.id] })),
+    },
+  }));
+  vi.setSystemTime(now - 8 * 60_000);
+  await saveHistorySetup(h, mappings, 0);
+  const personName = "Private Form History Person";
+  const personId = await seedPerson(h, "form-history-crm@example.org", personName, handle);
+
+  const submittedAt = now - 6 * 60_000;
+  const completedAt = now - 5 * 60_000;
+  const bookedAt = now - 4 * 60_000;
+  const original = {
+    ...linkedHistoryBooking(),
+    ...(variant === "unknown link" && { links: { older_link: "https://private-legacy-form.example/old" } }),
+    id: "bkg_legacy_form_history", submission_id: "sub_legacy_form_history",
+    form: { ...intake.form, name: "Intake" },
+    created_at: iso(bookedAt), booked_at: iso(bookedAt), updated_at: iso(bookedAt),
+    prospect: { id: "pro_legacy_form_original", first_name: "Private-first", last_name: "Private-last",
+      email: "legacy-form-original@example.org", phone: "+12025550121" },
+    answers: intake.answers.map((answer) => ({ ...answer, text: answer.value, truncated: false })),
+    url_params: {},
+  };
+  const earlierProspect = {
+    id: "pro_legacy_form_previous", first_name: "Previous-first", last_name: "Previous-last",
+    email: "legacy-form-previous@example.org", phone: "+12025550122",
+  };
+  const completed = {
+    object: "submission", id: original.submission_id, status: "partial", booking_id: null,
+    form: original.form,
+    prospect: difference === "prospect" ? earlierProspect : original.prospect,
+    routed_calendar: difference === "calendar" ? priorCalendar : original.calendar,
+    answers: original.answers, qualified: true, score_percent: null, setter: null, channel: null,
+    created_at: iso(submittedAt), completed_at: iso(completedAt), updated_at: iso(completedAt),
+    page_url: "https://private-legacy-form.example/intake",
+    user_agent: "private-form-history-browser", resume_url: null, url_params: { visitor_id: "private-form-history-visitor" },
+  };
+  const booked = {
+    ...completed, status: "booked", booking_id: original.id,
+    prospect: original.prospect, routed_calendar: original.calendar, updated_at: iso(bookedAt + 1_000),
+  };
+  const latest = {
+    ...original, updated_at: iso(bookedAt + 60_000), conferencing: { provider: "zoom", status: "ready" },
+    links: { join_url: "https://private-legacy-form.example/join" },
+  };
+  const prospect = {
+    ...original.prospect, object: "prospect", spam: false, channel: null, form_progress: null,
+    created_at: iso(submittedAt), updated_at: booked.updated_at,
+  };
+  const formFinished = { ...bookingHistoryEvent(1, "submission.completed", completed, null), id: "evt_legacy_form_finished" };
+  const callCreated = { ...bookingHistoryEvent(1, "booking.created", original, null), id: "evt_legacy_call_created",
+    timestamp: iso(bookedAt + 1_000) };
+  const formBooked = { ...bookingHistoryEvent(2, "submission.booked", booked, { status: "partial" }),
+    id: "evt_legacy_form_booked" };
+  const videoReady = { ...bookingHistoryEvent(2, "booking.updated", latest,
+    { conferencing: original.conferencing }, "conferencing"), id: "evt_legacy_call_video" };
+  const receive = async (delivery: HistoryDelivery, receivedAt: number, process = true) => {
+    vi.setSystemTime(receivedAt);
+    await h.receive(delivery);
+    const receipt = (await h.state()).receipts.find(({ eventId }) => eventId === delivery.id)!;
+    if (process) await h.process(receipt._id);
+    return (await h.state()).receipts.find(({ _id }) => _id === receipt._id)!;
+  };
+
+  const unexpectedFetch = stubCalvana(() => { throw new Error("Unexpected Calvana read during fixture setup"); });
+  const finished = await receive(formFinished, completedAt + 1_000);
+  expect(finished).toMatchObject({ type: "submission.completed", state: "applied", fromLog: false });
+  expect(finished.body).toBeUndefined();
+  const held = await receive(callCreated, bookedAt + 2_000);
+  expect(held).toMatchObject({
+    type: "booking.created", state: "held", fromLog: false, body: expect.any(String),
+    occurredAt: bookedAt, receivedAt: bookedAt + 2_000,
+    reason: difference === "prospect" ? "The form and call identify different Calvana prospects."
+      : "Check the form, calendar and booking references.",
+  });
+  expect(held.proposal).toBeUndefined();
+  expect(held.baseline).toBeUndefined();
+  expect(held.meetingId).toBeUndefined();
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", held._id, { reason: "Submission and call do not match." }));
+  const corrected = await receive(formBooked, bookedAt + 10_000);
+  expect(corrected).toMatchObject({ type: "submission.booked", state: "applied", fromLog: false });
+  expect(corrected.body).toBeUndefined();
+  const follower = variant === "no update" ? undefined : await receive(videoReady, bookedAt + 61_000, false);
+  if (follower) expect(follower).toMatchObject({ type: "booking.updated", state: "pending", fromLog: false, body: expect.any(String) });
+  vi.setSystemTime(now);
+  expect(unexpectedFetch).not.toHaveBeenCalled();
+
+  const before = await recoveryState(h);
+  expect(before.meetings).toEqual([]);
+  expect(before.deals).toEqual([]);
+  expect(before.objects).toEqual(expect.arrayContaining([
+    expect.objectContaining({ subjectId: original.id, observed: follower ? 2 : 1, applied: -1 }),
+    expect.objectContaining({ subjectId: booked.id, observed: 2, applied: 2, bookingId: original.id,
+      prospectId: original.prospect.id, routedCalendarId: original.calendar.id, formId: original.form.id }),
+  ]));
+
+  const histories = {
+    booking: { subject: original.id, events: [callCreated, videoReady], cursor: "booking-tail" },
+    submission: { subject: booked.id, events: [formFinished, formBooked], cursor: "submission-tail" },
+  };
+  const paths = {
+    booking: "/v1/bookings/" + original.id,
+    submission: "/v1/submissions/" + booked.id,
+    prospect: "/v1/prospects/" + prospect.id,
+  };
+  const respond = (url: URL, submissionTail: HistoryDelivery[] = []) => {
+    if (url.pathname === paths.booking) return Response.json(latest);
+    if (url.pathname === paths.submission) return Response.json(booked);
+    if (url.pathname === paths.prospect) return Response.json(prospect);
+    expect(url.pathname).toBe("/v1/events");
+    const history = Object.values(histories).find(({ subject }) => subject === url.searchParams.get("object_id"));
+    expect(history).toBeDefined();
+    const cursor = url.searchParams.get("cursor");
+    if (!cursor) return page(history!.events, history!.cursor);
+    expect(cursor).toBe(history!.cursor);
+    return page(history === histories.submission ? submissionTail : [], history!.cursor + "-end");
+  };
+
+  const privateValues = [
+    held._id, ...(follower ? [follower._id] : []), h.tenantId, personId, personName, "form-history-crm@example.org",
+    workspaceId, apiKey, original.id, booked.id, original.form.id, original.host.id, original.calendar.id,
+    earlierProspect.id, priorCalendar.id, prospect.id, original.answers[0].question_id, original.answers[0].value,
+    handle, prospect.first_name, prospect.last_name, prospect.email, prospect.phone, earlierProspect.first_name,
+    earlierProspect.last_name, earlierProspect.email, earlierProspect.phone, completed.page_url, completed.user_agent,
+    completed.url_params.visitor_id, latest.links.join_url, ...before.receipts.map(({ eventId }) => eventId),
+  ];
+  const check = () => h.admin.action(api.calvana.formHistory.check, { id: held._id });
+  return { h, held, follower, before, paths, histories, respond, privateValues, check };
+}
+
+function expectFormHistoryRedacted(
+  result: { summary: string; checks: { label: string; value: string }[] },
+  privateValues: string[],
+) {
+  expect(result).toEqual({
+    summary: expect.any(String),
+    checks: result.checks.map(() => ({ label: expect.any(String), value: expect.any(String) })),
+  });
+  const output = JSON.stringify(result).toLowerCase();
+  for (const value of privateValues) expect(output).not.toContain(value.toLowerCase());
+}
+
+it.each(["prospect", "calendar"] as const)(
+  "checks whether a later form correction explains the legacy hold (%s)",
+  async (difference) => {
+    const f = await legacyFormHistoryFixture(difference);
+    const { h, held } = f;
+    const fetch = stubCalvana((url) => f.respond(url));
+    const details = await h.admin.action(api.calvana.appointmentReview.details, { id: held._id });
+    expect(details).toMatchObject({
+      canCheckFormHistory: true, instagram: handle, matches: [{ name: "Private Form History Person", calls: [] }],
+    });
+    const { page: rows } = await h.admin.query(api.calvana.inboxQueue.list, {
+      group: "events", cutoff: now - day, paginationOpts: { cursor: null, numItems: 10 },
+    });
+    expect(rows).toContainEqual(expect.objectContaining({
+      id: held._id, contactReview: "conflict", mayReview: false, canDismiss: false,
+    }));
+    await expect(h.t.action(api.calvana.formHistory.check, { id: held._id })).rejects.toThrow("Not authenticated");
+    await expect(h.closer.action(api.calvana.formHistory.check, { id: held._id })).rejects.toThrow("Insufficient permissions");
+    expect(fetch).not.toHaveBeenCalled();
+
+    const result = await f.check();
+    expectFormHistoryRedacted(result, f.privateValues);
+    const value = (label: RegExp) => result.checks.find((check) => label.test(check.label))?.value;
+    const agrees = /\b(?:agree|agrees|agreement|match|matches|same|consistent|unchanged)\b/i;
+    const differs = /\b(?:change|changed|different|differed|differs|disagreed)\b/i;
+    expect(value(/current form/i)).toMatch(agrees);
+    expect(value(/earlier prospect/i)).toMatch(difference === "prospect" ? differs : agrees);
+    expect(value(/earlier calendar|earlier rout/i)).toMatch(difference === "calendar" ? differs : agrees);
+    expect(value(/pending update/i)).toMatch(/conferencing|video/i);
+    if (difference === "prospect") expect(result.summary).toMatch(/unresolved|couldn.t|cannot|can.t|uncertain/i);
+    else expect(result.summary).toMatch(/could explain.*unresolved/);
+
+    const requests = fetch.mock.calls.map(([input]) => new URL(input));
+    for (const { subject, cursor } of Object.values(f.histories)) {
+      const reads = requests.filter((url) => url.pathname === "/v1/events" && url.searchParams.get("object_id") === subject);
+      expect(reads.map((url) => url.searchParams.get("cursor"))).toEqual([null, cursor]);
+    }
+    for (const path of Object.values(f.paths)) expect(requests.filter((url) => url.pathname === path)).toHaveLength(2);
+    expect(await recoveryState(h)).toEqual(f.before);
+  },
+);
+
+it("keeps the cause unresolved when the Calvana form history changes during the check", async () => {
+  const f = await legacyFormHistoryFixture("calendar");
+  const removed = {
+    object: "submission", id: f.histories.submission.subject, deleted: true, updated_at: iso(now - 1_000),
+  };
+  const deletion = {
+    ...bookingHistoryEvent(3, "submission.deleted", removed, null),
+    id: "evt_legacy_form_deleted_during_check",
+  };
+  Object.assign(deletion.actor, { type: "member", member_id: booking.host.id });
+  const fetch = stubCalvana((url) => f.respond(url, [deletion]));
+  const result = await f.check();
+  expectFormHistoryRedacted(result, [...f.privateValues, deletion.id]);
+  expect(fetch.mock.calls.map(([input]) => new URL(input).searchParams.get("cursor"))).toContain(f.histories.submission.cursor);
+  expect(result.summary).toMatch(/unresolved|couldn.t|cannot|can.t|uncertain|changed/i);
+  expect(JSON.stringify(result.checks)).toMatch(/changed|moving|newer/i);
+  expect(await recoveryState(f.h)).toEqual(f.before);
+});
+
+it.each(["returns data", "rejects the read"] as const)(
+  "rechecks the administrator role when Calvana %s after the check began",
+  async (provider) => {
+    const f = await legacyFormHistoryFixture("prospect");
+    const { h } = f;
+    let changed = false;
+    const fetch = stubCalvana(async (url) => {
+      if (!changed) {
+        changed = true;
+        await h.t.run(({ db }) => db.patch("users", h.adminId, { role: "closer" }));
+      }
+      if (provider === "rejects the read") {
+        return Response.json({ code: "insufficient_scope", message: "private provider error" }, { status: 403 });
+      }
+      return f.respond(url);
+    });
+    await expect(f.check()).rejects.toThrow(/insufficient permissions/i);
+    expect(fetch).toHaveBeenCalled();
+    expect(await recoveryState(h)).toEqual(f.before);
+  },
+);
+
+it.each(["unrelated hold", "old clock", "baseline", "wrong tenant", "no body"] as const)(
+  "refuses to read Calvana for an ineligible legacy form hold (%s)",
+  async (scenario) => {
+    const f = await legacyFormHistoryFixture("calendar");
+    const { h, held } = f;
+    const fetch = stubCalvana(f.respond);
+    await h.t.run(async ({ db }) => {
+      const change = scenario === "unrelated hold" ? { reason: "identity_conflict" } :
+        scenario === "old clock" ? { occurredAt: held.occurredAt + 1 } :
+        scenario === "baseline" ? { baseline: true } :
+        scenario === "wrong tenant" ? { tenantId: await db.insert("tenants", {
+          companyName: "Other workspace", contactEmail: "other@example.com", workosOrgId: "org_other",
+          status: "active", inviteExpiresAt: 0, createdBy: "test",
+        }) } : { body: undefined };
+      await db.patch("calvanaReceipts", held._id, change);
+    });
+    await expect(f.check()).rejects.toThrow();
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["deleted", "too many receipts"] as const)(
+  "marks the held form history unavailable before provider reads (%s)",
+  async (scenario) => {
+    const f = await legacyFormHistoryFixture("calendar");
+    const { h } = f;
+    const fetch = stubCalvana(f.respond);
+    const sub = f.before.objects.find(row => row.subjectId === f.histories.submission.subject)!;
+    await h.t.run(async ({ db }) => {
+      if (scenario === "deleted") await db.patch("calvanaObjects", sub._id, { deleted: true });
+      else for (let revision = 3; revision <= 33; revision++) {
+        await db.insert("calvanaReceipts", {
+          tenantId: h.tenantId, workspaceId, subjectId: sub.subjectId, eventId: "evt_extra_" + revision,
+          type: "submission.completed", revision, occurredAt: now, receivedAt: now, fromLog: true, state: "ignored",
+        });
+      }
+    });
+    const before = await recoveryState(h);
+    const result = await f.check();
+    expect(result.checks).toContainEqual(expect.objectContaining({
+      value: expect.stringMatching(scenario === "deleted" ? /delet/ : /too many/i),
+    }));
+    expectFormHistoryRedacted(result, f.privateValues);
+    expect(await recoveryState(h)).toEqual(before);
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["missing event", "changed content", "other workspace", "spam changed", "busy"] as const)(
+  "keeps the held form history unresolved with inconsistent evidence (%s)",
+  async (scenario) => {
+    const f = await legacyFormHistoryFixture("calendar");
+    let contacts = 0;
+    stubCalvana(async (url) => {
+      if (scenario === "busy") return Response.json({ code: "rate_limited", message: "private response" }, { status: 429 });
+      if (url.pathname === f.paths.prospect && scenario === "spam changed" && ++contacts === 2)
+        return Response.json({ ...await f.respond(url).json(), spam: true });
+      const history = f.histories.booking;
+      if (!url.searchParams.has("cursor") && url.searchParams.get("object_id") === history.subject) {
+        const [first, last] = history.events;
+        if (scenario === "missing event") return page([first], history.cursor);
+        if (scenario === "changed content") return page([first, { ...last, actor: first.actor }], history.cursor);
+        if (scenario === "other workspace") return page([{ ...first, workspace_id: "ws_other" }, last], history.cursor);
+      }
+      return f.respond(url);
+    });
+    const result = await f.check();
+    expectFormHistoryRedacted(result, [...f.privateValues, "private response"]);
+    expect(result.summary).toMatch(/unresolved/);
+    expect(result.checks).toContainEqual(expect.objectContaining({
+      label: "History", value: expect.stringMatching(scenario === "spam changed" ? /changed/ :
+        scenario === "busy" ? /busy/ : /does not match|could not/),
+    }));
+    expect(await recoveryState(f.h)).toEqual(f.before);
+  },
+);
+
+it.each(["ignored receipt", "changed calendar", "changed mapping", "new prospect"] as const)(
+  "keeps the held form history distinct from present-day changes (%s)",
+  async (condition) => {
+    const f = await legacyFormHistoryFixture("calendar");
+    const { h } = f;
+    if (condition === "ignored receipt") {
+      const prior = f.before.receipts.find(row => row.type === "submission.completed")!;
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", prior._id, { state: "ignored" }));
+    } else if (condition === "changed mapping") {
+      const mappings = (await h.connection())!.mappings!;
+      await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
+        mappings: { ...mappings, forms: [{ ...mappings.forms[0], handleQuestion: "qst_other" }] },
+      }));
+    }
+    const before = await recoveryState(h);
+    stubCalvana(async (url) => {
+      const response = f.respond(url);
+      if (condition === "changed calendar" && url.pathname === f.paths.submission)
+        return Response.json({ ...await response.json(), routed_calendar: { id: "cal_other" } });
+      if (condition === "new prospect" && url.pathname === f.paths.booking)
+        return Response.json({ ...await response.json(), prospect: { id: "pro_other" } });
+      return response;
+    });
+    const result = await f.check();
+    expectFormHistoryRedacted(result, [...f.privateValues, "qst_other", "cal_other", "pro_other"]);
+    expect(result.summary).toMatch(/unresolved/);
+    expect(result.summary).not.toMatch(/could explain/);
+    const expected = condition === "ignored receipt" ? { label: "Earlier calendar", value: "No earlier value" }
+      : condition === "changed mapping" ? { label: "Instagram answer", value: "Unverified" }
+      : { label: "Current form", value: expect.stringMatching(/do not both match/) };
+    expect(result.checks).toContainEqual(expected);
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+it.each(["before opening", "during the check"] as const)(
+  "excludes a matching staff create from the held form history %s",
+  async (when) => {
+    const { h, held, histories, respond, check } = await legacyFormHistoryFixture("calendar");
+    const created = histories.booking.events[0];
+    const keyId = "key_staff_create";
+    const apiEvent = { ...created, actor: { ...created.actor, type: "api_key", api_key_id: keyId } };
+    const body = await seal((await h.connection())!, "event:" + held.eventId, JSON.stringify(apiEvent));
+    await h.t.run(({ db }) => db.patch("calvanaReceipts", held._id, { body }));
+    const command = () => h.t.run(({ db }) => db.insert("bookingCommands", {
+      tenantId: h.tenantId, userId: h.adminId, provider: "calvana", operation: "create", state: "sent",
+      requestId: "request", key: "key", keyId, fingerprint: "test", generation: 1,
+      version: 1, providerBookingId: held.subjectId, createdAt: now, updatedAt: now,
+    }));
+    const fetch = stubCalvana(async url => {
+      if (url.searchParams.get("object_id") === held.subjectId && !url.searchParams.has("cursor")) {
+        await command();
+        return page([apiEvent, histories.booking.events[1]], histories.booking.cursor);
+      }
+      return respond(url);
+    });
+    if (when === "before opening") {
+      await command();
+      const details = await h.admin.action(api.calvana.appointmentReview.details, { id: held._id });
+      expect(details.canCheckFormHistory).toBe(false);
+    }
+    await expect(check()).rejects.toThrow(/changed/i);
+    if (when === "before opening") expect(fetch).not.toHaveBeenCalled();
+    else expect(fetch).toHaveBeenCalled();
+    expect((await h.state()).receipts.find(r => r._id === held._id)).toMatchObject({ state: "held", body });
+  },
+);
+
+it.each(["same prospect", "other prospect", "other prospect snapshot"] as const)(
+  "checks for competing receipts even when no meeting survives in the held form history (%s)", async scenario => {
+    const f = await legacyFormHistoryFixture("calendar");
+    const { h } = f;
+    const original = f.before.objects.find(row => row.subjectId === f.histories.submission.subject)!;
+    await h.t.run(async ({ db }) => {
+      const scope = { tenantId: h.tenantId, workspaceId, subjectId: "bkg_other_invitation" };
+      await db.insert("calvanaObjects", {
+        ...scope, prospectId: scenario === "same prospect" ? original.prospectId : "pro_unrelated",
+        formId: original.formId, observed: 1, applied: 1,
+      });
+      await db.insert("calvanaReceipts", {
+        ...scope, eventId: "evt_other_create", revision: 1, state: "applied",
+        type: scenario === "other prospect snapshot" ? "booking.snapshot" : "booking.created",
+        baseline: scenario === "other prospect snapshot" ? true : undefined,
+        fromLog: false, occurredAt: f.held.occurredAt - 1000, receivedAt: f.held.receivedAt - 1000,
+      });
+    });
+    const before = await recoveryState(h);
+    stubCalvana(f.respond);
+    const result = await f.check();
+    expect(result.checks).toContainEqual({ label: "Other calls", value: expect.stringMatching(/may have changed/) });
+    expect(result.summary).not.toMatch(/could explain/);
+    expectFormHistoryRedacted(result, [...f.privateValues, "bkg_other_invitation", "evt_other_create", "pro_unrelated"]);
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+it.each([1, 33])("bounds competing calls in the held form history (%i unrelated receipts)", async count => {
+  const f = await legacyFormHistoryFixture("calendar");
+  const { h } = f;
+  const { tenantId } = h;
+  await h.t.run(async ({ db }) => {
+    const leadId = await db.insert("leads", {
+      tenantId, status: "active", firstSeenAt: now, updatedAt: now, ...qualifiedLifecycle(now),
+    });
+    const opportunityId = await db.insert("opportunities", {
+      tenantId, leadId, source: "calvana", stage: "booked", outcome: "open", createdAt: now, updatedAt: now,
+    });
+    for (let i = 0; i < count; i++) {
+      const subjectId = "bkg_other_" + i;
+      const meetingId = await db.insert("meetings", {
+        tenantId, opportunityId, assignedCloserId: h.closerId, status: "scheduled", bookingProvider: "calvana",
+        calvanaBookingId: subjectId, calvanaSubmissionId: "sub_other_" + i,
+        scheduledAt: now + hour, durationMinutes: 60, createdAt: now,
+      });
+      await db.insert("calvanaReceipts", {
+        tenantId, workspaceId, subjectId, meetingId, state: "applied", revision: 1, eventId: "evt_other_" + i,
+        type: i === 0 ? "booking.snapshot" : "booking.created", occurredAt: now, receivedAt: now,
+      });
+    }
+  });
+  const before = await recoveryState(h);
+  stubCalvana(f.respond);
+  const result = await f.check();
+  if (count === 1) expect(result.summary).toMatch(/could explain.*unresolved/);
+  else {
+    expect(result.summary).not.toMatch(/could explain/);
+    expect(result.checks).toContainEqual({ label: "Other calls", value: expect.stringMatching(/Too many records/) });
+  }
+  expectFormHistoryRedacted(result, [...f.privateValues, "bkg_other_", "sub_other_", "evt_other_"]);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it("does not request held form history when no update ever followed the creation", async () => {
+  const f = await legacyFormHistoryFixture("calendar", "no update");
+  expect(f.follower).toBeUndefined();
+  const fetch = stubCalvana(f.respond);
+  const result = await f.check();
+  expect(result.checks).toContainEqual({ label: "History", value: expect.stringMatching(/missing or unreadable/) });
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await recoveryState(f.h)).toEqual(f.before);
+});
+
+it.each(["six updates", "missing follower", "corrupted follower", "absent follower", "absent form update"] as const)(
+  "does not start provider reads for unusable local evidence in the held form history (%s)",
+  async (scenario) => {
+    const f = await legacyFormHistoryFixture("calendar");
+    const { h, follower } = f;
+    if (!follower) throw new Error("Expected a pending update");
+    const fetch = stubCalvana(f.respond);
+    await h.t.run(async ({ db }) => {
+      if (scenario === "six updates") {
+        const { _id, _creationTime, ...saved } = follower;
+        for (let revision = 3; revision <= 6; revision++) {
+          await db.insert("calvanaReceipts", { ...saved, revision, eventId: "evt_additional_" + revision });
+        }
+      } else if (scenario === "absent follower") {
+        await db.delete("calvanaReceipts", follower._id);
+      } else if (scenario === "absent form update") {
+        const booked = f.before.receipts.find(row => row.type === "submission.booked")!;
+        await db.delete("calvanaReceipts", booked._id);
+      } else {
+        await db.patch("calvanaReceipts", follower._id, {
+          body: scenario === "missing follower" ? undefined : f.held.body,
+        });
+      }
+    });
+    const before = await recoveryState(h);
+    const result = await f.check();
+    expect(result.checks).toContainEqual(expect.objectContaining({
+      value: expect.stringMatching(scenario === "six updates" ? /too many/i : /missing or unreadable/),
+    }));
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+it.each(["booking", "contact", "unknown link", "retained link", "returned link"] as const)(
+  "retains a current disagreement when Calvana omits an earlier event from the held form history (%s)", async field => {
+    const f = await legacyFormHistoryFixture("calendar",
+      field === "unknown link" || field === "retained link" ? "unknown link" : undefined);
+    stubCalvana(async (url) => {
+      const booking = f.histories.booking;
+      if (url.searchParams.get("object_id") === booking.subject && !url.searchParams.has("cursor")) {
+        if (field === "unknown link") return page([], "omitted");
+        if (field === "retained link" || field === "returned link") {
+          const [first, last] = booking.events;
+          const links = field === "retained link" ? null : { other_url: "https://private-legacy-form.example/new" };
+          return page([{ ...first, data: { ...first.data, object: { ...first.data.object, links } } }, last], booking.cursor);
+        }
+      }
+      if (url.searchParams.get("object_id") === f.histories.submission.subject && !url.searchParams.has("cursor"))
+        return page([f.histories.submission.events[1]], "omitted");
+      const response = f.respond(url);
+      if (field !== "booking" && url.pathname === f.paths.prospect)
+        return Response.json({ ...await response.json(), email: "changed@example.org" });
+      return field !== "contact" && url.pathname === f.paths.submission
+        ? Response.json({ ...await response.json(), booking_id: "bkg_unexpected" })
+        : response;
+    });
+    const result = await f.check();
+    expect(result.summary).toMatch(/unresolved/);
+    expect(result.checks).toContainEqual({ label: "History", value: expect.stringMatching(/does not match/) });
+    expect(result.checks).toContainEqual(field === "booking"
+      ? { label: "Current form", value: expect.stringMatching(/do not both match/) }
+      : { label: "Original contact", value: expect.stringMatching(/contact fields differ/) });
+    if (field.endsWith("link"))
+      expect(result.checks).toContainEqual({ label: "Current form", value: expect.stringMatching(/do not both match/) });
+    expectFormHistoryRedacted(result, [...f.privateValues, "bkg_unexpected", "changed@example.org",
+      "https://private-legacy-form.example/old", "https://private-legacy-form.example/new"]);
+    expect(await recoveryState(f.h)).toEqual(f.before);
+  },
+);
+
+it("discards the held form history if the local submission changes during the provider check", async () => {
+  const f = await legacyFormHistoryFixture("calendar");
+  const sub = f.before.objects.find(row => row.subjectId === f.histories.submission.subject)!;
+  stubCalvana(async (url) => {
+    if (url.searchParams.get("cursor") === f.histories.submission.cursor)
+      await f.h.t.run(({ db }) => db.patch("calvanaObjects", sub._id, { observed: sub.observed + 1 }));
+    return f.respond(url);
+  });
+  await expect(f.check()).rejects.toThrow(/changed/i);
+});
+
 it("describes a later call with the same Calvana prospect without implying it came first", async () => {
   const h = await trackedBooking();
   const [later] = (await h.state()).meetings;

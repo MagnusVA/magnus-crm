@@ -3,6 +3,9 @@ import type { Doc } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
 import { isPlaceholderEmail, normalizeEmail, normalizePhone } from "../lib/normalization";
 import { isRecord } from "../lib/payloadExtraction";
+import { readLiveQueryRows } from "../lib/liveQueryBounds";
+import { sha256Hex } from "../lib/secretBox";
+import { createLock, matchesCommand } from "./commands";
 import { answerIssue } from "./bookingHistory";
 import { open } from "./api";
 import { CONTACT_ANSWER_CONFLICT, PROSPECT_MISMATCH } from "./bookings";
@@ -18,6 +21,8 @@ function disputedIdentity(reason?: string) {
 export const contactHold = (row: Doc<"calvanaReceipts">) =>
   row.state === "held" && row.type === "booking.created" && !row.baseline && !row.proposal &&
   disputedIdentity(row.reason);
+
+const legacyMismatch = "Submission and call do not match.";
 
 // Older receipts used one reason for both routing and prospect mismatches.
 // Recheck the sealed side against the same subject used by intake. Missing
@@ -70,7 +75,7 @@ export async function contactReview(
   if (row.reason === contactReviewRequired) return "conflict";
   if (row.type.startsWith("booking.") || row.type.startsWith("submission.")) {
     if (row.reason === PROSPECT_MISMATCH) return "conflict";
-    if (row.reason === "Submission and call do not match." && await legacyProspectConflict(ctx, row)) return "conflict";
+    if (row.reason === legacyMismatch && await legacyProspectConflict(ctx, row)) return "conflict";
   }
   if (row.type !== "booking.created" && !row.type.startsWith("submission.")) return;
   if (disputedIdentity(row.reason)) return row.reason === "phone_match_new_email" ? "phone" : "conflict";
@@ -80,6 +85,33 @@ export async function contactReview(
       row.reason === "The form and booking identify different people." ||
       row.reason === "This Calvana prospect is already linked to someone else. Review the contact details.")
     return "conflict";
+}
+
+// Only a protected, unlinked live creation needs the separate history check.
+export async function heldFormMismatch(ctx: QueryCtx, row: Doc<"calvanaReceipts">) {
+  if (row.type !== "booking.created" || row.reason !== legacyMismatch || row.meetingId ||
+      row.protectedDelivery || !row.body || await contactReview(ctx, row) !== "conflict") return false;
+  // A correlated staff create may have failed later in book(), without
+  // waitingFor. Look for the same associations as correlate(), read-only.
+  let event;
+  try {
+    event = parseCalvanaEvent(JSON.parse(await open(row, "event:" + row.eventId, row.body)));
+  } catch {
+    return false;
+  }
+  if (event.kind !== "booking") return false;
+  const { tenantId } = row;
+  const direct = await readLiveQueryRows(ctx.db.query("bookingCommands")
+    .withIndex("by_tenantId_and_providerBookingId", q =>
+      q.eq("tenantId", tenantId).eq("providerBookingId", row.subjectId)), 50);
+  if (direct.capped || direct.rows.some(c => c.eventId === event.id || matchesCommand(c, event))) return false;
+  const { prospect, calendar } = event.booking;
+  if (!event.actor?.apiKeyId || !prospect?.email || !calendar) return true;
+  const lock = await sha256Hex(tenantId + ":" + createLock(calendar.id, prospect.email));
+  const pending = await readLiveQueryRows(ctx.db.query("bookingCommands")
+    .withIndex("by_tenantId_and_lock_and_createdAt", q => q.eq("tenantId", tenantId).eq("lock", lock)), 10);
+  return !pending.capped && !pending.rows.some(c =>
+    (c.state === "sending" || c.state === "uncertain") && matchesCommand(c, event));
 }
 
 // A later mapping can select an entirely different text answer. A roster

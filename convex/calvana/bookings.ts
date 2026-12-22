@@ -264,7 +264,7 @@ export const PROSPECT_MISMATCH = "The form and call identify different Calvana p
 export const CONTACT_ANSWER_CONFLICT = "Check the independent email and phone match before using this form answer.";
 
 export function submissionMismatch(
-  submission: Doc<"calvanaObjects">,
+  submission: Pick<Doc<"calvanaObjects">, "bookingId" | "formId" | "routedCalendarId" | "prospectId">,
   booking: { bookingId: string; formId?: string; calendarId?: string; prospectId?: string },
 ) {
   return !!((submission.bookingId && submission.bookingId !== booking.bookingId) ||
