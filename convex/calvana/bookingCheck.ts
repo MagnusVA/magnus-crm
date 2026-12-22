@@ -20,11 +20,12 @@ import { bookingFields, canonical, checkChange, matchesCancellation, predatesImp
 import { sha256Hex } from "../lib/secretBox";
 import { CalvanaError, CalvanaResponseTooLarge } from "./client";
 import { CALVANA_EVENT_TYPES, parseCalvanaBooking, repeatedContactEmail, type CalvanaBooking } from "./events";
+import { compareHeldImport, heldImportState } from "./heldImport";
 import { objectState, recordApplied, resumeQueue } from "./inbox";
 import { originalImport, reviewPerson } from "./inboxQueue";
 import { legacyProof, type LegacyProof } from "./legacyCancellation";
 import { checkLegacyRoute } from "./legacyRoute";
-import { compareLinkedHistory, linkedLog, linkedState } from "./linkedHistory";
+import { compareLinkedHistory, linkedLog, linkedState, readLinkedHistory } from "./linkedHistory";
 import { expiredReview, readLinkedReview, siblingProof, siblingSource } from "./linkedSibling";
 import { applyLinked, changedReview, expiredContactReview, linkedPlan, linkedReadback, type LinkedPlan } from "./linkedReview";
 import { noInstagramQuestion } from "./routeHistory";
@@ -510,21 +511,23 @@ async function readCase(ctx: QueryCtx, args: ComparisonInput & {
     args.reviewLinkedContactAnswers) };
 }
 
-// Only an already linked schedule copy with an outstanding change needs
-// the private receipt scan. Capture its state before any provider reads.
+// Capture the local evidence before any provider reads. A held import
+// alongside a live creation is separate from an applied schedule copy.
 export const lookupSource = internalQuery({
   args: { id: v.string(), reviewLinkedHistory: v.optional(v.boolean()), reviewLinkedCancellations: v.optional(v.boolean()) },
   handler: async (ctx, { id, reviewLinkedHistory, reviewLinkedCancellations }) => {
     const { conn, actor, version } = await scope(ctx);
     const state = reviewLinkedHistory ? await linkedState(ctx, conn, id) : undefined;
+    const copy = reviewLinkedHistory && !state ? await heldImportState(ctx, conn, id) : undefined;
     const sibling = reviewLinkedCancellations ? await siblingSource(ctx, state) : undefined;
-    return { conn, actor, version, stamp: state?.stamp, capped: state?.capped, sibling };
+    return { conn, actor, version, stamp: state?.stamp, copyStamp: copy?.stamp, capped: state?.capped ?? copy?.capped, sibling };
   },
 });
 
 export const verify = internalQuery({
   args: { ...comparison, others: v.optional(schedule), log: v.optional(historyLog),
-    linkedLog: v.optional(linkedLog), sibling: v.optional(siblingProof), contactExpiresAt: v.optional(v.number()),
+    linkedLog: v.optional(linkedLog), heldImportLog: v.optional(linkedLog),
+    sibling: v.optional(siblingProof), contactExpiresAt: v.optional(v.number()),
     reviewLinkedChanges: v.optional(v.boolean()),
     reviewLinkedMoves: v.optional(v.boolean()), reviewLinkedCancellations: v.optional(v.boolean()),
     reviewLinkedContactAnswers: v.optional(v.boolean()),
@@ -535,7 +538,14 @@ export const verify = internalQuery({
     if ((!args.reviewLinkedMoves && details.history.reconciled?.effect === "move") ||
         (!args.reviewLinkedCancellations && details.history.reconciled?.effect === "cancelOnly"))
       details.history.reconciled = undefined;
-    if (args.linkedLog) {
+    if (args.heldImportLog) {
+      if (details.recovery || details.cancellation || needsLog || args.linkedLog) throw changed();
+      // Keep the ordinary link warning if the relationship broke during the read.
+      if (details.linked) {
+        const copy = await heldImportState(ctx, s.conn, b.id);
+        details.history.eventCheck = await compareHeldImport(s.conn, b, JSON.parse(args.raw), args.heldImportLog, copy);
+      }
+    } else if (args.linkedLog) {
       if (!details.linked || details.recovery || details.cancellation || needsLog) throw changed();
       const state = await linkedState(ctx, s.conn, b.id);
       details.history.eventCheck = await compareLinkedHistory(s.conn, b, args.linkedLog, state);
@@ -601,12 +611,12 @@ export const lookup = action({
     await requireIdentity(ctx);
     const id = idText.trim();
     if (!/^bkg_[A-Za-z0-9_-]{1,128}$/.test(id)) throw new ConvexError("Enter a Calvana booking ID.");
-    const { conn, actor, version, stamp, capped, sibling } = await ctx.runQuery(
+    const { conn, actor, version, stamp, copyStamp, capped, sibling } = await ctx.runQuery(
       internal.calvana.bookingCheck.lookupSource, { id, reviewLinkedHistory,
         reviewLinkedCancellations: reviewLinkedChanges && reviewLinkedCancellations });
     const path = "/bookings/" + encodeURIComponent(id);
     const currentBooking = (refresh = false) => request(ctx, conn, path, {
-      history: true, maxResponseBytes: stamp ? 1024 * 1024 : undefined,
+      history: true, maxResponseBytes: stamp || copyStamp ? 1024 * 1024 : undefined,
     }).catch(async (error: unknown) => {
       await recheckAccess(ctx, { actor, conn, version });
       if (error instanceof CalvanaResponseTooLarge) throw new ConvexError(historyIssue("large"));
@@ -620,20 +630,34 @@ export const lookup = action({
     const input = { ...actor, id, version, approvedAt: conn.approvedAt, raw: JSON.stringify(item), reviewReceiptId,
       reviewLinkedMoves, reviewLinkedCancellations,
       reviewLinkedContactAnswers: !!stamp && !sibling && reviewLinkedChanges && reviewLinkedContactAnswers };
-    if (stamp && new TextEncoder().encode(input.raw).length > 768 * 1024) {
+    if ((stamp || copyStamp) && new TextEncoder().encode(input.raw).length > 768 * 1024) {
       await recheckAccess(ctx, { actor, conn, version });
       throw new ConvexError(historyIssue("large"));
     }
     let log: typeof historyLog.type | undefined;
     const initial = await firstCheck(ctx, input, !!reviewLegacyCancellation);
     let checked = initial.checked;
-    if (stamp) {
-      if (!checked.details.linked || checked.needsLog || checked.details.cancellation || checked.details.recovery) throw changed();
+    if (stamp || copyStamp) {
+      if (checked.needsLog || checked.details.cancellation || checked.details.recovery) throw changed();
+      if (!checked.details.linked) {
+        if (copyStamp) return checked.details;
+        throw changed();
+      }
       if (capped) {
         checked.details.history.eventCheck = { verified: false, message: historyIssue("large"), changes: [] };
         return checked.details;
       }
-      const linked = await readLinkedReview(ctx, conn, id, stamp, () => currentBooking(true),
+      if (copyStamp) {
+        // A failed history refresh must leave the initial invitation visible.
+        // The final query checks authorization and local evidence either way.
+        const copy = await readLinkedHistory(ctx, conn, id, copyStamp,
+          () => request(ctx, conn, path, { history: true, maxResponseBytes: 768 * 1024 }), true);
+        const final = await ctx.runQuery(internal.calvana.bookingCheck.verify, {
+          ...input, raw: copy.raw ?? input.raw, heldImportLog: copy.log,
+        });
+        return final.details;
+      }
+      const linked = await readLinkedReview(ctx, conn, id, stamp!, () => currentBooking(true),
         reviewLinkedChanges, sibling, started, input.reviewLinkedContactAnswers)
         .catch(async (error: unknown) => {
           await recheckAccess(ctx, { actor, conn, version });

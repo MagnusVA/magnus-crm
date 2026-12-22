@@ -3523,6 +3523,281 @@ type LinkedContactAnswerVariant = "submitted value" | "displayed value" | "case 
   "misleading second contact" | "unanswered required contact" | "campaign" | "channel" |
   "booked host cancellation" | "different move actor" | "outcome before import" | "outcome at import";
 
+async function heldLiveCopyFixture(reapprove = true) {
+  vi.setSystemTime(now - 5 * 60_000);
+  const h = await fixture();
+  const mappings = (await h.connection())!.mappings!;
+  await saveHistorySetup(h, mappings, 0);
+
+  const bookedAt = iso(now - 4 * 60_000);
+  const original = { ...linkedHistoryBooking(), booked_at: bookedAt, created_at: bookedAt, updated_at: bookedAt,
+    url_params: {} };
+  const ready = { ...original, updated_at: iso(now - 3 * 60_000), conferencing: { provider: "zoom", status: "ready" } };
+  const confirmedAt = iso(now - 2 * 60_000);
+  const current = { ...ready, updated_at: confirmedAt,
+    confirmation: { confirmed: true, confirmed_at: confirmedAt, source: "email" } };
+  const created = bookingHistoryEvent(5, "booking.created", original, null);
+  const updated = bookingHistoryEvent(6, "booking.updated", ready, { conferencing: original.conferencing }, "conferencing");
+  const confirmed = bookingHistoryEvent(7, "booking.confirmed", current, { confirmation: ready.confirmation });
+  const events = [created, updated, confirmed];
+
+  vi.setSystemTime(now - 60_000);
+  await observeBooking(h, current);
+  const unlinked = await h.state();
+  expect(unlinked.objects).toEqual([]);
+  expect(unlinked.meetings).toEqual([]);
+  expect(unlinked.receipts).toHaveLength(1);
+  const [copy] = unlinked.receipts;
+  expect(copy._creationTime).toBeLessThan(now);
+  expect(copy).toMatchObject({ type: "booking.snapshot", revision: -1, baseline: true, state: "held",
+    proposal: { requiresOwner: false, after: Date.parse(current.start_at), afterHost: "Closer", status: "scheduled",
+      attendance: "upcoming" } });
+  expect(copy.proposal?.fromId).toBeUndefined();
+  expect(copy.snapshotHash).toBe(await snapshotHash(parseCalvanaBooking(current)));
+  expect(copy.bindingHash).toMatch(/^[a-f0-9]{64}$/);
+
+  // The saved mapping remains usable, but its new approval has a different binding.
+  vi.setSystemTime(now);
+  if (reapprove) await saveHistorySetup(h, mappings, 1);
+  stubCalvana((url) => {
+    if (url.pathname === "/v1/events") {
+      const scoped = url.searchParams.get("object_id");
+      if (scoped) expect(scoped).toBe(current.id);
+      return page(scoped ? events : [created], "sync-tail");
+    }
+    expect(url.pathname).toBe("/v1/bookings");
+    return page();
+  });
+  await h.pull();
+  const process = async (delivery: HistoryDelivery) => {
+    const row = (await h.state()).receipts.find(({ eventId }) => eventId === delivery.id)!;
+    await h.process(row._id);
+  };
+  await process(created);
+  for (const delivery of [updated, confirmed]) {
+    await h.receive(delivery);
+    await process(delivery);
+  }
+
+  const before = await recoveryState(h);
+  expect(before.meetings).toMatchObject([{ calvanaBookingId: current.id, status: "scheduled", calvanaConfirmed: true }]);
+  const [meeting] = before.meetings;
+  expect(before.objects).toMatchObject([{ meetingId: meeting._id, observed: 7, applied: 7 }]);
+  expect(before.objects[0].baselineAt).toBeUndefined();
+  expect(before.objects[0].driftReceiptId).toBeUndefined();
+  expect(before.receipts).toHaveLength(4);
+  expect(before.receipts[0]).toEqual(copy);
+  expect(before.receipts.slice(1)).toMatchObject(events.map((delivery, index) => ({ eventId: delivery.id,
+    revision: delivery.revision, state: "applied", fromLog: index === 0, meetingId: meeting._id })));
+  expect(before.receipts.every(({ body }) => body === undefined)).toBe(true);
+  const lookup = (reviewLinkedHistory = true, reviewLinkedChanges = true) =>
+    h.admin.action(api.calvana.bookingCheck.lookup, { id: current.id, reviewLinkedHistory, reviewLinkedChanges });
+  return { h, current, events, before, lookup };
+}
+
+it("checks the held import projection on a call applied from live events", async () => {
+  const { h, current, events, before, lookup } = await heldLiveCopyFixture();
+  const connection = await h.connection();
+  const fetch = stubCalvana(historyResponses(current, events));
+  const ordinary = await lookup(false, false);
+  expect(ordinary.history.eventCheck).toBeUndefined();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  fetch.mockClear();
+
+  const checked = await lookup();
+  const bookingPath = `/v1/bookings/${current.id}`;
+  expect(fetch.mock.calls.map(([requestUrl]) => {
+    const url = new URL(requestUrl);
+    return [url.pathname, url.searchParams.get("cursor")];
+  })).toEqual([[bookingPath, null], ["/v1/events", null], [bookingPath, null], ["/v1/events", "history-end"]]);
+  expect(checked.linked).toMatchObject({ id: before.meetings[0]._id, sameSlot: true });
+  expect(checked.history).toMatchObject({ held: 1, pending: 0, applied: 3, observedRevision: 7, appliedRevision: 7 });
+  expect(checked.history.receipts).toEqual(ordinary.history.receipts);
+  expect(checked.recovery).toBeUndefined();
+  expect(checked.cancellation).toBeUndefined();
+  expect(checked.reconciliation).toBeUndefined();
+  expect(checked.history.eventCheck).toMatchObject({ verified: false,
+    message: "The booking event already linked this call. The earlier import proposal stays on hold. No changes were made.",
+    changes: expect.arrayContaining([
+      "The saved booking fields, including the update time, match revision 7.",
+      "The copy matches an earlier approved setup with no booking linked at capture.",
+      "The copy did not retain full answers, tracking, guests, video or confirmation. Earlier values cannot be compared.",
+    ]) });
+  expect(JSON.stringify(checked.history.eventCheck)).not.toMatch(/evt_|bkg_|mem_|[a-f0-9]{64}|@example|"key"/i);
+  expect(await recoveryState(h)).toEqual(before);
+  expect(await h.connection()).toEqual(connection);
+});
+
+it("separates the current setup from an ambiguous held import copy projection", async () => {
+  const { h, current, events, before, lookup } = await heldLiveCopyFixture(false);
+  // Video readiness can change without changing the fields saved in a copy.
+  const first = events[0].data.object;
+  events[1] = { ...events[1], data: { ...events[1].data,
+    object: { ...events[1].data.object, updated_at: events[0].timestamp } } };
+  const [copy] = before.receipts;
+  const hash = await snapshotHash(parseCalvanaBooking(first));
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", copy._id,
+    { snapshotHash: hash, eventId: "snapshot:" + current.id + ":" + hash + ":" + copy.bindingHash }));
+  const state = await recoveryState(h);
+  stubCalvana(historyResponses(current, events));
+  const checked = await lookup(true, false);
+  expect(checked.history.eventCheck).toMatchObject({ verified: false, message: expect.stringContaining("unresolved"),
+    changes: expect.arrayContaining([
+      "The copy matches the current setup with no booking linked at capture.",
+      "The saved booking fields match more than one revision.",
+    ]) });
+  expect(checked.reconciliation).toBeUndefined();
+  expect(await recoveryState(h)).toEqual(state);
+});
+
+it("drops the held import diagnosis when a signed event arrives during the final history read", async () => {
+  const { h, current, events, before, lookup } = await heldLiveCopyFixture();
+  const serve = historyResponses(current, events);
+  const changed = { ...current, updated_at: iso(now), confirmation: { confirmed: false, confirmed_at: null, source: null } };
+  const delivery = bookingHistoryEvent(8, "booking.unconfirmed", changed, { confirmation: current.confirmation });
+  let during: Awaited<ReturnType<typeof recoveryState>> | undefined;
+  stubCalvana(async (url) => {
+    if (url.pathname === "/v1/events" && url.searchParams.get("cursor") === "history-end") {
+      await h.receive(delivery);
+      during = await recoveryState(h);
+    }
+    return serve(url);
+  });
+
+  const checked = await lookup();
+  expect(during).toMatchObject({ objects: [{ observed: 8, applied: 7 }],
+    receipts: [...before.receipts, expect.objectContaining({ eventId: delivery.id, state: "pending" })] });
+  expect(checked.history.eventCheck).toEqual({ verified: false,
+    message: "The saved booking history changed during this check. Check the booking again.", changes: [] });
+  expect(checked.recovery).toBeUndefined();
+  expect(checked.cancellation).toBeUndefined();
+  expect(checked.reconciliation).toBeUndefined();
+  expect(await recoveryState(h)).toEqual(during);
+});
+
+it.each([
+  ["missing setup", "could not verify the setup"],
+  ["different generation", "could not verify the setup"],
+  ["ambiguous setup", "could not verify the setup"],
+  ["binding", "copy reference"],
+  ["command", "booking request exists"],
+  ["attempted", "earlier review"],
+  ["label", "Check the saved proposal"],
+  ["event time", "Check the event, applied receipt"],
+  ["update time", "No revision matches"],
+  ["unverified actor", "who made this change"],
+  ["newer invitation", "differs from the last event"],
+  ["tail", "Another event arrived"],
+  ["denied", "denied access to booking history"],
+] as const)("keeps the held import copy separate on %s", async (change, reason) => {
+  const { h, current, events, before, lookup } = await heldLiveCopyFixture();
+  const [copy, , video] = before.receipts;
+  await h.t.run(async ({ db }) => {
+    const [prior] = await db.query("bookingProviderChanges").withIndex("by_tenantId_and_reason_and_changedAt",
+      q => q.eq("tenantId", h.tenantId).eq("reason", "setup")).take(1);
+    if (change === "missing setup") await db.patch("bookingProviderChanges", prior._id, { routes: undefined });
+    if (change === "different generation") await db.patch("bookingProviderChanges", prior._id, {
+      routes: { ...prior.routes!, generation: 2 },
+    });
+    if (change === "ambiguous setup") {
+      const { _id, _creationTime, ...another } = prior;
+      await db.insert("bookingProviderChanges", { ...another, version: 20 });
+    }
+    if (change === "binding") await db.patch("calvanaReceipts", copy._id, { bindingHash: "invalid" });
+    if (change === "attempted") await db.patch("calvanaReceipts", copy._id, { attempts: 1 });
+    if (change === "label") await db.patch("calvanaReceipts", copy._id, {
+      proposal: { ...copy.proposal!, afterHost: "private prior label" },
+    });
+    if (change === "event time") await db.patch("calvanaReceipts", video._id, { occurredAt: video.occurredAt - 1 });
+    if (change === "command") await db.insert("bookingCommands", {
+      tenantId: h.tenantId, userId: h.adminId, requestId: "busy", key: "pending", fingerprint: "request",
+      version: 2, provider: "calvana", generation: 1, state: "uncertain", operation: "reschedule",
+      providerBookingId: current.id, createdAt: now, updatedAt: now,
+    });
+  });
+  const terminal = { ...current };
+  if (change === "update time") {
+    terminal.updated_at = iso(now - 90_000);
+    events[2] = bookingHistoryEvent(7, "booking.confirmed", terminal, events[2].data.previous);
+  }
+  if (change === "newer invitation") terminal.updated_at = iso(now);
+  if (change === "unverified actor") events[1] = { ...events[1], actor: events[0].actor };
+  const serve = historyResponses(terminal, events, { tail: change === "tail" ? [events[2]] : [] });
+  stubCalvana(url => change === "denied" && url.pathname === "/v1/events"
+    ? Response.json({ message: "private denial" }, { status: 403 }) : serve(url));
+  const state = await recoveryState(h);
+  const checked = await lookup();
+  expect(checked.history.eventCheck?.verified).toBe(false);
+  const explanation = JSON.stringify(checked.history.eventCheck);
+  expect(explanation).toContain(reason);
+  expect(explanation).not.toMatch(/already linked this call|private prior label|private denial|bkg_|evt_|@example|[a-f0-9]{64}/i);
+  expect(checked.reconciliation ?? checked.recovery ?? checked.cancellation).toBeUndefined();
+  expect(await recoveryState(h)).toEqual(state);
+});
+
+it("limits the held import copy comparison to authorized admins and original unlinked proposals", async () => {
+  const { h, current, events, before, lookup } = await heldLiveCopyFixture();
+  const fetch = stubCalvana(historyResponses(current, events));
+  await expect(h.closer.action(api.calvana.bookingCheck.lookup, { id: current.id, reviewLinkedHistory: true }))
+    .rejects.toThrow();
+  expect(fetch).not.toHaveBeenCalled();
+  const [copy] = before.receipts;
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", copy._id,
+    { proposal: { ...copy.proposal!, requiresOwner: true } }));
+  expect((await lookup()).history.eventCheck).toBeUndefined();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it.each([["server failure", "history is unavailable"], ["large response", "history is too large"]] as const)(
+  "preserves the live booking when the held import terminal read returns a %s", async (failure, issue) => {
+    const { h, current, events, before, lookup } = await heldLiveCopyFixture();
+    const serve = historyResponses(current, events);
+    let reads = 0;
+    stubCalvana(url => {
+      if (url.pathname === "/v1/bookings/" + current.id && ++reads > 1) {
+        return failure === "large response" ? Response.json({ extra: "x".repeat(1024 * 1024) }) :
+          Response.json({ message: "private failure" }, { status: 503 });
+      }
+      return serve(url);
+    });
+    const checked = await lookup();
+    expect(checked.linked?.id).toBe(before.meetings[0]._id);
+    expect(checked.history.eventCheck).toMatchObject({ verified: false, message: expect.stringContaining(issue) });
+    expect(JSON.stringify(checked)).not.toContain("private failure");
+    expect(checked.reconciliation ?? checked.recovery ?? checked.cancellation).toBeUndefined();
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
+
+it.each([
+  ["missing deal", "before lookup"], ["wrong person", "before lookup"],
+  ["missing deal", "during initial read"], ["wrong person", "during initial read"],
+  ["missing deal", "during history"], ["wrong person", "during history"],
+] as const)("keeps the ordinary warning for a held import with a %s %s", async (change, when) => {
+  const { h, current, events, before, lookup } = await heldLiveCopyFixture();
+  const serve = historyResponses(current, events);
+  let state: typeof before | undefined;
+  const breakLink = async () => {
+    if (change === "missing deal") await h.t.run(({ db }) => db.delete("opportunities", before.deals[0]._id));
+    else {
+      const leadId = await seedPerson(h, "another@example.org");
+      await h.t.run(({ db }) => db.patch("calvanaObjects", before.objects[0]._id, { leadId }));
+    }
+    state = await recoveryState(h);
+  };
+  if (when === "before lookup") await breakLink();
+  const fetch = stubCalvana(async url => {
+    if (!state && (when === "during initial read" || url.searchParams.get("cursor") === "history-end")) await breakLink();
+    return serve(url);
+  });
+  const checked = await lookup();
+  expect(checked.warnings).toContain("The booking link and CRM records do not agree. Check the meeting and deal before importing.");
+  expect(checked.history.eventCheck).toBeUndefined();
+  expect(checked.reconciliation ?? checked.recovery ?? checked.cancellation).toBeUndefined();
+  expect(fetch).toHaveBeenCalledTimes(when === "during history" ? 4 : 1);
+  expect(await recoveryState(h)).toEqual(state);
+});
+
 async function linkedReconciliationFixture(
   scenario: keyof typeof linkedReconciliationRevisions,
   withForm = false,
