@@ -24,7 +24,7 @@ export function inspectionStamp(conn: Doc<"calvanaConnections">) {
     id: conn._id, workspace: conn.workspaceId, generation: conn.generation, timezone: conn.timezone,
     verifiedAt: conn.verifiedAt, checkedAt: conn.checkedAt, lastGood: conn.lastGoodCatalogAt,
     error: conn.error, approvedAt: conn.approvedAt, approvedBy: conn.approvedBy,
-    rosterAt: conn.rosterAt, mappings: conn.mappings, catalog: conn.catalog,
+    rosterAt: conn.rosterAt, pending: conn.rosterPending, mappings: conn.mappings, catalog: conn.catalog,
   }));
 }
 

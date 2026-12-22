@@ -161,7 +161,7 @@ export async function contactEvidence(ctx: QueryCtx, conn: Connection, state: Li
   const { tenantId } = conn;
   const setup = await setupAt(ctx, conn, baselineAt);
   if (!m.calvanaCalendarId || !b.calendar || !b.host) return checkForm;
-  const window = await rosterWindow(ctx, conn, m.calvanaCalendarId, baselineAt);
+  const window = await rosterWindow(ctx, conn, m.calvanaCalendarId, baselineAt, "historicalCancellation");
   const route = conn.mappings?.forms.find((f) => f.formId === m.calvanaFormId);
   const routes = setup?.mappings?.forms.filter((f) => f.formId === m.calvanaFormId);
   if (!route?.handleQuestion || !setup || setup.selected !== "calvana" || setup.paused ||

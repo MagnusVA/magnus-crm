@@ -8,6 +8,7 @@ type Observation = Doc<"calvanaRosterChanges">;
 type Setup = Doc<"bookingProviderChanges">;
 type Window = { before?: Observation; after?: Observation };
 
+export const waitingForRoster = "Wait for Calvana to verify the calendar hosts.";
 export const uncertainRoster = "Check the calendar’s host list when this booking was made.";
 
 function pool(ids: string[]) {
@@ -40,7 +41,13 @@ const byCalendar = "by_tenantId_and_workspaceId_and_calendarId_and_acceptedAt";
 // A manual save or key rotation cannot remove a known gap in this workspace.
 export async function rosterWindow(
   ctx: Reader, conn: Connection, calendarId: string, at: number,
+  purpose: "assignment" | "historicalCancellation" = "assignment",
 ): Promise<Window | null> {
+  // A deferral can precede the first accepted observation. The cached
+  // calendar cannot certify a host while its replacement is being checked.
+  const pending = conn.rosterPending;
+  if (pending?.calendarIds.includes(calendarId) &&
+      !(purpose === "historicalCancellation" && at < pending.previousCheckedAt)) return null;
   if (conn.rosterAt === undefined) return {};
   if (!Number.isSafeInteger(at) || !Number.isSafeInteger(conn.rosterAt) || conn.rosterAt > Date.now()) return null;
   const { tenantId, workspaceId } = conn;

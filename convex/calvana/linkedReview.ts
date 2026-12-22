@@ -382,7 +382,8 @@ async function verifyLocal(
   const commands = await commandGuard(ctx, state);
   if (!commands) return "Resolve the outstanding Calvana request before applying these changes.";
   const mapping = await verifiedMapping(ctx, s, m);
-  if (!mapping) return "Check the original calendar, approved program and active mapped closer.";
+  if (!mapping || (effect !== "cancel" && s.conn.rosterPending?.calendarIds.includes(mapping.calendar.id)))
+    return "Check the original calendar, approved program and active mapped closer.";
   const { host, calendar, closer, program } = mapping;
   const route = s.setup.forms.find((f) => f.formId === b.form?.id);
   if ((b.form && !route) || m.utmParams || m.utmTruncated || m.attributionResolution !== "none") return checkRecords;

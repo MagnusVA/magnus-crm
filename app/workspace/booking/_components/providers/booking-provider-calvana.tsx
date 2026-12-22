@@ -321,6 +321,18 @@ export function CalvanaConnection({ status }: { status: ProviderStatus }) {
                 </span>
               </span>
             </Fact>
+            {conn.pendingCalendars ? (
+              <Fact label="Host check">
+                <span role="status" className="text-warning-ink">
+                  Waiting for Calvana to verify hosts on {plural(conn.pendingCalendars, "calendar")}.
+                </span>
+              </Fact>
+            ) : null}
+            {conn.rosterAt !== undefined ? (
+              <Fact label="Hosts updated" tip="Magnus updated calendar hosts automatically. Your saved assignments stayed the same.">
+                <span className={FACT_FIGURE}>{formatCalendlyLastRefresh(conn.rosterAt, now)}</span>
+              </Fact>
+            ) : null}
             {conn.lastSyncAt || conn.syncError ? (
               <Fact label="Last sync">
                 {conn.lastSyncAt ? (

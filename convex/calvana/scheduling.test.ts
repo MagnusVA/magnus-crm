@@ -1184,3 +1184,95 @@ it.each(["cancel", "confirm"] as const)("keeps the existing host check for %s af
   expect(fetchStub).not.toHaveBeenCalled();
   expect(await commands()).toEqual([]);
 });
+
+async function markStaffRosterPending(h: Awaited<ReturnType<typeof staffRosterFixture>>) {
+  await h.t.run(async ({ db }) => {
+    const conn = (await db.get("calvanaConnections", h.connId))!;
+    await db.patch("calvanaConnections", h.connId, {
+      rosterPending: {
+        calendarIds: [CALENDAR],
+        previousCheckedAt: conn.lastGoodCatalogAt ?? conn.checkedAt,
+        observedAt: Date.now(),
+        attempts: 1,
+      },
+    });
+  });
+}
+
+it("blocks staff booking choices on a pending calendar and keeps another calendar bookable", async () => {
+  const h = await staffRosterFixture();
+  const { admin, commands, expected } = h;
+  const meetingId = await h.existingMeeting();
+  await markStaffRosterPending(h);
+
+  await expect(admin.action(scheduling.route, { ...route, ...expected })).rejects.toThrow("settings changed");
+  await expect(admin.action(scheduling.availability, { ...availability, ...expected })).rejects.toThrow("settings changed");
+  for (const operation of poolOperations) {
+    await expect(admin.action(scheduling.submit, command(
+      poolOperation(operation, meetingId), "request_booking_1", expected,
+    ))).rejects.toThrow("settings changed");
+  }
+  expect(fetchStub).not.toHaveBeenCalled();
+  expect(await commands()).toEqual([]);
+
+  const personal = { formId: PERSONAL_FORM, calendarId: PERSONAL_CALENDAR, hostMemberId: HOST };
+  const personalAvailability = Response.json({
+    object: "availability",
+    calendar_id: PERSONAL_CALENDAR,
+    timezone: "UTC",
+    days: [{ date: DAY, slots: [{ start_at: LATER, end_at: `${DAY}T17:00:00Z` }] }],
+  });
+  fetchStub
+    .mockResolvedValueOnce(routed(PERSONAL_CALENDAR))
+    .mockResolvedValueOnce(personalAvailability)
+    .mockResolvedValueOnce(acknowledged({ formId: PERSONAL_FORM, calendarId: PERSONAL_CALENDAR, startAt: LATER }));
+  await expect(admin.action(scheduling.route, {
+    ...route, ...expected, formId: PERSONAL_FORM, hostMemberId: HOST,
+  })).resolves.toEqual({ result: "calendar", calendarId: PERSONAL_CALENDAR });
+  await expect(admin.action(scheduling.availability, {
+    ...availability, ...expected, ...personal,
+  })).resolves.toMatchObject({ calendarId: PERSONAL_CALENDAR });
+  await expect(admin.action(scheduling.submit, command(
+    { ...create, ...personal, startAt: LATER }, "request_booking_1", expected,
+  ))).resolves.toEqual({ status: "sent", bookingId: BOOKING });
+});
+
+it("stops before the booking POST when a roster observation goes pending during preflight", async () => {
+  const h = await staffRosterFixture();
+  const meetingId = await h.existingMeeting();
+  const respond = holdResponse();
+  const pending = h.admin.action(scheduling.submit, command(
+    poolOperation("reschedule", meetingId), "request_booking_1", h.expected,
+  ));
+  const rejected = expect(pending).rejects.toThrow("settings changed");
+
+  try {
+    await vi.waitFor(() => expect(fetchStub).toHaveBeenCalledTimes(1));
+    expect(outgoing(0).method).toBe("GET");
+    await markStaffRosterPending(h);
+  } finally {
+    respond(Response.json(existingBooking));
+    await rejected;
+  }
+  expect(fetchStub).toHaveBeenCalledTimes(1);
+  expect(await h.commands()).toEqual([]);
+});
+
+it.each(["cancel", "confirm"] as const)("allows staff to %s on a calendar with a pending roster", async (operation) => {
+  const h = await staffRosterFixture();
+  const meetingId = await h.existingMeeting();
+  await markStaffRosterPending(h);
+  fetchStub.mockResolvedValueOnce(Response.json(existingBooking)).mockResolvedValueOnce(Response.json(
+    operation === "cancel" ? cancelledBooking : {
+      ...existingBooking,
+      confirmation: { confirmed: true, confirmed_at: new Date().toISOString(), source: "host" },
+    },
+  ));
+
+  await expect(h.admin.action(scheduling.submit, command(
+    { operation, meetingId, revision: REVISION }, "request_booking_1", h.expected,
+  ))).resolves.toEqual({ status: "sent", bookingId: BOOKING });
+  expect(fetchStub).toHaveBeenCalledTimes(2);
+  expect(outgoing(1).method).toBe("POST");
+  expect(outgoing(1).url.pathname).toBe(`/v1/bookings/${BOOKING}/${operation}`);
+});

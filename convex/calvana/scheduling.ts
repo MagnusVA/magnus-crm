@@ -128,6 +128,7 @@ async function access(ctx: QueryCtx, actor: TenantUserResult, id?: Id<"meetings"
         confirmed: boolean;
         revision: number;
         canEdit: boolean;
+        rosterPending?: true;
         transfer?: { fromUserId: Id<"users">; toUserId: Id<"users">; name: string; updatedAt: number };
       }
     | undefined;
@@ -154,8 +155,10 @@ async function access(ctx: QueryCtx, actor: TenantUserResult, id?: Id<"meetings"
     booking = {
       id: m.calvanaBookingId,
       calendarId: m.calvanaCalendarId,
+      ...(conn.rosterPending?.calendarIds.includes(m.calvanaCalendarId) && { rosterPending: true as const }),
       hostMemberId: m.calvanaHostId,
-      ...(staff && deal.assignedCloserId && m.assignedCloserId && deal.assignedCloserId !== m.assignedCloserId
+      ...(staff && !conn.rosterPending?.calendarIds.includes(m.calvanaCalendarId) &&
+        deal.assignedCloserId && m.assignedCloserId && deal.assignedCloserId !== m.assignedCloserId
         ? {
             transfer: {
               fromUserId: deal.assignedCloserId,
@@ -183,6 +186,7 @@ async function access(ctx: QueryCtx, actor: TenantUserResult, id?: Id<"meetings"
         if (route.purpose === "return" || routeIssue(catalog, mappings, people, route)) return [];
         const form = catalog.forms.find((f) => f.id === route.formId)!;
         const calendarIds = form.calendars;
+        if (calendarIds.some((id) => conn.rosterPending?.calendarIds.includes(id))) return [];
         const requiredHost =
           role === "closer"
             ? me
@@ -250,8 +254,9 @@ function check(
 ): asserts input is Authorized {
   if (!input || input.view.version !== args.version || input.conn.generation !== args.generation) changed();
   // Only a new host or slot choice depends on the displayed roster.
-  if (operation !== "cancel" && operation !== "confirm" && args.rosterAt !== input.conn.rosterAt) changed();
   const { booking, forms, calendars } = input.view;
+  if (operation !== "cancel" && operation !== "confirm" &&
+      (args.rosterAt !== input.conn.rosterAt || booking?.rosterPending)) changed();
   const ids = booking ? [booking.calendarId] : forms.find((f) => f.id === args.formId)?.calendars;
   if (!ids || (booking && !booking.canEdit) || (args.calendarId && !ids.includes(args.calendarId))) changed();
   const pin = booking
@@ -355,12 +360,12 @@ function prepare(input: Command, scope: Authorized) {
     const { operation, ...values } = input;
     const body = buildCalvanaCreateBooking({ ...values, urlParams: {} });
     const form = scope.view.forms.find((f) => f.id === input.formId);
-    const emailQuestion = form?.questions.find((q) => q.contact === "email");
+    if (!form) changed();
+    const emailQuestion = form.questions.find((q) => q.contact === "email");
     const email = input.answers.find((a) => a.questionId === emailQuestion?.id)?.value;
     if (
       !email ||
       typeof email !== "string" ||
-      !form ||
       input.answers.some((a) => !form.questions.some((q) => q.id === a.questionId))
     ) {
       throw new ConvexError("Fill in the form's name, email and required answers.");
@@ -900,6 +905,8 @@ export const completeHandoff = mutation({
       .take(51);
     if (slots.length > 50 || !slots.length) changed();
     for (const slot of slots) {
+      if (scope.conn.rosterPending && (!slot.calvanaCalendarId ||
+          scope.conn.rosterPending.calendarIds.includes(slot.calvanaCalendarId))) changed();
       if (
         slot.tenantId !== tenantId ||
         slot.assignedCloserId !== args.toUserId ||

@@ -67,6 +67,9 @@ type Booking = {
   confirmed: boolean;
   canEdit: boolean;
   revision: number;
+  // Calvana's host list for this call's calendar is being checked. Host
+  // choices wait until the check finishes.
+  rosterPending?: true;
   transfer?: { fromUserId: Id<"users">; toUserId: Id<"users">; name: string; updatedAt: number };
 };
 type Options = {
@@ -107,6 +110,7 @@ type Loaded = { data: Availability; at: number };
 type Picked = { startAt: string; at: number };
 type Flow = {
   setup: Options;
+  live: Options | null;
   changed: boolean;
   rosterChanged: boolean;
   restart?: () => void;
@@ -147,6 +151,7 @@ export function CalvanaBookingDialog({ meetingId }: { meetingId?: MeetingId }) {
     live.booking?.revision !== shown.booking?.revision;
   const rosterChanged = !changed && live?.rosterAt !== shown?.rosterAt;
   const flow = {
+    live,
     changed,
     rosterChanged,
     restart: live
@@ -192,7 +197,7 @@ export function CalvanaBookingDialog({ meetingId }: { meetingId?: MeetingId }) {
           showCloseButton={!busy}
         >
           {shown && meetingId && shown.booking ? (
-            <ManageFlow key={run} {...flow} setup={shown} live={live} booking={shown.booking} meetingId={meetingId} />
+            <ManageFlow key={run} {...flow} setup={shown} booking={shown.booking} meetingId={meetingId} />
           ) : shown ? (
             <CreateFlow key={run} {...flow} setup={shown} />
           ) : null}
@@ -284,7 +289,7 @@ function TransferDialog({
 
 // ---------------------------------------------------------------- create
 
-function CreateFlow({ setup, changed, rosterChanged, restart, setBusy, close }: Flow) {
+function CreateFlow({ setup, live, changed, rosterChanged, restart, setBusy, close }: Flow) {
   const names = useHostNames(setup);
   const route = useAction(api.calvana.scheduling.route);
   const submit = useSubmit(setup, setBusy);
@@ -330,6 +335,12 @@ function CreateFlow({ setup, changed, rosterChanged, restart, setBusy, close }: 
     );
   }
 
+  // Keep the current draft if a different form drops out of live options.
+  const formPending = !changed && !rosterChanged && !!live && !live.forms.some((entry) => entry.id === form.id);
+  const choices = setup.forms.filter(
+    (entry) => entry.id === form.id || changed || !live || live.forms.some((other) => other.id === entry.id),
+  );
+
   const pinned = form.hostMemberId;
   const hostMemberId = pinned ?? (host || undefined);
   const formHosts = knownHosts(
@@ -348,11 +359,11 @@ function CreateFlow({ setup, changed, rosterChanged, restart, setBusy, close }: 
     );
   }
 
-  if (rosterChanged && submit.state.phase !== "sending") {
+  if ((rosterChanged || formPending) && submit.state.phase !== "sending") {
     return (
       <>
         <CreateHeader />
-        <ChangedNotice roster restart={restart} />
+        {formPending ? <PendingNotice form restart={restart} /> : <ChangedNotice roster restart={restart} />}
         <DialogFooter showCloseButton />
       </>
     );
@@ -439,7 +450,7 @@ function CreateFlow({ setup, changed, rosterChanged, restart, setBusy, close }: 
           onCancel={close}
           before={
             <>
-              {setup.forms.length > 1 ? (
+              {choices.length > 1 ? (
                 <Field>
                   <FieldLabel htmlFor={`${ids}-form`}>Form</FieldLabel>
                   <NativeSelect
@@ -455,7 +466,7 @@ function CreateFlow({ setup, changed, rosterChanged, restart, setBusy, close }: 
                       setIncomplete(false);
                     }}
                   >
-                    {setup.forms.map((entry) => (
+                    {choices.map((entry) => (
                       <NativeSelectOption key={entry.id} value={entry.id}>
                         {entry.name}
                       </NativeSelectOption>
@@ -545,7 +556,7 @@ function CreateFlow({ setup, changed, rosterChanged, restart, setBusy, close }: 
           submit={submit}
           command={command}
           stale={now - picked.at > FRESH_MS}
-          blocked={changed || rosterChanged}
+          blocked={changed || rosterChanged || formPending}
           onBack={() => {
             if (submit.state.phase === "failed") cache.current.clear();
             setStep("times");
@@ -851,7 +862,7 @@ function ManageFlow({
   restart,
   setBusy,
   close,
-}: Flow & { live: Options | null; booking: Booking; meetingId: MeetingId }) {
+}: Flow & { booking: Booking; meetingId: MeetingId }) {
   const names = useHostNames(setup);
   const submit = useSubmit(setup, setBusy);
   const win = useWindow(setup);
@@ -879,7 +890,11 @@ function ManageFlow({
         : change === "confirm" || change === "cancel"
           ? { operation: change, ...base }
           : null;
-  const rosterBlocked = rosterChanged && selectsHost(change);
+  // Read live so a check that starts mid-flow also blocks a host choice
+  // already on screen.
+  const pending = (live?.booking ?? booking).rosterPending === true;
+  const hostBlocked = rosterChanged || pending;
+  const rosterBlocked = hostBlocked && selectsHost(change);
   const canKeepHost = live?.calendars.some(
     (entry) => entry.id === booking.calendarId && entry.hosts.includes(booking.hostMemberId),
   );
@@ -939,7 +954,9 @@ function ManageFlow({
       <>
         {header}
         {changed ? <ChangedNotice manage restart={restart} /> : null}
-        {rosterBlocked && submit.state.phase !== "sending" ? <ChangedNotice roster restart={restart} /> : null}
+        {rosterBlocked && submit.state.phase !== "sending" ? (
+          pending ? <PendingNotice /> : <ChangedNotice roster restart={restart} />
+        ) : null}
         {!selectsHost(change) && submit.state.phase !== "sending" ? unavailable : null}
         <Review
           rows={rows}
@@ -964,7 +981,7 @@ function ManageFlow({
     <>
       {header}
       {changed ? <ChangedNotice manage restart={restart} /> : null}
-      {rosterChanged ? <ChangedNotice roster restart={restart} /> : null}
+      {pending ? <PendingNotice /> : rosterChanged ? <ChangedNotice roster restart={restart} /> : null}
       <div className="flex flex-col gap-1.5 rounded-lg border p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <p className="font-medium">{when(booking.startAt, win.timezone)}</p>
@@ -989,7 +1006,7 @@ function ManageFlow({
               variant={change === entry ? "secondary" : entry === "cancel" ? "destructive" : "outline"}
               aria-pressed={change === entry}
               disabled={
-                changed || (selectsHost(entry) ? rosterChanged || !hosts.length : !canKeepHost)
+                changed || (selectsHost(entry) ? hostBlocked || !hosts.length : !canKeepHost)
               }
               onClick={() => choose(entry)}
             >
@@ -1309,6 +1326,27 @@ function ChangedNotice({
               : "An admin changed the Calvana forms or hosts. Start over to use the current setup."}
       </AlertDescription>
       {restart ? (
+        <AlertAction>
+          <Button size="sm" variant="outline" onClick={restart}>
+            Start over
+          </Button>
+        </AlertAction>
+      ) : null}
+    </Alert>
+  );
+}
+
+function PendingNotice({ form, restart }: { form?: boolean; restart?: () => void }) {
+  return (
+    <Alert>
+      <CircleAlertIcon />
+      <AlertTitle>{form ? "This form is unavailable" : "Checking calendar hosts"}</AlertTitle>
+      <AlertDescription>
+        {form
+          ? "Wait for the form to become available or start over with another form."
+          : "Wait for Magnus to verify the host list with Calvana before rescheduling or changing the host."}
+      </AlertDescription>
+      {form && restart ? (
         <AlertAction>
           <Button size="sm" variant="outline" onClick={restart}>
             Start over
