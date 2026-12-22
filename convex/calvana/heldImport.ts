@@ -16,7 +16,7 @@ type Receipt = Doc<"calvanaReceipts">;
 // An unlinked snapshot has no object on which to save driftReceiptId.
 // A later live creation can therefore leave the original proposal behind.
 // Reconstruct only the saved no-object context, never an earlier payload.
-async function bindingAtCopy(ctx: QueryCtx, conn: Connection, copy: Receipt): Promise<keyof typeof context> {
+export async function bindingAtCopy(ctx: QueryCtx, conn: Connection, copy: Receipt): Promise<keyof typeof context> {
   const { tenantId, workspaceId } = conn;
   const { subjectId: id, bindingHash, snapshotHash } = copy;
   if (!bindingHash || !snapshotHash || copy.eventId !== "snapshot:" + id + ":" + snapshotHash + ":" + bindingHash)

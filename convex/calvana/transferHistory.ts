@@ -1,6 +1,6 @@
 import { ConvexError, type Infer, v } from "convex/values";
 import type { Doc } from "../_generated/dataModel";
-import type { ActionCtx, QueryCtx } from "../_generated/server";
+import { env, type ActionCtx, type QueryCtx } from "../_generated/server";
 import { attributionsForMeeting, bookingCloserOf } from "../lib/attribution/dealAttributions";
 import { readLiveQueryRows } from "../lib/liveQueryBounds";
 import { isRecord } from "../lib/payloadExtraction";
@@ -17,6 +17,7 @@ import { parseCalvanaEvent, type CalvanaBooking } from "./events";
 import { changedAfterImport, objectState } from "./inbox";
 import { readLinkedHistory, savedSlot, transitionIssue, type HistoryEntry } from "./linkedHistory";
 import { snapshotHash } from "./sync";
+import { importedPrefix, matchesImport, type ImportedPrefix } from "./transferImports";
 import { outsideHostPool, transferEvidence } from "./transferProtection";
 
 type Connection = Doc<"calvanaConnections">;
@@ -27,7 +28,7 @@ const digest = (value: unknown) => sha256Hex(canonical(value));
 // mutation must independently open the retained receipt for that revision.
 const fact = v.object({
   id: v.string(), revision: v.number(), type: v.string(), occurredAt: v.number(),
-  hash: v.string(), delivery: v.string(),
+  hash: v.string(), delivery: v.string(), request: v.optional(v.string()),
 });
 export const transferProof = v.object({
   predecessor: fact, intervening: v.array(fact), slot: v.string(), invitation: v.string(), evidence: v.string(),
@@ -35,7 +36,7 @@ export const transferProof = v.object({
 });
 type Proof = Infer<typeof transferProof>;
 
-function transferActor(conn: Connection, actor: unknown) {
+function transferActor(conn: Connection, actor: unknown, applied: boolean) {
   if (!isRecord(actor)) return false;
   const shape = { type: actor.type, member_id: null, api_key_id: null, app: null, reason: null };
   if (actor.type === "member") {
@@ -46,7 +47,7 @@ function transferActor(conn: Connection, actor: unknown) {
   if (actor.type === "system") return canonical(actor) === canonical({ ...shape, reason: "offboarding" });
   // A Magnus request must still follow command correlation and eligibility.
   return actor.type === "api_key" && !!conn.keyId && typeof actor.api_key_id === "string" &&
-    /^key_[A-Za-z0-9_-]{1,128}$/.test(actor.api_key_id) && actor.api_key_id !== conn.keyId &&
+    /^key_[A-Za-z0-9_-]{1,128}$/.test(actor.api_key_id) && (actor.api_key_id !== conn.keyId || applied) &&
     canonical(actor) === canonical({ ...shape, api_key_id: actor.api_key_id });
 }
 
@@ -60,9 +61,9 @@ function scheduled({ complete, fields, event: { timestamp, booking: b } }: Histo
 // A matching final host could hide a missing round trip. Prove every leg
 // in publication order starting at the applied slot, including intermediate
 // hosts. The only differences allowed in the full invitation are listed here.
-function transferStep(conn: Connection, prior: HistoryEntry, next: HistoryEntry) {
+function transferStep(conn: Connection, prior: HistoryEntry, next: HistoryEntry, applied: boolean) {
   const { event, fields, previous, actor } = next;
-  return scheduled(next) && event.type === "booking.host_changed" && transferActor(conn, actor) &&
+  return scheduled(next) && event.type === "booking.host_changed" && transferActor(conn, actor, applied) &&
     event.revision === prior.event.revision + 1 && event.timestamp > prior.event.timestamp &&
     event.booking.updatedAt! >= prior.event.booking.updatedAt! &&
     event.booking.host!.id !== prior.event.booking.host!.id &&
@@ -72,6 +73,7 @@ function transferStep(conn: Connection, prior: HistoryEntry, next: HistoryEntry)
 
 export async function readTransferHistory(
   ctx: ActionCtx, conn: Connection, id: string, applied: number, deadline: number, reviewedThrough = applied,
+  bounds?: ImportedPrefix["bounds"],
 ): Promise<Proof | undefined> {
   const entries: HistoryEntry[] = [];
   const current = () => request(ctx, conn, "/bookings/" + encodeURIComponent(id), {
@@ -83,14 +85,26 @@ export async function readTransferHistory(
   const anchor = entries.findIndex(({ event }) => event.revision === applied);
   const initial = entries.findIndex(({ event }) => event.revision === reviewedThrough);
   if (initial < 0 || initial > anchor || anchor === entries.length - 1 || !scheduled(entries[initial])) return;
+  if (bounds && (initial !== 0 || !matchesImport(log.events, bounds, anchor))) return;
+  const saved = bounds ? entries.findIndex(({ event }) => event.revision === bounds.revision) : anchor;
+  if (saved < 0 || saved > anchor) return;
   const ids = new Set<string>();
+  const requests = new Map<string, string>();
   for (const [i, entry] of entries.entries()) {
     const { event } = entry;
     if (ids.has(event.id) || (i && event.revision <= entries[i - 1].event.revision)) return;
     ids.add(event.id);
     if (i <= initial) continue;
     if (i > anchor || event.type === "booking.host_changed") {
-      if (!transferStep(conn, entries[i - 1], entry)) return;
+      if (!transferStep(conn, entries[i - 1], entry, i <= anchor)) return;
+      // A completed staff command may be part of the prior assignment
+      // history. It cannot authorize a transfer waiting in the queue.
+      if (i <= anchor && conn.keyId && event.actor?.apiKeyId === conn.keyId) {
+        const b = event.booking;
+        // The command reserves today's default duration. The invitation's
+        // actual end is proven separately by the slot and every transition.
+        requests.set(event.id, await digest([conn.keyId, b.id, b.calendar?.id, b.host?.id, b.startAt]));
+      }
     } else {
       // A confirmed replacement keeps its original review. Verify every
       // applied same-slot update between that decision and today's cursor.
@@ -109,11 +123,11 @@ export async function readTransferHistory(
     last.event.booking.endAt! <= Date.now();
   if (delta.length && !elapsed) return;
   const facts = log.events.map(({ id, revision, type, occurredAt, hash, review }) =>
-    ({ id, revision, type, occurredAt, hash, delivery: review!.delivery }));
+    ({ id, revision, type, occurredAt, hash, delivery: review!.delivery, request: requests.get(id) }));
   return {
     predecessor: facts[anchor], intervening: facts.slice(initial, anchor), changes: facts.slice(anchor + 1),
     elapsed, slot: log.events[anchor].slot, invitation: await digest(entries[initial].fields),
-    evidence: await digest(evidence(entries[anchor].event.booking, 0)),
+    evidence: await digest(evidence(entries[saved].event.booking, 0)),
   };
 }
 
@@ -129,7 +143,9 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
       obj.deleted || obj.linkedConflict || obj.canceledBeforeImport || obj.cancellationReviewId ||
       obj.applied < 0 || obj.observed <= obj.applied || obj.observed - obj.applied > 11) return;
   const audit = obj.linkedReview;
-  if (audit || obj.baselineAt !== undefined || obj.reviewedThrough !== undefined) {
+  const originalImport = !audit && obj.baselineAt !== undefined;
+  if (originalImport && env.CALVANA_TRANSFER_IMPORTS_DISABLED === "1") return;
+  if (audit || obj.reviewedThrough !== undefined) {
     if (!audit || audit.effect !== "move" || audit.final !== obj.meetingId ||
         audit.through > obj.applied || !audit.terminal) return;
   }
@@ -172,22 +188,42 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
   const [copy] = copies;
   if (copies.length > 1 || obj.driftReceiptId !== copy?._id ||
       (copy && !untouchedCopy(copy, meeting))) return;
-  const queue = active.filter((r) => !r.baseline);
+  const priorTransfer = originalImport ? obj.transferThrough : undefined;
+  const needsPrefix = originalImport && priorTransfer === undefined;
+  const imported = needsPrefix ? await importedPrefix(ctx, conn, obj, meeting, rows) : undefined;
+  if (needsPrefix && !imported) return;
+  const start = imported?.through.revision ?? obj.applied;
+  const queue = active.filter((r) => !r.baseline && !imported?.prefix.includes(r));
   // The first delivery may be the last revision. The earlier on-calendar
   // leg of a reviewed replacement can have failed its individual live GET
   // because the subsequent transfer was already visible in Calvana.
   const tracked = obj.transferReceiptId ? queue.find((r) => r._id === obj.transferReceiptId) : queue.find(transferEvidence);
-  if (!tracked || !transferEvidence(tracked) ||
-      queue.length !== obj.observed - obj.applied || queue.some((r, i) =>
-        r.type !== "booking.host_changed" || r.revision !== obj.applied + i + 1 || !r.body || r.waitingFor ||
+  if ((!imported || obj.transferReceiptId) && (!tracked || !transferEvidence(tracked))) return;
+  if (!queue.length || queue.length !== obj.observed - start || queue.some((r, i) =>
+        r.type !== "booking.host_changed" || r.revision !== start + i + 1 || !r.body || r.waitingFor ||
         r.reviewedBy || r.reviewedAt !== undefined || r.proposal || r.protectedDelivery || r.coveredBy ||
         (r.state === "held" && !(r.reason === outsideHostPool && transferEvidence(r)) &&
-          !(audit && r.reason === changedAfterImport && r.revision < tracked.revision)))) return;
-  const receipts = rows.filter((r) => r.revision >= obj.applied && r.protectedDelivery?.kind !== "alias");
+          !(audit && tracked && r.reason === changedAfterImport && r.revision < tracked.revision)))) return;
+  const receipts = rows.filter((r) => r.revision >= start && r.protectedDelivery?.kind !== "alias");
   const [anchor] = receipts;
-  if (receipts.length !== queue.length + 1 || anchor?.state !== "applied" || anchor.baseline ||
-      anchor.meetingId !== meeting._id || anchor.revision !== obj.applied ||
-      anchor.type !== obj.lastType || anchor.occurredAt !== obj.lastEventAt) return;
+  if (receipts.length !== queue.length + 1 || !anchor || anchor.baseline || anchor.revision !== start) return;
+  if (imported) {
+    if (anchor._id !== imported.through._id) return;
+  } else {
+    if (anchor.state !== "applied" || anchor.meetingId !== meeting._id ||
+        anchor.type !== obj.lastType || anchor.occurredAt !== obj.lastEventAt) return;
+    if (priorTransfer !== undefined) {
+      // Live processing may have applied another in-pool transfer. Verify
+      // the entire interval back to the last automatic decision.
+      const intervening = rows.filter(r => r.revision >= priorTransfer && r.revision <= anchor.revision &&
+        r.protectedDelivery?.kind !== "alias");
+      if (!intervening.length || intervening.length !== anchor.revision - priorTransfer + 1 ||
+          !intervening[0].transferAudit || intervening[0].protectedDelivery?.kind !== "transfer" ||
+          intervening.some((r, i) => r.revision !== priorTransfer + i || r.type !== "booking.host_changed" ||
+            r.state !== "applied" || r.meetingId !== meeting._id || r.baseline || r.reviewedBy || r.reviewedAt ||
+            r.coveredBy || (i > 0 && (r.protectedDelivery || r.transferAudit)))) return;
+    }
+  }
 
   // Repeated snapshots, transport retries and the worker's own lease must
   // not turn an unchanged failed comparison into a new candidate.
@@ -205,7 +241,7 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
     conn.mappings, conn.catalog, tenant.bookingProviderVersion,
     { ...obj, checkedAt: undefined, transferAttempt: undefined }, meeting, deal,
     lead._id, credits, paymentLinks, retained, commands.rows]);
-  return { stamp, obj, meeting, deal, lead, credits, rows, queue, anchor, copy, commands: commands.rows };
+  return { stamp, obj, meeting, deal, lead, credits, rows, queue, anchor, copy, imported, priorTransfer, commands: commands.rows };
 }
 
 function untouchedCopy(row: Receipt, m: Doc<"meetings">) {
@@ -229,6 +265,16 @@ async function agreesWithCopy(conn: Connection, state: TransferState, b: Calvana
     calendar: conn.catalog.calendars.find((c) => c.id === b.calendar?.id)?.name,
     form: conn.catalog.forms.find((f) => f.id === b.form?.id)?.name,
   });
+}
+
+async function agreesWithImport(conn: Connection, copy: Receipt, b: CalvanaBooking) {
+  const afterHost = conn.catalog.members.find(m => m.id === b.host?.id)?.name;
+  const calendar = conn.catalog.calendars.find(c => c.id === b.calendar?.id)?.name;
+  const form = conn.catalog.forms.find(f => f.id === b.form?.id)?.name;
+  return !!afterHost && !!calendar && (!b.form || !!form) && copy.snapshotHash === await snapshotHash(b) &&
+    canonical(copy.proposal) === canonical({
+      requiresOwner: false, after: b.startAt, afterHost, calendar, form, attendance: b.attendance, status: b.status,
+    });
 }
 
 function sameFact(row: Receipt, fact: Proof["predecessor"]) {
@@ -264,18 +310,44 @@ export async function verifiedTransfers(
 ) {
   const state = await transferState(ctx, conn, id);
   if (!state || state.stamp !== stamp) return;
-  const { obj, anchor, queue, meeting, commands, copy, rows } = state;
+  const { obj, anchor, queue, meeting, commands, copy, rows, imported } = state;
   const audit = obj.linkedReview;
   const previous = proof.predecessor;
   if (proof.slot !== await savedSlot(meeting) || queue.length !== proof.changes.length ||
       !meeting.calvanaEvidence || (proof.elapsed && meeting.scheduledAt + meeting.durationMinutes * 60_000 > Date.now()))
     return;
-  const through = audit?.through ?? obj.applied;
-  if (previous.revision !== anchor.revision || proof.intervening.length !== obj.applied - through) return;
-  for (const [i, fact] of [...proof.intervening, previous].entries()) {
+  const through = audit?.through ?? state.priorTransfer ?? obj.applied;
+  if (previous.revision !== anchor.revision || proof.intervening.length !== anchor.revision - through) return;
+  const facts = [...proof.intervening, previous];
+  const prefix = [];
+  for (const [i, fact] of facts.entries()) {
     const [row, duplicate] = rows.filter((r) => r.revision === through + i && r.protectedDelivery?.kind !== "alias");
-    if (duplicate || !row || !sameFact(row, fact) || row.state !== "applied" || row.meetingId !== meeting._id ||
-        row.baseline || row.coveredBy || (row.body && !await readDelivery(conn, row, fact))) return;
+    if (duplicate || !row || !sameFact(row, fact) || row.baseline || row.coveredBy) return;
+    const delivery = row.body && await readDelivery(conn, row, fact);
+    if (row.body && !delivery) return;
+    if (fact.request !== undefined) {
+      const [sent, other] = commands.filter(c => c.eventId === fact.id);
+      if (!i || state.priorTransfer === undefined || row.type !== "booking.host_changed" ||
+          !sent || other || sent.provider !== "calvana" || sent.operation !== "change_host" ||
+          sent.state !== "sent" || sent.meetingId !== meeting._id || sent.expectedRevision !== fact.revision - 1 ||
+          sent.generation > conn.generation || !conn.keyId || sent.keyId !== conn.keyId ||
+          fact.request !== await digest([sent.keyId, sent.providerBookingId, sent.calendarId,
+            sent.hostId, sent.start])) return;
+    }
+    if (imported) {
+      // Only the ignored creation can lack a retained body. The setup,
+      // proposal and exact invitation must all describe the imported slot.
+      if (row._id !== imported.prefix[i]?._id || (i && !delivery)) return;
+      if (row._id === imported.anchor._id) {
+        if (!delivery || !await agreesWithImport(conn, imported.copy, delivery.event.booking)) return;
+      }
+      const after = row.occurredAt > imported.bounds.baselineAt;
+      if (after && (!delivery || delivery.event.type !== "booking.confirmed" ||
+          delivery.event.booking.confirmation?.confirmed !== true)) return;
+      prefix.push({ row, delivery: fact.delivery, confirmation: after && delivery ? delivery.event : undefined });
+      continue;
+    }
+    if (row.state !== "applied" || row.meetingId !== meeting._id) return;
     if (audit && !i) {
       if (audit.terminal !== proof.invitation || row.protectedDelivery?.kind !== "reviewed" ||
           row.protectedDelivery.digest !== fact.delivery ||
@@ -297,10 +369,12 @@ export async function verifiedTransfers(
   }
   // Exact replay aliases are history, not another leg of the transfer.
   for (const r of rows) {
-    if (r.protectedDelivery?.kind !== "alias" || r.revision < obj.applied) continue;
-    const i = r.revision - obj.applied - 1;
-    const fact = i === -1 ? previous : proof.changes[i];
-    if (!fact || r.coveredBy !== (i === -1 ? anchor : queue[i])?._id || r.state !== "ignored" ||
+    if (r.protectedDelivery?.kind !== "alias" || r.revision < (state.priorTransfer ?? obj.applied)) continue;
+    const i = r.revision - anchor.revision - 1;
+    const fact = i < 0 ? facts[r.revision - through] : proof.changes[i];
+    const original = i >= 0 ? queue[i] : rows.find(other => other.revision === r.revision &&
+      other.protectedDelivery?.kind !== "alias");
+    if (!fact || !original || r.coveredBy !== original._id || r.state !== "ignored" ||
         r.type !== "booking.replay" || r.body || r.baseline || r.reviewedBy || r.reviewedAt || r.proposal ||
         r.protectedDelivery.providerId !== r.eventId || r.eventId === fact.id || r.occurredAt !== fact.occurredAt ||
         r.protectedDelivery.digest !== fact.delivery || r.protectedDelivery.revision !== r.revision) return;
@@ -315,6 +389,7 @@ export async function verifiedTransfers(
     let obsolete = false;
     for (const [i, row] of queue.entries()) {
       const fact = proof.changes[i];
+      if (fact.request !== undefined) return;
       const delivery = await readDelivery(conn, row, fact);
       if (!delivery) return;
       const { event, fields } = delivery;
@@ -347,7 +422,7 @@ export async function verifiedTransfers(
       closer = next;
     }
     if (copy && !covered && !obsolete) return;
-    return { state, legs, booked, covered, obsolete };
+    return { state, legs, booked, covered, obsolete, prefix };
   } catch (error) {
     if (!(error instanceof ConvexError && String(error.data).startsWith("Hold: "))) throw error;
   }

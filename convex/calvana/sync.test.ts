@@ -21,6 +21,7 @@ import { recordInsertedBooking, syncLeadFromBooking } from "../pipeline/inviteeC
 import { insertMeetingAggregate } from "../reporting/writeHooks";
 import { expireStaleSlackOpportunity } from "../slack/staleExpiry";
 import { CatalogReservations, request, seal } from "./api";
+import { predatesImport } from "./cancellation";
 import { createLock } from "./commands";
 import { parseCalvanaBooking, type CalvanaEventType } from "./events";
 import { ingest } from "./inbox";
@@ -11063,7 +11064,8 @@ it.each([
   expect(await recoveryState(h)).toEqual(after);
 });
 
-function pauseTransferRecovery({ h, receipt, events, current }: LocalTransferFixture) {
+function pauseTransferRecovery({ h, receipt, events, current }: Pick<LocalTransferFixture, "h" | "receipt"> &
+    { events: HistoryDelivery[]; current: TransferProofRemote["terminal"] }) {
   const started = deferred<void>();
   const release = deferred<void>();
   const fetch = stubTransferProof({ events, terminal: current, tail: [] });
@@ -11176,7 +11178,7 @@ it.each(["same receipt", "other transfer receipt"] as const)(
   },
 );
 
-function transferArgs({ h, receipt }: LocalTransferFixture) {
+function transferArgs({ h, receipt }: Pick<LocalTransferFixture, "h" | "receipt">) {
   return { tenantId: h.tenantId, connectionId: h.connectionId, generation: 1, id: receipt._id };
 }
 
@@ -11574,3 +11576,497 @@ it.each(["assignment", "alias"] as const)(
     expectUnchangedTransferEvidence(await recoveryState(h), before);
   },
 );
+
+async function importedTransferFixture({
+  confirmed = false, roundTrip = false, inPool = false, staff = false, laterConfirmation = false, switchAfterSetup = false,
+} = {}) {
+  const minute = 60_000;
+  const bookedAt = now - 4 * minute;
+  vi.setSystemTime(bookedAt - minute);
+  const h = await fixture();
+  const intake = staff ? undefined : await withInstagramForm(h);
+  const conn = (await h.connection())!;
+  const { id, name, email } = additionalConsentHost;
+  const destination = { id, name, email };
+  const destinationId = await h.t.run(async (ctx) => {
+    const userId = await ctx.db.insert("users", {
+      tenantId: h.tenantId, workosUserId: "user_import_transfer_closer", email, fullName: name,
+      role: "closer", isActive: true,
+    });
+    await ensureUserTeamMember(ctx, userId);
+    await ctx.db.patch("calvanaConnections", h.connectionId, { catalog: {
+      ...conn.catalog,
+      members: [...conn.catalog.members, additionalConsentHost],
+      calendars: conn.catalog.calendars.map((calendar) => calendar.id === booking.calendar.id && inPool
+        ? { ...calendar, hosts: [...calendar.hosts, id] } : calendar),
+    } });
+    return userId;
+  });
+  if (switchAfterSetup)
+    await h.t.run(({ db }) => db.patch("tenants", h.tenantId, { bookingProvider: "calendly" }));
+  await saveHistorySetup(h, {
+    ...conn.mappings!, hosts: [...conn.mappings!.hosts, { memberId: id, userId: destinationId }],
+  }, 0);
+
+  if (switchAfterSetup) {
+    vi.advanceTimersByTime(1_000);
+    await h.t.run(async (ctx) => {
+      const tenant = await ctx.db.get("tenants", h.tenantId);
+      await recordProviderChange(ctx, tenant!, h.adminId, "switch", { selected: "calvana" });
+    });
+  }
+  const originalHost = { ...booking.host, name: "Closer", email: "closer@example.com" };
+  const original = {
+    ...linkedHistoryBooking(),
+    booked_at: iso(bookedAt), created_at: iso(bookedAt), updated_at: iso(bookedAt),
+    host: originalHost,
+    booked_by: staff ? originalHost : null,
+    url_params: staff ? {} : {
+      utm_source: "private-source", utm_medium: "private-medium", utm_campaign: "private-campaign",
+    },
+    ...(intake && {
+      form: { ...intake.form, name: "Intake" }, submission_id: "sub_import_transfer",
+      answers: intake.answers.map((answer) => ({ ...answer, text: answer.value, truncated: false })),
+    }),
+  };
+  const ready = {
+    ...original, updated_at: iso(bookedAt + minute), conferencing: { provider: "zoom", status: "ready" },
+  };
+  const confirmedAt = iso(laterConfirmation ? now + 500 : bookedAt + 2 * minute);
+  const confirmation = {
+    ...ready, updated_at: confirmedAt,
+    confirmation: { confirmed: true, confirmed_at: confirmedAt, source: "email" },
+  };
+  const anchor = confirmed ? confirmation : ready;
+  const created = bookingHistoryEvent(4, "booking.created", original, null);
+  if (staff) Object.assign(created.actor, { type: "member", member_id: originalHost.id });
+  const video = bookingHistoryEvent(5, "booking.updated", ready, { conferencing: original.conferencing }, "conferencing");
+  const prefix = [created, video];
+  if (confirmed || laterConfirmation)
+    prefix.push(bookingHistoryEvent(6, "booking.confirmed", confirmation, { confirmation: ready.confirmation }));
+
+  vi.setSystemTime(now - minute);
+  await observeBooking(h, anchor);
+  const [proposal] = (await h.state()).receipts;
+  vi.setSystemTime(now);
+  stubCalvana((url) => {
+    expect(url.pathname).toBe("/v1/bookings/" + anchor.id);
+    return Response.json(anchor);
+  });
+  await h.admin.mutation(api.calvana.inbox.review, { id: proposal._id, decision: "retry" });
+  await h.process(proposal._id);
+
+  vi.setSystemTime(now + 1_000);
+  stubHistoryCheck(anchor, created, prefix.slice(1));
+  for (const item of prefix) await h.receive(item);
+  const rows = (await h.state()).receipts;
+  for (const item of [created, video]) await h.process(rows.find(({ eventId }) => eventId === item.id)!._id);
+
+  vi.setSystemTime(now + 2_000);
+  let current = { ...(laterConfirmation ? confirmation : anchor), updated_at: iso(Date.now()), host: destination };
+  const outbound = bookingHistoryEvent(prefix.at(-1)!.revision + 1, "booking.host_changed", current, { host: originalHost });
+  Object.assign(outbound.actor, { type: "member", member_id: destination.id });
+  const transfers = [outbound];
+  await h.receive(outbound);
+  if (roundTrip) {
+    vi.setSystemTime(now + 3_000);
+    current = { ...current, updated_at: iso(Date.now()), host: originalHost };
+    const back = bookingHistoryEvent(outbound.revision + 1, "booking.host_changed", current, { host: destination });
+    Object.assign(back.actor, { type: "member", member_id: originalHost.id });
+    transfers.push(back);
+    await h.receive(back);
+  }
+
+  vi.setSystemTime(now + 4_000);
+  const before = await recoveryState(h);
+  const copy = before.receipts.find(({ _id }) => _id === proposal._id)!;
+  const receipt = before.receipts.find(({ eventId }) => eventId === outbound.id)!;
+  const events = [...prefix, ...transfers];
+  const [meeting] = before.meetings;
+  expect(before.receipts.filter(({ baseline }) => baseline)).toEqual([copy]);
+  expect(copy).toMatchObject({
+    type: "booking.snapshot", state: "applied", revision: -1, reviewedAt: now, reviewedBy: h.adminId,
+    meetingId: meeting._id, snapshotHash: await snapshotHash(parseCalvanaBooking(anchor)),
+    proposal: { requiresOwner: false },
+  });
+  expect(before.meetings).toMatchObject([{
+    assignedCloserId: h.closerId, calvanaHostId: originalHost.id, status: "scheduled", calvanaConfirmed: confirmed,
+  }]);
+  expect(meeting.utmParams).toBeUndefined();
+  expect(before.responses).toHaveLength(staff ? 0 : 1);
+  expect(before.objects.find(({ subjectId }) => subjectId === anchor.id)).toMatchObject({
+    baselineAt: now, applied: created.revision, observed: events.at(-1)!.revision,
+    lastType: created.type, meetingId: meeting._id,
+  });
+  const signed = before.receipts.filter(({ baseline }) => !baseline);
+  expect(signed.map(({ eventId, state, fromLog }) => [eventId, state, fromLog])).toEqual(events.map((item, i) =>
+    [item.id, i === 0 ? "ignored" : i === 1 ? "held" : "pending", false]));
+  expect(signed[0]).toMatchObject({ meetingId: meeting._id });
+  expect(signed[0].body).toBeUndefined();
+  expect(signed[1].reason).toBe(predatesImport);
+  expect(signed.slice(1).every(({ body }) => !!body)).toBe(true);
+  return { h, events, current, receipt, before, copy, prefix, transfers, destinationId, original, anchor };
+}
+
+it.each([
+  { name: "a confirmed prospect form with an out-of-pool transfer and return", confirmed: true, roundTrip: true },
+  { name: "a prospect form and a single out-of-pool transfer" },
+  { name: "a booking imported after choosing a previously configured Calvana setup", switchAfterSetup: true },
+  { name: "an untracked member booking and an in-pool transfer", staff: true, inPool: true },
+])("recovers an imported host assignment for $name", async (options) => {
+  const f = await importedTransferFixture(options);
+  const { h, events, current, receipt, before, copy, prefix, transfers, destinationId } = f;
+  const fetch = stubTransferProof({ events, terminal: current, tail: [] }, options.roundTrip);
+  const recover = () => h.t.action(internal.calvana.transferRecovery.recover, {
+    tenantId: h.tenantId, connectionId: h.connectionId, generation: 1, id: receipt._id,
+  });
+  await recover();
+  expect(fetch).toHaveBeenCalled();
+
+  const after = await recoveryState(h);
+  const final = transfers.at(-1)!;
+  const finalReceipt = before.receipts.find(({ eventId }) => eventId === final.id)!;
+  const [meeting] = before.meetings;
+  const closerIds = [h.closerId, destinationId, ...(options.roundTrip ? [h.closerId] : [])];
+  expect(after.meetings).toEqual([{
+    ...meeting,
+    assignedCloserId: closerIds.at(-1),
+    calvanaHostId: current.host.id,
+    reassignedFromCloserId: h.closerId,
+    calvanaEvidence: { ...meeting.calvanaEvidence, updatedAt: finalReceipt.receivedAt },
+  }]);
+  for (const key of ["leads", "identifiers", "deals", "credits", "responses", "commands"] as const) {
+    expect(after[key], key).toEqual(before[key]);
+  }
+  const outboundJobs = (state: typeof before) => state.outgoingJobs
+    .filter(({ name }) => /^slack\/|notify|remind|invitation/i.test(name));
+  expect(outboundJobs(after)).toEqual(outboundJobs(before));
+  expect(after.events.slice(0, before.events.length)).toEqual(before.events);
+  expect(after.events.slice(before.events.length).map(({ metadata, ...entry }) => ({
+    ...entry, metadata: JSON.parse(metadata ?? "{}"),
+  }))).toMatchObject(transfers.map((item, i) => ({
+    eventType: "meeting.reassigned", entityId: meeting._id, occurredAt: Date.parse(item.timestamp),
+    metadata: { source: "calvana", fromCloserId: closerIds[i], toCloserId: closerIds[i + 1] },
+  })));
+  expect(after.objects.find(({ subjectId }) => subjectId === current.id)).toMatchObject({
+    baselineAt: now, applied: final.revision, observed: final.revision, meetingId: meeting._id,
+  });
+  expect(after.receipts.map(({ _id }) => _id)).toEqual(before.receipts.map(({ _id }) => _id));
+  expect(after.receipts.find(({ _id }) => _id === copy._id)).toEqual(copy);
+  for (const item of prefix) {
+    const covered = after.receipts.find(({ eventId }) => eventId === item.id)!;
+    expect(covered).toMatchObject({ state: "ignored", coveredBy: copy._id });
+    expect(covered.body).toBeUndefined();
+  }
+  for (const item of transfers) {
+    const applied = after.receipts.find(({ eventId }) => eventId === item.id)!;
+    expect(applied).toMatchObject({ state: "applied", meetingId: meeting._id, fromLog: false });
+    expect(applied.body).toBeUndefined();
+    expect(applied.reviewedBy).toBeUndefined();
+  }
+  fetch.mockClear();
+  await recover();
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await recoveryState(h)).toEqual(after);
+});
+
+function expectImportedTransferUnchanged(
+  after: Awaited<ReturnType<typeof recoveryState>>,
+  before: Awaited<ReturnType<typeof recoveryState>>,
+) {
+  const evidence = (state: typeof before) => ({
+    ...state,
+    objects: state.objects.map(({ transferAttempt: _attempt, checkedAt: _checkedAt, ...row }) => row),
+    receipts: state.receipts.map(({ attempts: _attempts, ...row }) => row),
+  });
+  expect(evidence(after)).toEqual(evidence(before));
+}
+
+it.each([
+  "a snapshot absent from the verified prefix",
+  "a snapshot bound to a different setup",
+  "a conflicting ignored prior copy",
+  "a different booked program",
+  "an earlier decision on the video update",
+  "a video replay covered by the wrong delivery",
+  "a missing video delivery body",
+  "an unrelated hold on the earlier video update",
+] as const)("leaves an imported transfer untouched with %s", async (problem) => {
+  const { h, anchor, events, current, receipt, copy, prefix, before: original } =
+    await importedTransferFixture({ confirmed: true, roundTrip: true });
+  const [meeting] = original.meetings;
+  const video = original.receipts.find(({ eventId }) => eventId === prefix[1].id)!;
+
+  if (problem === "a snapshot absent from the verified prefix") {
+    // The stored reference still names its own digest and the proven setup.
+    const digest = await snapshotHash(parseCalvanaBooking({
+      ...anchor, updated_at: iso(Date.parse(anchor.updated_at) - 1),
+    }));
+    await h.t.run(({ db }) => db.patch("calvanaReceipts", copy._id, {
+      snapshotHash: digest, eventId: `snapshot:${copy.subjectId}:${digest}:${copy.bindingHash}`,
+    }));
+  } else if (problem === "a snapshot bound to a different setup") {
+    const bindingHash = await sha256Hex("different saved Calvana setup");
+    await h.t.run(({ db }) => db.patch("calvanaReceipts", copy._id, {
+      bindingHash, eventId: `snapshot:${copy.subjectId}:${copy.snapshotHash}:${bindingHash}`,
+    }));
+  } else if (problem === "a conflicting ignored prior copy") {
+    const prior = {
+      ...anchor,
+      start_at: iso(Date.parse(anchor.start_at) + hour),
+      end_at: iso(Date.parse(anchor.end_at) + hour),
+    };
+    const digest = await snapshotHash(parseCalvanaBooking(prior));
+    const { _id, _creationTime, ...saved } = copy;
+    await h.t.run(({ db }) => db.insert("calvanaReceipts", {
+      ...saved,
+      eventId: `snapshot:${copy.subjectId}:${digest}:${copy.bindingHash}`,
+      snapshotHash: digest,
+      receivedAt: copy.receivedAt - 1,
+      proposal: { ...copy.proposal!, after: Date.parse(prior.start_at) },
+      state: "ignored",
+      reviewedBy: undefined,
+      reviewedAt: undefined,
+      meetingId: undefined,
+      reason: "Verified against the current invitation.",
+      coveredBy: copy._id,
+    }));
+  } else if (problem === "a different booked program") {
+    expect(meeting.bookingProgramId).toBe(h.programId);
+    await h.t.run(async (ctx) => {
+      const name = "Other import program";
+      const programId = await ctx.db.insert("tenantPrograms", {
+        tenantId: h.tenantId, name, normalizedName: name.toLowerCase(),
+        createdByUserId: h.adminId, createdAt: now, updatedAt: now,
+      });
+      await patchMeetingLifecycle(ctx, meeting._id, { bookingProgramId: programId, bookingProgramName: name });
+    });
+  } else if (problem === "an earlier decision on the video update") {
+    await h.t.run(({ db }) => db.patch("calvanaReceipts", video._id, {
+      reviewedBy: h.adminId, reviewedAt: video.receivedAt,
+    }));
+  } else if (problem === "a video replay covered by the wrong delivery") {
+    const aliasId = "evt_import_video_alias";
+    await h.receive({ ...prefix[1], id: aliasId });
+    const alias = (await h.state()).receipts.find(({ eventId }) => eventId === aliasId)!;
+    expect(alias).toMatchObject({
+      state: "ignored", coveredBy: video._id, protectedDelivery: { kind: "alias" },
+    });
+    await h.t.run(({ db }) => db.patch("calvanaReceipts", alias._id, { coveredBy: receipt._id }));
+  } else if (problem === "a missing video delivery body") {
+    await h.t.run(({ db }) => db.patch("calvanaReceipts", video._id, { body: undefined }));
+  } else {
+    await h.t.run(({ db }) => db.patch("calvanaReceipts", video._id, {
+      reason: "Processing failed. Check the connection and retry.",
+    }));
+  }
+
+  const before = await recoveryState(h);
+  stubTransferProof({ events, terminal: current, tail: [] });
+  await h.t.action(internal.calvana.transferRecovery.recover, {
+    tenantId: h.tenantId, connectionId: h.connectionId, generation: 1, id: receipt._id,
+  });
+  expectImportedTransferUnchanged(await recoveryState(h), before);
+});
+
+it.each(["new decision", "disabled", "different generation"] as const)(
+  "preserves the imported transfer during a concurrent change (%s)", async (change) => {
+    vi.stubEnv("CALVANA_TRANSFER_IMPORTS_DISABLED", "0");
+    const f = await importedTransferFixture({ confirmed: true, roundTrip: true });
+    const { h, prefix, before } = f;
+    const video = before.receipts.find(({ eventId }) => eventId === prefix[1].id)!;
+    const { recover, started, release } = pauseTransferRecovery(f);
+    const running = recover();
+    let reviewed: Awaited<ReturnType<typeof recoveryState>>;
+    try {
+      expect(await Promise.race([started.then(() => true), running.then(() => false)])).toBe(true);
+      expectImportedTransferUnchanged(await recoveryState(h), before);
+      if (change === "new decision") {
+        await h.t.run(({ db }) => db.patch("calvanaReceipts", video._id, {
+          reviewedBy: h.adminId, reviewedAt: Date.now(),
+        }));
+      } else if (change === "disabled") {
+        vi.stubEnv("CALVANA_TRANSFER_IMPORTS_DISABLED", "1");
+      } else {
+        await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { generation: 2 }));
+      }
+      reviewed = await recoveryState(h);
+    } finally {
+      release();
+      await running;
+    }
+    expectImportedTransferUnchanged(await recoveryState(h), reviewed);
+  },
+);
+
+it("covers only pre-import receipts and applies a later confirmation before the imported transfer", async () => {
+  const f = await importedTransferFixture({ laterConfirmation: true });
+  const { h, events, current, before, prefix, copy, destinationId } = f;
+  stubTransferProof({ events, terminal: current, tail: [] });
+  await h.t.action(recovery.recover, transferArgs(f));
+  const after = await recoveryState(h);
+  expect(after.meetings).toMatchObject([{
+    assignedCloserId: destinationId, calvanaConfirmed: true, reassignedFromCloserId: h.closerId,
+  }]);
+  for (const [i, item] of prefix.entries()) {
+    const row = after.receipts.find(r => r.eventId === item.id)!;
+    expect(row).toMatchObject({
+      state: i === 2 ? "applied" : "ignored",
+      protectedDelivery: { kind: "transfer", revision: item.revision, providerId: item.id },
+      transferAudit: { anchor: copy._id, priorState: ["ignored", "held", "pending"][i] },
+    });
+    expect(row.coveredBy).toBe(i === 2 ? undefined : copy._id);
+    expect(row.reviewedBy).toBeUndefined();
+    expect(row.body).toBeUndefined();
+  }
+  expect(after.deals).toEqual(before.deals);
+  expect(after.credits).toEqual(before.credits);
+  await h.receive(prefix[1]);
+  expect(await recoveryState(h)).toEqual(after);
+  await h.receive({ ...prefix[1], id: "evt_verified_video_replay" });
+  expect((await h.state()).receipts.at(-1)).toMatchObject({ state: "ignored", protectedDelivery: { kind: "alias" } });
+  await h.receive({ ...prefix[1], id: prefix[0].id });
+  expect((await h.state()).objects[0].linkedConflict).toBeTruthy();
+  expect((await h.state()).meetings).toEqual(after.meetings);
+});
+
+it("discovers a pending in-pool imported transfer after approval changes and preserves prior copies", async () => {
+  const f = await importedTransferFixture({ inPool: true, confirmed: true });
+  const { h, copy, events, current, receipt, destinationId } = f;
+  await saveHistorySetup(h, (await h.connection())!.mappings!, 1);
+  const { _id, _creationTime, ...prior } = copy;
+  await h.t.run(async ({ db }) => {
+    for (let i = 1; i <= 3; i++) {
+      const bindingHash = "prior_setup_" + i;
+      await db.insert("calvanaReceipts", {
+        ...prior, bindingHash, eventId: `snapshot:${copy.subjectId}:${copy.snapshotHash}:${bindingHash}`,
+        receivedAt: copy.receivedAt - i, state: "ignored", reviewedBy: undefined, reviewedAt: undefined,
+        meetingId: undefined, coveredBy: copy._id,
+      });
+    }
+  });
+  const before = await recoveryState(h);
+  const { id, ...scope } = transferArgs(f);
+  const jobs = async () => (await recoveryState(h)).outgoingJobs
+    .filter(({ name }) => name === "calvana/transferRecovery:recover");
+  vi.stubEnv("CALVANA_TRANSFER_IMPORTS_DISABLED", "1");
+  await h.t.mutation(recovery.sweep, { ...scope, state: "pending" });
+  expect(await jobs()).toHaveLength(0);
+  vi.stubEnv("CALVANA_TRANSFER_IMPORTS_DISABLED", "0");
+  await h.t.mutation(recovery.sweep, { ...scope, state: "pending" });
+  expect(await jobs()).toHaveLength(1);
+  expect(id).toBe(receipt._id);
+  stubTransferProof({ events, terminal: current, tail: [] });
+  await h.t.action(recovery.recover, transferArgs(f));
+  const after = await recoveryState(h);
+  expect(after.meetings[0].assignedCloserId).toBe(destinationId);
+  expect(after.receipts.filter(r => r.baseline)).toEqual(before.receipts.filter(r => r.baseline));
+  expect(after.objects[0].reviewedThrough).toBeUndefined();
+});
+
+it("honors the imported transfer switch after the first recovered chain", async () => {
+  const f = await importedTransferFixture({ roundTrip: true });
+  const { h, current, events, transfers, destinationId } = f;
+  stubTransferProof({ events, terminal: current, tail: [] });
+  await h.t.action(recovery.recover, transferArgs(f));
+  const initial = await recoveryState(h);
+  expect(initial.objects[0].transferThrough).toBe(transfers[1].revision);
+
+  vi.setSystemTime(now + 10_000);
+  const terminal = { ...current, updated_at: iso(Date.now()), host: { id: additionalConsentHost.id, name: additionalConsentHost.name, email: additionalConsentHost.email } };
+  const next = bookingHistoryEvent(transfers[1].revision + 1, "booking.host_changed", terminal,
+    { host: current.host });
+  Object.assign(next.actor, { type: "member", member_id: additionalConsentHost.id });
+  await h.receive(next);
+  const before = await recoveryState(h);
+  const id = before.receipts.find(r => r.eventId === next.id)!._id;
+  const run = () => h.t.action(recovery.recover, { ...transferArgs(f), id });
+  vi.stubEnv("CALVANA_TRANSFER_IMPORTS_DISABLED", "1");
+  const fetch = stubTransferProof({ events: [...events, next], terminal, tail: [] });
+  await run();
+  expect(fetch).not.toHaveBeenCalled();
+  expectImportedTransferUnchanged(await recoveryState(h), before);
+  vi.stubEnv("CALVANA_TRANSFER_IMPORTS_DISABLED", "0");
+  await run();
+  const after = await recoveryState(h);
+  expect(after.meetings[0].assignedCloserId).toBe(destinationId);
+  expect(after.objects[0].transferThrough).toBe(next.revision);
+  expect(after.credits).toEqual(before.credits);
+  expect(after.deals).toEqual(before.deals);
+});
+
+it.each(["member", "staff", "changed duration", "wrong target", "unconfirmed", "wrong revision", "missing command", "other meeting"])(
+  "verifies an intervening live host change before the next imported transfer (%s)", async (origin) => {
+  const f = await importedTransferFixture();
+  const { h, current, events, transfers, original, destinationId } = f;
+  stubTransferProof({ events, terminal: current, tail: [] });
+  await h.t.action(recovery.recover, transferArgs(f));
+  const initial = await recoveryState(h);
+  expect(initial.objects[0].transferThrough).toBe(transfers[0].revision);
+
+  vi.setSystemTime(now + 10_000);
+  const inPool = { ...current, updated_at: iso(Date.now()), host: original.host };
+  const back = bookingHistoryEvent(transfers[0].revision + 1, "booking.host_changed", inPool, { host: current.host });
+  const keyId = "key_magnus";
+  if (origin === "member") {
+    Object.assign(back.actor, { type: "member", member_id: original.host.id });
+  } else {
+    Object.assign(back.actor, { type: "api_key", api_key_id: keyId });
+    await h.t.run(async ({ db }) => {
+      const conn = (await db.get("calvanaConnections", h.connectionId))!;
+      const calendars = conn.catalog.calendars.map(c => c.id === original.calendar.id &&
+        origin === "changed duration" ? { ...c, duration: 30 } : c);
+      await db.patch("calvanaConnections", h.connectionId, { keyId, catalog: { ...conn.catalog, calendars } });
+      if (origin === "missing command") return;
+      await db.insert("bookingCommands", {
+        tenantId: h.tenantId, userId: h.adminId, requestId: "staff-change", operation: "change_host",
+        providerBookingId: current.id, meetingId: initial.meetings[0]._id, state: "sending", provider: "calvana",
+        calendarId: original.calendar.id, hostId: original.host.id, expectedRevision: back.revision - 1,
+        start: Date.parse(original.start_at),
+        end: Date.parse(original.start_at) + calendars.find(c => c.id === original.calendar.id)!.duration * 60_000,
+        version: 1, generation: 1,
+        keyId, key: "fixture", fingerprint: "staff", createdAt: Date.now(), updatedAt: Date.now(),
+      });
+    });
+  }
+  stubHistoryCheck(inPool, events[0], [...events.slice(1), back]);
+  await h.receive(back);
+  const previous = (await h.state()).receipts.find(r => r.eventId === back.id)!;
+  await h.process(previous._id);
+  const live = await recoveryState(h);
+  expect(live.objects[0]).toMatchObject({ applied: back.revision, transferThrough: transfers[0].revision });
+  expect(live.meetings[0].assignedCloserId).toBe(h.closerId);
+  if (origin !== "member" && origin !== "missing command") {
+    expect(live.commands).toMatchObject([{ state: "sent", eventId: back.id }]);
+    const [command] = live.commands;
+    if (origin !== "staff" && origin !== "changed duration") await h.t.run(({ db }) => db.patch("bookingCommands", command._id,
+      origin === "wrong target" ? { hostId: current.host.id } :
+      origin === "unconfirmed" ? { state: "failed" } :
+      origin === "wrong revision" ? { expectedRevision: back.revision } : { meetingId: undefined }));
+  }
+
+  vi.setSystemTime(now + 20_000);
+  const terminal = { ...current, updated_at: iso(Date.now()) };
+  const next = bookingHistoryEvent(back.revision + 1, "booking.host_changed", terminal, { host: original.host });
+  Object.assign(next.actor, { type: "member", member_id: current.host.id });
+  await h.receive(next);
+  const before = await recoveryState(h);
+  const id = before.receipts.find(r => r.eventId === next.id)!._id;
+  const run = () => h.t.action(recovery.recover, { ...transferArgs(f), id });
+  stubTransferProof({ events: [...events, { ...back, id: "evt_other_leg" }, next], terminal, tail: [] });
+  await run();
+  expectImportedTransferUnchanged(await recoveryState(h), before);
+  vi.setSystemTime(now + 75_000);
+  stubTransferProof({ events: [...events, back, next], terminal, tail: [] });
+  await run();
+  const after = await recoveryState(h);
+  if (origin !== "member" && origin !== "staff" && origin !== "changed duration") {
+    expectImportedTransferUnchanged(after, before);
+    return;
+  }
+  expect(after.commands).toEqual(before.commands);
+  expect(after.meetings[0].assignedCloserId).toBe(destinationId);
+  expect(after.objects[0]).toMatchObject({ applied: next.revision, transferThrough: next.revision });
+  expect(after.credits).toEqual(before.credits);
+  expect(after.deals).toEqual(before.deals);
+});
