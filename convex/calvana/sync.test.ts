@@ -3731,7 +3731,7 @@ type SameTimeCancellation = {
   reason?: string;
 };
 
-async function originalInvitationFixture() {
+async function originalInvitationFixture(abandonment?: "held" | "intermediate") {
   const h = await fixture();
   const { tenantId } = h;
   const intake = await withInstagramForm(h);
@@ -3798,8 +3798,8 @@ async function originalInvitationFixture() {
       await recordProviderChange(ctx, tenant, h.adminId, "switch", { selected: "calvana" });
     });
 
-    const startedAt = iso(bookedAt - 60_000);
-    const completedAt = iso(bookedAt - 30_000);
+    const startedAt = iso(bookedAt - (abandonment ? 12 * 60_000 : 60_000));
+    const completedAt = iso(bookedAt - (abandonment === "intermediate" ? 11 * 60_000 : 30_000));
     const answers = [
       ...intake.answers.map((answer) => ({ ...answer, text: answer.value, truncated: false })),
       ...contactQuestions.map(({ id, text, type }) => {
@@ -3816,40 +3816,64 @@ async function originalInvitationFixture() {
       prospect, answers, form: remote.form, routed_calendar: remote.calendar, qualified: true,
       created_at: startedAt, completed_at: null, updated_at: startedAt,
     };
-    const completed = { ...started, status: "completed", completed_at: completedAt, updated_at: completedAt };
+    const completed = {
+      ...started, status: abandonment ? "partial" : "completed", completed_at: completedAt, updated_at: completedAt,
+    };
     const booked = { ...completed, status: "booked", booking_id: remote.id, updated_at: remote.booked_at };
     const ready = { ...remote, updated_at: iso(bookedAt + 1_000), conferencing: { provider: "zoom", status: "ready" } };
     const confirmedAt = iso(bookedAt + 2_000);
     const confirmed = { ...ready, updated_at: confirmedAt,
       confirmation: { confirmed: true, confirmed_at: confirmedAt, source: "email" } };
     const transferred = { ...confirmed, updated_at: iso(bookedAt + 3_000), host: { ...remote.host, id: "mem_new_host" } };
-    const hostChange = bookingHistoryEvent(8, "booking.host_changed", transferred, { host: confirmed.host });
-    const createForm = bookingHistoryEvent(1, "submission.created", started, null);
-    const createBooking = bookingHistoryEvent(3, "booking.created", remote, null);
+    const createForm = bookingHistoryEvent(abandonment ? 3 : 1, "submission.created", started, null);
+    const completeForm = bookingHistoryEvent(
+      abandonment === "held" ? 6 : createForm.revision + 1,
+      "submission.completed",
+      completed,
+      abandonment ? null : { status: started.status },
+    );
+    const abandonForm = {
+      ...event(5, "submission.abandoned",
+        abandonment === "held" ? { ...started, routed_calendar: null } : completed),
+      timestamp: iso(bookedAt - 6 * 60_000),
+      actor: { type: "system", reason: "abandoned", member_id: null, api_key_id: null, app: null },
+    };
+    // The first retained form delivery can be the abandonment itself.
+    const formEvents = [
+      abandonment === "held" ? abandonForm : createForm,
+      completeForm,
+      ...(abandonment === "intermediate" ? [abandonForm] : []),
+    ];
+    const createBooking = bookingHistoryEvent(abandonment ? 8 : 3, "booking.created", remote, null);
+    const bookedForm = bookingHistoryEvent(abandonment ? 7 : 4, "submission.booked", booked, { status: completed.status });
+    const hostChange = bookingHistoryEvent(abandonment ? 11 : 8, "booking.host_changed", transferred, { host: confirmed.host });
     const events = [
-      createForm, bookingHistoryEvent(2, "submission.completed", completed, { status: started.status }),
-      createBooking, bookingHistoryEvent(4, "submission.booked", booked, { status: completed.status }),
-      bookingHistoryEvent(5, "booking.updated", ready, { conferencing: remote.conferencing }, "conferencing"),
-      bookingHistoryEvent(6, "booking.confirmed", confirmed, { confirmation: ready.confirmation }),
+      ...formEvents, createBooking, bookedForm,
+      bookingHistoryEvent(abandonment ? 9 : 5, "booking.updated", ready, { conferencing: remote.conferencing }, "conferencing"),
+      bookingHistoryEvent(abandonment ? 10 : 6, "booking.confirmed", confirmed, { confirmation: ready.confirmation }),
       { ...hostChange, actor: { ...hostChange.actor, type: "member", member_id: transferred.host.id } },
     ];
 
     vi.setSystemTime(now);
     for (const delivery of events) {
       await h.receive(delivery);
-      if (delivery.revision <= 4) {
+      if (delivery.revision <= Math.max(createBooking.revision, bookedForm.revision)) {
         const receipt = (await h.state()).receipts.find((row) => row.eventId === delivery.id)!;
         await h.process(receipt._id);
       }
     }
 
     const state = await legacyCancellationState(h);
-    const [formReceipt, , bookingReceipt] = state.receipts;
+    const [formReceipt] = state.receipts;
+    const bookingReceipt = state.receipts[formEvents.length];
     const id = bookingReceipt._id;
     const formReceiptId = formReceipt._id;
+    const [firstForm, ...laterForms] = formEvents;
     expect(state.receipts).toMatchObject([
-      { eventId: createForm.id, type: "submission.created", state: "held", reason: "phone_match_new_email" },
-      { type: "submission.completed", state: "pending" },
+      { eventId: firstForm.id, type: firstForm.type, state: "held", reason: "phone_match_new_email" },
+      ...laterForms.map(({ id: eventId, type, timestamp }) => ({
+        eventId, type, occurredAt: Date.parse(timestamp), state: "pending",
+      })),
       { eventId: createBooking.id, type: "booking.created", state: "held", reason: "phone_match_new_email", fromLog: false },
       { type: "submission.booked", state: "pending" },
       { type: "booking.updated", state: "pending" },
@@ -3858,8 +3882,8 @@ async function originalInvitationFixture() {
     ]);
     expect(bookingReceipt.meetingId).toBeUndefined();
     expect(state.objects).toMatchObject([
-      { subjectId: remote.submission_id, applied: -1, observed: 4 },
-      { subjectId: remote.id, applied: -1, observed: 8 },
+      { subjectId: remote.submission_id, applied: -1, observed: bookedForm.revision },
+      { subjectId: remote.id, applied: -1, observed: hostChange.revision },
     ]);
 
     const [delivery] = state.deliveries;
@@ -3878,6 +3902,28 @@ async function originalInvitationFixture() {
     vi.setSystemTime(now);
   }
 }
+
+it.each(["held", "intermediate"] as const)(
+  "compares original invitations after %s abandonment without exposing form answers", async abandonment => {
+    const fetch = vi.fn(() => { throw new Error("Unexpected network request"); });
+    vi.stubGlobal("fetch", fetch);
+    const { h, id } = await originalInvitationFixture(abandonment);
+    const before = await legacyCancellationState(h);
+    const details = await h.admin.action(api.calvana.appointmentReview.details, { id });
+
+    expect(details.originalInvitations).toEqual({
+      status: "compared", name: "same", profileName: "different", email: "username", phone: "same",
+      phoneSource: "answer", resumed: true,
+    });
+    expect(details.contactEvidence).toEqual({
+      email: false, phone: false, instagram: false,
+      issues: expect.arrayContaining([expect.stringMatching(/earlier form.*phone/i), expect.stringMatching(/booked form.*waiting/i)]),
+    });
+    expect(details.instagram).toBeUndefined();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await legacyCancellationState(h)).toEqual(before);
+  }, 15_000,
+);
 
 it("compares original invitations for a phone-only hold with pending form and booking updates", async () => {
   const fetch = vi.fn(() => { throw new Error("Unexpected network request"); });
@@ -3909,27 +3955,87 @@ it("compares original invitations for a phone-only hold with pending form and bo
 }, 15_000);
 
 it.each([
-  ["a malformed route", "submission.completed", { routed_calendar: "cal_invalid" }],
-  ["a malformed earlier booking reference", "submission.created", { booking_id: 42 }],
-  ["a competing booking on the form", "submission.booked", { booking_id: "bkg_other" }],
-  ["another form contact", "submission.completed", { prospect: { id: "pro_other" } }],
-  ["a different slot on a host update", "booking.host_changed", { start_at: iso(now + 7 * day) }],
-  ["a different contact on a confirmation", "booking.confirmed", { prospect: { ...booking.prospect, phone: "+12025550197" } }],
-] as const)("keeps original invitations unavailable for %s", async (_, type, change) => {
-  const { h, id, events } = await originalInvitationFixture();
+  ["a malformed completion route", "submission.completed", { routed_calendar: "cal_invalid" }, "formRoute"],
+  ["a malformed earlier booking reference", "submission.created", { booking_id: 42 }, "formStatus"],
+  ["a competing booking on the form", "submission.booked", { booking_id: "bkg_other" }, "formStatus"],
+  ["another contact on form completion", "submission.completed", { prospect: { id: "pro_other" } }, "formContact"],
+  ["an abandoned form with an omitted booking reference", "submission.abandoned", { booking_id: undefined }, "formStatus"],
+  ["an abandoned form with a booking reference", "submission.abandoned", { booking_id: "bkg_other" }, "formStatus"],
+  ["an abandoned form with an omitted route", "submission.abandoned", { routed_calendar: undefined }, "formRoute"],
+  ["an abandoned form with a malformed route", "submission.abandoned", { routed_calendar: "cal_invalid" }, "formRoute"],
+  ["an abandoned form routed to another calendar", "submission.abandoned", { routed_calendar: { id: "cal_other" } }, "formRoute"],
+  ["an abandoned form with another contact", "submission.abandoned", { prospect: { id: "pro_other" } }, "formContact"],
+  ["an abandonment referring to another form", "submission.abandoned", { form: { id: "frm_other" } }, "formContact"],
+  ["an abandoned form with the wrong status", "submission.abandoned", { status: "completed" }, "formStatus"],
+  ["a different slot on a host update", "booking.host_changed", { start_at: iso(now + 7 * day) }, "slotChange"],
+  ["a different contact on a confirmation", "booking.confirmed",
+    { prospect: { ...booking.prospect, phone: "+12025550197" } }, "contactChange"],
+] as const)("keeps original invitations unavailable for %s", async (_, type, change, detail) => {
+  const { h, id, events } = await originalInvitationFixture("intermediate");
   const update = events.find(e => e.type === type)!;
   const row = (await h.state()).receipts.find(r => r.eventId === update.id)!;
   const altered = { ...update, data: { ...update.data, object: { ...update.data.object, ...change } } };
   const body = await seal((await h.connection())!, "event:" + row.eventId, JSON.stringify(altered));
   await h.t.run(({ db }) => db.patch("calvanaReceipts", row._id, { body }));
   const result = await h.admin.action(api.calvana.appointmentReview.details, { id });
-  expect(result.originalInvitations).toEqual({ status: "unavailable", reason: "calvana" });
+  expect(result.originalInvitations).toEqual({ status: "unavailable", reason: "calvana", detail });
   expect(result.instagram).toBeUndefined();
 });
 
-it.each(["pending contact", "spam", "marked", "form deleted", "missing last update", "wrong workspace",
-  "more than eight updates", "competing person", "competing form link"] as const)(
-  "keeps the existing appointment review usable without comparing original invitations for %s", async scenario => {
+it.each([
+  ["ties booking.created only", 0, 2_000],
+  ["follows booking.created only", 1_000, 2_000],
+  ["ties submission.booked only", -2_000, -2_000],
+  ["follows submission.booked only", -1_000, -2_000],
+] as const)("keeps original invitations unavailable when the signed abandonment time %s", async (_, abandonedDelta, bookedDelta) => {
+  const { h, id, remote, events } = await originalInvitationFixture("intermediate");
+  const conn = (await h.connection())!;
+  const { receipts } = await h.state();
+  for (const [type, delta] of [["submission.abandoned", abandonedDelta], ["submission.booked", bookedDelta]] as const) {
+    const update = events.find(e => e.type === type)!;
+    const row = receipts.find(r => r.eventId === update.id)!;
+    const occurredAt = Date.parse(remote.booked_at) + delta;
+    const altered = { ...update, timestamp: iso(occurredAt) };
+    const body = await seal(conn, "event:" + row.eventId, JSON.stringify(altered));
+    await h.t.run(({ db }) => db.patch("calvanaReceipts", row._id, { body, occurredAt }));
+  }
+  const result = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(result.originalInvitations).toEqual({ status: "unavailable", reason: "calvana", detail: "formOrder" });
+});
+
+it("keeps original invitations unavailable for two separately delivered abandonments", async () => {
+  const { h, id, events } = await originalInvitationFixture("intermediate");
+  const abandoned = events.find(e => e.type === "submission.abandoned")!;
+  const booked = events.find(e => e.type === "submission.booked")!;
+  const duplicate = { ...abandoned, id: "evt_duplicate_abandonment", revision: abandoned.revision + 1,
+    timestamp: iso(Date.parse(abandoned.timestamp) + 1_000) };
+  expect(duplicate.revision).toBeLessThan(booked.revision);
+  await h.receive(duplicate);
+  expect((await h.state()).receipts.find(row => row.eventId === duplicate.id)?.state).toBe("pending");
+  const result = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(result.originalInvitations).toEqual({ status: "unavailable", reason: "calvana", detail: "formOrder" });
+});
+
+it.each([
+  ["an unreadable abandonment", "submission.abandoned"],
+  ["an unknown form update", "submission.changed"],
+] as const)("keeps original invitations unavailable for %s", async (_, type) => {
+  const { h, id, events } = await originalInvitationFixture("intermediate");
+  const abandoned = events.find(e => e.type === "submission.abandoned")!;
+  const row = (await h.state()).receipts.find(r => r.eventId === abandoned.id)!;
+  const body = type === "submission.abandoned" ? "unreadable" :
+    await seal((await h.connection())!, "event:" + row.eventId, JSON.stringify({ ...abandoned, type }));
+  await h.t.run(({ db }) => db.patch("calvanaReceipts", row._id, { body, type }));
+  const result = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(result.originalInvitations).toEqual({ status: "unavailable", reason: "calvana", detail: "formUpdate" });
+});
+
+it.each([
+  ["pending contact", "projection"], ["spam", "projection"], ["marked", "projection"], ["form deleted", "projection"],
+  ["missing last update", "bookingHistory"], ["wrong workspace", "formUpdate"], ["more than eight updates", "limit"],
+  ["competing person", "candidate"], ["competing form link", "candidate"],
+] as const)(
+  "keeps the existing appointment review usable without comparing original invitations for %s", async (scenario, detail) => {
     const { h, id, remote, formReceiptId } = await originalInvitationFixture();
     const { objects, receipts, identifiers } = await h.state();
     const [form, original] = objects;
@@ -3955,7 +4061,9 @@ it.each(["pending contact", "spam", "marked", "form deleted", "missing last upda
       else await db.patch("calvanaObjects", form._id, scenario === "spam" ? { spam: true } : { deleted: true });
     });
     const details = await h.admin.action(api.calvana.appointmentReview.details, { id });
-    expect(details.originalInvitations?.status).toBe("unavailable");
+    expect(details.originalInvitations).toEqual({
+      status: "unavailable", reason: detail === "candidate" ? "candidate" : "calvana", detail,
+    });
     expect(details.contactEvidence).toMatchObject({ email: false, phone: false, instagram: false });
   },
 );
@@ -4033,17 +4141,17 @@ it.each([
   },
 );
 
-it.each(["deal metadata", "lead"] as const)(
+it.each(["deal metadata", "invalid metadata", "lead"] as const)(
   "original invitations are unavailable when the earlier meeting creation names another %s", async field => {
     const { h, id, call } = await originalInvitationFixture();
     const otherLead = await seedPerson(h, "other-original-invitation@example.org");
     await h.t.run(async ({ db }) => {
       const creation = await originalInvitationMeetingEvent(db, call);
       await db.patch("domainEvents", creation._id, field === "lead" ? { leadId: otherLead }
-        : { metadata: JSON.stringify({ opportunityId: otherLead }) });
+        : { metadata: field === "invalid metadata" ? "{" : JSON.stringify({ opportunityId: otherLead }) });
     });
     const details = await h.admin.action(api.calvana.appointmentReview.details, { id });
-    expect(details.originalInvitations?.status).toBe("unavailable");
+    expect(details.originalInvitations).toEqual({ status: "unavailable", reason: "calendly", detail: "event" });
   },
 );
 
