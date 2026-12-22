@@ -93,7 +93,13 @@ export function cutoffAt(ctx: Reader, conn: Connection, at: number) {
 export async function rosterAllowsOriginal(ctx: Reader, conn: Connection, calendarId: string, hostId: string, at: number) {
   const window = await rosterWindow(ctx, conn, calendarId, at);
   if (!window) return false;
-  if (!window.before && !window.after) return true;
+  if (!window.before && !window.after) {
+    // An interrupted first check has no adoption row. Its cutoff still
+    // survives a manual save, even when the original hosts return.
+    if (conn.approvedAt && at > conn.approvedAt) return true;
+    const cutoff = await cutoffAt(ctx, conn, at);
+    return !cutoff || cutoff.version < ((await setupAt(ctx, conn, at))?.version ?? 0);
+  }
   const [setup, cutoff] = await Promise.all([setupAt(ctx, conn, at), cutoffAt(ctx, conn, at)]);
   return !!setup && (!cutoff || cutoff.version < setup.version) &&
     setup.changedAt < at && setup.routes?.workspaceId === conn.workspaceId &&

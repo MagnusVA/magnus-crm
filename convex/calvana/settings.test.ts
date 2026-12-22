@@ -16,7 +16,7 @@ import { open } from "./api";
 import { readCatalog } from "./catalog";
 import { inspectCatalog } from "./connections";
 import { approvalReview, compareApproval } from "./approvalReview";
-import { approvedRoutes } from "./routeHistory";
+import { approvedRoutes, rosterAllowsOriginal } from "./routeHistory";
 import { inspectionStamp } from "./rosterRefresh";
 import type { BookingProvider, Mappings } from "./schema";
 
@@ -1006,7 +1006,7 @@ async function rosterInspectionFixture() {
   await f.admin.mutation(settings.select, { provider: "calvana", expectedVersion: version });
   const provider = remote.fetch.getMockImplementation()!;
   const state = {
-    hosts: ["mem_primary"], forms: 0, second: "same" as "same" | "changed" | "denied" | "interrupted",
+    hosts: ["mem_primary"], secondary: ["mem_secondary"], forms: 0, second: "same" as "same" | "changed" | "denied" | "interrupted",
     health: "operational", duration: 30,
   };
   remote.fetch.mockImplementation(async (input, init) => {
@@ -1024,7 +1024,7 @@ async function rosterInspectionFixture() {
     const data = ["primary", "secondary"].map((name) => ({
       id: `cal_${name}`, name, active: true, duration_minutes: state.duration,
       health: { state: name === "primary" ? state.health : "operational" },
-      hosts: (name === "primary" ? state.hosts : ["mem_secondary"]).map((id) => ({ member: { id }, cap: 1 })),
+      hosts: (name === "primary" ? state.hosts : state.secondary).map((id) => ({ member: { id }, cap: 1 })),
       host_assignment: "round_robin", form_id: remote.form.id,
       buffer_before_minutes: 5, buffer_after_minutes: 10, minimum_notice_minutes: 60, booking_window_days: 14,
     }));
@@ -1053,13 +1053,18 @@ it.each(["same", "changed", "interrupted"] as const)(
       if (getFunctionName(ref) === updateCatalogName) proof = (args[0] as { inspection?: unknown }).inspection;
       return runMutation(ref, ...args);
     });
-    expect(proof).toEqual({ version, stamp: await inspectionStamp(prior), forms: second });
+    const rosterPending = {
+      calendarIds: ["cal_primary"], previousCheckedAt: prior.checkedAt, observedAt: NOW + 2_000, attempts: 0,
+    };
+    expect(proof).toEqual({ version, stamp: await inspectionStamp({ ...prior, rosterPending }), forms: second });
     expect(state.forms).toBe(2);
     const current = (await f.connection())!;
     expect(current.catalog.forms[0].updatedAt).toBe(remote.form.updated_at);
     expect(remote.fetch.mock.calls.every(([, init]) => init.method === "GET")).toBe(true);
-    expect(await f.t.run(({ db }) => db.query("calvanaRosterChanges").take(1))).toEqual([]);
-    expect((await f.connection())?.approvedAt).toBeUndefined();
+    expect(await f.t.run(({ db }) => db.query("calvanaRosterChanges").take(1)))
+      .toHaveLength(second === "same" ? 1 : 0);
+    expect(current.approvedAt).toBe(second === "changed" ? undefined : prior.approvedAt);
+    expect(current.rosterPending?.calendarIds).toEqual(second === "interrupted" ? ["cal_primary"] : undefined);
   },
 );
 
@@ -1084,7 +1089,10 @@ it("surfaces a rejected read reservation during the second forms check", async (
     return runMutation(ref, ...args);
   })).rejects.toThrow("Reservation rejected");
   expect(state.forms).toBe(1);
-  expect(await f.connection()).toEqual(prior);
+  expect(await f.connection()).toMatchObject({
+    catalog: prior.catalog, checkedAt: prior.checkedAt, approvedAt: prior.approvedAt,
+    rosterPending: { calendarIds: ["cal_primary"] },
+  });
 });
 
 it("preserves an insufficient scope denial on the roster confirmation request", async () => {
@@ -1464,7 +1472,7 @@ it("requires a refresh started after the scope denial was observed, even when th
     checkedAt: NOW + 3_000, lastGoodCatalogAt: NOW + 2_000, error: "insufficient_scope", ...refreshCheckpoint,
   });
   // The timestamp alone cannot order another check begun in the same millisecond.
-  await f.admin.action(connections.refresh);
+  await expect(f.admin.action(connections.refresh)).rejects.toThrow("setup changed during the check");
   expect((await f.connection())?.error).toBe("insufficient_scope");
   vi.setSystemTime(NOW + 3_001);
   await f.admin.action(connections.refresh);
@@ -1995,4 +2003,721 @@ it("skips optional history before starting any query when transaction headroom i
       query.mockRestore();
     }
   });
+});
+
+it.each([false, true])("adopts an eligible host addition and reversal while paused is %s", async (paused) => {
+  const { f, prior, state } = await rosterInspectionFixture();
+  await f.activateCloser();
+  const initial = await f.status();
+  vi.setSystemTime(NOW + 1_500);
+  const version = await f.admin.mutation(settings.pause, { paused, expectedVersion: initial.version });
+  const otherConnectionId = await f.t.run(async ({ db }) => {
+    await db.patch("tenants", f.tenantId, { analyticsReports: ["scorecard"] });
+    const other = (await db.get("users", f.otherCloserId))!;
+    return db.insert("calvanaConnections", {
+      tenantId: other.tenantId, workspaceId: "wsp_other", generation: prior.generation,
+      name: "Other workspace", timezone: "UTC", key: "unused", secret: "unused",
+      endpointId: "whe_other", routeHash: "other-route",
+      connectedAt: prior.connectedAt, verifiedAt: prior.verifiedAt,
+      checkedAt: prior.checkedAt, catalog: prior.catalog,
+    });
+  });
+  const readSettings = () => f.t.run(async ({ db }) => ({
+    tenant: await db.get("tenants", f.tenantId),
+    audit: await db.query("bookingProviderChanges")
+      .withIndex("by_tenantId_and_changedAt", (q) => q.eq("tenantId", f.tenantId)).take(10),
+    otherConnection: await db.get("calvanaConnections", otherConnectionId),
+  }));
+  const rosterChanges = () => f.t.run(({ db }) => db.query("calvanaRosterChanges").take(3));
+  const before = await readSettings();
+  const approval = before.audit.find((row) => row.reason === "setup")!;
+  const original = ["mem_primary"];
+  const expanded = ["mem_primary", "mem_secondary"];
+  const observed = {
+    tenantId: f.tenantId, workspaceId: prior.workspaceId, generation: prior.generation,
+    calendarId: "cal_primary", setupId: approval._id, setupVersion: approval.version,
+  };
+
+  const check = async (checkedAt: number, hosts: string[], rosterAt = checkedAt) => {
+    state.hosts = hosts;
+    state.forms = 0;
+    vi.setSystemTime(checkedAt);
+    await f.admin.action(connections.refresh, {});
+    expect(state.forms).toBe(rosterAt === checkedAt ? 2 : 1);
+    const current = (await f.connection())!;
+    expect(current).toMatchObject({
+      _id: prior._id, workspaceId: prior.workspaceId, generation: prior.generation,
+      verifiedAt: prior.verifiedAt, approvedAt: prior.approvedAt, approvedBy: prior.approvedBy,
+      checkedAt, lastGoodCatalogAt: checkedAt, rosterAt, ...refreshCheckpoint,
+    });
+    expect(current.mappings).toEqual(prior.mappings);
+    expect(current.catalog.calendars.find((calendar) => calendar.id === "cal_primary")?.hosts).toEqual(hosts);
+    expect(current.catalog.calendars.find((calendar) => calendar.id === "cal_secondary"))
+      .toEqual(prior.catalog.calendars.find((calendar) => calendar.id === "cal_secondary"));
+    expect(await f.status()).toMatchObject({
+      selected: "calvana", paused, version,
+      calvana: { ready: true, rosterAt, approvedAt: prior.approvedAt },
+    });
+  };
+
+  const addedAt = NOW + 2_000;
+  const unchangedAt = NOW + 3_000;
+  const removedAt = NOW + 4_000;
+  await check(addedAt, expanded);
+  const afterAdd = await rosterChanges();
+  expect(afterAdd).toMatchObject([{
+    ...observed, previousHosts: original, hosts: expanded,
+    previousCheckedAt: prior.checkedAt, checkedAt: addedAt, acceptedAt: addedAt,
+  }]);
+
+  await check(unchangedAt, expanded, addedAt);
+  expect(await rosterChanges()).toEqual(afterAdd);
+
+  await check(removedAt, original);
+  const afterRemoval = await rosterChanges();
+  expect(afterRemoval).toMatchObject([afterAdd[0], {
+    ...observed, previousHosts: expanded, hosts: original,
+    previousCheckedAt: unchangedAt, checkedAt: removedAt, acceptedAt: removedAt,
+  }]);
+
+  await check(NOW + 5_000, original, removedAt);
+  expect(await rosterChanges()).toEqual(afterRemoval);
+  expect(await readSettings()).toEqual(before);
+});
+
+it.each(["pending closer", "simultaneous form edit"] as const)(
+  "requires manual approval for a roster change with a %s",
+  async (reason) => {
+    const { f, remote, prior } = await rosterInspectionFixture();
+    if (reason === "pending closer") {
+      await f.t.run(({ db }) => db.patch("users", f.pendingId, { invitationStatus: "pending" }));
+    } else {
+      await f.activateCloser();
+      remote.form.updated_at = new Date(NOW + 1_500).toISOString();
+    }
+    const { version } = await f.status();
+
+    await f.admin.action(connections.refresh, {});
+
+    const current = (await f.connection())!;
+    expect(current.approvedAt).toBeUndefined();
+    expect(current.rosterAt).toBeUndefined();
+    expect(current.mappings).toEqual(prior.mappings);
+    expect(current.catalog.calendars.find((calendar) => calendar.id === "cal_primary")?.hosts)
+      .toEqual(["mem_primary", "mem_secondary"]);
+    expect(current.catalog.forms[0].updatedAt).toBe(remote.form.updated_at);
+    expect(await f.status()).toMatchObject({
+      version,
+      calvana: {
+        ready: false,
+        approvalReview: { state: "compared", approvedAt: prior.approvedAt, cutoff: prior.checkedAt, mappings: "same" },
+      },
+    });
+    expect(await f.t.run(({ db }) => db.query("calvanaRosterChanges").take(1))).toEqual([]);
+  },
+);
+
+it("rejects roster refresh before provider reads after an admin loses access", async () => {
+  const { f, remote, prior } = await rosterInspectionFixture();
+  await f.activateCloser();
+  await f.t.run(({ db }) => db.patch("users", f.adminId, { role: "closer" }));
+
+  await expect(f.admin.action(connections.refresh, {})).rejects.toThrow("Insufficient permissions");
+
+  expect(remote.fetch).not.toHaveBeenCalled();
+  expect(await f.connection()).toEqual(prior);
+  expect(await f.t.run(({ db }) => db.query("calvanaRosterChanges").take(1))).toEqual([]);
+});
+
+type RosterCommand = Pick<Doc<"bookingCommands">, "operation" | "state" | "calendarId"> &
+  Partial<Pick<Doc<"bookingCommands">, "provider">>;
+
+async function seedRosterCommand(
+  f: Fixture,
+  prior: Doc<"calvanaConnections">,
+  { provider = "calvana", ...command }: RosterCommand,
+) {
+  const { version } = await f.status();
+  const now = Date.now();
+  return f.t.run(({ db }) => db.insert("bookingCommands", {
+    ...command,
+    tenantId: f.tenantId,
+    userId: f.closerId,
+    provider,
+    requestId: "roster-command-fixture",
+    key: "roster-command-key",
+    fingerprint: "roster-command-fingerprint",
+    version,
+    generation: prior.generation,
+    createdAt: now,
+    updatedAt: now,
+  }));
+}
+
+it.each([
+  ["create", "sending", "cal_primary"],
+  ["create", "uncertain", "cal_primary"],
+  ["reschedule", "sending", "cal_primary"],
+  ["reschedule", "uncertain", "cal_primary"],
+  ["change_host", "sending", "cal_primary"],
+  ["change_host", "uncertain", "cal_primary"],
+  ["create", "sending", undefined],
+  ["change_host", "uncertain", undefined],
+] as const)(
+  "defers a roster change while a Calvana %s is %s with calendar %s",
+  async (operation, state, calendarId) => {
+    const { f, prior } = await rosterInspectionFixture();
+    await f.activateCloser();
+    const id = await seedRosterCommand(f, prior, { operation, state, calendarId });
+
+    await f.admin.action(connections.refresh, {});
+
+    expect(await f.connection()).toMatchObject({
+      catalog: prior.catalog,
+      checkedAt: prior.checkedAt,
+      lastGoodCatalogAt: prior.lastGoodCatalogAt,
+      approvedAt: prior.approvedAt,
+      rosterPending: { calendarIds: ["cal_primary"], previousCheckedAt: prior.checkedAt },
+    });
+    expect(await f.t.run(({ db }) => db.query("calvanaRosterChanges").take(1))).toEqual([]);
+    expect(await f.t.run(({ db }) => db.get("bookingCommands", id))).toMatchObject({ state });
+  },
+);
+
+it.each([
+  { provider: "calvana", operation: "create", state: "sending", calendarId: "cal_secondary" },
+  { provider: "calvana", operation: "reschedule", state: "uncertain", calendarId: "cal_secondary" },
+  { provider: "calvana", operation: "create", state: "sent", calendarId: "cal_primary" },
+  { provider: "calvana", operation: "create", state: "failed", calendarId: "cal_primary" },
+  { provider: "calendly", operation: "create", state: "sending", calendarId: "cal_primary" },
+  { provider: "calvana", operation: "confirm", state: "sending", calendarId: "cal_primary" },
+  { provider: "calvana", operation: "cancel", state: "uncertain", calendarId: "cal_primary" },
+] as const)(
+  "adopts a roster change with a $provider $operation in $state on $calendarId",
+  async (command) => {
+    const { f, prior } = await rosterInspectionFixture();
+    await f.activateCloser();
+    await seedRosterCommand(f, prior, command);
+
+    await f.admin.action(connections.refresh, {});
+
+    const current = await f.connection();
+    expect(current).toMatchObject({
+      approvedAt: prior.approvedAt,
+      checkedAt: Date.now(),
+      lastGoodCatalogAt: Date.now(),
+    });
+    expect(current?.rosterPending).toBeUndefined();
+    expect(current?.catalog.calendars.find((c) => c.id === "cal_primary")?.hosts)
+      .toEqual(["mem_primary", "mem_secondary"]);
+    expect(await f.t.run(({ db }) => db.query("calvanaRosterChanges").take(2))).toMatchObject([
+      { calendarId: "cal_primary", previousHosts: ["mem_primary"], hosts: ["mem_primary", "mem_secondary"] },
+    ]);
+  },
+);
+
+it("records the roster gap when the original hosts return after an uncertain command settles", async () => {
+  const { f, prior, state } = await rosterInspectionFixture();
+  await f.activateCloser();
+  const id = await seedRosterCommand(f, prior, {
+    operation: "create", state: "uncertain", calendarId: "cal_primary",
+  });
+  await f.admin.action(connections.refresh, {});
+  expect((await f.connection())?.rosterPending?.calendarIds).toEqual(["cal_primary"]);
+
+  await f.t.mutation(internal.calvana.scheduling.finish, { id, state: "failed" });
+  state.hosts = ["mem_primary"];
+  state.forms = 0;
+  const checkedAt = Date.now() + 60_000;
+  vi.setSystemTime(checkedAt);
+  await f.admin.action(connections.refresh, {});
+
+  const current = await f.connection();
+  expect(current).toMatchObject({
+    approvedAt: prior.approvedAt,
+    checkedAt,
+    lastGoodCatalogAt: checkedAt,
+    rosterAt: checkedAt,
+  });
+  expect(current?.rosterPending).toBeUndefined();
+  expect(await f.t.run(({ db }) => db.query("calvanaRosterChanges").take(2))).toMatchObject([{
+    tenantId: f.tenantId,
+    workspaceId: prior.workspaceId,
+    calendarId: "cal_primary",
+    previousCheckedAt: prior.checkedAt,
+    checkedAt,
+    acceptedAt: checkedAt,
+    previousHosts: ["mem_primary"],
+    hosts: ["mem_primary"],
+  }]);
+});
+
+it.each(["checking", "degraded"])("waits for %s health and verifies only the current pending request", async (health) => {
+  const { f, prior, state, remote } = await rosterInspectionFixture();
+  state.health = health;
+  await f.admin.action(connections.refresh, {});
+  const pending = (await f.connection())!;
+  expect(pending).toMatchObject({
+    approvedAt: prior.approvedAt, checkedAt: prior.checkedAt, lastGoodCatalogAt: prior.lastGoodCatalogAt,
+    rosterPending: { calendarIds: ["cal_primary"], observedAt: NOW + 2_000, previousCheckedAt: prior.checkedAt, attempts: 1 },
+  });
+  expect(pending.rosterRecheckAt).toBeGreaterThan(Date.now());
+  const recheck = () => f.t.action(internal.calvana.connections.recheckRoster, {
+    tenantId: prior.tenantId, generation: prior.generation, due: pending.rosterRecheckAt!,
+  });
+  remote.fetch.mockClear();
+  await recheck();
+  expect(remote.fetch).not.toHaveBeenCalled();
+  state.forms = 0;
+  state.health = "operational";
+  vi.setSystemTime(pending.rosterRecheckAt!);
+  await recheck();
+  expect(state.forms).toBe(2);
+  const after = (await f.connection())!;
+  expect(after.approvedAt).toBe(prior.approvedAt);
+  expect(after.rosterAt).toBe(Date.now());
+  expect(after.rosterPending).toBeUndefined();
+  expect(after.rosterRecheckAt).toBeUndefined();
+  remote.fetch.mockClear();
+  await recheck();
+  expect(remote.fetch).not.toHaveBeenCalled();
+});
+
+it("bounds fast roster retries and never extends freshness while the new host is being checked", async () => {
+  const { f, prior, state } = await rosterInspectionFixture();
+  state.health = "checking";
+  for (let i = 0; i < 4; i++) {
+    state.forms = 0;
+    await f.admin.action(connections.refresh, {});
+    const pending = (await f.connection())!;
+    expect(pending.checkedAt).toBe(prior.checkedAt);
+    expect(pending.lastGoodCatalogAt).toBe(prior.lastGoodCatalogAt);
+    expect(pending.rosterPending?.calendarIds).toEqual(["cal_primary"]);
+    if (i >= 2) expect(pending.rosterRecheckAt).toBeUndefined();
+    vi.setSystemTime(Date.now() + 90_000);
+  }
+  vi.setSystemTime(prior.checkedAt + 20 * 60_000 + 1);
+  expect((await f.status()).calvana?.ready).toBe(false);
+  await f.admin.action(connections.refresh, {});
+  const expired = (await f.connection())!;
+  expect(expired.approvedAt).toBeUndefined();
+  expect(expired.rosterPending).toBeUndefined();
+});
+
+it.each(["setup", "earlier worker", "old observation", "version"] as const)(
+  "discards a stale roster result after a change to the %s and requests one fresh inspection",
+  async (reason) => {
+    const { f, prior, state } = await rosterInspectionFixture();
+    const inspection = runInspection(f, prior, (runMutation) => async (ref, ...args) => {
+      if (reason === "setup" && getFunctionName(ref) === getFunctionName(internal.calvana.connections.observeRoster))
+        await f.save();
+      if (getFunctionName(ref) === updateCatalogName) {
+        const input = args[0] as { inspection?: { version: number }; checkedAt: number };
+        if (reason === "earlier worker") delete input.inspection;
+        if (reason === "old observation") vi.setSystemTime(Date.now() + 65_000);
+        if (reason === "version") input.inspection!.version--;
+      }
+      return runMutation(ref, ...args);
+    });
+    await expect(inspection).rejects.toThrow("setup changed during the check");
+    const unchanged = (await f.connection())!;
+    expect(unchanged.approvedAt).toBe(reason === "setup" ? NOW + 2_000 : prior.approvedAt);
+    expect(unchanged.checkedAt).toBe(prior.checkedAt);
+    expect(unchanged.catalog).toEqual(prior.catalog);
+    expect(unchanged.rosterRecheckAt).toBeGreaterThan(Date.now());
+    expect(await f.t.run(({ db }) => db.query("calvanaRosterChanges").take(1))).toEqual([]);
+    state.forms = 0;
+    vi.setSystemTime(unchanged.rosterRecheckAt!);
+    await f.t.action(internal.calvana.connections.recheckRoster, {
+      tenantId: prior.tenantId, generation: prior.generation, due: unchanged.rosterRecheckAt!,
+    });
+    expect((await f.connection())?.rosterAt).toBe(Date.now());
+  },
+);
+
+it.each(["wrong workspace", "wrong owner", "missing routes", "wrong pool", "different mapping", "tie"] as const)(
+  "does not infer roster authority from setup history with %s",
+  async (fault) => {
+    const { f, prior } = await rosterInspectionFixture();
+    await f.t.run(async ({ db }) => {
+      const saved = (await db.query("bookingProviderChanges").withIndex("by_tenantId_and_reason_and_version", (q) =>
+        q.eq("tenantId", f.tenantId).eq("reason", "setup")).unique())!;
+      const routes = saved.routes!;
+      if (fault === "tie") {
+        const { _id, _creationTime, ...other } = saved;
+        expect(_id && _creationTime).toBeTruthy();
+        await db.insert("bookingProviderChanges", { ...other, version: other.version + 1 });
+      } else if (fault === "wrong owner") await db.patch("bookingProviderChanges", saved._id, { userId: f.closerId });
+      else if (fault === "different mapping") await db.patch("bookingProviderChanges", saved._id, {
+        mappings: { ...saved.mappings!, analytics: !saved.mappings!.analytics },
+      });
+      else await db.patch("bookingProviderChanges", saved._id, {
+        routes: fault === "missing routes" ? undefined : fault === "wrong workspace" ? { ...routes, workspaceId: "wsp_other" }
+          : { ...routes, calendars: routes.calendars.map((c) => ({ ...c, hosts: ["mem_another"] })) },
+      });
+    });
+    await f.admin.action(connections.refresh, {});
+    const manual = (await f.connection())!;
+    expect(manual.approvedAt).toBeUndefined();
+    expect(manual.rosterAt).toBeUndefined();
+    expect(manual.mappings).toEqual(prior.mappings);
+    expect(await f.t.run(({ db }) => db.query("calvanaRosterChanges").take(1))).toEqual([]);
+  },
+);
+
+it.each(["denial", "mixed edit", "rotation"] as const)(
+  "retains the last good cutoff on %s after a pending change reverses",
+  async (scenario) => {
+    const { f, prior, state, remote } = await rosterInspectionFixture();
+    state.health = "degraded";
+    await f.admin.action(connections.refresh, {});
+    const due = (await f.connection())!.rosterRecheckAt!;
+    expect(due).toBeGreaterThan(Date.now());
+    const bookedAt = Date.now() + 200;
+    state.forms = 0;
+    state.health = "operational";
+    state.hosts = ["mem_primary"];
+    vi.setSystemTime(NOW + 4_000);
+    if (scenario === "rotation") {
+      await f.connect(REPLACEMENT_KEY);
+      expect(await deliver(f.t, remote.endpoints[1])).toBe(204);
+    } else if (scenario === "denial") {
+      state.second = "denied";
+      await expect(f.admin.action(connections.refresh, {})).rejects.toThrow("insufficient_scope");
+      expect((await f.connection())?.error).toBe("insufficient_scope");
+      state.forms = 0;
+      state.second = "same";
+      vi.setSystemTime(NOW + 5_000);
+      await f.admin.action(connections.refresh, {});
+    } else {
+      remote.form.updated_at = new Date(NOW + 3_000).toISOString();
+      await f.admin.action(connections.refresh, {});
+    }
+    const expired = (await f.connection())!;
+    expect(expired.rosterPending).toBeUndefined();
+    expect(expired.rosterRecheckAt).toBeUndefined();
+    expect(expired.approvedAt).toBeUndefined();
+    expect((await f.status()).calvana?.approvalReview).toMatchObject({ cutoff: prior.checkedAt });
+    vi.setSystemTime(NOW + 6_000);
+    await f.save();
+    const current = (await f.connection())!;
+    const allows = (at: number) => f.t.run((ctx) => rosterAllowsOriginal(ctx, current, "cal_primary", "mem_primary", at));
+    expect(await allows(bookedAt)).toBe(false);
+    vi.setSystemTime(due);
+    expect(await allows(Date.now())).toBe(true);
+    remote.fetch.mockClear();
+    await f.t.action(internal.calvana.connections.recheckRoster, {
+      tenantId: prior.tenantId, generation: prior.generation, due,
+    });
+    expect(remote.fetch).not.toHaveBeenCalled();
+  },
+);
+
+it("keeps the approval cutoff when the confirmation read loses scope before the first deferral", async () => {
+  const { f, prior, state } = await rosterInspectionFixture();
+  state.second = "denied";
+  await expect(f.admin.action(connections.refresh, {})).rejects.toThrow("insufficient_scope");
+  expect((await f.connection())?.approvedAt).toBeUndefined();
+  state.second = "same";
+  state.forms = 0;
+  state.hosts = ["mem_primary"];
+  vi.setSystemTime(NOW + 4_000);
+  await f.admin.action(connections.refresh, {});
+  expect((await f.status()).calvana?.approvalReview).toMatchObject({ cutoff: prior.checkedAt });
+});
+
+it("records all changed calendars at commit and ignores a duplicate read from the old catalog", async () => {
+  const { f, prior, state } = await rosterInspectionFixture();
+  state.secondary = ["mem_primary"];
+  const checkedAt = Date.now();
+  const acceptedAt = checkedAt + 500;
+  await runInspection(f, prior, (runMutation) => async (ref, ...args) => {
+    if (getFunctionName(ref) !== updateCatalogName) return runMutation(ref, ...args);
+    vi.setSystemTime(acceptedAt);
+    const first = await runMutation(ref, ...args);
+    expect(await runMutation(ref, ...args)).toBe("stale");
+    return first;
+  });
+  const changes = await f.t.run(({ db }) => db.query("calvanaRosterChanges").take(3));
+  const expected = { previousCheckedAt: prior.checkedAt, checkedAt, acceptedAt };
+  expect(changes).toMatchObject([
+    { ...expected, calendarId: "cal_primary", hosts: ["mem_primary", "mem_secondary"] },
+    { ...expected, calendarId: "cal_secondary", hosts: ["mem_primary"] },
+  ]);
+  expect(await f.connection()).toMatchObject({ rosterAt: acceptedAt, checkedAt, approvedAt: prior.approvedAt });
+});
+
+it("prevents an overlapping poll from losing an observed roster reversal during form confirmation", async () => {
+  const { f, prior, remote, state } = await rosterInspectionFixture();
+  const provider = remote.fetch.getMockImplementation()!;
+  const waiting = deferred<void>();
+  const resume = deferred<void>();
+  remote.fetch.mockImplementation(async (input, init) => {
+    if (new URL(input).pathname === "/v1/forms" && state.forms === 1 && state.hosts.length === 2) {
+      waiting.resolve();
+      await resume.promise;
+    }
+    return provider(input, init);
+  });
+  const first = f.admin.action(connections.refresh, {});
+  try {
+    await waiting.promise;
+    const checking = (await f.connection())!;
+    expect(checking.rosterPending?.calendarIds).toEqual(["cal_primary"]);
+    expect(await f.t.run((ctx) => rosterAllowsOriginal(ctx, checking, "cal_primary", "mem_primary", Date.now())))
+      .toBe(false);
+    state.hosts = ["mem_primary"];
+    vi.setSystemTime(NOW + 3_000);
+    await expect(f.admin.action(connections.refresh, {})).rejects.toThrow("already checking");
+    expect((await f.connection())?.checkedAt).toBe(prior.checkedAt);
+  } finally {
+    resume.resolve();
+    await first;
+  }
+  vi.setSystemTime(NOW + 4_000);
+  state.forms = 0;
+  await f.admin.action(connections.refresh, {});
+  expect((await f.connection())?.approvedAt).toBe(prior.approvedAt);
+  expect(await f.t.run(({ db }) => db.query("calvanaRosterChanges").take(3))).toMatchObject([
+    { previousCheckedAt: prior.checkedAt, checkedAt: NOW + 2_000, acceptedAt: NOW + 3_000,
+      hosts: ["mem_primary", "mem_secondary"] },
+    { previousCheckedAt: NOW + 2_000, checkedAt: NOW + 4_000, hosts: ["mem_primary"] },
+  ]);
+});
+
+it.each(["prospects", "workspace", "webhook_endpoints"] as const)(
+  "keeps observed roster evidence across an interrupted %s probe and a reversal", async (endpoint) => {
+    const { f, prior, remote, state } = await rosterInspectionFixture();
+    const provider = remote.fetch.getMockImplementation()!;
+    remote.fetch.mockImplementation(async (input, init) =>
+      new URL(input).pathname.startsWith("/v1/" + endpoint) ? Response.json({}, { status: 503 }) : provider(input, init));
+    await expect(f.admin.action(connections.refresh, {})).rejects.toThrow();
+    expect(await f.connection()).toMatchObject({
+      checkedAt: prior.checkedAt, lastGoodCatalogAt: prior.checkedAt, approvedAt: prior.approvedAt,
+      rosterPending: { calendarIds: ["cal_primary"], previousCheckedAt: prior.checkedAt },
+    });
+    remote.fetch.mockImplementation(provider);
+    state.forms = 0;
+    state.hosts = ["mem_primary"];
+    vi.setSystemTime(NOW + 5_000);
+    await f.admin.action(connections.refresh, {});
+    expect(await f.t.run(({ db }) => db.query("calvanaRosterChanges").take(2))).toMatchObject([{
+      previousCheckedAt: prior.checkedAt, checkedAt: NOW + 5_000,
+      previousHosts: ["mem_primary"], hosts: ["mem_primary"],
+    }]);
+  },
+);
+
+it("ignores more than a hundred unrelated uncertain commands without losing an affected command", async () => {
+  const { f, prior, state } = await rosterInspectionFixture();
+  const first = await seedRosterCommand(f, prior, { operation: "change_host", state: "uncertain", calendarId: "cal_secondary" });
+  await f.t.run(async ({ db }) => {
+    const sample = (await db.get("bookingCommands", first))!;
+    for (let i = 0; i < 101; i++) {
+      const { tenantId, userId, generation, version, provider, operation, state, createdAt, updatedAt } = sample;
+      await db.insert("bookingCommands", {
+        tenantId, userId, generation, version, provider, operation, state, createdAt, updatedAt, calendarId: "cal_secondary",
+        requestId: "other-" + i, key: "other-" + i, fingerprint: "other-" + i,
+      });
+    }
+  });
+  await f.admin.action(connections.refresh, {});
+  expect((await f.connection())?.rosterAt).toBe(Date.now());
+  await seedRosterCommand(f, prior, { operation: "reschedule", state: "uncertain", calendarId: "cal_primary" });
+  state.forms = 0;
+  state.hosts = ["mem_primary"];
+  vi.setSystemTime(NOW + 3_000);
+  await f.admin.action(connections.refresh, {});
+  expect((await f.connection())?.rosterPending?.calendarIds).toEqual(["cal_primary"]);
+});
+
+it("bounds stale inspections and the follow-up requests they can schedule", async () => {
+  const { f, prior, state } = await rosterInspectionFixture();
+  for (let i = 0; i < 4; i++) {
+    state.forms = 0;
+    const before = (await f.connection())!;
+    await expect(runInspection(f, before, (runMutation) => async (ref, ...args) => {
+      if (getFunctionName(ref) === updateCatalogName) vi.setSystemTime(Date.now() + 65_000);
+      return runMutation(ref, ...args);
+    })).rejects.toThrow("setup changed during the check");
+    const current = (await f.connection())!;
+    expect(current.approvedAt).toBe(prior.approvedAt);
+    expect(current.checkedAt).toBe(prior.checkedAt);
+    expect(current.lastGoodCatalogAt).toBe(prior.lastGoodCatalogAt);
+    if (i > 1) expect(current.rosterRecheckAt).toBeUndefined();
+    else expect(current.rosterRecheckAt).toBeGreaterThan(Date.now());
+    vi.setSystemTime(Date.now() + 1_000);
+  }
+  const checks = await f.t.run(async ({ db }) => (await db.system.query("_scheduled_functions").take(50))
+    .filter((job) => job.name === "calvana/connections:recheckRoster"));
+  expect(checks).toHaveLength(2);
+  state.forms = 0;
+  vi.setSystemTime(prior.checkedAt + 11 * 60_000);
+  await f.t.action(internal.calvana.connections.refreshScheduled, { tenantId: f.tenantId });
+  expect((await f.connection())?.rosterAt).toBe(Date.now());
+});
+
+it.each(["transient with a form edit", "scope denial"] as const)(
+  "preserves observed membership when an independent probe returns a %s", async (scenario) => {
+    const { f, prior, remote, state } = await rosterInspectionFixture();
+    const provider = remote.fetch.getMockImplementation()!;
+    const original = remote.form.updated_at;
+    const denied = scenario === "scope denial";
+    if (!denied) remote.form.updated_at = new Date(NOW + 1_500).toISOString();
+    remote.fetch.mockImplementation(async (input, init) => {
+      if (new URL(input).pathname !== "/v1/prospects") return provider(input, init);
+      await setImmediate();
+      return denied ? Response.json({ code: "insufficient_scope", status: 403, detail: "Missing scope" },
+        { status: 403, headers: { "Content-Type": "application/problem+json" } }) : Response.json({}, { status: 503 });
+    });
+    await expect(f.admin.action(connections.refresh, {})).rejects.toThrow();
+    const last = (await f.connection())!;
+    if (denied) {
+      expect(last.error).toBe("insufficient_scope");
+      expect(last.approvedAt).toBeUndefined();
+    } else {
+      expect(last.rosterPending?.calendarIds).toEqual(["cal_primary"]);
+      expect(last.checkedAt).toBe(prior.checkedAt);
+    }
+    state.hosts = ["mem_primary"];
+    state.forms = 0;
+    remote.form.updated_at = original;
+    remote.fetch.mockImplementation(provider);
+    vi.setSystemTime(NOW + 5_000);
+    await f.admin.action(connections.refresh, {});
+    expect((await f.status()).calvana?.approvalReview).toMatchObject({ cutoff: prior.checkedAt });
+    expect(await f.t.run(({ db }) => db.query("calvanaRosterChanges").take(1))).toEqual([]);
+  },
+);
+
+it.each(["members denied", "members interrupted", "members interrupted with form edit", "calendar paging interrupted"] as const)(
+  "retains changed hosts on a partial catalog when %s", async (failure) => {
+    const { f, prior, state, remote } = await rosterInspectionFixture();
+    const original = remote.form.updated_at;
+    const revoked = failure === "members denied";
+    const edited = failure === "members interrupted with form edit";
+    if (edited) remote.form.updated_at = new Date(NOW + 1_500).toISOString();
+    const provider = remote.fetch.getMockImplementation()!;
+    remote.fetch.mockImplementation(async (input, init) => {
+      const url = new URL(input);
+      if (failure === "calendar paging interrupted" && url.pathname === "/v1/calendars") {
+        if (url.searchParams.get("cursor")) return Response.json({}, { status: 503 });
+        const page = await (await provider(input, init)).json();
+        return Response.json({ ...page, has_more: true, next_cursor: "more-calendars" });
+      }
+      if (failure.startsWith("members") && url.pathname === "/v1/members") {
+        await setImmediate();
+        return revoked ? Response.json({ code: "insufficient_scope", status: 403, detail: "Missing scope" },
+          { status: 403, headers: { "Content-Type": "application/problem+json" } }) : Response.json({}, { status: 503 });
+      }
+      return provider(input, init);
+    });
+    await expect(f.admin.action(connections.refresh, {})).rejects.toThrow();
+    const incomplete = (await f.connection())!;
+    expect(incomplete.catalog).toEqual(prior.catalog);
+    if (revoked) {
+      expect(incomplete.error).toBe("insufficient_scope");
+      expect(incomplete.approvedAt).toBeUndefined();
+    } else {
+      expect(incomplete.rosterPending?.calendarIds).toEqual(["cal_primary"]);
+      expect(incomplete.checkedAt).toBe(prior.checkedAt);
+    }
+    state.forms = 0;
+    state.hosts = ["mem_primary"];
+    remote.form.updated_at = original;
+    remote.fetch.mockImplementation(provider);
+    vi.setSystemTime(NOW + 4_000);
+    await f.admin.action(connections.refresh, {});
+    if (revoked || edited) {
+      expect((await f.status()).calvana?.approvalReview).toMatchObject({ cutoff: prior.checkedAt });
+    } else {
+      expect((await f.connection())?.rosterAt).toBe(Date.now());
+      expect(await f.t.run(({ db }) => db.query("calvanaRosterChanges").take(2))).toMatchObject([{
+        previousCheckedAt: prior.checkedAt, checkedAt: NOW + 4_000,
+        hosts: ["mem_primary"], previousHosts: ["mem_primary"],
+      }]);
+    }
+  },
+);
+
+it("refuses to publish an observation that raced a switch to Calendly", async () => {
+  const { f, prior } = await rosterInspectionFixture();
+  const check = runInspection(f, prior, (runMutation) => async (ref, ...args) => {
+    if (getFunctionName(ref) === updateCatalogName) {
+      await f.t.run(async ({ db }) => {
+        const tenant = (await db.get("tenants", f.tenantId))!;
+        await db.patch("tenants", f.tenantId, {
+          bookingProvider: "calendly", bookingProviderVersion: tenant.bookingProviderVersion! + 1,
+        });
+      });
+    }
+    return runMutation(ref, ...args);
+  });
+  await expect(check).rejects.toThrow("setup changed during the check");
+  const after = (await f.connection())!;
+  expect(after).toMatchObject({ checkedAt: prior.checkedAt, approvedAt: prior.approvedAt, catalog: prior.catalog });
+  expect(after.rosterAt).toBeUndefined();
+  expect((await f.status()).selected).toBe("calendly");
+});
+
+it.each([false, true])("discards a refresh started under Calendly when Calvana becomes selected, expired = %s", async (expired) => {
+  const { f, prior, state } = await rosterInspectionFixture();
+  await f.t.run(async ({ db }) => {
+    const tenant = (await db.get("tenants", f.tenantId))!;
+    await db.patch("tenants", f.tenantId, {
+      bookingProvider: "calendly", bookingProviderVersion: tenant.bookingProviderVersion! + 1,
+    });
+  });
+  if (!expired) state.hosts = ["mem_primary"];
+  const { version } = await f.status();
+  const check = runInspection(f, prior, (runMutation) => async (ref, ...args) => {
+    if (getFunctionName(ref) === updateCatalogName) {
+      await f.admin.mutation(settings.select, { provider: "calvana", expectedVersion: version });
+      if (expired) vi.setSystemTime(NOW + 21 * 60_000);
+    }
+    return runMutation(ref, ...args);
+  });
+  await expect(check).rejects.toThrow("setup changed during the check");
+  const after = (await f.connection())!;
+  expect(after).toMatchObject({
+    checkedAt: prior.checkedAt, lastGoodCatalogAt: prior.lastGoodCatalogAt,
+    approvedAt: prior.approvedAt, catalog: prior.catalog,
+  });
+  expect(after.rosterAt).toBeUndefined();
+  expect((await f.status()).selected).toBe("calvana");
+});
+
+it("retains both observed calendars when a pending refresh races a provider switch", async () => {
+  const { f, prior, state } = await rosterInspectionFixture();
+  state.health = "checking";
+  await f.admin.action(connections.refresh, {});
+  expect((await f.connection())?.rosterPending?.calendarIds).toEqual(["cal_primary"]);
+
+  await f.t.run(async ({ db }) => {
+    const tenant = (await db.get("tenants", f.tenantId))!;
+    await db.patch("tenants", f.tenantId, {
+      bookingProvider: "calendly", bookingProviderVersion: tenant.bookingProviderVersion! + 1,
+    });
+  });
+  const { version } = await f.status();
+  state.forms = 0;
+  state.hosts = ["mem_primary"];
+  state.secondary = ["mem_primary", "mem_secondary"];
+  state.health = "operational";
+  vi.setSystemTime(NOW + 4_000);
+  const check = runInspection(f, (await f.connection())!, (runMutation) => async (ref, ...args) => {
+    if (getFunctionName(ref) === updateCatalogName)
+      await f.admin.mutation(settings.select, { provider: "calvana", expectedVersion: version });
+    return runMutation(ref, ...args);
+  });
+  await expect(check).rejects.toThrow("setup changed during the check");
+  expect((await f.connection())?.rosterPending?.calendarIds).toEqual(["cal_primary", "cal_secondary"]);
+
+  state.forms = 0;
+  state.secondary = ["mem_secondary"];
+  vi.setSystemTime(NOW + 6_000);
+  await f.admin.action(connections.refresh, {});
+  const changes = await f.t.run(({ db }) => db.query("calvanaRosterChanges").take(3));
+  expect(changes.map((row) => row.calendarId).sort()).toEqual(["cal_primary", "cal_secondary"]);
+  expect(changes.every((row) => row.previousCheckedAt === prior.checkedAt)).toBe(true);
 });

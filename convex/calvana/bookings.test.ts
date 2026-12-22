@@ -4051,9 +4051,12 @@ it("rechecks the live roster and saved proposal when opening an Inbox appointmen
 });
 
 it.each([
-  { scenario: "during a known roster gap", beforeInspection: false },
-  { scenario: "before inspection with a mapped host absent from a shared calendar", beforeInspection: true },
-])("holds a signed booking $scenario and releases the next booking for the same email", async ({ beforeInspection }) => {
+  { scenario: "during a known roster gap", beforeInspection: false, assignment: "round_robin" },
+  ...["round_robin", "priority", "capacity_weighted"].map((assignment) => ({
+    scenario: "before inspection with a mapped host absent from a " + assignment + " calendar",
+    beforeInspection: true, assignment,
+  })),
+])("holds a signed booking $scenario and releases the next booking for the same email", async ({ beforeInspection, assignment }) => {
   const { h, approval, at, accept, save, spareId } = await rosterHistoryFixture(!beforeInspection);
   const rosterAt = at(5_000);
   const newHost = { id: "mem_kai", name: "Kai" };
@@ -4074,7 +4077,7 @@ it.each([
           }],
           calendars: conn.catalog.calendars.map((calendar) => calendar.id === booking.calendar.id
             ? { ...calendar, health: "operational", policy: {
-              assignment: "round_robin", formId: null, bufferBefore: 0, bufferAfter: 0,
+              assignment, formId: null, bufferBefore: 0, bufferAfter: 0,
               minimumNotice: 0, windowDays: 30, capacities: [1, 1],
             } }
             : calendar),
@@ -4151,6 +4154,17 @@ it.each([
   expect(await h.state()).toEqual(released);
   expect(await alerts()).toHaveLength(0);
 
+  await h.t.run(async ({ db }) => {
+    const conn = (await db.get("calvanaConnections", h.connectionId))!;
+    const checks = (await db.system.query("_scheduled_functions").take(50))
+      .filter((job) => job.name === "calvana/connections:recheckRoster");
+    expect(checks).toHaveLength(beforeInspection ? 1 : 0);
+    if (beforeInspection) {
+      expect(conn.rosterRecheckAt).toBeGreaterThan(Date.now());
+      // A normal inspection can win the race with the scheduled recheck.
+      await db.patch("calvanaConnections", conn._id, { rosterRecheckAt: undefined });
+    }
+  });
   await h.t.finishAllScheduledFunctions(vi.runAllTimers);
   const applied = await h.state();
   expect(applied.receipts).toEqual([held, expect.objectContaining({ _id: later._id, state: "applied" })]);

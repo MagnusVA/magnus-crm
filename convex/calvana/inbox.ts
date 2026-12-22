@@ -29,6 +29,7 @@ import { inspectBookingIdentity } from "../leads/identityResolution";
 import { bookingInputs, CHANGED_ROUTE, LATE_BOOKING, latestProspectMeeting, OUTSIDE_BOOKING_WINDOW } from "./bookings";
 import { outsideInitialWindow } from "./routeHistory";
 import { uncertainRoster, waitingForRoster } from "./rosterHistory";
+import { requestRosterCheck } from "./rosterAdoption";
 import {
   earlierBookingWaiting,
   releaseNextHeldBooking,
@@ -655,6 +656,10 @@ export const commit = internalMutation({
         const historical = rosterReview || reason === OUTSIDE_BOOKING_WINDOW || reason === LATE_BOOKING || reason === CHANGED_ROUTE;
         if (historical && event.kind === "booking") {
           const b = event.booking;
+          if (rosterReview && b.bookedAt && b.bookedAt >= conn.checkedAt && b.host &&
+              conn.catalog.calendars.some((c) => c.id === b.calendar?.id && !c.hosts.includes(b.host!.id))) {
+            await requestRosterCheck(ctx, conn);
+          }
           const mapped = conn.mappings?.calendars.find((c) => c.calendarId === b.calendar?.id);
           const program = mapped?.programId && (await ctx.db.get("tenantPrograms", mapped.programId));
           const closerId = conn.mappings?.hosts.find((h) => h.memberId === b.host?.id)?.userId;

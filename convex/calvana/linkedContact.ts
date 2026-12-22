@@ -174,10 +174,8 @@ export async function contactEvidence(ctx: QueryCtx, conn: Connection, state: Li
       !window || ((window.before || window.after) && b.calendar.id !== m.calvanaCalendarId) ||
       !effectiveHosts(setup, m.calvanaCalendarId, window.before)?.includes(b.host.id))
     return checkForm;
-  if (window.before || window.after) {
-    const cutoff = await cutoffAt(ctx, conn, baselineAt);
-    if (cutoff && cutoff.version >= setup.version) return checkForm;
-  }
+  const cutoff = await cutoffAt(ctx, conn, baselineAt);
+  if (cutoff && cutoff.version >= setup.version) return checkForm;
   const raw = b.prospect?.email;
   const email = raw && normalizeEmail(raw);
   const phone = b.prospect?.phone && normalizePhone(b.prospect.phone);

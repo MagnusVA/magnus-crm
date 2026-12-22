@@ -21,7 +21,7 @@ import {
   resolveAttributionForTenant,
 } from "../lib/attribution/resolveAttribution";
 import { insertOpportunityAggregate } from "../reporting/writeHooks";
-import { approved, roster, routeIssue } from "./catalog";
+import { approved, roster, routeIssue, supportedAssignment } from "./catalog";
 import { rosterWindow, uncertainRoster } from "./rosterHistory";
 import { matchesReturnProgram, returnForm } from "./links";
 import { rosterAllowsOriginal, routeStillMatches } from "./routeHistory";
@@ -353,7 +353,7 @@ async function possibleHostAddition(
   const setup = conn.mappings;
   const cal = conn.catalog.calendars.find((c) => c.id === calendarId);
   if (!setup || !cal?.active || cal.hosts.includes(hostId) || !approved(conn) ||
-      cal.policy?.assignment !== "round_robin") return false;
+      !supportedAssignment(cal.policy?.assignment)) return false;
   const members = conn.catalog.members.filter((m) => m.id === hostId);
   const assignments = setup.hosts.filter((h) => h.memberId === hostId);
   if (members.length !== 1 || !members[0].active || !members[0].takesCalls || !members[0].pickable ||
