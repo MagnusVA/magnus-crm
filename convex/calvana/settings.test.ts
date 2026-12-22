@@ -2,6 +2,7 @@ import { registerComponents } from "../../tests/bookingHarness";
 import { createHmac } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import { getFunctionName } from "convex/server";
+import { ConvexError } from "convex/values";
 import { convexTest } from "convex-test";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api, internal } from "../_generated/api";
@@ -16,6 +17,7 @@ import { readCatalog } from "./catalog";
 import { inspectCatalog } from "./connections";
 import { approvalReview, compareApproval } from "./approvalReview";
 import { approvedRoutes } from "./routeHistory";
+import { inspectionStamp } from "./rosterRefresh";
 import type { BookingProvider, Mappings } from "./schema";
 
 const NOW = Date.parse("2026-12-11T12:00:00Z");
@@ -998,14 +1000,134 @@ async function refreshFixture() {
   return { f, remote, conn: { ...conn, ...refreshCheckpoint } };
 }
 
+async function rosterInspectionFixture() {
+  const { f, remote } = await refreshFixture();
+  const { version } = await f.status();
+  await f.admin.mutation(settings.select, { provider: "calvana", expectedVersion: version });
+  const provider = remote.fetch.getMockImplementation()!;
+  const state = {
+    hosts: ["mem_primary"], forms: 0, second: "same" as "same" | "changed" | "denied" | "interrupted",
+    health: "operational", duration: 30,
+  };
+  remote.fetch.mockImplementation(async (input, init) => {
+    const path = new URL(input).pathname;
+    if (path === "/v1/forms" && ++state.forms === 2) {
+      if (state.second === "denied") return Response.json(
+        { code: "insufficient_scope", status: 403, detail: "Missing scope" },
+        { status: 403, headers: { "Content-Type": "application/problem+json" } },
+      );
+      if (state.second === "interrupted") return Response.json({}, { status: 503 });
+      if (state.second === "changed") remote.form.updated_at = new Date(NOW + 1_500).toISOString();
+    }
+    if (path !== "/v1/calendars") return provider(input, init);
+    expect(init.method).toBe("GET");
+    const data = ["primary", "secondary"].map((name) => ({
+      id: `cal_${name}`, name, active: true, duration_minutes: state.duration,
+      health: { state: name === "primary" ? state.health : "operational" },
+      hosts: (name === "primary" ? state.hosts : ["mem_secondary"]).map((id) => ({ member: { id }, cap: 1 })),
+      host_assignment: "round_robin", form_id: remote.form.id,
+      buffer_before_minutes: 5, buffer_after_minutes: 10, minimum_notice_minutes: 60, booking_window_days: 14,
+    }));
+    return Response.json({ data, has_more: false, next_cursor: null });
+  });
+  // An unchanged refresh supplies policy evidence to a legacy installation.
+  await f.admin.action(connections.refresh, {});
+  expect(state.forms).toBe(1);
+  const prior = (await f.connection())!;
+  expect(prior.approvedAt).toBe(NOW);
+  state.forms = 0;
+  state.hosts.push("mem_secondary");
+  vi.setSystemTime(NOW + 2_000);
+  remote.fetch.mockClear();
+  return { f, remote, prior, state };
+}
+
+it.each(["same", "changed", "interrupted"] as const)(
+  "confirms mapped forms after a potential roster update when the second read is %s",
+  async (second) => {
+    const { f, remote, prior, state } = await rosterInspectionFixture();
+    state.second = second;
+    const { version } = await f.status();
+    let proof: unknown;
+    await runInspection(f, prior, (runMutation) => async (ref, ...args) => {
+      if (getFunctionName(ref) === updateCatalogName) proof = (args[0] as { inspection?: unknown }).inspection;
+      return runMutation(ref, ...args);
+    });
+    expect(proof).toEqual({ version, stamp: await inspectionStamp(prior), forms: second });
+    expect(state.forms).toBe(2);
+    const current = (await f.connection())!;
+    expect(current.catalog.forms[0].updatedAt).toBe(remote.form.updated_at);
+    expect(remote.fetch.mock.calls.every(([, init]) => init.method === "GET")).toBe(true);
+    expect(await f.t.run(({ db }) => db.query("calvanaRosterChanges").take(1))).toEqual([]);
+    expect((await f.connection())?.approvedAt).toBeUndefined();
+  },
+);
+
+it("reads the approval and provider version together for both kinds of inspection", async () => {
+  const { f, prior } = await rosterInspectionFixture();
+  const { version } = await f.status();
+  const admin = await f.admin.query(internal.calvana.connections.admin, {});
+  const scheduled = await f.t.query(internal.calvana.connections.inspectionSource, { tenantId: f.tenantId });
+  await f.save();
+  expect((await f.status()).version).toBe(version + 1);
+  expect(admin).toMatchObject({ current: prior, version });
+  expect(scheduled).toEqual({ current: prior, version });
+  expect(await f.t.query(internal.calvana.connections.inspectionSource, { tenantId: f.tenantId }))
+    .toMatchObject({ current: { approvedAt: NOW + 2_000 }, version: version + 1 });
+});
+
+it("surfaces a rejected read reservation during the second forms check", async () => {
+  const { f, prior, state } = await rosterInspectionFixture();
+  let reservations = 0;
+  await expect(runInspection(f, prior, (runMutation) => async (ref, ...args) => {
+    if (getFunctionName(ref) === reserveName && ++reservations === 9) throw new ConvexError("Reservation rejected");
+    return runMutation(ref, ...args);
+  })).rejects.toThrow("Reservation rejected");
+  expect(state.forms).toBe(1);
+  expect(await f.connection()).toEqual(prior);
+});
+
+it("preserves an insufficient scope denial on the roster confirmation request", async () => {
+  const { f, state } = await rosterInspectionFixture();
+  state.second = "denied";
+  await expect(f.admin.action(connections.refresh, {})).rejects.toThrow("insufficient_scope");
+  expect((await f.connection())?.error).toBe("insufficient_scope");
+  expect(state.forms).toBe(2);
+});
+
+it("avoids a second roster read when a simultaneous form edit already requires approval", async () => {
+  const { f, remote, state } = await rosterInspectionFixture();
+  remote.form.updated_at = new Date(NOW + 1_500).toISOString();
+  await f.admin.action(connections.refresh, {});
+  expect(state.forms).toBe(1);
+  expect((await f.connection())?.approvedAt).toBeUndefined();
+});
+
+it("binds inspection to the reviewed setup, catalog and host changes without pinning the sync cursor", async () => {
+  const { prior } = await rosterInspectionFixture();
+  const stamp = await inspectionStamp(prior);
+  expect(await inspectionStamp({ ...prior, lastSyncAt: NOW, syncCursor: "new" })).toBe(stamp);
+  for (const different of [
+    { ...prior, generation: prior.generation + 1 },
+    { ...prior, checkedAt: prior.checkedAt + 1 },
+    { ...prior, approvedAt: prior.approvedAt! + 1 },
+    { ...prior, rosterAt: NOW + 500 },
+    { ...prior, mappings: { ...prior.mappings!, analytics: true } },
+    { ...prior, catalog: { ...prior.catalog, forms: [] } },
+  ]) expect(await inspectionStamp(different)).not.toBe(stamp);
+});
+
 function runInspection(
   f: Fixture,
   conn: Doc<"calvanaConnections">,
   wrapMutation: (runMutation: ActionCtx["runMutation"]) => ActionCtx["runMutation"],
 ) {
-  return f.t.action((ctx) =>
-    inspectCatalog({ ...ctx, runMutation: wrapMutation(ctx.runMutation) }, conn),
-  );
+  return f.t.action(async (ctx) => {
+    const source = await ctx.runQuery(internal.calvana.connections.inspectionSource, { tenantId: conn.tenantId });
+    if (!source) throw new Error("Missing Calvana inspection source");
+    expect(source.current).toEqual(conn);
+    return inspectCatalog({ ...ctx, runMutation: wrapMutation(ctx.runMutation) }, source.current, source.version);
+  });
 }
 
 async function expectUnchangedRefresh(f: Fixture) {

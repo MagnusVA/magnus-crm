@@ -22,7 +22,8 @@ import {
 import { randomToken, sha256Hex } from "../lib/secretBox";
 import { log } from "../lib/observability/log";
 import { CatalogReservations, open, providerError, request, ReservationError, seal, tokenKey } from "./api";
-import { CATALOG_REFRESH_INTERVAL, needsApproval, readCatalog } from "./catalog";
+import { approved, CATALOG_REFRESH_INTERVAL, needsApproval, readCatalog, readCatalogForms } from "./catalog";
+import { inspectionStamp, rosterCandidates, sameForms } from "./rosterRefresh";
 import { closeApproval } from "./routeHistory";
 import { catalog } from "./schema";
 import { CalvanaError, calvanaRequest } from "./client";
@@ -69,7 +70,8 @@ export const admin = internalQuery({
       setup?.userId === userId && setup.sealedCallback && !setup.endpointId && setup.expiresAt > Date.now()
         ? setup
         : null;
-    return { tenantId: tenant._id, userId, current, retry };
+    const version = tenant.status === "active" ? tenant.bookingProviderVersion ?? 0 : null;
+    return { tenantId: tenant._id, userId, current, retry, version };
   },
 });
 
@@ -411,6 +413,16 @@ export const verify = internalMutation({
   },
 });
 
+export const inspectionSource = internalQuery({
+  args: { tenantId: v.id("tenants") },
+  handler: async (ctx, { tenantId }) => {
+    const tenant = await ctx.db.get("tenants", tenantId);
+    if (tenant?.status !== "active") return null;
+    const current = await getCalvana(ctx, tenantId);
+    return current && { current, version: tenant.bookingProviderVersion ?? 0 };
+  },
+});
+
 export const updateCatalog = internalMutation({
   args: {
     tenantId: v.id("tenants"),
@@ -419,6 +431,11 @@ export const updateCatalog = internalMutation({
     catalog: v.optional(catalog),
     error: v.optional(v.string()),
     timezone: v.optional(v.string()),
+    inspection: v.optional(v.object({
+      stamp: v.string(),
+      version: v.union(v.number(), v.null()),
+      forms: v.optional(v.union(v.literal("same"), v.literal("changed"), v.literal("interrupted"))),
+    })),
   },
   handler: async (ctx, args) => {
     const conn = await getCalvana(ctx, args.tenantId);
@@ -466,9 +483,12 @@ function temporary(error: unknown) {
       (error.status === 0 && (error.code === "network_error" || error.code === "request_timeout"))));
 }
 
-export async function inspectCatalog(ctx: ActionCtx, conn: Doc<"calvanaConnections">, scheduled = false) {
+export async function inspectCatalog(
+  ctx: ActionCtx, conn: Doc<"calvanaConnections">, version: number | null, scheduled = false,
+) {
   const { tenantId, generation } = conn;
   const checkedAt = Date.now();
+  const stamp = await inspectionStamp(conn);
   let denial: { error: CalvanaError; at: number } | undefined;
   const holds: Promise<boolean>[] = [];
   const catalog = new CatalogReservations((error) => {
@@ -508,6 +528,27 @@ export async function inspectCatalog(ctx: ActionCtx, conn: Doc<"calvanaConnectio
     }).catch(failed),
     ...["/bookings", "/submissions", "/prospects"].map((path) => read(path, { limit: 1 }).catch(failed)),
   ]);
+  // Catalog lists are paginated independently. A simultaneous form edit
+  // may first be visible only after we have read the new calendar hosts.
+  let forms: "same" | "changed" | "interrupted" | undefined;
+  if (!failures.length && snapshot && conn.mappings && approved(conn, checkedAt) &&
+      needsApproval(conn, snapshot) &&
+      rosterCandidates(conn.catalog, snapshot, conn.mappings).kind === "candidate") {
+    try {
+      const repeated = await readCatalogForms(read, snapshot);
+      forms = sameForms(snapshot.forms, repeated, conn.mappings) ? "same" : "changed";
+      // A manual reviewer must see the later edit, even when the host
+      // difference was enough on its own to withdraw the old approval.
+      snapshot.forms = repeated;
+    } catch (error) {
+      if (temporary(error) && !(error instanceof ReservationError && error.original !== undefined)) {
+        forms = "interrupted";
+        log.warn("calvana.catalog.confirmation", {
+          tenantId, scheduled, reason: error instanceof CalvanaError ? error.code : "reservation",
+        });
+      } else failed(error);
+    }
+  }
   const scope = { tenantId, generation, checkedAt };
   const stats = { tenantId, scheduled, reservationRetries: catalog.retries, durationMs: Date.now() - checkedAt };
   if (failures.length || !ws || !snapshot) {
@@ -533,7 +574,7 @@ export async function inspectCatalog(ctx: ActionCtx, conn: Doc<"calvanaConnectio
   }
   // A failed database write says nothing about the validity of the provider.
   const outcome = await ctx.runMutation(internal.calvana.connections.updateCatalog, {
-    ...scope, catalog: snapshot, timezone: ws.timezone,
+    ...scope, catalog: snapshot, timezone: ws.timezone, inspection: { stamp, version, forms },
   });
   log.info("calvana.catalog.refresh", { ...stats, outcome });
 }
@@ -542,18 +583,18 @@ export const refresh = action({
   args: {},
   handler: async (ctx): Promise<void> => {
     await requireIdentity(ctx);
-    const { current } = await ctx.runQuery(internal.calvana.connections.admin);
+    const { current, version } = await ctx.runQuery(internal.calvana.connections.admin);
     if (!current) throw new ConvexError("Connect Calvana first.");
-    await inspectCatalog(ctx, current);
+    await inspectCatalog(ctx, current, version);
   },
 });
 
 export const refreshScheduled = internalAction({
   args: { tenantId: v.id("tenants") },
   handler: async (ctx, { tenantId }) => {
-    const conn = await ctx.runQuery(internal.calvana.connections.current, { tenantId });
-    if (!conn || Date.now() - conn.checkedAt < CATALOG_REFRESH_INTERVAL) return;
-    await inspectCatalog(ctx, conn, true);
+    const source = await ctx.runQuery(internal.calvana.connections.inspectionSource, { tenantId });
+    if (!source || Date.now() - source.current.checkedAt < CATALOG_REFRESH_INTERVAL) return;
+    await inspectCatalog(ctx, source.current, source.version, true);
   },
 });
 

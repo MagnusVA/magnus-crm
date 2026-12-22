@@ -176,6 +176,7 @@ import type * as calvana_links from "../calvana/links.js";
 import type * as calvana_recovery from "../calvana/recovery.js";
 import type * as calvana_reviewed from "../calvana/reviewed.js";
 import type * as calvana_rosterHistory from "../calvana/rosterHistory.js";
+import type * as calvana_rosterRefresh from "../calvana/rosterRefresh.js";
 import type * as calvana_routeHistory from "../calvana/routeHistory.js";
 import type * as calvana_scheduling from "../calvana/scheduling.js";
 import type * as calvana_schedulingContract from "../calvana/schedulingContract.js";
@@ -925,6 +926,7 @@ declare const fullApi: ApiFromModules<{
   "calvana/recovery": typeof calvana_recovery;
   "calvana/reviewed": typeof calvana_reviewed;
   "calvana/rosterHistory": typeof calvana_rosterHistory;
+  "calvana/rosterRefresh": typeof calvana_rosterRefresh;
   "calvana/routeHistory": typeof calvana_routeHistory;
   "calvana/scheduling": typeof calvana_scheduling;
   "calvana/schedulingContract": typeof calvana_schedulingContract;
