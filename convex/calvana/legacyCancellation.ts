@@ -38,6 +38,10 @@ const orgUri = new RegExp(origin + "organizations/" + segment + "$");
 const eventUri = new RegExp(origin + "scheduled_events/" + segment + "$");
 const inviteeSuffix = new RegExp("^/invitees/" + segment + "$");
 
+export function canonicalMember(uri: unknown): uri is string {
+  return typeof uri === "string" && memberUri.test(uri);
+}
+
 export function sameInvitationUris(event: string, invitee: string) {
   return eventUri.test(event) && invitee.startsWith(event) && inviteeSuffix.test(invitee.slice(event.length));
 }
