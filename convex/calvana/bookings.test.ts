@@ -3192,6 +3192,136 @@ it("rejects a deal handoff while its other invitation is with another closer", a
   expect((await h.state()).deals[0].assignedCloserId).toBe(h.firstId);
 });
 
+it("retires only the deleted submission across cleanup batches and keeps the original receipt audit", async () => {
+  const h = await harness();
+  const subjectId = booking.submission_id;
+  const rows = [];
+  for (let revision = 1; revision <= 17; revision++) {
+    const receipt = (await h.receive(delivery("submission.completed", revision, {
+      object: "submission", id: subjectId, status: "partial", form: booking.form, prospect: booking.prospect,
+    })))!;
+    rows.push(receipt);
+    if (revision % 2) await h.t.run(({ db }) => db.patch("calvanaReceipts", receipt._id, {
+      state: "held", reason: "phone_match_new_email", reviewedBy: h.adminId, reviewedAt: now,
+    }));
+  }
+  const others = await h.t.run(async ({ db }) => {
+    const tenantId = await db.insert("tenants", {
+      companyName: "Other tenant", contactEmail: "other@example.com", workosOrgId: "org_other",
+      status: "active", inviteExpiresAt: 0, createdBy: "test",
+    });
+    const receipt = {
+      state: "held" as const, tenantId: h.tenantId, workspaceId, subjectId, revision: 1,
+      type: "submission.created", occurredAt: now, receivedAt: now, body: "leave intact",
+    };
+    return Promise.all([
+      db.insert("calvanaReceipts", { ...receipt, eventId: "evt_foreign", tenantId }),
+      db.insert("calvanaReceipts", { ...receipt, eventId: "evt_unrelated", subjectId: "sub_other" }),
+      db.insert("calvanaReceipts", { ...receipt, eventId: "evt_unlinked", workspaceId: "wsp_other" }),
+    ]);
+  });
+  const untouched = () => h.t.run(({ db }) => Promise.all(others.map(id => db.get("calvanaReceipts", id))));
+  const before = await untouched();
+  const deletion = delivery("submission.deleted", 20, { id: subjectId, object: "submission", deleted: true });
+  expect(await h.apply(deletion)).toMatchObject({ state: "applied" });
+  const last = rows.at(-1)!;
+  const readObject = () => h.t.run(ctx => objectState(ctx, h.tenantId, subjectId));
+  const deleted = await readObject();
+  expect(deleted).toMatchObject({ deleted: true, lastType: "submission.deleted", applied: 20 });
+  await expect(h.admin.mutation(api.calvana.inbox.review, { id: last._id, decision: "retry" })).rejects.toThrow();
+  await h.t.finishAllScheduledFunctions(vi.runAllTimers);
+  const { receipts, meetings } = await h.state();
+  for (const row of rows) {
+    const cleared = receipts.find(r => r._id === row._id);
+    expect(cleared).toMatchObject({ state: "ignored", eventId: row.eventId });
+    expect(cleared?.body).toBeUndefined();
+    if (row.revision % 2) expect(cleared).toMatchObject({ reviewedBy: h.adminId, reviewedAt: now });
+  }
+  expect(await untouched()).toEqual(before);
+  expect(meetings).toEqual([]);
+  const late = (await h.receive(delivery("submission.created", 21, { id: subjectId, object: "submission" })))!;
+  expect(late.state).toBe("ignored");
+  expect(late.body).toBeUndefined();
+  expect(await readObject()).toEqual(deleted);
+});
+
+it.each(["connection", "workspace", "seal", "origin", "type", "body", "timestamp", "subject", "missing marker", "previous"] as const)(
+  "refuses a stale or inconsistent submission deletion (%s)", async (change) => {
+    const h = await harness();
+    await h.apply(delivery("booking.created", 1));
+    const subjectId = booking.submission_id;
+    const marker = { object: "submission", id: subjectId, deleted: true };
+    const original = delivery("submission.deleted", 5, marker);
+    const row = (await h.receive(original))!;
+    const object = (await h.t.run(ctx => objectState(ctx, h.tenantId, subjectId)))!;
+    let raw = original;
+    if (change === "connection")
+      await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { generation: 2 }));
+    if (change === "workspace")
+      await h.t.run(({ db }) => db.patch("calvanaObjects", object._id, { workspaceId: "wsp_other" }));
+    if (change === "seal")
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", row._id, { body: "corrupt" }));
+    if (change === "origin")
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", row._id, { fromLog: undefined }));
+    if (change === "type")
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", row._id, { type: "submission.created" }));
+    if (change === "body") raw = original + " ";
+    if (change === "timestamp")
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", row._id, { occurredAt: row.occurredAt - 1 }));
+    if (change === "subject" || change === "missing marker" || change === "previous") {
+      raw = delivery("submission.deleted", 5, {
+        ...marker, id: change === "subject" ? "sub_other" : subjectId, deleted: change !== "missing marker",
+      }, change === "previous" ? { status: "partial" } : null);
+      const body = await seal({ tenantId: h.tenantId, workspaceId }, "event:" + row.eventId, raw);
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", row._id, { body }));
+    }
+    const read = () => h.t.run(async ctx => ({
+      form: await objectState(ctx, h.tenantId, subjectId),
+      receipts: await ctx.db.query("calvanaReceipts").take(10),
+      answers: await ctx.db.query("meetingFormResponses").take(10),
+    }));
+    const before = await read();
+    expect(before.answers).toHaveLength(1);
+    await expect(h.t.mutation(internal.calvana.inbox.commit, { id: row._id, raw, generation: 1 })).rejects.toThrow();
+    expect(await read()).toEqual(before);
+  },
+);
+
+it.each(["events", "snapshot"] as const)(
+  "discards late %s discovery from a booked submission deleted during the provider read", async (source) => {
+    const h = await harness();
+    const key = await seal({ tenantId: h.tenantId, workspaceId }, "key", "fixture_calvana_key");
+    await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { key }));
+    const booked = (await h.receive(delivery("submission.booked", 2, {
+      object: "submission", id: booking.submission_id, status: "booked", form: booking.form,
+      booking_id: booking.id, prospect: booking.prospect, routed_calendar: booking.calendar,
+    }), { signed: true }))!;
+    const deletion = delivery("submission.deleted", 3, {
+      object: "submission", id: booking.submission_id, deleted: true,
+    });
+    const paths: string[] = [];
+    vi.stubGlobal("fetch", vi.fn<typeof globalThis.fetch>(async (input) => {
+      const { pathname } = new URL(String(input));
+      paths.push(pathname);
+      if (pathname === "/v1/events" && source === "snapshot")
+        return Response.json({ data: [], has_more: false, next_cursor: null });
+      await h.apply(deletion);
+      if (pathname === "/v1/events")
+        return Response.json({ data: [JSON.parse(delivery("booking.created", 1))], has_more: false, next_cursor: null });
+      return Response.json(booking);
+    }));
+    await h.t.action(internal.calvana.inbox.process, { id: booked._id });
+    expect(paths).toEqual(source === "events" ? ["/v1/events"] : ["/v1/events", "/v1/bookings/" + booking.id]);
+    const state = await h.state();
+    expect(state.receipts).toMatchObject([
+      { _id: booked._id, state: "ignored" }, { type: "submission.deleted", state: "applied" },
+    ]);
+    expect(state.receipts.every(r => !r.body)).toBe(true);
+    expect(state.meetings).toEqual([]);
+    expect(await h.t.run(ctx => objectState(ctx, h.tenantId, booking.id))).toBeNull();
+  },
+);
+
 it("removes a deleted submission's answers across moved slots and never reimports them", async () => {
   const h = await harness();
   await h.apply(delivery("booking.created", 1));

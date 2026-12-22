@@ -2176,11 +2176,13 @@ it("explains the held earlier form and waiting booked form without suggesting id
     return receipt._id;
   };
   const started = { ...completed, completed_at: null, updated_at: createdAt };
-  await receive(bookingHistoryEvent(1, "submission.created", started, null));
+  const startedDelivery = bookingHistoryEvent(1, "submission.created", started, null);
+  await receive(startedDelivery);
   await receive(bookingHistoryEvent(2, "submission.completed", completed, null));
   const id = await receive(bookingHistoryEvent(3, "booking.created", remote, null));
   const booked = { ...completed, status: "booked", booking_id: remote.id, updated_at: remote.booked_at };
-  await receive(bookingHistoryEvent(4, "submission.booked", booked, { status: "partial" }));
+  const bookedDelivery = bookingHistoryEvent(4, "submission.booked", booked, { status: "partial" });
+  await receive(bookedDelivery);
 
   const before = await recoveryState(h);
   expect(before.receipts).toMatchObject([
@@ -2220,12 +2222,81 @@ it("explains the held earlier form and waiting booked form without suggesting id
   expect(unrelated.contactEvidence?.issues).toEqual([expect.stringMatching(/earlier form.*phone/i)]);
 
   await h.t.run(({ db }) => db.patch("calvanaReceipts", bookedForm._id, { workspaceId }));
-  await h.receive(event(5, "submission.deleted", { id: submissionId, object: "submission", deleted: true }));
+  const deletion = {
+    ...event(5, "submission.deleted", { id: submissionId, object: "submission", deleted: true }),
+    timestamp: iso(now),
+    actor: { type: "member", member_id: booking.host.id, api_key_id: null, app: null, reason: null },
+  };
+  await h.receive(deletion);
   const deleting = await h.admin.action(api.calvana.appointmentReview.details, { id });
   expect(deleting.contactEvidence).toEqual({
     email: false, phone: false, instagram: false, issues: [expect.stringMatching(/form deletion/i)],
   });
+  const pending = (await h.state()).receipts.find(row => row.eventId === deletion.id)!;
+  expect(pending).toMatchObject({ subjectId: submissionId, state: "pending", fromLog: false });
+  await h.process(pending._id);
+
+  const erased = await recoveryState(h);
+  expect(erased.objects.find(row => row.subjectId === submissionId)).toMatchObject({
+    _id: before.objects.find(row => row.subjectId === submissionId)!._id,
+    tenantId: h.tenantId, workspaceId, subjectId: submissionId,
+    observed: 5, applied: 5, deleted: true, lastType: "submission.deleted",
+  });
+  expect(erased.objects.find(row => row.subjectId === remote.id))
+    .toEqual(before.objects.find(row => row.subjectId === remote.id));
+  const earlierForms = before.receipts.filter(row => row.subjectId === submissionId);
+  for (const prior of earlierForms) {
+    expect(prior.body).toEqual(expect.any(String));
+    const receipt = erased.receipts.find(row => row._id === prior._id);
+    expect(receipt).toMatchObject({
+      eventId: prior.eventId, subjectId: prior.subjectId, revision: prior.revision, type: prior.type,
+      tenantId: h.tenantId, workspaceId, state: "ignored",
+    });
+    expect(receipt?.body).toBeUndefined();
+  }
+  const appliedDeletion = erased.receipts.find(row => row._id === pending._id);
+  expect(appliedDeletion).toMatchObject({ eventId: deletion.id, revision: 5, state: "applied" });
+  expect(appliedDeletion?.body).toBeUndefined();
+  const heldBooking = before.receipts.find(row => row._id === id)!;
+  expect(heldBooking.body).toEqual(expect.any(String));
+  expect(erased.receipts.find(row => row._id === id)).toEqual(heldBooking);
+
+  expect(erased.events).toEqual(before.events);
+  expect(erased.leads).toEqual(before.leads);
+  expect(erased.identifiers).toEqual(before.identifiers);
+  expect(erased.meetings).toEqual([]);
+  expect(erased.deals).toEqual([]);
+  expect(erased.responses).toEqual([]);
+
+  await h.t.mutation(internal.calvana.inbox.commit, {
+    id: bookedForm._id, raw: JSON.stringify(bookedDelivery), generation: conn.generation,
+  });
+  await h.t.mutation(internal.calvana.inbox.failed, {
+    id: bookedForm._id, connection: { connectionId: h.connectionId, generation: conn.generation },
+  });
+  await h.receive(startedDelivery);
+  await h.receive(deletion);
+  expect(await recoveryState(h)).toEqual(erased);
+
+  const lateBooked = await receive({ ...bookedDelivery, id: "evt_late_booked_alias" });
+  const lateDeletion = await receive({ ...deletion, id: "evt_late_deleted_alias" });
+  const afterAliases = await recoveryState(h);
+  const aliases = [lateBooked, lateDeletion].map(id => afterAliases.receipts.find(row => row._id === id));
+  expect(aliases).toMatchObject([
+    { eventId: "evt_late_booked_alias", subjectId: submissionId, revision: 4, state: "ignored" },
+    { eventId: "evt_late_deleted_alias", subjectId: submissionId, revision: 5, state: "ignored" },
+  ]);
+  expect(aliases.every(row => row?.body === undefined)).toBe(true);
+  expect({ ...afterAliases, receipts: afterAliases.receipts.filter(row => !aliases.includes(row)) }).toEqual(erased);
+
+  const deleted = await h.admin.action(api.calvana.appointmentReview.details, { id });
+  expect(deleted.contactEvidence).toEqual({
+    email: false, phone: false, instagram: false, issues: [expect.stringMatching(/form submission was deleted/i)],
+  });
+  expect(deleted.instagram).toBeUndefined();
+  expect(deleted.matches).toEqual(info.matches);
   expect(fetch).not.toHaveBeenCalled();
+  expect(await recoveryState(h)).toEqual(afterAliases);
 });
 
 it("restricts booking comparison to admins and reads only a matching booking ID", async () => {
