@@ -150,7 +150,7 @@ function ReviewItem({ review }: { review: ReviewRow }) {
   const { setting } = useBusinessDay();
   const now = useNow();
   const received = receivedWords(review.createdAt, now, setting);
-  const name = review.bookingName ?? "Unnamed invitee";
+  const name = review.calvana ? "Calvana booking" : (review.bookingName ?? "Unnamed invitee");
   const wentTo = review.kind === "attached" ? (review.bookedLeadName ?? "Unnamed person") : null;
   const others = review.otherNames.join(", ") || "—";
   const matchedBy = review.matchedBy.map((via) => MATCH_LABELS[via]).join(", ") || "booking details";
@@ -180,7 +180,7 @@ function ReviewItem({ review }: { review: ReviewRow }) {
         <p className="hidden truncate @3xl:block">{wentTo ?? <span className="text-muted-foreground">—</span>}</p>
         <p className="hidden truncate @3xl:block">{others}</p>
         <p className="hidden truncate text-[13px] text-muted-foreground @3xl:block">{matchedBy}</p>
-        <ReviewStatusWord kind={review.kind} open className={REVIEW_WORD_CLASS} />
+        <ReviewStatusWord kind={review.kind} calvana={review.calvana} open className={REVIEW_WORD_CLASS} />
         <ChevronRightIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
       </div>
     </li>

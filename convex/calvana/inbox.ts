@@ -14,6 +14,7 @@ import {
 import { getCalvana, requireBookingAdmin } from "../lib/bookingProvider";
 import { sha256Hex } from "../lib/secretBox";
 import { open, request, seal } from "./api";
+import { contactHold } from "./contactAnswers";
 import { WEBHOOK_PREFIX } from "./connections";
 import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaEvent } from "./events";
 import { verifyCalvanaSignature } from "./signature";
@@ -679,6 +680,7 @@ export const commit = internalMutation({
         await ctx.db.patch("calvanaReceipts", id, {
           state: "held", reason: "Calendar hosts changed. Review the booking again.",
           reviewedBy: undefined, reviewedAt: undefined, reviewRosterAt: undefined, identityKey: undefined,
+          ...(quietRetry(row) ? { suppressHoldAlert: true } : {}),
         });
         if (row.identityKey) await releaseNextHeldBooking(ctx, row, row.identityKey);
         return;
@@ -761,6 +763,7 @@ export const commit = internalMutation({
           await ctx.db.patch("calvanaReceipts", id, {
             reviewedAt: undefined,
             reviewedBy: undefined,
+            ...(quietRetry(row) ? { suppressHoldAlert: true } : {}),
             proposalRosterAt: conn.rosterAt,
             proposal: {
               after: b.startAt,
@@ -775,7 +778,7 @@ export const commit = internalMutation({
           });
           // The proposal and the single opt-in alert commit together. A
           // webhook retry, replay or unsuccessful review cannot notify twice.
-          if (!rosterReview && !canceled && !row.proposal)
+          if (!rosterReview && !canceled && !row.proposal && await mayAlert(ctx, row))
             await ctx.scheduler.runAfter(0, internal.slack.heldBookingNotify.post, { receiptId: id });
         }
         await ctx.db.patch("calvanaReceipts", id, {
@@ -793,6 +796,24 @@ export const commit = internalMutation({
   },
 });
 
+// Older retries cleared the hold reason. Keep those quiet when we can
+// no longer tell whether the booking was disputed. New retries record
+// their eligibility explicitly before clearing the reason.
+function quietRetry(row: Receipt) {
+  return contactHold(row) || (row.suppressHoldAlert ??
+    (row.type === "booking.created" && !row.baseline && !row.proposal &&
+      (row.reviewedBy !== undefined || row.reviewedAt !== undefined)));
+}
+
+async function mayAlert(ctx: QueryCtx, row: Receipt) {
+  if (quietRetry(row)) return false;
+  const review = await ctx.db.query("bookingReviews")
+    .withIndex("by_tenantId_and_calvanaReceiptId", q =>
+      q.eq("tenantId", row.tenantId).eq("calvanaReceiptId", row._id))
+    .first();
+  return !review;
+}
+
 export const heldAlert = internalQuery({
   args: receiptArg,
   handler: async (ctx, { id }) => {
@@ -800,7 +821,7 @@ export const heldAlert = internalQuery({
     if (!row?.proposal || row.reason === uncertainRoster || row.type !== "booking.created" || row.state !== "held" || row.reviewedAt)
       return null;
     const tenant = await ctx.db.get("tenants", row.tenantId);
-    if (tenant?.status !== "active") return null;
+    if (tenant?.status !== "active" || !await mayAlert(ctx, row)) return null;
     return { tenantId: row.tenantId, start: row.proposal.after };
   },
 });
@@ -851,6 +872,7 @@ export const review = mutation({
     await ctx.db.patch("calvanaReceipts", id, {
       state: "pending", attempts: 0, reviewedBy: userId, reviewedAt: Date.now(),
       reviewRosterAt: update ? rosterAt : undefined,
+      ...(update && row.type === "booking.created" && !row.baseline ? { suppressHoldAlert: quietRetry(row) } : {}),
       // Only a previously untouched copy may return to ordinary import if
       // this queued confirmation expires before the worker sees it.
       reason: row.baseline && optionalImport(row, Infinity) ? row.reason : undefined,

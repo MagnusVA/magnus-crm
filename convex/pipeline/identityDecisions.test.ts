@@ -236,6 +236,7 @@ it("a placeholder email's answer covers that one booking", async () => {
   await deliver(harness, "placeholder-1", { email: "email@gmail.com" });
   const [review] = await reviews(harness);
   expect(review).toMatchObject({ kind: "identity_check", booking: { phone: PHONE_NORMALIZED } });
+  if (!("deliveryId" in review)) throw new Error("Expected a Calendly review");
   expect(review.booking.email).toBeUndefined();
 
   await answer(harness, review._id, "same_person");

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { bookingHarness, bookingPayload, testLeadGenTeam } from "../../tests/bookingHarness";
 import { api, internal } from "../_generated/api";
 import type { Doc, Id } from "../_generated/dataModel";
+import { resolveLeadIdentity } from "../leads/identityResolution";
 import { currentSlot } from "../lib/bookingSlots";
 import { sha256Hex } from "../lib/secretBox";
 import { open, seal } from "./api";
@@ -1968,6 +1969,41 @@ it.each([
   expect(utmCredits.map((c) => c.role).sort()).toEqual(["dm_closer", "dm_team"]);
   expect(utmCredits.map((c) => c.meetingId)).toEqual([first._id, first._id]);
 });
+
+it.each(["contact", "legacy", "ordinary"] as const)(
+  "only an ordinary undisputed retry can trigger a new historical Slack alert (%s)", async (source) => {
+    const h = await harness();
+    const phone = "+12025551000";
+    if (source !== "ordinary") await h.t.run((ctx) => resolveLeadIdentity(ctx, {
+      tenantId: h.tenantId, email: "existing@example.org", phone, fullName: "Phone owner",
+      identifierSource: "manual_entry", createIdentifiers: true, createdAt: now - 500,
+      initialLifecycle: { stage: "qualified", at: now - 500 },
+    }));
+    const raw = delivery("booking.created", 1, { ...booking, prospect: { ...booking.prospect, phone } });
+    const { _id: id } = (await h.receive(raw, { signed: true }))!;
+    if (source === "ordinary") {
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", id, {
+        state: "held", reason: "Processing failed. Check the connection and retry.",
+      }));
+    } else {
+      await h.t.mutation(internal.calvana.inbox.commit, { id, raw, generation: 1 });
+      expect((await h.state()).receipts[0]).toMatchObject({ state: "held", reason: "phone_match_new_email" });
+    }
+
+    await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { connectedAt: now + 1000 }));
+    await h.admin.mutation(api.calvana.inbox.review, { id, decision: "retry" });
+    if (source === "legacy") {
+      // The old Retry cleared the reason but recorded no alert decision.
+      await h.t.run(({ db }) => db.patch("calvanaReceipts", id, { suppressHoldAlert: undefined }));
+    }
+    await h.t.mutation(internal.calvana.inbox.commit, { id, raw, generation: 1 });
+    expect((await h.state()).receipts[0]).toMatchObject({ state: "held", proposal: { requiresOwner: false } });
+    const jobs = await h.t.run(({ db }) => db.system.query("_scheduled_functions").take(20));
+    const alert = await h.t.query(internal.calvana.inbox.heldAlert, { id });
+    expect(jobs.filter(job => job.name === "slack/heldBookingNotify:post")).toHaveLength(source === "ordinary" ? 1 : 0);
+    expect(alert).toEqual(source === "ordinary" ? { tenantId: h.tenantId, start: Date.parse(booking.start_at) } : null);
+  },
+);
 
 it("keeps a stale public link for review without delaying the next live booking", async () => {
   const h = await harness();

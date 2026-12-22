@@ -10,6 +10,7 @@ import type { Id } from "../_generated/dataModel";
 import { bookingHarness, bookingPayload, qualifiedLifecycle } from "../../tests/bookingHarness";
 import { writtenBesideStatus } from "../../tests/bookingRuleFixtures";
 import { buildBookingReviewNotification } from "../lib/slackBlockKit";
+import { closeKeptSeparateSiblings, resolveBookingReview } from "./bookingReviewRecords";
 import { insertOpportunityAggregate } from "../reporting/writeHooks";
 
 afterEach(() => {
@@ -161,6 +162,53 @@ async function seedIncidentC(harness: Harness) {
     { slackDeal: true },
   );
   return { earlier, slack };
+}
+
+async function seedCalvanaReview(
+  { t, tenantId }: Harness,
+  { earlier, slack }: Awaited<ReturnType<typeof seedIncidentC>>,
+) {
+  return await t.run(async ({ db }) => {
+    const now = Date.now();
+    const subjectId = "bkg_review";
+    const closer = await db.query("users")
+      .withIndex("by_workosUserId", (q) => q.eq("workosUserId", "user_closer")).unique();
+    const meetingId = await db.insert("meetings", {
+      tenantId,
+      opportunityId: slack.opportunityId!,
+      assignedCloserId: closer!._id,
+      bookingProvider: "calvana",
+      calvanaBookingId: subjectId,
+      status: "scheduled",
+      scheduledAt: now,
+      durationMinutes: 30,
+      createdAt: now,
+    });
+    const calvanaReceiptId = await db.insert("calvanaReceipts", {
+      tenantId,
+      workspaceId: "wsp_review",
+      eventId: "evt_review",
+      subjectId,
+      type: "booking.created",
+      revision: 1,
+      state: "applied",
+      meetingId,
+      occurredAt: now,
+      receivedAt: now,
+    });
+    const reviewId = await db.insert("bookingReviews", {
+      tenantId,
+      calvanaReceiptId,
+      kind: "attached",
+      status: "open",
+      leadId: slack.leadId,
+      conflicts: [{ leadId: earlier.leadId, via: "email" }],
+      booking: {},
+      createdAt: now,
+      updatedAt: now,
+    });
+    return { reviewId, calvanaReceiptId, meetingId };
+  });
 }
 
 const incidentCBooking = booking("incident-c", {
@@ -623,6 +671,218 @@ function saveChannels(harness: Harness, bookingReviewChannel: { channelId: strin
   });
 }
 
+it("Operations can read a Calvana review without raw booking details", async () => {
+  const harness = await setup();
+  const people = await seedIncidentC(harness);
+  const { reviewId, meetingId } = await seedCalvanaReview(harness, people);
+
+  await expect(harness.closer.query(api.pipeline.bookingReviews.get, { reviewId }))
+    .rejects.toThrow("Insufficient permissions");
+  const detail = await harness.admin.query(api.pipeline.bookingReviews.get, { reviewId });
+  expect(detail).toMatchObject({
+    reviewId,
+    kind: "attached",
+    calvana: true,
+    booking: { answers: [], payloadAvailable: false, meetingId, opportunityId: people.slack.opportunityId },
+    people: [
+      { leadId: people.slack.leadId, role: "booked" },
+      { leadId: people.earlier.leadId, role: "matched", matchedBy: ["email"] },
+    ],
+  });
+  expect(detail?.deliveryId).toBeUndefined();
+  expect(detail?.booking.inviteeName).toBeUndefined();
+  expect(detail?.booking.email).toBeUndefined();
+  expect(detail?.booking.phone).toBeUndefined();
+  expect(detail?.booking.socialHandle).toBeUndefined();
+
+  const { page } = await harness.admin.query(api.pipeline.bookingReviews.list, {
+    paginationOpts: { cursor: null, numItems: 10 },
+  });
+  expect(page).toMatchObject([{ reviewId, calvana: true, matchedBy: ["email"] }]);
+  expect(page[0].bookingName).toBeUndefined();
+});
+
+it.each(["removed", "different booking", "different deal"])(
+  "keeps an attached review without exposing a mismatched Calvana call (%s)", async (change) => {
+    const h = await setup();
+    const people = await seedIncidentC(h);
+    const { reviewId, calvanaReceiptId, meetingId } = await seedCalvanaReview(h, people);
+    await h.t.run(async ({ db }) => {
+      if (change === "removed") await db.delete("calvanaReceipts", calvanaReceiptId);
+      else if (change === "different booking") await db.patch("calvanaReceipts", calvanaReceiptId, { subjectId: "bkg_other" });
+      else await db.patch("opportunities", (await db.get("meetings", meetingId))!.opportunityId, {
+        leadId: people.earlier.leadId,
+      });
+    });
+    const detail = await h.admin.query(api.pipeline.bookingReviews.get, { reviewId });
+    expect(detail).toMatchObject({ calvana: true, status: "open", booking: { answers: [], payloadAvailable: false } });
+    expect(detail?.booking.meetingId).toBeUndefined();
+    expect(detail?.booking.opportunityId).toBeUndefined();
+    expect(detail?.booking.startTime).toBeUndefined();
+  },
+);
+
+it("removes Calvana and Calendly reviews and their answers during tenant teardown", async () => {
+  const h = await setup();
+  const people = await seedIncidentC(h);
+  const { reviewId } = await seedCalvanaReview(h, people);
+  await deliver(h, incidentCBooking);
+  await h.t.run(async ({ db }) => {
+    const admin = await db.query("users")
+      .withIndex("by_workosUserId", q => q.eq("workosUserId", "user_admin")).unique();
+    await db.insert("bookingIdentityDecisions", {
+      tenantId: h.tenantId, reviewId, leadId: people.earlier.leadId, decision: "different_person",
+      email: "separate@example.org", decidedAt: Date.now(), decidedByUserId: admin!._id,
+    });
+  });
+  expect(await reviews(h)).toHaveLength(2);
+  await h.t.mutation(internal.admin.tenantsMutations.deleteTenantRuntimeDataBatch, { tenantId: h.tenantId });
+  expect(await reviews(h)).toEqual([]);
+  expect(await h.t.run(({ db }) => db.query("bookingIdentityDecisions").first())).toBeNull();
+});
+
+it("a Calvana review cannot post to Slack or enter the booking review alert backlog", async () => {
+  const harness = await setup();
+  const { reviewId, calvanaReceiptId } = await seedCalvanaReview(harness, await seedIncidentC(harness));
+  await seedInstallation(harness, "C_REVIEWS");
+  const channels = stubSlack();
+
+  await harness.t.action(internal.slack.bookingReviewNotify.post, { reviewId });
+  // A held alert may already be queued when the receipt acquires a review.
+  await harness.t.run(async ({ db }) => {
+    await db.patch("bookingReviews", reviewId, { kind: "held" });
+    await db.patch("calvanaReceipts", calvanaReceiptId, {
+      state: "held", meetingId: undefined,
+      proposal: { after: Date.now(), afterHost: "Host", afterCloser: "Closer", program: "Blue", setupVersion: 1, requiresOwner: false },
+    });
+  });
+  expect(await harness.t.query(internal.calvana.inbox.heldAlert, { id: calvanaReceiptId })).toBeNull();
+  await harness.t.action(internal.slack.heldBookingNotify.post, { receiptId: calvanaReceiptId });
+  expect(channels).toEqual([]);
+  await harness.t.mutation(internal.slack.bookingReviewNotify.schedulePendingPage, {
+    tenantId: harness.tenantId,
+    cursor: null,
+  });
+  expect(await alertJobs(harness)).toEqual([]);
+  const [review] = await reviews(harness);
+  expect(review.alertPostedAt).toBeUndefined();
+});
+
+it("Calendly review mutations reject a Calvana review by source", async () => {
+  const harness = await setup();
+  const { earlier, slack } = await seedIncidentC(harness);
+  const { reviewId, calvanaReceiptId, meetingId } = await seedCalvanaReview(harness, { earlier, slack });
+  const readState = () => harness.t.run(async ({ db }) => ({
+    review: await db.get("bookingReviews", reviewId),
+    receipt: await db.get("calvanaReceipts", calvanaReceiptId),
+    meeting: await db.get("meetings", meetingId),
+    people: await db.query("leads").take(10),
+    identifiers: await db.query("leadIdentifiers").take(10),
+    decisions: await db.query("bookingIdentityDecisions").take(10),
+    jobs: await db.system.query("_scheduled_functions").take(10),
+  }));
+  const before = await readState();
+  const { admin } = harness;
+
+  await expect(admin.mutation(api.pipeline.bookingReviews.mergePeople, {
+    reviewId, keepLeadId: slack.leadId,
+  })).rejects.toThrow(/Calvana/i);
+  await expect(admin.mutation(api.pipeline.bookingReviews.closeAsMerged, { reviewId }))
+    .rejects.toThrow(/Calvana/i);
+  await expect(admin.mutation(api.pipeline.bookingReviews.keepSeparate, { reviewId }))
+    .rejects.toThrow(/Calvana/i);
+  await expect(admin.mutation(api.pipeline.bookingReviews.retryBooking, { reviewId }))
+    .rejects.toThrow(/Calvana/i);
+  await expect(admin.mutation(api.pipeline.identityDecisions.decideIdentityCheck, {
+    reviewId, decision: "same_person",
+  })).rejects.toThrow(/Calvana/i);
+
+  expect(await readState()).toEqual(before);
+});
+
+it.each(["held", "identity_check", "attached", "attached to merged person"] as const)(
+  "a Calendly merge only closes an attached Calvana review (%s)", async (kind) => {
+    const harness = await setup();
+    const people = await seedIncidentC(harness);
+    await deliver(harness, incidentCBooking);
+    const [calendly] = await reviews(harness);
+    const { reviewId, calvanaReceiptId } = await seedCalvanaReview(harness, people);
+    const before = await harness.t.run(async ({ db }) => {
+      if (!kind.startsWith("attached")) {
+        await db.patch("bookingReviews", reviewId, {
+          kind: kind === "held" ? "held" : "identity_check", leadId: undefined,
+          conflicts: kind === "held"
+            ? [{ leadId: people.earlier.leadId, via: "email" }, { leadId: people.slack.leadId, via: "phone" }]
+            : [{ leadId: people.earlier.leadId, via: "phone" }],
+        });
+        await db.patch("calvanaReceipts", calvanaReceiptId, { state: "held", meetingId: undefined });
+      }
+      return db.get("calvanaReceipts", calvanaReceiptId);
+    });
+    await harness.admin.mutation(api.pipeline.bookingReviews.mergePeople, {
+      reviewId: calendly._id, keepLeadId: kind === "attached to merged person" ? people.earlier.leadId : people.slack.leadId,
+    });
+    const saved = await harness.t.run(async ({ db }) => ({
+      review: await db.get("bookingReviews", reviewId),
+      receipt: await db.get("calvanaReceipts", calvanaReceiptId),
+    }));
+    expect(saved.review).toMatchObject(kind.startsWith("attached")
+      ? { status: "resolved", resolution: "merged" }
+      : { status: "open" });
+    expect(saved.receipt).toEqual(before);
+    if (kind.startsWith("attached")) {
+      const detail = await harness.admin.query(api.pipeline.bookingReviews.get, { reviewId });
+      expect(detail?.booking.meetingId).toBe(before!.meetingId);
+    }
+  },
+);
+
+it("keeping people separate on a Calendly review leaves the matching Calvana review open", async () => {
+  const harness = await setup();
+  const people = await seedIncidentC(harness);
+  await deliver(harness, incidentCBooking);
+  const [calendly] = await reviews(harness);
+  const { reviewId } = await seedCalvanaReview(harness, people);
+
+  await expect(harness.admin.mutation(api.pipeline.bookingReviews.keepSeparate, {
+    reviewId: calendly._id,
+  })).resolves.toEqual({ alsoClosed: 0 });
+  expect(await reviews(harness)).toMatchObject([
+    { _id: calendly._id, status: "resolved", resolution: "kept_separate" },
+    { _id: reviewId, status: "open" },
+  ]);
+});
+
+it("a Calvana keep-separate decision leaves matching Calendly reviews open", async () => {
+  const harness = await setup();
+  const people = await seedIncidentC(harness);
+  await deliver(harness, incidentCBooking);
+  const [calendly] = await reviews(harness);
+  const { reviewId } = await seedCalvanaReview(harness, people);
+
+  // Exercise the shared sweep before a Calvana decision mutation exists.
+  const alsoClosed = await harness.t.run(async (ctx) => {
+    const admin = await ctx.db.query("users")
+      .withIndex("by_workosUserId", (q) => q.eq("workosUserId", "user_admin")).unique();
+    const review = (await ctx.db.get("bookingReviews", reviewId))!;
+    await resolveBookingReview(ctx, review, admin!._id, "kept_separate");
+    return await closeKeptSeparateSiblings(ctx, review, admin!._id);
+  });
+  expect(alsoClosed).toBe(0);
+
+  await deliver(harness, booking("calvana-history", {
+    email: incidentCBooking.email,
+    name: incidentCBooking.name,
+    phone: "+1 775-555-0182",
+    instagram: "Doors.Dollars",
+  }));
+  expect(await reviews(harness)).toMatchObject([
+    { _id: calendly._id, status: "open" },
+    { _id: reviewId, status: "resolved", resolution: "kept_separate" },
+    { kind: "attached", status: "open", leadId: people.slack.leadId },
+  ]);
+});
+
 it("with no booking review channel, alerts go nowhere, and the open ones post once a channel is set", async () => {
   const harness = await setup();
   await seedIncidentC(harness);
@@ -929,12 +1189,14 @@ it("a decision reaches a sibling review past the first page of open reviews", as
   const { calendly, slack, open } = await seedIncidentATwice(harness);
   const a = await seedPerson(harness, { fullName: "Filler A" }, [["email", "filler.a@example.com"]]);
   const b = await seedPerson(harness, { fullName: "Filler B" }, [["email", "filler.b@example.com"]]);
+  if (!("deliveryId" in open[0])) throw new Error("Expected a Calendly review");
+  const deliveryId = open[0].deliveryId;
   // 200 older open reviews about another pair push the sibling to page two.
   await harness.t.run(async (ctx) => {
     for (let i = 0; i < 200; i++)
       await ctx.db.insert("bookingReviews", {
         tenantId: harness.tenantId,
-        deliveryId: open[0].deliveryId,
+        deliveryId,
         kind: "attached",
         status: "open",
         leadId: a.leadId,

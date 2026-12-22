@@ -265,7 +265,7 @@ function bookingItem(me: Admin, row: Doc<"bookingReviews">) {
       me,
       "booking_reviews",
       row._id,
-      row.booking.name ?? "Booking review",
+      "calvanaReceiptId" in row ? "Calvana booking" : row.booking.name ?? "Booking review",
       row.createdAt,
       [
         row.kind,

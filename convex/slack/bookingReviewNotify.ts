@@ -140,7 +140,8 @@ export const markPosted = internalMutation({
   args: { reviewId: v.id("bookingReviews") },
   returns: v.null(),
   handler: async (ctx, { reviewId }) => {
-    if (await ctx.db.get("bookingReviews", reviewId))
+    const review = await ctx.db.get("bookingReviews", reviewId);
+    if (review && "deliveryId" in review)
       await ctx.db.patch("bookingReviews", reviewId, { alertPostedAt: Date.now() });
     return null;
   },
@@ -178,7 +179,7 @@ export const schedulePendingPage = internalMutation({
       )
       .order("asc")
       .paginate({ cursor, numItems: PENDING_ALERT_PAGE });
-    const pending = page.page.filter((review) => review.alertPostedAt === undefined);
+    const pending = page.page.filter((review) => "deliveryId" in review && review.alertPostedAt === undefined);
     for (const [index, review] of pending.entries())
       await ctx.scheduler.runAfter(index * PENDING_ALERT_SPACING_MS, internal.slack.bookingReviewNotify.post, {
         reviewId: review._id,

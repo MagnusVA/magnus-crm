@@ -105,7 +105,7 @@ export async function readHeldBooking(
 ): Promise<HeldBooking> {
   const raw = await ctx.db.get("rawWebhookEvents", receipt.rawEventId);
   const payload = raw ? readPayload(raw) : null;
-  const [review, fact, closerName] = await Promise.all([
+  const [linked, fact, closerName] = await Promise.all([
     ctx.db
       .query("bookingReviews")
       .withIndex("by_deliveryId", (q) => q.eq("deliveryId", receipt._id))
@@ -123,6 +123,7 @@ export async function readHeldBooking(
       : null,
     closerNameFor(ctx, receipt.tenantId, payload?.host.hostUserUri),
   ]);
+  const review = linked?.tenantId === receipt.tenantId && "deliveryId" in linked ? linked : null;
   // The hold's own evidence, or the review's people for an older hold.
   const named = receipt.hold?.matches ?? review?.conflicts ?? [];
   const byPerson = new Map<Id<"leads">, IdentityMatchVia[]>();

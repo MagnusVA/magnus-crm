@@ -51,43 +51,55 @@ export const bookingHold = v.object({
   waitingOnDeliveryId: v.optional(v.id("webhookDeliveries")),
 });
 
+// The review refers to one provider receipt. Only Calendly reviews retain a
+// normalized booking snapshot. Calvana keeps the original on its receipt.
+const reviewFields = {
+  tenantId: v.id("tenants"),
+  kind: bookingReviewKind,
+  status: v.union(v.literal("open"), v.literal("resolved")),
+  // The delivery's blocked reason, for a held booking.
+  reason: v.optional(v.string()),
+  // The person the booking applied to, for an attached booking.
+  leadId: v.optional(v.id("leads")),
+  // The other people the booking's identifiers named.
+  conflicts: v.array(
+    v.object({ leadId: v.id("leads"), via: identityMatchVia }),
+  ),
+  createdAt: v.number(),
+  updatedAt: v.number(),
+  alertScheduledAt: v.optional(v.number()),
+  // Set once Slack accepts the alert. An open review without it is posted
+  // when an admin first picks a booking review channel.
+  alertPostedAt: v.optional(v.number()),
+  resolution: v.optional(bookingReviewResolution),
+  resolvedAt: v.optional(v.number()),
+  resolvedByUserId: v.optional(v.id("users")),
+};
+
 export const pipelineTables = {
-  // One per delivery whose identifiers named more than one person: the review
-  // queue of docs/adr/0001-lead-lifecycle-model.md, alerted to Slack once.
-  bookingReviews: defineTable({
-    tenantId: v.id("tenants"),
-    deliveryId: v.id("webhookDeliveries"),
-    kind: bookingReviewKind,
-    status: v.union(v.literal("open"), v.literal("resolved")),
-    // The delivery's blocked reason, for a held booking.
-    reason: v.optional(v.string()),
-    // The person the booking applied to, for an attached booking.
-    leadId: v.optional(v.id("leads")),
-    // The other people the booking's identifiers named.
-    conflicts: v.array(
-      v.object({ leadId: v.id("leads"), via: identityMatchVia }),
-    ),
-    // What the booking submitted, normalized: the evidence the review is
-    // about. The raw payload that also holds it is deleted after retention.
-    booking: v.object({
-      name: v.optional(v.string()),
-      email: v.optional(v.string()),
-      phone: v.optional(v.string()),
-      socialHandle: v.optional(
-        v.object({ platform: socialPlatformValidator, handle: v.string() }),
-      ),
+  bookingReviews: defineTable(v.union(
+    v.object({
+      ...reviewFields,
+      deliveryId: v.id("webhookDeliveries"),
+      // What the booking submitted, normalized: the evidence the review is
+      // about. The raw payload that also holds it is deleted after retention.
+      booking: v.object({
+        name: v.optional(v.string()),
+        email: v.optional(v.string()),
+        phone: v.optional(v.string()),
+        socialHandle: v.optional(
+          v.object({ platform: socialPlatformValidator, handle: v.string() }),
+        ),
+      }),
     }),
-    createdAt: v.number(),
-    updatedAt: v.number(),
-    alertScheduledAt: v.optional(v.number()),
-    // Set once Slack accepts the alert. An open review without it is posted
-    // when an admin first picks a booking review channel.
-    alertPostedAt: v.optional(v.number()),
-    resolution: v.optional(bookingReviewResolution),
-    resolvedAt: v.optional(v.number()),
-    resolvedByUserId: v.optional(v.id("users")),
-  })
+    v.object({
+      ...reviewFields,
+      calvanaReceiptId: v.id("calvanaReceipts"),
+      booking: v.object({}),
+    }),
+  ))
     .index("by_deliveryId", ["deliveryId"])
+    .index("by_tenantId_and_calvanaReceiptId", ["tenantId", "calvanaReceiptId"])
     .index("by_tenantId_and_leadId_and_resolution", [
       "tenantId",
       "leadId",
