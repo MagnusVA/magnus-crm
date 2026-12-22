@@ -4406,6 +4406,96 @@ function stubSameTime(f: SameTimeFixture, onInvitee?: () => Promise<void>) {
   return fetch;
 }
 
+async function sameTimeHostState(h: Fixture) {
+  const { grants, ...crm } = await legacyCancellationState(h);
+  const { users, roster } = await h.t.run(async ({ db }) => ({
+    users: await db.query("users").take(10),
+    roster: await db.query("calendlyOrgMembers").take(10),
+  }));
+  return { users, roster, grants, crm };
+}
+
+it.each([
+  ["a missing roster member", "active", ({ db }, _, memberId) => db.delete("calendlyOrgMembers", memberId)],
+  ["an unmatched roster member", "active", ({ db }, _, memberId) =>
+    db.patch("calendlyOrgMembers", memberId, { matchedUserId: undefined })],
+  ["a reverse-only roster link", "active", ({ db }, f) =>
+    db.patch("users", f.hostId, { calendlyUserUri: undefined })],
+  ["all saved host links missing", "canceled", async ({ db }, f, memberId) => {
+    await db.delete("calendlyOrgMembers", memberId);
+    await db.patch("users", f.hostId, { calendlyUserUri: undefined });
+    await db.patch("opportunities", f.earlierDealId, { hostCalendlyUserUri: undefined });
+  }],
+  ["a matching roster URI in another tenant", "active", async ({ db }, _, memberId) => {
+    const tenantId = await db.insert("tenants", {
+      companyName: "Other workspace", contactEmail: "other-admin@example.org", workosOrgId: "org_other",
+      status: "active", inviteExpiresAt: 0, createdBy: "test",
+    });
+    const matchedUserId = await db.insert("users", {
+      tenantId, workosUserId: "another_tenant_host", email: legacyHostEmail,
+      role: "closer", isActive: true, calendlyUserUri: legacyHostUri,
+    });
+    await db.patch("calendlyOrgMembers", memberId, { tenantId, matchedUserId });
+  }],
+  ["omitted original memberships with reciprocal links", "active", async ({ db }, f) => {
+    const raw = (await db.get("rawWebhookEvents", f.rawId))!;
+    const envelope: { payload: { scheduled_event: { event_memberships?: unknown } } } = JSON.parse(raw.payload);
+    delete envelope.payload.scheduled_event.event_memberships;
+    await db.patch("rawWebhookEvents", raw._id, { payload: JSON.stringify(envelope) });
+  }],
+] satisfies [
+  string, "active" | "canceled", (ctx: MutationCtx, f: SameTimeFixture, memberId: Id<"calendlyOrgMembers">) => Promise<void>,
+][])("Calendly invitation verifies the host with %s", async (_, status, change) => {
+  const f = await sameTimeFixture();
+  await f.h.t.run(async ctx => {
+    const member = (await ctx.db.query("calendlyOrgMembers").unique())!;
+    await change(ctx, f, member._id);
+  });
+  if (status === "canceled") {
+    const cancellation = { created_at: iso(now - hour) };
+    f.event.status = f.invitee.status = "canceled";
+    f.event.updated_at = f.invitee.updated_at = cancellation.created_at;
+    f.event.cancellation = f.invitee.cancellation = cancellation;
+    f.event.invitees_counter.active = 0;
+  }
+
+  const before = await sameTimeHostState(f.h);
+  const fetch = stubSameTime(f);
+  await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
+    .resolves.toEqual({ status, checkedAt: now });
+  expect(fetch.mock.calls.map(([input]) => {
+    const url = new URL(input);
+    return url.searchParams.get("status") ?? url.pathname;
+  })).toEqual([
+    "active", ...(status === "canceled" ? ["canceled"] : []),
+    new URL(legacyEventUri).pathname, new URL(legacyInviteeUri).pathname,
+  ]);
+  expect(await sameTimeHostState(f.h)).toEqual(before);
+});
+
+it("Calendly invitation discards provider evidence when a compatible roster link appears during the final GET", async () => {
+  const f = await sameTimeFixture();
+  await f.h.t.run(async ({ db }) => {
+    const member = (await db.query("calendlyOrgMembers").unique())!;
+    await db.delete("calendlyOrgMembers", member._id);
+  });
+  const before = await sameTimeHostState(f.h);
+  const member = {
+    tenantId: f.h.tenantId, calendlyUserUri: legacyHostUri, matchedUserId: f.hostId,
+    email: legacyHostEmail, lastSyncedAt: now,
+  };
+  let memberId: Id<"calendlyOrgMembers"> | undefined;
+  const fetch = stubSameTime(f, async () => {
+    memberId = await f.h.t.run(({ db }) => db.insert("calendlyOrgMembers", member));
+  });
+  await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
+    .resolves.toEqual({ status: "unverified", reason: "changed", checkedAt: now });
+  expect(fetch).toHaveBeenCalledTimes(3);
+  expect(await sameTimeHostState(f.h)).toEqual({
+    ...before, roster: [{ ...member, _id: memberId, _creationTime: expect.any(Number) }],
+  });
+});
+
 it("Calendly invitation checks the other deal after a Calvana creation and video update arrive through the event log", async () => {
   const f = await sameTimeFixture(true);
   const remote = {
@@ -4477,6 +4567,86 @@ it.each(["active", "canceled", "rescheduled"] as const)(
       new URL(legacyEventUri).pathname, new URL(legacyInviteeUri).pathname,
     ]);
     expect(await legacyCancellationState(f.h)).toEqual(before);
+  },
+);
+
+it.each([
+  ["null", null],
+  ["a non-array", { user: legacyHostUri }],
+  ["an invalid host URI", [{ user: legacyHostUri + " " }]],
+  ["empty", []],
+  ["multiple", [{ user: legacyHostUri }, { user: legacyProfileUri }]],
+] as const)("Calendly invitation rejects %s original memberships with reciprocal CRM links", async (_, memberships) => {
+  const f = await sameTimeFixture();
+  await f.h.t.run(async ({ db }) => {
+    const raw = (await db.get("rawWebhookEvents", f.rawId))!;
+    const envelope = JSON.parse(raw.payload);
+    envelope.payload.scheduled_event.event_memberships = memberships;
+    await db.patch("rawWebhookEvents", raw._id, { payload: JSON.stringify(envelope) });
+  });
+  const fetch = stubSameTime(f);
+  await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
+    .resolves.toEqual({ status: "unverified", reason: "hostOriginal", checkedAt: now });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["a conflicting deal host", "hostConflict", ({ db }, f) =>
+    db.patch("opportunities", f.earlierDealId, { hostCalendlyUserUri: legacyProfileUri })],
+  ["a conflicting assignee host", "hostConflict", ({ db }, f) =>
+    db.patch("users", f.hostId, { calendlyUserUri: legacyProfileUri })],
+  ["deal and assignee hosts that agree on another account without a roster", "hostConflict", async ({ db }, f, member) => {
+    await db.patch("opportunities", f.earlierDealId, { hostCalendlyUserUri: legacyProfileUri });
+    await db.patch("users", f.hostId, { calendlyUserUri: legacyProfileUri });
+    await db.delete("calendlyOrgMembers", member);
+  }],
+  ["another inactive user owns the host URI", "hostConflict", async ({ db }, f) => {
+    await db.patch("users", f.hostId, { calendlyUserUri: undefined });
+    await db.patch("users", f.h.closerId, { calendlyUserUri: legacyHostUri, isActive: false });
+  }],
+  ["the host's roster row matches a different user", "hostConflict", ({ db }, f, member) =>
+    db.patch("calendlyOrgMembers", member, { matchedUserId: f.h.closerId })],
+  ["the assignee's roster match points to another host", "hostConflict", ({ db }, _f, member) =>
+    db.patch("calendlyOrgMembers", member, { calendlyUserUri: legacyProfileUri })],
+  ["the user URI index has two matches", "hostAmbiguous", ({ db }, f) =>
+    db.patch("users", f.h.closerId, { calendlyUserUri: legacyHostUri })],
+  ["the roster URI index has two matches", "hostAmbiguous", async ({ db }, f) => {
+    await db.insert("calendlyOrgMembers", {
+      tenantId: f.h.tenantId, calendlyUserUri: legacyHostUri, email: "duplicate-host@example.org", lastSyncedAt: now,
+    });
+  }],
+  ["the roster assignee index has two matches", "hostAmbiguous", async ({ db }, f) => {
+    await db.insert("calendlyOrgMembers", {
+      tenantId: f.h.tenantId, calendlyUserUri: legacyProfileUri, matchedUserId: f.hostId,
+      email: "duplicate-assignee@example.org", lastSyncedAt: now,
+    });
+  }],
+  ["the legacy invitation lacks a reciprocal roster mapping", "host", async ({ db }, f, member) => {
+    const raw = (await db.get("rawWebhookEvents", f.rawId))!;
+    const envelope = JSON.parse(raw.payload);
+    delete envelope.payload.scheduled_event.event_memberships;
+    await db.patch("rawWebhookEvents", raw._id, { payload: JSON.stringify(envelope) });
+    await db.delete("calendlyOrgMembers", member);
+  }],
+  ["the assignee is pending", "host", ({ db }, f) =>
+    db.patch("users", f.hostId, { invitationStatus: "pending" })],
+  ["the host records exhaust the shared byte budget", "limit", async ({ db }, f, member) => {
+    // Each document fits individually. The assignee and roster row are each read twice.
+    const padding = "x".repeat(560 * 1024);
+    await db.patch("users", f.hostId, { fullName: padding });
+    await db.patch("calendlyOrgMembers", member, { name: padding });
+  }],
+] satisfies [string, string, (ctx: MutationCtx, f: SameTimeFixture, member: Id<"calendlyOrgMembers">) => Promise<void>][])(
+  "Calendly invitation is unverified when %s", async (_, reason, change) => {
+    const f = await sameTimeFixture();
+    await f.h.t.run(async (ctx) => {
+      const member = (await ctx.db.query("calendlyOrgMembers").unique())!;
+      await change(ctx, f, member._id);
+    });
+    const fetch = stubSameTime(f);
+    await expect(f.h.admin.action(api.calvana.legacyCalendly.checkSameTime, f.args))
+      .resolves.toEqual({ status: "unverified", reason, checkedAt: now });
+    expect(fetch).not.toHaveBeenCalled();
   },
 );
 

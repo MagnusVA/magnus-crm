@@ -616,6 +616,9 @@ const invitationReason = {
   pendingConflict: "An outstanding Calendly update may refer to this invitation.",
   latest: "Magnus couldn’t confirm the most recent Calendly delivery.",
   host: "Check the earlier closer’s Calendly account and team membership.",
+  hostOriginal: "The original Calendly invitation doesn’t identify a single host.",
+  hostConflict: "The host on the invitation conflicts with a saved account or deal. Check the earlier call’s host.",
+  hostAmbiguous: "More than one team record matches the earlier Calendly host.",
   limit: "Magnus reached a read limit while checking the earlier call’s history.",
   listing: "Calendly’s event list was incomplete or in an unexpected format.",
   event: "Magnus couldn’t read the event details Calendly returned.",
@@ -624,7 +627,7 @@ const invitationReason = {
   quota: "Calendly’s request allowance is low. Try again later.",
   missing: "Calendly couldn’t find the exact event or invitation.",
   unavailable: "Magnus couldn’t complete the request to Calendly. Try again later.",
-  notListed: "Calendly didn’t list this event among the closer’s active or canceled events at this time.",
+  notListed: "Calendly didn’t list this event as active or canceled at the scheduled time.",
   disagreement: "The invitation details didn’t agree across the records checked.",
   changed: "Booking records or the connection changed during the check. Try again.",
 } satisfies Record<InvitationReason, string>;

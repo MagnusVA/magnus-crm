@@ -5,11 +5,12 @@ import { issuedWhileSelected } from "../lib/bookingProvider";
 import { currentSlot } from "../lib/bookingSlots";
 import { createLiveReadState, readLiveDocuments, readLiveQueryRows } from "../lib/liveQueryBounds";
 import { isPlaceholderEmail, normalizeEmail } from "../lib/normalization";
+import { isRecord } from "../lib/payloadExtraction";
 import { sha256Hex } from "../lib/secretBox";
 import { positionOf } from "../pipeline/bookingTargets";
 import { verifiedDelivery } from "../pipeline/deliveryMetadata";
 import {
-  activeGrant, canonicalInvitee, invitationHost, pendingReplacement, sameInvitationUris, sameTimePair,
+  activeGrant, canonicalInvitee, canonicalMember, pendingReplacement, sameInvitationUris, sameTimePair,
 } from "./legacyCancellation";
 import { prospectHistory } from "./objects";
 import { availableScope, scope } from "./upcoming";
@@ -127,6 +128,65 @@ async function checkRetained(
   return { receipt, raw: bodies[0], original };
 }
 
+// Two records already prove ambiguity. Charge both to the shared read
+// budget without asking the bounded reader to probe for a third record.
+async function* firstTwo<T>(query: AsyncIterable<T>) {
+  let count = 0;
+  for await (const row of query) {
+    yield row;
+    if (++count === 2) return;
+  }
+}
+
+// The status check confirms the original host with Calendly inside this
+// organization. Missing CRM links can be corroborated there. Conflicting
+// links must be resolved first. Imports still require invitationHost.
+async function observationHost(
+  ctx: QueryCtx, read: Reads, call: Meeting, deal: Deal, original: Record<string, unknown>,
+) {
+  const { tenantId, assignedCloserId } = call;
+  const slot = original.scheduled_event;
+  if (!isRecord(slot)) return stopped("hostOriginal");
+  const memberships = slot.event_memberships;
+  let retained: string | undefined;
+  if (memberships !== undefined) {
+    if (!Array.isArray(memberships) || memberships.length !== 1 || !isRecord(memberships[0]) ||
+        !canonicalMember(memberships[0].user)) return stopped("hostOriginal");
+    retained = memberships[0].user;
+  }
+  const [closer] = await read.documents([assignedCloserId], id => ctx.db.get("users", id));
+  if (read.state.capped) return stopped("limit");
+  if (closer?.tenantId !== tenantId || !closer.isActive || closer.deletedAt !== undefined ||
+      closer.invitationStatus === "pending") return stopped("host");
+  const host = retained ?? closer.calendlyUserUri;
+  if (!canonicalMember(host)) return stopped("host");
+  if ((closer.calendlyUserUri !== undefined && closer.calendlyUserUri !== host) ||
+      (deal.hostCalendlyUserUri !== undefined && deal.hostCalendlyUserUri !== host)) return stopped("hostConflict");
+
+  const owners = await read.rows(firstTwo(ctx.db.query("users").withIndex("by_tenantId_and_calendlyUserUri",
+    q => q.eq("tenantId", tenantId).eq("calendlyUserUri", host))), 2);
+  const members = await read.rows(firstTwo(ctx.db.query("calendlyOrgMembers").withIndex("by_tenantId_and_calendlyUserUri",
+    q => q.eq("tenantId", tenantId).eq("calendlyUserUri", host))), 2);
+  const matches = await read.rows(firstTwo(ctx.db.query("calendlyOrgMembers").withIndex("by_tenantId_and_matchedUserId",
+    q => q.eq("tenantId", tenantId).eq("matchedUserId", assignedCloserId))), 2);
+  if (read.state.capped) return stopped("limit");
+  if (owners.length > 1 || members.length > 1 || matches.length > 1) return stopped("hostAmbiguous");
+  const [owner] = owners, [member] = members, [match] = matches;
+  if ((owner && owner._id !== assignedCloserId) ||
+      (member?.matchedUserId !== undefined && member.matchedUserId !== assignedCloserId) ||
+      (match && match._id !== member?._id)) return stopped("hostConflict");
+  // A legacy payload with no membership field needs the full reciprocal link.
+  if (!retained && (!owner || !member || !match)) return stopped("host");
+  return {
+    host,
+    evidence: [
+      retained ? "invitation" : "roster", closer._id, closer.isActive, closer.invitationStatus ?? null,
+      closer.calendlyUserUri ?? null, owner?._id ?? null, member?._id ?? null, member?.matchedUserId ?? null,
+      match?._id ?? null, match?.calendlyUserUri ?? null,
+    ],
+  };
+}
+
 async function originalInvitation(
   ctx: QueryCtx, read: Reads, call: Meeting, deal: Deal, email: string, bookedAt: number,
 ) {
@@ -158,14 +218,14 @@ async function originalInvitation(
   const [latest] = await read.documents([tenantId], id => ctx.db.query("rawWebhookEvents")
     .withIndex("by_tenantId_and_eventType", q => q.eq("tenantId", id).eq("eventType", "invitee.created"))
     .order("desc").first());
-  const host = await invitationHost(ctx, deal, call);
   if (read.state.capped) return stopped("limit");
   if (!latest) return stopped("latest");
-  if (!host) return stopped("host");
+  const source = await observationHost(ctx, read, call, deal, original);
+  if ("reason" in source) return source;
   return {
-    event, invitee, ...host, emailHash: await sha256Hex(email), scheduledAt: call.scheduledAt,
+    event, invitee, host: source.host, emailHash: await sha256Hex(email), scheduledAt: call.scheduledAt,
     endAt: call.scheduledAt + call.durationMinutes * 60_000, recordedAt: call._creationTime,
-    evidence: [receipt, await sha256Hex(raw.payload), latest._id],
+    evidence: [receipt, await sha256Hex(raw.payload), latest._id, source.evidence],
   };
 }
 
