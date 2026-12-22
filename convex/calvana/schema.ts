@@ -242,7 +242,7 @@ export const calvanaTables = {
     // Automatic verification never reuses an owner's approval.
     transferAudit: v.optional(v.object({
       verifiedAt: v.number(), anchor: v.id("calvanaReceipts"), stamp: v.string(),
-      priorState: v.union(v.literal("held"), v.literal("pending")),
+      priorState: v.union(v.literal("held"), v.literal("pending"), v.literal("ignored")),
     })),
     // Keep the delivery identity separate from the local key of a conflict.
     // A verified transfer keeps its own delivery fingerprint after application.

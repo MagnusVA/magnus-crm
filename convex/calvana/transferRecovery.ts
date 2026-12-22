@@ -5,7 +5,7 @@ import { env, internalAction, internalMutation, type QueryCtx } from "../_genera
 import { attributionsForMeeting } from "../lib/attribution/dealAttributions";
 import { getCalvana } from "../lib/bookingProvider";
 import { applySlot } from "./apply";
-import { canonical } from "./cancellation";
+import { canonical, linkedHold } from "./cancellation";
 import { approved } from "./catalog";
 import { objectState, recordApplied } from "./inbox";
 import { hasRoom } from "./linkedReview";
@@ -24,10 +24,15 @@ async function connection(ctx: QueryCtx, args: ObjectType<typeof scope>) {
       (await ctx.db.get("tenants", args.tenantId))?.status === "active") return conn;
 }
 
-function eligible(conn: Doc<"calvanaConnections">, row: Doc<"calvanaReceipts">) {
-  return row.tenantId === conn.tenantId && row.workspaceId === conn.workspaceId &&
-    row.type === "booking.host_changed" && (row.state === "held" || row.state === "pending") &&
-    !row.baseline && !!row.body && !row.reviewedBy && !row.protectedDelivery && transferEvidence(row);
+async function eligible(ctx: QueryCtx, conn: Doc<"calvanaConnections">, row: Doc<"calvanaReceipts">) {
+  if (row.tenantId !== conn.tenantId || row.workspaceId !== conn.workspaceId ||
+      row.type !== "booking.host_changed" || (row.state !== "held" && row.state !== "pending") ||
+      row.baseline || !row.body || row.reviewedBy || row.protectedDelivery) return false;
+  if (transferEvidence(row)) return true;
+  // An ordinary in-pool transfer can wait behind an imported video update.
+  if (row.state !== "pending" || env.CALVANA_TRANSFER_IMPORTS_DISABLED === "1") return false;
+  const obj = await objectState(ctx, conn.tenantId, row.subjectId);
+  return !!obj && obj.workspaceId === conn.workspaceId && await linkedHold(ctx, obj);
 }
 
 // One finite page per state and tick. Walk past old holds even when the
@@ -48,7 +53,7 @@ export const sweep = internalMutation({
       .paginate({ cursor: progress?.cursor ?? null, numItems: 6, maximumBytesRead: 1536 * 1024 });
     const seen = new Set<string>();
     for (const row of batch.page) {
-      if (seen.has(row.subjectId) || !eligible(conn, row)) continue;
+      if (seen.has(row.subjectId) || !await eligible(ctx, conn, row)) continue;
       await ctx.scheduler.runAfter(seen.size * 4_000, internal.calvana.transferRecovery.recover,
         { ...worker, id: row._id });
       seen.add(row.subjectId);
@@ -65,7 +70,7 @@ export const claim = internalMutation({
     const conn = await connection(ctx, args);
     if (!conn) return;
     const row = await ctx.db.get("calvanaReceipts", args.id);
-    if (!row || !eligible(conn, row)) return;
+    if (!row || !await eligible(ctx, conn, row)) return;
     const state = await transferState(ctx, conn, row.subjectId);
     if (!state || !state.queue.some((item) => item._id === row._id)) return;
     const { obj, stamp } = state;
@@ -78,8 +83,9 @@ export const claim = internalMutation({
     await ctx.db.patch("calvanaObjects", obj._id, {
       transferAttempt: { stamp, count, deadline, receipt: row._id },
     });
-    return { conn, subjectId: row.subjectId, stamp, deadline, applied: obj.applied,
-      reviewedThrough: obj.linkedReview?.through ?? obj.applied };
+    return { conn, subjectId: row.subjectId, stamp, deadline,
+      applied: state.imported?.through.revision ?? obj.applied, bounds: state.imported?.bounds,
+      reviewedThrough: obj.linkedReview?.through ?? state.priorTransfer ?? obj.applied };
   },
 });
 
@@ -92,7 +98,7 @@ export const recover = internalAction({
     const job = await ctx.runMutation(work.claim, args);
     if (!job) return;
     const { conn, subjectId, stamp, deadline, applied, reviewedThrough } = job;
-    const proof = await readTransferHistory(ctx, conn, subjectId, applied, deadline, reviewedThrough);
+    const proof = await readTransferHistory(ctx, conn, subjectId, applied, deadline, reviewedThrough, job.bounds);
     if (proof && Date.now() < deadline)
       await ctx.runMutation(work.finish, { ...args, subjectId, stamp, deadline, proof });
   },
@@ -115,10 +121,28 @@ export const finish = internalMutation({
     if (!lease || lease.receipt !== args.id || lease.deadline !== args.deadline || lease.stamp !== stamp) return;
     const verified = await verifiedTransfers(ctx, conn, subjectId, stamp, proof);
     if (!verified || !verified.legs.some(({ row }) => row._id === args.id) || !await hasRoom(ctx)) return;
-    const { state, legs, booked, covered, obsolete } = verified;
+    const { state, legs, booked, covered, obsolete, prefix } = verified;
     const { meeting, deal, lead, credits, copy, anchor } = state;
     const audit = { stamp, anchor: anchor._id, verifiedAt: Date.now() };
     let updatedAt = meeting.calvanaEvidence!.updatedAt;
+    let confirmed = meeting.calvanaConfirmed;
+    for (const { row, delivery, confirmation } of prefix) {
+      if (!state.imported || row.state === "applied" || !await hasRoom(ctx)) abort();
+      const source = state.imported.copy;
+      if (confirmation) {
+        const applied = await applySlot(ctx, conn, state.obj, row, confirmation);
+        if (applied.meetingId !== meeting._id || applied.leadId !== lead._id || applied.ignored) abort();
+        await recordApplied(ctx, state.obj, row, applied);
+        updatedAt = Math.max(updatedAt, row.receivedAt);
+        confirmed = true;
+      }
+      await ctx.db.patch("calvanaReceipts", row._id, {
+        state: confirmation ? "applied" : "ignored", body: undefined, reason: undefined,
+        coveredBy: confirmation ? undefined : source._id,
+        transferAudit: { ...audit, anchor: source._id, priorState: row.state },
+        protectedDelivery: { kind: "transfer", providerId: row.eventId, revision: row.revision, digest: delivery },
+      });
+    }
     for (const { row, event, from, to, delivery } of legs) {
       if (!await hasRoom(ctx)) abort();
       const applied = await applySlot(ctx, conn, state.obj, row, event, undefined, false, undefined,
@@ -149,7 +173,7 @@ export const finish = internalMutation({
     });
     const cursor = await ctx.db.get("calvanaObjects", state.obj._id);
     const expected = {
-      ...meeting, assignedCloserId: last.to, calvanaHostId: last.event.booking.host!.id,
+      ...meeting, calvanaConfirmed: confirmed, assignedCloserId: last.to, calvanaHostId: last.event.booking.host!.id,
       reassignedFromCloserId: booked,
       calvanaEvidence: { ...meeting.calvanaEvidence, updatedAt, ...(proof.elapsed ? { attendance: "unknown" } : {}) },
     };

@@ -1,0 +1,92 @@
+import type { Doc } from "../_generated/dataModel";
+import type { QueryCtx } from "../_generated/server";
+import { canonical, predatesImport } from "./cancellation";
+import { bindingAtCopy } from "./heldImport";
+import type { LinkedLog } from "./linkedHistory";
+import { rosterAllowsOriginal, setupAt } from "./routeHistory";
+
+type Connection = Doc<"calvanaConnections">;
+type Receipt = Doc<"calvanaReceipts">;
+type Tracker = Doc<"calvanaObjects">;
+type Meeting = Doc<"meetings">;
+
+// A signed creation can arrive after the administrator imported a schedule
+// copy. Only the held video update and optional confirmation can separate
+// that creation from a pure chain of host changes.
+export async function importedPrefix(
+  ctx: QueryCtx, conn: Connection, obj: Tracker, m: Meeting, rows: Receipt[],
+) {
+  const { baselineAt } = obj;
+  const { calvanaCalendarId: calendar, calvanaHostId: host, calvanaFormId: form } = m;
+  if (baselineAt === undefined ||
+      obj.lastType !== "booking.created" || obj.reviewedThrough !== undefined || obj.linkedReview ||
+      obj.driftReceiptId || obj.reviewedSourceDigest || obj.campaignReview || obj.transferThrough !== undefined ||
+      obj.prospectId !== m.calvanaProspectId || obj.formId !== m.calvanaFormId ||
+      !calendar || !host || m.rescheduledFromMeetingId || m.reassignedFromCloserId || baselineAt >= m.scheduledAt) return;
+  const copies = rows.filter(r => r.baseline);
+  const [copy, extra] = copies.filter(r => r.state === "applied");
+  if (!copy || extra || copy.type !== "booking.snapshot" || copy.revision !== -1 ||
+      copy.meetingId !== m._id || !copy.snapshotHash || !copy.bindingHash ||
+      !copy.reviewedAt || !copy.reviewedBy || copy.receivedAt > copy.reviewedAt || copy.reviewedAt > baselineAt ||
+      copy.proposal?.requiresOwner !== false || copy.proposal.fromId || copy.proposal.status !== "scheduled" ||
+      copy.proposal.after !== m.scheduledAt || copy.body || copy.coveredBy ||
+      copies.some(c => c.type !== "booking.snapshot" || c.waitingFor || c.protectedDelivery ||
+        (c._id !== copy._id && (c.state !== "ignored" || c.coveredBy !== copy._id || c.reviewedBy ||
+          c.reviewedAt !== undefined || c.meetingId || c.body || c.revision !== -1 || !c.snapshotHash ||
+          c.receivedAt > baselineAt || c.occurredAt !== copy.occurredAt ||
+          canonical(c.proposal) !== canonical(copy.proposal))))) return;
+  const all = rows.filter(r => !r.baseline && r.protectedDelivery?.kind !== "alias");
+  const [created, video, next] = all;
+  if (!created || !video || !next || created.type !== "booking.created" || created.state !== "ignored" ||
+      created.meetingId !== m._id || created.body || created.revision !== obj.applied ||
+      created.occurredAt !== obj.lastEventAt || created.occurredAt !== copy.occurredAt ||
+      video.type !== "booking.updated" || video.state !== "held" || video.reason !== predatesImport ||
+      video.occurredAt > copy.receivedAt) return;
+  const prefix = next.type === "booking.confirmed" ? [created, video, next] : [created, video];
+  if (next.state !== "pending" || prefix.some((r, i) =>
+      r.revision !== created.revision + i || r.receivedAt < baselineAt || r.fromLog === undefined ||
+      r.protectedDelivery || r.proposal || r.coveredBy || r.waitingFor || r.reviewedBy || r.reviewedAt !== undefined ||
+      (i && (!r.body || r.meetingId)))) return;
+  const original = await ctx.db.get("users", copy.reviewedBy);
+  if (original?.tenantId !== conn.tenantId ||
+      !["current", "roster", "earlier"].includes(await bindingAtCopy(ctx, conn, copy))) return;
+  const setup = await setupAt(ctx, conn, baselineAt);
+  // A setup saved while Calendly was selected still binds an approved
+  // Calvana import after a switch. The selection is a separate change.
+  if (!setup?.mappings || !conn.mappings ||
+      !await rosterAllowsOriginal(ctx, conn, calendar, host, baselineAt)) return;
+  for (const mappings of [setup.mappings, conn.mappings]) {
+    const programs = mappings.calendars.filter(c => c.calendarId === calendar);
+    if (programs.length !== 1 || programs[0].programId !== (m.bookingProgramId ?? null)) return;
+    if (form) {
+      const route = mappings.forms.filter(f => f.formId === form);
+      const saved = setup.mappings.forms.find(f => f.formId === form);
+      if (route.length !== 1 || route[0].purpose !== saved?.purpose ||
+          route[0].handleQuestion !== saved.handleQuestion) return;
+    }
+  }
+  const assigned = setup.mappings.hosts.filter(h => h.memberId === host);
+  if (assigned.length !== 1 || assigned[0].userId !== m.assignedCloserId) return;
+  const through = prefix.at(-1)!;
+  const anchor = through.occurredAt <= baselineAt ? through : video;
+  return { copy, prefix, anchor, through, bounds: {
+    baselineAt, receivedAt: copy.receivedAt, snapshot: copy.snapshotHash, revision: anchor.revision,
+    earlier: copies.filter(c => c._id !== copy._id).map(c => ({ at: c.receivedAt, hash: c.snapshotHash! })),
+  } };
+}
+
+export type ImportedPrefix = NonNullable<Awaited<ReturnType<typeof importedPrefix>>>;
+
+// Metadata alone is insufficient. Check the exact invite that existed
+// when the provider read started and the cut between import and delivery.
+export function matchesImport(
+  events: NonNullable<LinkedLog["events"]>, bounds: ImportedPrefix["bounds"], end: number,
+) {
+  const matches = events.filter(f => f.at <= bounds.receivedAt && f.snapshot === bounds.snapshot);
+  if (matches.length !== 1 || matches[0].revision !== bounds.revision || (end !== 1 && end !== 2)) return false;
+  if (bounds.earlier.some(c => !events.some(f =>
+    f.at <= c.at && f.revision <= bounds.revision && f.snapshot === c.hash))) return false;
+  const types = ["booking.created", "booking.updated", "booking.confirmed"];
+  return events.every((f, i) => (f.revision <= bounds.revision) === (f.at <= bounds.baselineAt) &&
+    (i > end || (f.type === types[i] && !!f.review && !f.review.issue && f.slot === matches[0].slot)));
+}
