@@ -16,7 +16,7 @@ import { LIVE_QUERY_BYTE_BUDGET } from "../lib/liveQueryBounds";
 import { requireIdentity } from "../requireIdentity";
 import { providerError, request } from "./api";
 import { CalvanaError } from "./client";
-import { objectState } from "./inbox";
+import { contactRestricted, objectState } from "./objects";
 import { formLinks } from "./links";
 
 const item = { id: v.id("calvanaObjects") };
@@ -55,7 +55,10 @@ async function eligible(ctx: QueryCtx, row: Attempt, scope: NonNullable<Awaited<
   )
     return null;
   const form = forms.find((f) => f.formId === row.formId);
-  if (!form || (await objectState(ctx, row.tenantId, row.prospectId))?.spam) return null;
+  if (!form) return null;
+  const prospect = await objectState(ctx, row.tenantId, row.prospectId);
+  if (prospect?.spam || (prospect && prospect.workspaceId !== conn.workspaceId) ||
+      await contactRestricted(ctx, row.tenantId, row, prospect)) return null;
   const started = row.submittedAt ?? row.recoveryAt;
   const later = await ctx.db
     .query("meetings")
@@ -119,7 +122,8 @@ export const dismiss = mutation({
   handler: async (ctx, { id }) => {
     const { tenant } = await requireBookingAdmin(ctx);
     const row = await ctx.db.get("calvanaObjects", id);
-    if (tenant.status !== "active" || !row?.recoveryAt || row.tenantId !== tenant._id) throw unavailable();
+    if (tenant.status !== "active" || !row?.recoveryAt || row.tenantId !== tenant._id ||
+        await contactRestricted(ctx, tenant._id, row, row.prospectId)) throw unavailable();
     await ctx.db.patch("calvanaObjects", id, { recoveryAt: undefined });
   },
 });
@@ -137,7 +141,8 @@ export const close = internalMutation({
       row?.tenantId === scope.conn.tenantId &&
       row.applied === revision &&
       row.observed === revision &&
-      row.recoveryAt
+      row.recoveryAt &&
+      !await contactRestricted(ctx, tenant._id, row, row.prospectId)
     ) {
       await ctx.db.patch("calvanaObjects", id, { recoveryAt: undefined });
     }

@@ -1,3 +1,4 @@
+import { contactRestricted } from "../calvana/objects";
 import { calvanaReassignment } from "../calvana/transferCredit";
 import { meetingDetailValidator } from "./meetingDetailValidator";
 import { ConvexError, v } from "convex/values";
@@ -264,6 +265,9 @@ export async function buildMeetingDetail(
           ? [
               {
                 ...historicalMeeting,
+                // Only the active detail can open the provider contact.
+                calvanaProspectId: undefined,
+                calvanaSubmissionId: undefined,
                 ...meetingDealLabelOf(historicalDeal),
                 isCurrentMeeting: historicalMeeting._id === meetingId,
               },
@@ -273,6 +277,9 @@ export async function buildMeetingDetail(
       .sort((a, b) => b.scheduledAt - a.scheduledAt);
 
     const calvana = meeting.bookingProvider === "calvana";
+    const restricted = calvana && await contactRestricted(
+      ctx, tenantId, meeting.calvanaBookingId, meeting.calvanaProspectId, meeting.calvanaSubmissionId,
+    );
     const eventTypeName = calvana ? null : eventTypeConfig?.displayName ?? null;
     const paymentLinks = calvana ? null : eventTypeConfig?.paymentLinks ?? null;
 
@@ -438,7 +445,7 @@ export async function buildMeetingDetail(
     // === End Feature B ===
 
     return {
-      meeting,
+      meeting: restricted ? { ...meeting, calvanaProspectId: undefined, calvanaSubmissionId: undefined } : meeting,
       // The header badge reads the stage and outcome, and the page's controls
       // read them with the pending reschedule link, which with a Follow-up
       // deal is today's `reschedule_link_sent` (docs/plans/phase-5-deal-status.md
@@ -449,7 +456,7 @@ export async function buildMeetingDetail(
         rescheduleLinkPending: rescheduleLink.count > 0,
       },
       lead,
-      bookingAnswers: meetingFormResponses
+      bookingAnswers: restricted ? [] : meetingFormResponses
         .filter((response) => response.tenantId === tenantId)
         .sort((a, b) =>
           a.capturedAt - b.capturedAt || a.fieldKey.localeCompare(b.fieldKey),

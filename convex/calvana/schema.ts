@@ -341,6 +341,9 @@ export const calvanaTables = {
     bookingId: v.optional(v.string()),
     progress: v.optional(v.string()),
     spam: v.optional(v.boolean()),
+    // The meeting and contact can have different people. Keep this reference
+    // through merges and form deletion, independent of the review's status.
+    contactReviewReceiptId: v.optional(v.id("calvanaReceipts")),
     // One queue entry per unfinished submission. Never retain the private URL.
     cancellationReviewId: v.optional(v.id("calvanaReceipts")),
     recoveryAt: v.optional(v.number()),
@@ -432,6 +435,8 @@ export const calvanaTables = {
     version: v.number(),
     generation: v.number(),
     operation: v.string(),
+    // A repeated contact edit keeps the provider key but gets a new attempt.
+    contactAttempt: v.optional(v.number()),
     providerBookingId: v.optional(v.string()),
     eventId: v.optional(v.string()),
     formId: v.optional(v.string()),

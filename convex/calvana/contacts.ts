@@ -2,7 +2,7 @@ import { ConvexError, v, type Infer } from "convex/values";
 import { z } from "zod";
 import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
-import { action, internalMutation, internalQuery, type QueryCtx } from "../_generated/server";
+import { action, internalMutation, internalQuery, type ActionCtx, type QueryCtx } from "../_generated/server";
 import { requireIdentity } from "../requireIdentity";
 import { requireTenantUser } from "../requireTenantUser";
 import { getCalvana } from "../lib/bookingProvider";
@@ -10,7 +10,7 @@ import { normalizeEmail, normalizePhone } from "../lib/normalization";
 import { randomToken, sha256Hex } from "../lib/secretBox";
 import { open, providerError, request, seal } from "./api";
 import { CalvanaError } from "./client";
-import { objectState } from "./inbox";
+import { contactRestricted, objectState } from "./objects";
 
 // The caller supplies a meeting, never a provider account or prospect. Check
 // both sides of the booking association on each read and immediately before a
@@ -93,18 +93,64 @@ async function authorize(ctx: QueryCtx, id: Id<"meetings">, editing: boolean) {
   )
     throw unavailable();
   const linked = await objectState(ctx, tenantId, m.calvanaProspectId);
-  if (linked?.deleted || (linked?.leadId && linked.leadId !== deal.leadId)) throw unavailable();
+  if (linked?.deleted || (linked && linked.workspaceId !== conn.workspaceId) ||
+      (linked?.leadId && linked.leadId !== deal.leadId) ||
+      await contactRestricted(ctx, tenantId, booking, linked, m.calvanaSubmissionId)) throw unavailable();
   return { conn, userId, prospect: m.calvanaProspectId, leadId: deal.leadId, canEdit: role !== "closer" };
 }
 
+const accessArgs = v.object({
+  meetingId, editing: v.boolean(), current: v.optional(identity),
+  reservation: v.optional(v.object({ id: v.id("bookingCommands"), attempt: v.number() })),
+});
+
 export const access = internalQuery({
-  args: { meetingId, editing: v.boolean(), current: v.optional(identity) },
+  args: accessArgs,
   handler: async (ctx, args) => {
     const scope = await authorize(ctx, args.meetingId, args.editing);
+    if (args.reservation) {
+      const command = await ctx.db.get("bookingCommands", args.reservation.id);
+      if (!args.editing || !command || command.tenantId !== scope.conn.tenantId || command.userId !== scope.userId ||
+          command.meetingId !== args.meetingId || command.lock !== "prospect:" + scope.prospect ||
+          command.provider !== "calvana" || command.generation !== scope.conn.generation ||
+          command.contactAttempt !== args.reservation.attempt || command.state !== "sending" || command.resolvedAt)
+        throw unavailable();
+    }
     if (args.current) await assertContactMatches(ctx, scope.conn.tenantId, scope.leadId, args.current);
     return scope;
   },
 });
+
+// The provider budget and a preceding request can both delay dispatch.
+// Check the original association again before each request and disclosure.
+async function recheck(
+  ctx: ActionCtx,
+  scope: Awaited<ReturnType<typeof authorize>>,
+  args: Infer<typeof accessArgs>,
+) {
+  const current = await ctx.runQuery(internal.calvana.contacts.access, args);
+  if (
+    current.userId !== scope.userId ||
+    current.conn.tenantId !== scope.conn.tenantId ||
+    current.conn.workspaceId !== scope.conn.workspaceId ||
+    current.conn.generation !== scope.conn.generation ||
+    current.prospect !== scope.prospect ||
+    current.leadId !== scope.leadId
+  )
+    throw unavailable();
+  return current;
+}
+
+function beforeContactRead(
+  ctx: ActionCtx,
+  scope: Awaited<ReturnType<typeof authorize>>,
+  args: Infer<typeof accessArgs>,
+) {
+  return async () => {
+    await recheck(ctx, scope, args);
+    return true;
+  };
+}
 
 const contact = z.object({
   id: z.string(),
@@ -159,24 +205,20 @@ export const read = action({
     try {
       if (cursor && cursor.length > 30_000) throw unavailable();
       const page = cursor ? await open(conn, label, cursor) : undefined;
-      const person = contact.parse(await request(ctx, conn, path));
+      const person = contact.parse(await request(ctx, conn, path, {
+        beforeRead: beforeContactRead(ctx, scope, args),
+      }));
       if (person.id !== prospect) throw unavailable();
+      const verified = { ...args, current: { email: person.email, phone: person.phone } };
       const list = notes.parse(
-        await request(ctx, conn, path + "/notes", { query: { limit: 25, cursor: page } }),
+        await request(ctx, conn, path + "/notes", {
+          query: { limit: 25, cursor: page },
+          beforeRead: beforeContactRead(ctx, scope, verified),
+        }),
       );
       if (list.data.some((n) => n.prospect_id !== prospect) || (list.has_more && !list.next_cursor))
         throw unavailable();
-      const current = await ctx.runQuery(internal.calvana.contacts.access, {
-        ...args,
-        current: { email: person.email, phone: person.phone },
-      });
-      if (
-        current.prospect !== prospect ||
-        current.conn.workspaceId !== conn.workspaceId ||
-        current.conn.generation !== conn.generation ||
-        current.leadId !== scope.leadId
-      )
-        throw unavailable();
+      const current = await recheck(ctx, scope, verified);
       return {
         firstName: person.first_name,
         lastName: person.last_name,
@@ -268,6 +310,10 @@ export const acknowledged = internalQuery({
   },
 });
 
+// This code is local to the dispatch guard. It means no attempt on the
+// command reached Calvana, so a new edit or an identical retry is safe.
+const interrupted = "access_check_interrupted";
+
 export const reserve = internalMutation({
   args: { ...edits, prospect: v.string(), current: identity, key: v.string(), fingerprint: v.string() },
   handler: async (ctx, args) => {
@@ -291,7 +337,7 @@ export const reserve = internalMutation({
         throw unavailable();
       if (previous.state === "sent") return { sent: true as const };
       if (
-        previous.state === "failed" ||
+        (previous.state === "failed" && previous.error !== interrupted) ||
         now - previous.createdAt >= 24 * 3600_000 ||
         (previous.state === "sending" && now - previous.updatedAt < 30_000)
       )
@@ -314,6 +360,9 @@ export const reserve = internalMutation({
         (previous && latest.createdAt >= previous.createdAt))
     )
       throw unavailable();
+    // An expired attempt can still complete after a retry reuses its key.
+    // Commands saved before attempts were recorded have already run once.
+    const attempt = previous ? (previous.contactAttempt ?? 1) + 1 : 1;
     const key = previous?.key ?? args.key;
     const id =
       previous?._id ??
@@ -328,6 +377,7 @@ export const reserve = internalMutation({
         lock,
         operation: args.change.type,
         version: 0,
+        contactAttempt: attempt,
         meetingId: args.meetingId,
         fingerprint: args.fingerprint,
         createdAt: now,
@@ -335,8 +385,9 @@ export const reserve = internalMutation({
         state: "sending",
       }));
     if (previous)
-      await ctx.db.patch("bookingCommands", id, { state: "sending", updatedAt: now, error: undefined });
-    return { sent: false as const, id, key, body };
+      await ctx.db.patch("bookingCommands", id, { state: "sending", contactAttempt: attempt, updatedAt: now, error: undefined });
+    const priorDispatch = !!previous && previous.state !== "failed";
+    return { sent: false as const, id, key, body, attempt, priorDispatch };
   },
 });
 
@@ -346,10 +397,9 @@ export const write = action({
     await requireIdentity(ctx);
     if (!/^[a-zA-Z0-9_-]{12,128}$/.test(args.requestId)) throw unavailable();
     fields(args.change);
-    const { conn, prospect } = await ctx.runQuery(internal.calvana.contacts.access, {
-      meetingId: args.meetingId,
-      editing: true,
-    });
+    const edit = { meetingId: args.meetingId, editing: true };
+    const scope = await ctx.runQuery(internal.calvana.contacts.access, edit);
+    const { conn, prospect } = scope;
     if (args.generation !== conn.generation) throw unavailable();
     const note = args.change.type === "note";
     const path = "/prospects/" + prospect;
@@ -365,7 +415,9 @@ export const write = action({
     )
       return { status: "sent" };
     try {
-      const before = contact.parse(await request(ctx, conn, path));
+      const before = contact.parse(await request(ctx, conn, path, {
+        beforeRead: beforeContactRead(ctx, scope, edit),
+      }));
       if (before.id !== prospect || before.updated_at !== args.updatedAt) throw unavailable();
       const reservation = await ctx.runMutation(internal.calvana.contacts.reserve, {
         ...args,
@@ -375,18 +427,27 @@ export const write = action({
         current: { email: before.email, phone: before.phone },
       });
       if (reservation.sent) return { status: "sent" };
-      const { id, key, body } = reservation;
+      const { id, key, body, attempt } = reservation;
+      let stopped: "access_changed" | typeof interrupted | undefined;
       try {
         const response = await request(ctx, conn, note ? path + "/notes" : path, {
           method: note ? "POST" : "PATCH",
           body,
           idempotencyKey: key,
+          beforeWrite: async () => {
+            try {
+              await recheck(ctx, scope, { ...edit, reservation: { id, attempt } });
+            } catch (error) {
+              stopped = error instanceof ConvexError ? "access_changed" : interrupted;
+              throw error;
+            }
+          },
         });
         const match = note
           ? z.object({ prospect_id: z.string() }).parse(response).prospect_id
           : contact.parse(response).id;
         if (match !== prospect) throw unavailable();
-        await ctx.runMutation(internal.calvana.scheduling.finish, { id, state: "sent" });
+        await ctx.runMutation(internal.calvana.scheduling.finish, { id, state: "sent", contactAttempt: attempt });
         return { status: "sent" };
       } catch (error) {
         const certain =
@@ -395,12 +456,15 @@ export const write = action({
           error.status < 500 &&
           error.status !== 429 &&
           error.code !== "idempotency_key_in_use";
+        // Never release the lock if a previous attempt may have reached Calvana.
+        const unsent = stopped && !reservation.priorDispatch;
         await ctx.runMutation(internal.calvana.scheduling.finish, {
-          id,
-          state: certain ? "failed" : "uncertain",
-          error: error instanceof CalvanaError ? error.code : "check_response",
+          id, contactAttempt: attempt,
+          state: certain || unsent ? "failed" : "uncertain",
+          error: stopped ?? (error instanceof CalvanaError ? error.code : "check_response"),
         });
-        if (certain) throw error;
+        if (unsent && stopped === interrupted) throw new ConvexError("This attempt stopped before sending. Try again with the same request.");
+        if (certain || stopped === "access_changed") throw error;
         return { status: "uncertain" };
       }
     } catch (error) {

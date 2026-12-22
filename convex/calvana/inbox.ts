@@ -16,6 +16,7 @@ import { sha256Hex } from "../lib/secretBox";
 import { open, request, seal } from "./api";
 import { contactHold, contactReview } from "./contactAnswers";
 import { WEBHOOK_PREFIX } from "./connections";
+import { objectState } from "./objects";
 import { parseCalvanaBooking, parseCalvanaEvent, receiptOccurredAt, type CalvanaEvent } from "./events";
 import { verifyCalvanaSignature } from "./signature";
 import { z } from "zod";
@@ -117,12 +118,7 @@ export const handle = httpAction(async (ctx, req) => {
   return reject(204);
 });
 
-export function objectState(ctx: Pick<QueryCtx, "db">, tenantId: Id<"tenants">, subjectId: string) {
-  return ctx.db
-    .query("calvanaObjects")
-    .withIndex("by_tenantId_and_subjectId", (q) => q.eq("tenantId", tenantId).eq("subjectId", subjectId))
-    .unique();
-}
+export { objectState } from "./objects";
 
 /** A retained create can be inspected only inside its original workspace. */
 export async function retainedCreation(conn: Connection, row: Receipt) {

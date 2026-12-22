@@ -175,6 +175,7 @@ import type * as calvana_linkedMoves from "../calvana/linkedMoves.js";
 import type * as calvana_linkedReview from "../calvana/linkedReview.js";
 import type * as calvana_linkedSibling from "../calvana/linkedSibling.js";
 import type * as calvana_links from "../calvana/links.js";
+import type * as calvana_objects from "../calvana/objects.js";
 import type * as calvana_qualifiedImport from "../calvana/qualifiedImport.js";
 import type * as calvana_recovery from "../calvana/recovery.js";
 import type * as calvana_reviewed from "../calvana/reviewed.js";
@@ -935,6 +936,7 @@ declare const fullApi: ApiFromModules<{
   "calvana/linkedReview": typeof calvana_linkedReview;
   "calvana/linkedSibling": typeof calvana_linkedSibling;
   "calvana/links": typeof calvana_links;
+  "calvana/objects": typeof calvana_objects;
   "calvana/qualifiedImport": typeof calvana_qualifiedImport;
   "calvana/recovery": typeof calvana_recovery;
   "calvana/reviewed": typeof calvana_reviewed;

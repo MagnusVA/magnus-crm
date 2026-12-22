@@ -662,10 +662,12 @@ export const finish = internalMutation({
     state: v.union(v.literal("sent"), v.literal("failed"), v.literal("uncertain")),
     error: v.optional(v.string()),
     bookingId: v.optional(v.string()),
+    contactAttempt: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
     const row = await ctx.db.get("bookingCommands", args.id);
     if (!row || row.state === "sent" || row.resolvedAt) return;
+    if (args.contactAttempt !== row.contactAttempt) return;
     await ctx.db.patch("bookingCommands", row._id, {
       state: args.state,
       error: args.error,
@@ -847,6 +849,7 @@ export const resolve = mutation({
     await ctx.runMutation(internal.calvana.scheduling.finish, {
       id,
       state: accepted ? "sent" : "failed",
+      contactAttempt: row.contactAttempt,
       bookingId: receipt?.subjectId,
       error: accepted ? undefined : "manually_reviewed",
     });
