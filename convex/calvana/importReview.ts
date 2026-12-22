@@ -15,15 +15,18 @@ import { createLock } from "./commands";
 import type { CalvanaBooking } from "./events";
 import { compareHeldImport, heldImportState } from "./heldImport";
 import { objectState } from "./inbox";
+import { materializedCreate } from "./linkedContact";
 import type { LinkedLog } from "./linkedHistory";
 import { verifiedMapping } from "./linkedReview";
 import { meetingCredit } from "./linkedSibling";
+import { qualifiedBooking, qualifiedReviewAvailable, type QualifiedConsent } from "./qualifiedImport";
 import type { scope } from "./upcoming";
 
 type Scope = Awaited<ReturnType<typeof scope>>;
 type State = NonNullable<Awaited<ReturnType<typeof heldImportState>>>;
 type Receipt = Doc<"calvanaReceipts">;
-export type ImportPlan = NonNullable<Receipt["importReview"]>;
+type Decision = NonNullable<Receipt["importReview"]>;
+export type ImportPlan = Decision & { labels?: { calvana: string; magnus: string } };
 
 // Consent is about a specific import proposal. The live booking's own
 // receipts and cursor stay on their ordinary processing path.
@@ -31,7 +34,10 @@ export function importReadback(copy?: Receipt) {
   if (!copy?.importReview || !copy.reviewedBy || !copy.reviewedAt || !copy.coveredBy ||
       copy.type !== "booking.snapshot" || copy.revision !== -1 || !copy.baseline ||
       copy.state !== "ignored" || copy.proposal?.requiresOwner !== false || copy.meetingId) return;
-  return { revision: copy.importReview.revision, through: copy.importReview.through, reviewedAt: copy.reviewedAt };
+  const { revision, through, qualified } = copy.importReview;
+  return { revision, through, reviewedAt: copy.reviewedAt, ...(qualified && { qualified: {
+    labelsDiffer: qualified.labelsDiffer, qualifiedAt: qualified.qualifiedAt, bookedAt: qualified.bookedAt,
+  } }) };
 }
 
 export async function savedImport(ctx: QueryCtx, conn: Doc<"calvanaConnections">, id: string) {
@@ -41,17 +47,22 @@ export async function savedImport(ctx: QueryCtx, conn: Doc<"calvanaConnections">
   if (copy?.workspaceId === conn.workspaceId && importReadback(copy)) return copy;
 }
 
-async function openRequest(ctx: QueryCtx, state: State, email: string) {
+async function openRequest(ctx: QueryCtx, state: State, email: string, qualifiedConnection?: Scope["conn"]) {
   const { obj, meeting, deal } = state;
   const { tenantId, subjectId } = obj;
-  const locks = ["single-use:" + deal._id, await sha256Hex(tenantId + ":" + subjectId),
-    await sha256Hex(tenantId + ":" + createLock(meeting.calvanaCalendarId!, email))];
+  const calendarLock = await sha256Hex(tenantId + ":" + createLock(meeting.calvanaCalendarId!, email));
+  const locks = ["single-use:" + deal._id, await sha256Hex(tenantId + ":" + subjectId), calendarLock];
   const budget = createLiveReadState(ctx);
   // A sent command can still be waiting for its event and booking ID.
   for (const lock of locks) {
     const commands = await readLiveQueryRows(ctx.db.query("bookingCommands")
       .withIndex("by_tenantId_and_lock_and_createdAt", q => q.eq("tenantId", tenantId).eq("lock", lock)), 50, budget);
-    if (commands.capped || commands.rows.some(c => c.state !== "failed")) return true;
+    if (commands.capped) return true;
+    for (const command of commands.rows) {
+      if (command.state === "failed") continue;
+      if (!qualifiedConnection || lock !== calendarLock || command.providerBookingId === subjectId ||
+          !await materializedCreate(ctx, qualifiedConnection, command, deal._id)) return true;
+    }
   }
   for (const status of ["sending", "uncertain"] as const) {
     const commands = await readLiveQueryRows(ctx.db.query("bookingCommands")
@@ -63,7 +74,7 @@ async function openRequest(ctx: QueryCtx, state: State, email: string) {
   return false;
 }
 
-async function originalCall(ctx: QueryCtx, s: Scope, state: State, b: CalvanaBooking, log: LinkedLog) {
+async function originalCall(ctx: QueryCtx, s: Scope, state: State, b: CalvanaBooking, log: LinkedLog, qualified: boolean) {
   const { obj, rows, copy, meeting: m, deal, lead, creation } = state;
   if (!currentSlot(obj) || obj.transferThrough !== undefined || obj.transferAttempt ||
       copy.snapshotInvitation || copy._creationTime >= creation._creationTime ||
@@ -81,11 +92,11 @@ async function originalCall(ctx: QueryCtx, s: Scope, state: State, b: CalvanaBoo
   const calls = await ctx.db.query("meetings").withIndex("by_opportunityId_and_scheduledAt", q =>
     q.eq("opportunityId", deal._id)).take(2);
   if (calls.length !== 1 || calls[0]._id !== m._id || await hasPayment(ctx, deal._id) ||
-      await hasPendingWork(ctx, deal._id) || await openRequest(ctx, state, b.prospect.email)) return;
+      await hasPendingWork(ctx, deal._id) || await openRequest(ctx, state, b.prospect.email, qualified ? s.conn : undefined)) return;
   return await verifiedMapping(ctx, s, m);
 }
 
-async function customer(ctx: QueryCtx, s: Scope, state: State, b: CalvanaBooking) {
+async function customer(ctx: QueryCtx, s: Scope, state: State, b: CalvanaBooking, qualified: boolean) {
   const { tenantId, workspaceId } = s.conn;
   const { lead } = state;
   const forms = s.setup.forms.filter(f => f.formId === b.form?.id);
@@ -103,7 +114,7 @@ async function customer(ctx: QueryCtx, s: Scope, state: State, b: CalvanaBooking
   if (match?.lead._id !== lead._id || conflicts?.length || withholdPhone || potentialDuplicateLeadId ||
       !identity.email || isPlaceholderEmail(identity.email) || !lead.email || normalizeEmail(lead.email) !== identity.email ||
       (b.prospect.phone && (!identity.phone || !lead.phone || normalizePhone(lead.phone) !== identity.phone)) ||
-      (identity.socialHandle && !instagram) || (identity.fullName && identity.fullName.trim() !== lead.fullName)) return;
+      (identity.socialHandle && !instagram) || (!qualified && identity.fullName && identity.fullName.trim() !== lead.fullName)) return;
   const owners = [];
   for (const [type, value] of [["email", identity.email], ["phone", identity.phone], ["instagram", instagram]] as const) {
     if (!value) continue;
@@ -126,12 +137,12 @@ async function customer(ctx: QueryCtx, s: Scope, state: State, b: CalvanaBooking
         row.capturedAt !== state.creation.receivedAt || row.questionLabelSnapshot !== label ||
         row.answerText !== answer.value.trim()) return;
   }
-  return [lead, prospect, submission, owners, saved.rows];
+  return { owners, evidence: [lead, prospect, submission, owners, saved.rows] };
 }
 
 // Compare the saved recipients of booking credit, without reassigning
 // a historical booking according to today's campaign routing rules.
-async function attribution(ctx: QueryCtx, state: State, b: CalvanaBooking, raw: unknown) {
+async function attribution(ctx: QueryCtx, state: State, b: CalvanaBooking, raw: unknown, qualified: boolean) {
   const { meeting, deal } = state;
   const { tenantId } = meeting;
   const tags = safeTags(b);
@@ -141,9 +152,10 @@ async function attribution(ctx: QueryCtx, state: State, b: CalvanaBooking, raw: 
   const credit = await readLiveQueryRows(ctx.db.query("dealAttributions")
     .withIndex("by_tenantId_and_opportunityId_and_role", q =>
       q.eq("tenantId", tenantId).eq("opportunityId", deal._id)), 32);
-  if (credit.capped || credit.rows.some(r => r.meetingId !== meeting._id) ||
+  if (credit.capped || credit.rows.some(r => r.meetingId !== meeting._id &&
+        !(qualified && r.role === "setter" && !r.meetingId)) ||
       !await meetingCredit(ctx, meeting, credit.rows)) return;
-  if (!tags) return [credit.rows];
+  if (!tags) return qualified ? undefined : { rows: credit.rows, evidence: [credit.rows] };
   const creditedTeam = credit.rows.find(r => r.role === "dm_team")?.teamId;
   const source = credit.rows.find(r => r.role === "dm_closer")?.source;
   if (!b.form || !creditedTeam || source?.kind !== "booking_utm" || !source.dmCloserId) return;
@@ -152,12 +164,13 @@ async function attribution(ctx: QueryCtx, state: State, b: CalvanaBooking, raw: 
   if (team?.tenantId !== tenantId || dm?.tenantId !== tenantId || dm.teamId !== team._id ||
       team.normalizedUtmSource !== normalizeUtmValue(tags.utm_source) ||
       dm.normalizedUtmMedium !== normalizeUtmValue(tags.utm_medium)) return;
-  return [credit.rows, team, dm];
+  return { rows: credit.rows, evidence: [credit.rows, team, dm] };
 }
 
 export async function checkImport(
-  ctx: QueryCtx, s: Scope, b: CalvanaBooking, raw: unknown, log: LinkedLog, offer: boolean,
-): Promise<{ check: Awaited<ReturnType<typeof compareHeldImport>>["check"]; plan?: ImportPlan; copy?: Receipt; creation?: Receipt["_id"] }> {
+  ctx: QueryCtx, s: Scope, b: CalvanaBooking, raw: unknown, log: LinkedLog, offer: boolean, consent?: QualifiedConsent,
+): Promise<{ check: Awaited<ReturnType<typeof compareHeldImport>>["check"]; plan?: Decision;
+  labels?: ImportPlan["labels"]; copy?: Receipt; creation?: Receipt["_id"] }> {
   const state = await heldImportState(ctx, s.conn, b.id);
   const { check, match } = await compareHeldImport(s.conn, b, raw, log, state);
   if (!state || !offer || !match) return { check };
@@ -169,20 +182,43 @@ export async function checkImport(
   if (state.creation.fromLog === undefined || video.fromLog !== false || confirmation.fromLog !== false ||
       canonical(state.meeting.calvanaEvidence) !== canonical(evidence(b, confirmation.receivedAt).calvanaEvidence))
     return decline("Check the signed updates and the linked call’s confirmation evidence.");
-  const mapping = await originalCall(ctx, s, state, b, log);
+  // Missing setter evidence on a qualified deal must never turn it into an ordinary proposal.
+  const qualified = state.deal.source === "slack_qualified" || !!state.deal.qualifiedBy || state.deal.qualifiedAt !== undefined;
+  const mapping = await originalCall(ctx, s, state, b, log, qualified);
   if (!mapping) return decline("Check the linked call, open deal, program, closer and pending requests.");
+  if (qualified) {
+    if (!qualifiedReviewAvailable(consent) || match.revision !== state.creation.revision)
+      return decline("Check the original booking and its Slack qualification before resolving this proposal.");
+  } else {
+    // A qualification can survive a deal repair even when the setter and
+    // source did not. A later Slack submission on a booked deal is not a qualification.
+    const { tenantId, _id, leadId } = state.deal;
+    const history = await readLiveQueryRows(ctx.db.query("slackQualificationEvents")
+      .withIndex("by_tenantId_and_opportunityId", q => q.eq("tenantId", tenantId).eq("opportunityId", _id)), 32);
+    if (history.capped || history.rows.some(r => r.resultKind !== "already_booked" || r.leadId !== leadId ||
+        r.submittedAt < state.meeting.createdAt || r._creationTime < state.meeting._creationTime))
+      return decline("Check the qualification history on this deal before resolving the proposal.");
+  }
   const contactIssue = "Check the person, identifiers and saved form answers on the linked call.";
   let person;
   try {
-    person = await customer(ctx, s, state, b);
+    person = await customer(ctx, s, state, b, qualified);
   } catch (error) {
     if (!(error instanceof ConvexError)) throw error;
   }
   if (!person) return decline(contactIssue);
-  const credit = await attribution(ctx, state, b, raw);
+  const credit = await attribution(ctx, state, b, raw, qualified);
   if (!credit) return decline("Check the booking credit and tracking on the linked call.");
-  const key = await sha256Hex(canonical(["original-import", s.actor, s.version, state.stamp, match,
-    log.events, log.terminal, mapping, person, credit]));
+  const basis = [s.actor, s.version, state.stamp, match, log.events, log.terminal, mapping, person.evidence, credit.evidence];
+  if (qualified && consent) {
+    const verified = await qualifiedBooking(ctx, s.conn, state, b, raw, person.owners, credit.rows, consent);
+    if (typeof verified === "string") return decline(verified);
+    const key = await sha256Hex(canonical(["qualified-import", ...basis, verified]));
+    check.message = "The live booking joined the earlier Slack deal. Review only the outstanding import proposal.";
+    return { check, plan: { ...match, key, qualified: verified.qualified }, labels: verified.labels,
+      copy: state.copy, creation: state.creation._id };
+  }
+  const key = await sha256Hex(canonical(["original-import", ...basis]));
   check.message = "The booking event already created this call. Review the earlier import proposal below.";
   return { check, plan: { ...match, key }, copy: state.copy, creation: state.creation._id };
 }

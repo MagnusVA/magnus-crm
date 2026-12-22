@@ -236,7 +236,14 @@ export const calvanaTables = {
     coveredBy: v.optional(v.id("calvanaReceipts")),
     // Only an original unlinked proposal superseded by a live creation.
     // The matching schedule revision and last event checked at approval.
-    importReview: v.optional(v.object({ key: v.string(), revision: v.number(), through: v.number() })),
+    importReview: v.optional(v.object({
+      key: v.string(), revision: v.number(), through: v.number(),
+      // Only the decision and clocks survive. Display names stay on the original records.
+      qualified: v.optional(v.object({
+        version: v.literal("qualified-v1"), expiresAt: v.number(), labelsDiffer: v.boolean(),
+        qualifiedAt: v.number(), bookedAt: v.number(),
+      })),
+    })),
     replayedDigest: v.optional(v.string()),
     // A schedule snapshot or sealed transfer that still needs provider history.
     // False distinguishes ordinary new rows from pre-deployment receipts.
@@ -437,6 +444,8 @@ export const calvanaTables = {
     .index("by_tenantId_and_lock_and_createdAt", ["tenantId", "lock", "createdAt"])
     .index("by_tenantId_and_providerBookingId", ["tenantId", "providerBookingId"])
     .index("by_tenantId_and_provider_and_state_and_updatedAt", ["tenantId", "provider", "state", "updatedAt"])
+    .index("by_tenantId_and_provider_and_state_and_operation_and_eventId",
+      ["tenantId", "provider", "state", "operation", "eventId"])
     .index("by_tenantId_and_provider_and_calendarId_and_state_and_operation",
       ["tenantId", "provider", "calendarId", "state", "operation"])
     .index("by_tenantId_and_state", ["tenantId", "state"]),

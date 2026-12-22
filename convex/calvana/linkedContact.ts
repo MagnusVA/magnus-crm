@@ -4,7 +4,7 @@ import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
 import { normalizeEmail, normalizePhone, normalizeSocialHandle } from "../lib/normalization";
 import { isRecord } from "../lib/payloadExtraction";
 import { sha256Hex } from "../lib/secretBox";
-import { bookingFieldIssue } from "./bookingHistory";
+import { answerIssue, bookingFieldIssue } from "./bookingHistory";
 import { canonical } from "./cancellation";
 import { createLock } from "./commands";
 import { repeatedContactEmail, type CalvanaBooking } from "./events";
@@ -95,7 +95,9 @@ export async function contactIdentifiers(ctx: QueryCtx, state: LinkedState, emai
   return saved;
 }
 
-async function materialized(ctx: QueryCtx, conn: Connection, command: Doc<"bookingCommands">) {
+export async function materializedCreate(
+  ctx: QueryCtx, conn: Connection, command: Doc<"bookingCommands">, separateFrom?: Doc<"opportunities">["_id"],
+) {
   const { tenantId, workspaceId } = conn;
   const { eventId, providerBookingId } = command;
   if (!eventId || !providerBookingId || !command.keyId) return false;
@@ -105,13 +107,29 @@ async function materialized(ctx: QueryCtx, conn: Connection, command: Doc<"booki
   if (rows.length !== 1 || row.workspaceId !== workspaceId || row.subjectId !== providerBookingId ||
       row.baseline || row.type !== "booking.created" || row.state !== "applied" || !row.meetingId) return false;
   const tracking = await objectState(ctx, tenantId, providerBookingId);
-  return tracking?.workspaceId === workspaceId && !!tracking.meetingId && !tracking.linkedConflict &&
-    tracking.applied >= row.revision && tracking.applied === tracking.observed;
+  if (tracking?.workspaceId !== workspaceId || !tracking.meetingId || tracking.linkedConflict ||
+      tracking.applied < row.revision || tracking.applied !== tracking.observed) return false;
+  if (!separateFrom) return true;
+  // Only an unrelated, completed create can release the email/calendar lock.
+  if (command.provider !== "calvana" || command.operation !== "create" || command.state !== "sent" ||
+      tracking.deleted || tracking.driftReceiptId || tracking.transferReceiptId) return false;
+  const original = await ctx.db.get("meetings", row.meetingId);
+  if (original?.tenantId !== tenantId || original.bookingProvider !== "calvana" ||
+      original.calvanaBookingId !== providerBookingId || original.opportunityId === separateFrom ||
+      (command.opportunityId && command.opportunityId !== original.opportunityId) ||
+      (command.meetingId && command.meetingId !== row.meetingId)) return false;
+  if (tracking.meetingId === row.meetingId) return true;
+  const current = await ctx.db.get("meetings", tracking.meetingId);
+  return current?.tenantId === tenantId && current.bookingProvider === "calvana" &&
+    current.calvanaBookingId === providerBookingId && current.opportunityId === original.opportunityId;
 }
 
 // A response can precede its webhook. Even a create with an assigned
 // booking ID can still affect this person through the same phone number.
-export async function outstandingContactRequest(ctx: QueryCtx, conn: Connection, state: LinkedState, rawEmail: string, phone: string) {
+export async function outstandingContactRequest(
+  ctx: QueryCtx, conn: Connection, state: Pick<LinkedState, "obj" | "meeting" | "deal">, rawEmail: string, phone: string,
+  proposal?: { instagram: string },
+) {
   const { tenantId } = conn;
   const { obj, meeting, deal } = state;
   const calendars = conn.mappings!.calendars;
@@ -127,12 +145,22 @@ export async function outstandingContactRequest(ctx: QueryCtx, conn: Connection,
         c.opportunityId === deal._id || c.meetingId === meeting._id || c.providerBookingId === obj.subjectId ||
         (!c.opportunityId && !c.meetingId && !c.providerBookingId))) return true;
   }
-  const sent = await readLiveQueryRows(ctx.db.query("bookingCommands")
-    .withIndex("by_tenantId_and_provider_and_state_and_updatedAt", (q) =>
-      q.eq("tenantId", tenantId).eq("provider", "calvana").eq("state", "sent")), 50, room);
-  if (sent.capped) return true;
-  for (const c of sent.rows) {
-    if (c.operation === "create" && !await materialized(ctx, conn, c)) return true;
+  if (proposal) {
+    // A successful POST supplies a booking ID. Only correlation with a
+    // receipt supplies an event ID. Check unmatched creates directly,
+    // then check retained pending and held creations below.
+    if (await ctx.db.query("bookingCommands")
+      .withIndex("by_tenantId_and_provider_and_state_and_operation_and_eventId", q =>
+        q.eq("tenantId", tenantId).eq("provider", "calvana").eq("state", "sent")
+          .eq("operation", "create").eq("eventId", undefined)).first()) return true;
+  } else {
+    const sent = await readLiveQueryRows(ctx.db.query("bookingCommands")
+      .withIndex("by_tenantId_and_provider_and_state_and_updatedAt", (q) =>
+        q.eq("tenantId", tenantId).eq("provider", "calvana").eq("state", "sent")), 50, room);
+    if (sent.capped) return true;
+    for (const c of sent.rows) {
+      if (c.operation === "create" && !await materializedCreate(ctx, conn, c)) return true;
+    }
   }
   // A held historical creation can have already released its identity key.
   const email = normalizeEmail(rawEmail);
@@ -144,13 +172,29 @@ export async function outstandingContactRequest(ctx: QueryCtx, conn: Connection,
     if (receipts.capped) return true;
     for (const row of receipts.rows) {
       if (row.workspaceId !== conn.workspaceId) continue;
-      const competing = (await retainedCreation(conn, row))?.booking;
-      const prospect = competing?.prospect;
+      const saved = await retainedCreation(conn, row);
+      if (!saved) return true;
+      const { booking: competing } = saved;
+      const prospect = competing.prospect;
       if (!prospect || prospect.id === meeting.calvanaProspectId ||
           (meeting.calvanaSubmissionId && competing.submissionId === meeting.calvanaSubmissionId)) return true;
       const otherEmail = prospect.email && normalizeEmail(prospect.email);
       const otherPhone = prospect.phone && normalizePhone(prospect.phone);
       if ((!otherEmail && !otherPhone) || otherEmail === email || otherPhone === phone) return true;
+      if (proposal) {
+        // Even an unmarked event can omit the mapped answer. This check
+        // has no full submission read, so require the retained answer.
+        if (competing.submissionId && !competing.form) return true;
+        const routes = conn.mappings!.forms.filter(f => f.formId === competing.form?.id);
+        if (routes.length > 1) return true;
+        const question = routes[0]?.handleQuestion;
+        if (question) {
+          const answer = competing.answers?.find(a => a.id === question);
+          if (!answer || answer.value.length > 256 ||
+              answerIssue(JSON.parse(saved.raw).data.object.answers, competing, question) ||
+              normalizeSocialHandle(answer.value, "instagram") === proposal.instagram) return true;
+        }
+      }
     }
   }
   return false;

@@ -3705,7 +3705,7 @@ type LinkedContactAnswerVariant = "submitted value" | "displayed value" | "case 
   "misleading second contact" | "unanswered required contact" | "campaign" | "channel" |
   "booked host cancellation" | "different move actor" | "outcome before import" | "outcome at import" | "tracked case mismatch";
 
-type HeldLiveCopyVariant = "standard" | "tracked" | "new contact";
+type HeldLiveCopyVariant = "standard" | "tracked" | "new contact" | "qualified";
 const trackedCopyQuestion = {
   id: "qst_booking_goal", text: "What would you like help with?", type: "text", required: true, options: [], contact: "",
 };
@@ -3728,6 +3728,9 @@ async function heldLiveCopyFixture(reapprove = true, variant: HeldLiveCopyVarian
       socialHandle: { platform: "instagram", handle }, identifierSource: "manual_entry",
       createIdentifiers: true, createdAt: Date.now(), initialLifecycle: { stage: "qualified", at: Date.now() },
     }));
+  } else if (variant === "qualified") {
+    const qualification = await submitFixtureQualification(h, Date.now(), "U1");
+    expect(qualification).toMatchObject({ kind: "created", isNewLead: true });
   }
   if (intake) {
     await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, {
@@ -4010,6 +4013,540 @@ it("retires the tracked copy captured at creation and preserves the original ans
     creation, ...later,
   ]);
   expect({ ...after, receipts: [copy, ...after.receipts.slice(1)] }).toStrictEqual(before);
+});
+
+async function qualifiedPreview() {
+  const f = await heldLiveCopyFixture(true, "qualified");
+  await f.h.t.run(({ db }) => db.insert("users", { tenantId: f.h.tenantId, workosUserId: "other_copy_admin",
+    role: "tenant_admin", email: "other-copy-admin@example.org", isActive: true }));
+  const other = f.h.t.withIdentity({ subject: "other_copy_admin", org_id: "org_test" });
+  const before = await retirementState(f.h);
+  const fetch = stubCalvana(historyResponses(f.current, f.events));
+  const args = { id: f.current.id, reviewLinkedHistory: true, reviewLinkedChanges: true,
+    reviewHeldImport: true, reviewQualifiedImport: "qualified-v1" as const };
+  const check = () => f.h.admin.action(api.calvana.bookingCheck.lookup, args);
+  const checked = await check();
+  const plan = checked.retirement;
+  expect(plan?.qualified, checked.history.eventCheck?.message).toMatchObject({
+    version: "qualified-v1", labelsDiffer: true, qualifiedAt: before.deals[0].qualifiedAt,
+    bookedAt: before.meetings[0].createdAt, expiresAt: Date.now() + 120_000,
+  });
+  expect(plan).toMatchObject({ revision: 5, through: 7, labels: { calvana: "Ada Guest", magnus: "CRM Guest" } });
+  expect(await retirementState(f.h)).toStrictEqual(before);
+  const { version, expiresAt } = plan!.qualified!;
+  const approval = { id: args.id, key: plan!.key, qualifiedConsent: { version, expiresAt } };
+  const retire = () => f.h.admin.action(api.calvana.bookingCheck.retireImport, approval);
+  return { ...f, before, check, checked, approval, retire, fetch, other };
+}
+
+it("resolves only the superseded proposal on a qualified deal with different display names", async () => {
+  const { h, before, fetch, retire, checked } = await qualifiedPreview();
+  const [copy, creation] = before.receipts;
+  fetch.mockClear();
+  await expect(retire()).resolves.toEqual({ applied: true });
+  expect(fetch).toHaveBeenCalledTimes(3);
+  const after = await retirementState(h);
+  const original = { ...copy };
+  delete original.reason;
+  expect(after.receipts[0]).toStrictEqual({
+    ...original, state: "ignored", coveredBy: creation._id,
+    reviewedBy: h.adminId, reviewedAt: Date.now(), importReview: {
+      revision: 5, through: 7, key: checked.retirement!.key, qualified: checked.retirement!.qualified,
+    },
+  });
+  expect({ ...after, receipts: [copy, ...after.receipts.slice(1)] }).toStrictEqual(before);
+});
+
+it("requires qualified consent from the admin who previewed the proposal", async () => {
+  const { h, before, approval, other } = await qualifiedPreview();
+  const { id, key, qualifiedConsent } = approval;
+  const oldPreview = await h.admin.action(api.calvana.bookingCheck.lookup, {
+    id, reviewLinkedHistory: true, reviewLinkedChanges: true, reviewHeldImport: true,
+  });
+  expect(oldPreview.retirement).toBeUndefined();
+  await expect(h.admin.action(api.calvana.bookingCheck.retireImport, { id, key }))
+    .resolves.toMatchObject({ applied: false });
+  await expect(h.admin.action(api.calvana.bookingCheck.retireImport, {
+    ...approval, qualifiedConsent: {
+      ...qualifiedConsent, version: "qualified-v0" as unknown as typeof qualifiedConsent.version,
+    },
+  })).rejects.toThrow();
+  await expect(h.admin.action(api.calvana.bookingCheck.retireImport, {
+    ...approval, qualifiedConsent: { ...qualifiedConsent, expiresAt: qualifiedConsent.expiresAt - 1 },
+  })).resolves.toMatchObject({ applied: false });
+  await expect(other.action(api.calvana.bookingCheck.retireImport, approval))
+    .resolves.toMatchObject({ applied: false });
+  expect(await retirementState(h)).toStrictEqual(before);
+});
+
+it("requires a new qualified approval after a display label changes", async () => {
+  const { h, before, approval, retire } = await qualifiedPreview();
+  await h.t.run(({ db }) => db.patch("leads", before.leads[0]._id, { fullName: "Edited CRM display label" }));
+  const edited = await retirementState(h);
+  const fresh = await h.admin.action(api.calvana.bookingCheck.lookup, {
+    id: approval.id, reviewLinkedHistory: true, reviewLinkedChanges: true, reviewHeldImport: true,
+    reviewQualifiedImport: "qualified-v1",
+  });
+  expect(fresh.retirement?.key).toMatch(/^[a-f0-9]{64}$/);
+  expect(fresh.retirement!.key).not.toBe(approval.key);
+  await expect(retire()).resolves.toMatchObject({ applied: false });
+  expect(await retirementState(h)).toStrictEqual(edited);
+});
+
+it.each([
+  { problem: "expiry before confirmation", expire: true, atTail: false },
+  { problem: "expiry during confirmation", expire: true, atTail: true },
+  { problem: "disabling before confirmation", expire: false, atTail: false },
+  { problem: "disabling during confirmation", expire: false, atTail: true },
+])("keeps the qualified proposal held after $problem", async ({ expire, atTail }) => {
+  const { h, current, events, approval, before, retire } = await qualifiedPreview();
+  const { expiresAt } = approval.qualifiedConsent;
+  const invalidate = () => {
+    if (expire) vi.setSystemTime(expiresAt);
+    else vi.stubEnv("CALVANA_QUALIFIED_IMPORT_REVIEW_DISABLED", "1");
+  };
+  const respond = historyResponses(current, events);
+  const reads = stubCalvana((url) => {
+    if (atTail && url.searchParams.get("cursor") === "history-end") invalidate();
+    return respond(url);
+  });
+  if (atTail && expire) vi.setSystemTime(expiresAt - 1);
+  if (!atTail) {
+    invalidate();
+    if (!expire) {
+      const disabled = await h.admin.action(api.calvana.bookingCheck.lookup, {
+        id: current.id, reviewLinkedHistory: true, reviewLinkedChanges: true, reviewHeldImport: true,
+        reviewQualifiedImport: "qualified-v1",
+      });
+      expect(disabled.retirement).toBeUndefined();
+      reads.mockClear();
+    }
+  }
+  await expect(retire()).resolves.toMatchObject({ applied: false });
+  if (atTail) {
+    expect(reads.mock.calls.some(([request]) => new URL(request).searchParams.get("cursor") === "history-end"))
+      .toBe(true);
+  } else {
+    expect(reads).not.toHaveBeenCalled();
+  }
+  expect(await retirementState(h)).toStrictEqual(before);
+});
+
+it("recovers a lost qualified confirmation response after expiry and disabling", async () => {
+  const { h, current, before, approval, retire, other } = await qualifiedPreview();
+  const reviewedAt = Date.now();
+  await retire();
+  const after = await retirementState(h);
+  const [copy] = after.receipts;
+  const [, creation, , confirmation] = before.receipts;
+  const qualified = {
+    qualifiedAt: before.deals[0].qualifiedAt,
+    bookedAt: Date.parse(current.booked_at),
+    labelsDiffer: true,
+  };
+  expect(copy.importReview?.qualified).toStrictEqual({ ...approval.qualifiedConsent, ...qualified });
+  const readback = { revision: creation.revision, through: confirmation.revision, reviewedAt, qualified };
+  vi.setSystemTime(approval.qualifiedConsent.expiresAt + 1);
+  vi.stubEnv("CALVANA_QUALIFIED_IMPORT_REVIEW_DISABLED", "1");
+  const online = await h.admin.action(api.calvana.bookingCheck.lookup, {
+    id: current.id, reviewLinkedHistory: true, reviewLinkedChanges: true, reviewHeldImport: true,
+  });
+  expect(online.history.retiredImport).toStrictEqual(readback);
+
+  const offline = stubCalvana(() => Response.json({}, { status: 503 }));
+  await expect(h.admin.query(api.calvana.bookingCheck.retiredImportResult, { id: current.id }))
+    .resolves.toStrictEqual(readback);
+  await expect(retire()).resolves.toMatchObject({ applied: true });
+  await expect(other.action(api.calvana.bookingCheck.retireImport, approval))
+    .resolves.toMatchObject({ applied: false });
+  await expect(h.admin.action(api.calvana.bookingCheck.retireImport, { id: approval.id, key: approval.key }))
+    .resolves.toMatchObject({ applied: false });
+  await expect(h.admin.action(api.calvana.bookingCheck.retireImport, {
+    ...approval, qualifiedConsent: { ...approval.qualifiedConsent, expiresAt: approval.qualifiedConsent.expiresAt + 2 },
+  })).resolves.toMatchObject({ applied: false });
+  expect(offline).not.toHaveBeenCalled();
+  expect(await retirementState(h)).toStrictEqual(after);
+});
+
+it.each([true, false])("checks exact qualified consent if another confirmation commits during the provider read (%s)", async (identical) => {
+  const { h, current, events, approval, retire } = await qualifiedPreview();
+  const readingTail = deferred<void>();
+  const releaseTail = deferred<void>();
+  const respond = historyResponses(current, events);
+  let paused = false;
+  stubCalvana(async (url) => {
+    if (!paused && url.searchParams.get("cursor") === "history-end") {
+      paused = true;
+      readingTail.resolve();
+      await releaseTail.promise;
+    }
+    return respond(url);
+  });
+  const applying = identical ? retire() : h.admin.action(api.calvana.bookingCheck.retireImport, {
+    ...approval, qualifiedConsent: { ...approval.qualifiedConsent, expiresAt: approval.qualifiedConsent.expiresAt - 1 },
+  });
+  let after: Awaited<ReturnType<typeof retirementState>>;
+  try {
+    expect(await Promise.race([readingTail.promise, applying])).toBeUndefined();
+    await expect(retire()).resolves.toMatchObject({ applied: true });
+    after = await retirementState(h);
+    vi.stubEnv("CALVANA_QUALIFIED_IMPORT_REVIEW_DISABLED", "1");
+  } finally {
+    releaseTail.resolve();
+  }
+  await expect(applying).resolves.toMatchObject({ applied: identical });
+  expect(await retirementState(h)).toStrictEqual(after);
+});
+
+it.each([
+  "earlier merge", "missing setter", "unlinked Slack user", "duplicate qualification", "late qualification",
+  "backfilled touch", "other qualification", "different original deal", "missing booking event", "repointed meeting",
+  "extra meeting credit", "changed answer", "changed DM mapping", "unverified phone", "handle from booking",
+  "later handle", "duplicate identifier", "missing handle", "pending create",
+  "tracker form", "tracker prospect", "ambiguous setter",
+] as const)("requires the original Slack and booking evidence for a qualified import (%s)", async problem => {
+  const { h, before, check, retire, registry } = await qualifiedPreview();
+  const [lead] = before.leads;
+  const [meeting] = before.meetings;
+  const setter = before.credits.find(r => r.role === "setter")!;
+  const handleRow = before.identifiers.find(r => r.type === "instagram")!;
+  const touch = before.events.find(e => e.eventType === "lead.slack_qualified")!;
+  const joined = before.events.find(e => e.eventType === "slack_qualified_lead_booked")!;
+  const { tenantId } = h;
+  const priorBooking = meeting.createdAt - 500;
+  const sourceLeadId = problem === "earlier merge" ? await seedPerson(h, "previous-merge@example.org") : undefined;
+  if (problem === "backfilled touch" || problem === "duplicate qualification") vi.setSystemTime(priorBooking);
+  await h.t.run(async ({ db }) => {
+    switch (problem) {
+      case "earlier merge": {
+        await db.insert("leadMergeHistory", {
+          tenantId, sourceLeadId: sourceLeadId!, targetLeadId: lead._id, mergedByUserId: h.adminId, mergedAt: priorBooking,
+          identifiersMoved: 1, opportunitiesMoved: 1, meetingsMoved: 0,
+        });
+        break;
+      }
+      case "missing setter":
+        // Equal labels must not allow fallback to ordinary approval.
+        await db.patch("leads", lead._id, { fullName: "Ada Guest" });
+        await db.delete("dealAttributions", setter._id);
+        break;
+      case "unlinked Slack user":
+        await db.patch("slackUsers", (await db.query("slackUsers").unique())!._id, { teamMemberId: undefined });
+        break;
+      case "duplicate qualification":
+      case "other qualification":
+      case "late qualification": {
+        const { _id, _creationTime, ...event } = (await db.query("slackQualificationEvents").unique())!;
+        const second = await db.insert("slackQualificationEvents", event);
+        if (problem === "late qualification") {
+          await db.delete("slackQualificationEvents", _id);
+          await db.patch("dealAttributions", setter._id, {
+            source: { kind: "slack_qualification", qualificationEventId: second, slackUserId: event.slackUserId },
+          });
+        } else if (problem === "other qualification") {
+          await db.patch("slackQualificationEvents", second, { resultKind: "duplicate_pending" });
+          await db.patch("domainEvents", touch._id, {
+            metadata: JSON.stringify({ ...JSON.parse(touch.metadata!), qualificationEventId: second }),
+          });
+        }
+        break;
+      }
+      case "backfilled touch": {
+        // Even a backfill with the right data before booking followed opportunity.created.
+        const { _id, _creationTime, ...event } = touch;
+        await db.delete("domainEvents", _id);
+        await db.insert("domainEvents", event);
+        break;
+      }
+      case "different original deal":
+        await db.patch("domainEvents", before.events.find(e => e.eventType === "meeting.created")!._id,
+          { metadata: JSON.stringify({ opportunityId: "another-deal", source: "calvana" }) });
+        break;
+      case "missing booking event":
+        await db.delete("domainEvents", joined._id);
+        break;
+      case "repointed meeting":
+      case "extra meeting credit": {
+        const opportunityId = await db.insert("opportunities", {
+          tenantId, leadId: lead._id, source: "calvana", stage: "booked", outcome: "open", createdAt: now, updatedAt: now,
+        });
+        if (problem === "repointed meeting") await db.patch("domainEvents", joined._id, { entityId: opportunityId });
+        else {
+          const { _id, _creationTime, ...row } = before.credits.find(r => r.meetingId === meeting._id)!;
+          await db.insert("dealAttributions", { ...row, opportunityId });
+        }
+        break;
+      }
+      case "changed answer":
+        await db.patch("meetingFormResponses", before.responses.at(-1)!._id, { answerText: "Different answer" });
+        break;
+      case "changed DM mapping":
+        await db.patch("attributionTeams", registry!.sourceTeamId, { normalizedUtmSource: "different" });
+        break;
+      case "unverified phone":
+        await db.patch("leadIdentifiers", before.identifiers.find(r => r.type === "phone")!._id, { confidence: "inferred" });
+        break;
+      case "handle from booking":
+        await db.patch("leadIdentifiers", handleRow._id, { source: "calvana_booking", sourceMeetingId: meeting._id });
+        break;
+      case "duplicate identifier":
+      case "later handle":
+      case "missing handle": {
+        const { _id, _creationTime, ...identifier } = handleRow;
+        if (problem !== "duplicate identifier") await db.delete("leadIdentifiers", _id);
+        if (problem !== "missing handle") await db.insert("leadIdentifiers", identifier);
+        break;
+      }
+      case "tracker form":
+        await db.patch("calvanaObjects", before.objects[0]._id, { formId: "frm_other" });
+        break;
+      case "tracker prospect":
+        await db.patch("calvanaObjects", before.objects[0]._id, { prospectId: "pro_other" });
+        break;
+      case "ambiguous setter": {
+        const { _id, _creationTime, ...original } = (await db.query("slackUsers").unique())!;
+        await db.insert("slackUsers", { ...original, slackUserId: "U2" });
+        break;
+      }
+      case "pending create":
+        await db.insert("bookingCommands", {
+          tenantId, userId: h.adminId, provider: "calvana", operation: "create", state: "sent",
+          providerBookingId: "bkg_other", key: "key", keyId: "key_id",
+          requestId: "request", fingerprint: "test", generation: 1, version: 1, createdAt: now, updatedAt: now,
+        });
+    }
+  });
+  vi.setSystemTime(now);
+  const changed = await retirementState(h);
+  expect((await check()).retirement).toBeUndefined();
+  await expect(retire()).resolves.toMatchObject({ applied: false });
+  expect(await retirementState(h)).toStrictEqual(changed);
+});
+
+it("keeps a repointed qualification out of ordinary import review even when the labels agree", async () => {
+  const { h, before, lookup, check } = await qualifiedPreview();
+  await h.t.run(async ({ db }) => {
+    await db.patch("leads", before.leads[0]._id, { fullName: "Ada Guest" });
+    await db.patch("opportunities", before.deals[0]._id, {
+      source: "calvana", qualifiedAt: undefined, qualifiedBy: undefined,
+    });
+    await db.delete("dealAttributions", before.credits.find(r => r.role === "setter")!._id);
+  });
+  const original = await retirementState(h);
+  expect((await lookup(true, true, true)).retirement).toBeUndefined();
+  expect((await check()).retirement).toBeUndefined();
+  expect(await retirementState(h)).toStrictEqual(original);
+});
+
+it("keeps an ordinary import review available after a later already-booked Slack submission", async () => {
+  const { h, lookup } = await previewLiveCopyRetirement("tracked");
+  vi.advanceTimersByTime(1000);
+  expect(await submitFixtureQualification(h, Date.now(), "U1")).toMatchObject({ kind: "existing_opportunity_bump" });
+  const before = await retirementState(h);
+  const { retirement } = await lookup(true, true, true);
+  expect(retirement?.key).toBeDefined();
+  expect(retirement?.qualified).toBeUndefined();
+  expect(await retirementState(h)).toStrictEqual(before);
+});
+
+it.each(["same phone", "same Instagram", "omitted", "blank label", "different display", "duplicate",
+  "missing text", "null text", "blank text", "missing flag", "invalid flag", "truncated", "over limit",
+  "at limit", "distinct"] as const)("rechecks qualified retirement on a correlated create (%s)", async (scenario) => {
+  const { h, check, retire, current } = await qualifiedPreview();
+  const answer = { ...current.answers[0], value: "@Other.Person", text: "other.person" };
+  const profile = (length: number) => "https://instagram.com/Other.Person/?ref=".padEnd(length, "x");
+  const answers = {
+    "same Instagram": current.answers,
+    "same phone": [answer],
+    omitted: current.answers.slice(1),
+    "blank label": [{ ...answer, question_text: "" }],
+    "different display": [{ ...answer, value: "@PRIVATE_Profile" }],
+    duplicate: [answer, answer],
+    "missing text": [{ ...answer, text: undefined }],
+    "null text": [{ ...answer, text: null }],
+    "blank text": [{ ...answer, text: " " }],
+    "missing flag": [{ ...answer, truncated: undefined }],
+    "invalid flag": [{ ...answer, truncated: "false" }],
+    truncated: [{ ...answer, truncated: true }],
+    "over limit": [{ ...answer, value: profile(257), text: profile(257) }],
+    "at limit": [{ ...answer, value: profile(256), text: profile(256) }],
+    distinct: [answer],
+  }[scenario];
+  const other = { ...linkedHistoryBooking(), id: "bkg_other",
+    form: current.form, answers, submission_id: "sub_other",
+    prospect: { ...current.prospect, id: "pro_other", email: "another@example.com",
+      phone: scenario === "same phone" ? current.prospect.phone : "+12025550077" } };
+  const created = bookingHistoryEvent(4, "booking.created", other, null);
+  await h.receive(created);
+  await h.t.run(({ db }) => db.insert("bookingCommands", {
+    tenantId: h.tenantId, userId: h.adminId, provider: "calvana", operation: "create", state: "sent",
+    requestId: "request", key: "key", keyId: "key_id", fingerprint: "test", generation: 1,
+    version: 1, providerBookingId: other.id, eventId: created.id, lock: "other", createdAt: now, updatedAt: now,
+  }));
+  const before = await retirementState(h);
+  expect(before.receipts.find(r => r.eventId === created.id)).toMatchObject({ state: "pending", subjectId: other.id });
+  const result = await check();
+  if (scenario === "distinct" || scenario === "at limit") {
+    expect(result.retirement?.qualified).toBeDefined();
+    await expect(retire()).resolves.toMatchObject({ applied: true });
+    expect((await retirementState(h)).meetings).toStrictEqual(before.meetings);
+    return;
+  }
+  expect(result.retirement).toBeUndefined();
+  expect(result.history.eventCheck?.message).toMatch(/competing bookings/);
+  await expect(retire()).resolves.toMatchObject({ applied: false });
+  expect(await retirementState(h)).toStrictEqual(before);
+});
+
+it.each(["complete", "unapplied", "behind", "same deal", "other workspace"] as const)(
+  "checks a prior qualified create on the same calendar and email (%s)", async (scenario) => {
+    const { h, check, current, retire, before } = await qualifiedPreview();
+    const lock = await sha256Hex(h.tenantId + ":" + createLock(current.calendar.id, current.prospect.email));
+    await h.t.run(async ({ db }) => {
+      const { _id, _creationTime, ...meeting } = before.meetings[0];
+      const id = "bkg_previous";
+      const opportunityId = scenario === "same deal" ? meeting.opportunityId : await db.insert("opportunities", {
+        tenantId: h.tenantId, leadId: before.deals[0].leadId, source: "calvana", stage: "closed", outcome: "lost",
+        createdAt: now - 2 * day, updatedAt: now - day,
+      });
+      const meetingId = await db.insert("meetings", { ...meeting, opportunityId,
+        calvanaBookingId: id, scheduledAt: now - day, status: "canceled", canceledAt: now - day });
+      const workspace = scenario === "other workspace" ? "wsp_elsewhere" : workspaceId;
+      const eventId = "evt_previous";
+      await db.insert("calvanaReceipts", {
+        tenantId: h.tenantId, workspaceId: workspace, subjectId: id, eventId, type: "booking.created",
+        revision: 4, state: scenario === "unapplied" ? "ignored" : "applied", meetingId,
+        fromLog: false, attempts: 0, receivedAt: now - 2 * day, occurredAt: now - 2 * day,
+      });
+      await db.insert("calvanaObjects", {
+        tenantId: h.tenantId, workspaceId: workspace, subjectId: id, applied: 4, observed: scenario === "behind" ? 5 : 4,
+        meetingId, leadId: before.deals[0].leadId, lastType: "booking.created", lastEventAt: now - 2 * day,
+      });
+      await db.insert("bookingCommands", {
+        tenantId: h.tenantId, userId: h.adminId, provider: "calvana", operation: "create", state: "sent",
+        requestId: "prior", key: "key", keyId: "key_id", fingerprint: "test", generation: 1, calendarId: current.calendar.id,
+        version: 1, providerBookingId: id, eventId, lock, createdAt: now - 2 * day, updatedAt: now - 2 * day,
+      });
+    });
+    const saved = await retirementState(h);
+    const preview = await check();
+    expect(!!preview.retirement?.qualified, preview.history.eventCheck?.message).toBe(scenario === "complete");
+    await expect(retire()).resolves.toMatchObject({ applied: scenario === "complete" });
+    if (scenario !== "complete") expect(await retirementState(h)).toStrictEqual(saved);
+    else expect((await retirementState(h)).meetings).toStrictEqual(saved.meetings);
+  },
+);
+
+it("checks qualified proposals independently of completed Calvana command volume", async () => {
+  const { h, check, retire, before } = await qualifiedPreview();
+  await h.t.run(async ({ db }) => {
+    for (let i = 0; i < 51; i++) {
+      await db.insert("bookingCommands", {
+        tenantId: h.tenantId, userId: h.adminId, provider: "calvana", operation: i % 2 ? "create" : "confirm",
+        state: "sent", requestId: "request" + i, key: "key", keyId: "key_id", fingerprint: "test", generation: 1,
+        version: 1, providerBookingId: "bkg_completed_" + i, eventId: "evt_completed_" + i,
+        lock: "other" + i, createdAt: now, updatedAt: now,
+      });
+    }
+  });
+  expect((await check()).retirement?.qualified).toBeDefined();
+  await expect(retire()).resolves.toEqual({ applied: true });
+  expect((await h.state()).meetings).toStrictEqual(before.meetings);
+});
+
+it("checks qualified evidence when the names agree and uses an independent decision", async () => {
+  const { h, before, check, approval, lookup } = await qualifiedPreview();
+  await h.t.run(({ db }) => db.patch("leads", before.leads[0]._id, { fullName: "Ada Guest" }));
+  const updated = await check();
+  expect(updated.retirement?.qualified?.labelsDiffer).toBe(false);
+  expect(updated.retirement?.key).not.toBe(approval.key);
+  expect((await lookup(true, true, true)).retirement).toBeUndefined();
+  await expect(h.admin.action(api.calvana.bookingCheck.retireImport, { ...approval, key: updated.retirement!.key }))
+    .resolves.toEqual({ applied: true });
+});
+
+it("preserves the original Slack qualification on a linked Calvana import", async () => {
+  const { h, current, before, registry } = await heldLiveCopyFixture(true, "qualified");
+  const [lead] = before.leads;
+  const [deal] = before.deals;
+  const [meeting] = before.meetings;
+  const [, creation] = before.receipts;
+  const bookedAt = Date.parse(current.booked_at);
+  const submittedAt = now - 5 * 60_000;
+  const qualifiedBy = { slackUserId: "U1", slackTeamId: "T1", submittedAt };
+  const { qualification, slackUser } = await h.t.run(async ({ db }) => ({
+    qualification: (await db.query("slackQualificationEvents").unique())!,
+    slackUser: (await db.query("slackUsers").unique())!,
+  }));
+  const setterTeamMemberId = slackUser.teamMemberId;
+  expect(setterTeamMemberId).toEqual(expect.any(String));
+  expect(setterTeamMemberId).not.toBe(registry!.teamMemberId);
+  expect(slackUser).toMatchObject({
+    tenantId: h.tenantId, installationId: qualification.installationId,
+    slackUserId: qualifiedBy.slackUserId, slackTeamId: qualifiedBy.slackTeamId,
+  });
+  expect(current.prospect).toMatchObject({ first_name: "Ada", last_name: "Guest" });
+  expect(before.leads).toMatchObject([{
+    fullName: "CRM Guest", email: current.prospect.email, phone: current.prospect.phone,
+  }]);
+  expect(before.deals).toMatchObject([{
+    leadId: lead._id, source: "slack_qualified", assignedCloserId: h.closerId, stage: "booked", qualifiedBy,
+  }]);
+  expect(qualification).toMatchObject({
+    tenantId: h.tenantId, leadId: lead._id, opportunityId: deal._id, resultKind: "created_opportunity",
+    platform: "instagram", handleSnapshot: "@Private_Profile", submittedAt, qualifiedBy,
+  });
+  expect(meeting).toMatchObject({
+    opportunityId: deal._id, leadName: lead.fullName, attributionResolution: "mapped", utmParams: reviewedCampaignParams,
+    calvanaProspectId: current.prospect.id, calvanaSubmissionId: current.submission_id, createdAt: bookedAt,
+  });
+  const [instagram] = before.identifiers;
+  expect(before.identifiers).toMatchObject([
+    { type: "instagram", value: handle, leadId: lead._id, confidence: "verified", source: "slack_qualified",
+      createdAt: submittedAt },
+    { type: "email", value: current.prospect.email, leadId: lead._id, confidence: "verified",
+      source: "calvana_booking", sourceMeetingId: meeting._id },
+    { type: "phone", value: current.prospect.phone, leadId: lead._id, confidence: "verified",
+      source: "calvana_booking", sourceMeetingId: meeting._id },
+  ]);
+  expect(before.responses).toMatchObject(current.answers.map((answer) => ({
+    meetingId: meeting._id, opportunityId: deal._id, leadId: lead._id, capturedAt: creation.receivedAt,
+    questionLabelSnapshot: answer.question_text, answerText: answer.text,
+  })));
+  const [setterCredit] = before.credits;
+  expect(before.credits).toMatchObject([
+    { role: "setter", opportunityId: deal._id, teamMemberId: setterTeamMemberId, attributedAt: submittedAt,
+      source: { kind: "slack_qualification", slackUserId: qualifiedBy.slackUserId, qualificationEventId: qualification._id } },
+    { meetingId: meeting._id, role: "dm_team", teamId: registry!.sourceTeamId, source: { kind: "booking_utm" } },
+    { meetingId: meeting._id, role: "dm_closer", teamMemberId: expect.any(String),
+      source: { kind: "booking_utm", dmCloserId: registry!.mediumId } },
+    { meetingId: meeting._id, role: "closer", teamMemberId: registry!.teamMemberId,
+      source: { kind: "booking_closer", userId: h.closerId } },
+  ]);
+  expect(setterCredit.meetingId).toBeUndefined();
+  const evidenceEvents = before.events.filter(({ eventType }) =>
+    eventType !== "opportunity.stage_changed" && eventType !== "lead.lifecycle_stage_changed");
+  expect(evidenceEvents.map(({ metadata, ...event }) => ({
+    ...event, metadata: metadata && JSON.parse(metadata),
+  }))).toMatchObject([
+    { eventType: "lead.slack_qualified", entityId: lead._id, leadId: lead._id, source: "pipeline",
+      occurredAt: submittedAt, teamMemberId: setterTeamMemberId,
+      metadata: { qualificationEventId: qualification._id, opportunityId: deal._id, resultKind: "created_opportunity" } },
+    { eventType: "opportunity.created", entityId: deal._id, leadId: lead._id, source: "pipeline",
+      occurredAt: deal.createdAt, teamMemberId: setterTeamMemberId, toStatus: "qualified",
+      metadata: { source: "slack_qualified" } },
+    { eventType: "meeting.created", entityId: meeting._id, leadId: lead._id, source: "pipeline",
+      occurredAt: bookedAt, metadata: { opportunityId: deal._id, source: "calvana" } },
+    { eventType: "slack_qualified_lead_booked", entityId: deal._id, leadId: lead._id, source: "pipeline",
+      occurredAt: bookedAt, metadata: { leadId: lead._id, meetingId: meeting._id } },
+  ]);
+  const [touch, dealCreated] = evidenceEvents;
+  for (const record of [lead, deal, instagram, qualification, setterCredit, touch, dealCreated]) {
+    expect(record._creationTime).toBeLessThan(bookedAt);
+  }
+  expect(setterCredit._creationTime).toBeGreaterThan(qualification._creationTime);
+  expect(touch._creationTime).toBeGreaterThan(setterCredit._creationTime);
+  expect(dealCreated._creationTime).toBeGreaterThan(touch._creationTime);
 });
 
 it.each(["answer text", "DM credit link"] as const)(

@@ -11,6 +11,7 @@ import { z } from "zod";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Field, FieldError, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -29,6 +30,8 @@ type Reconciliation = NonNullable<Check["reconciliation"]>;
 type Reconciled = NonNullable<Check["history"]["reconciled"]>;
 type Retirement = NonNullable<Check["retirement"]>;
 type RetiredImport = NonNullable<Check["history"]["retiredImport"]>;
+// Sent only to confirm a proposal on a Slack-qualified deal.
+type QualifiedConsent = { version: "qualified-v1"; expiresAt: number };
 // What one confirmed import or cancellation review returned. Once set, the
 // comparison it was based on is no longer shown; only a fresh check can offer
 // another attempt.
@@ -198,7 +201,7 @@ function Result({ id, zone, receiptId, retry, busy, lock }: {
       id, reviewOriginals: true, reviewRouteGaps: true, reviewLegacyCancellation: true,
       reviewTrackedOriginals: true, reviewElapsedOriginals: true, reviewCancellations: true, reviewLinkedHistory: true,
       reviewLinkedChanges: true, reviewLinkedMoves: true, reviewLinkedCancellations: true, reviewLinkedContactAnswers: true,
-      reviewHeldImport: true, reviewReceiptId: receiptId,
+      reviewHeldImport: true, reviewQualifiedImport: "qualified-v1" as const, reviewReceiptId: receiptId,
     }) : undefined).then((value) => {
       if (active && value) setInfo(value);
     }, (e) => {
@@ -304,12 +307,12 @@ function Evidence({ info, zone, retry, busy, lock }: {
   };
 
   // Marks only the earlier import proposal resolved. It never changes the call.
-  const resolveProposal = async (key: string) => {
+  const resolveProposal = async (key: string, qualifiedConsent?: QualifiedConsent) => {
     if (sent.current) return;
     sent.current = true;
     lock(true);
     try {
-      const result = await retireImport({ id: info.id, key });
+      const result = await retireImport(qualifiedConsent ? { id: info.id, key, qualifiedConsent } : { id: info.id, key });
       setOutcome(result.applied
         ? { kind: "retired" }
         : { kind: "retireDeclined", issue: result.issue });
@@ -525,7 +528,7 @@ function Evidence({ info, zone, retry, busy, lock }: {
       ) : null}
 
       {retirement && (
-        <ImportRetirement info={info} plan={retirement} busy={busy} run={resolveProposal} />
+        <ImportRetirement key={retirement.key} info={info} plan={retirement} zone={zone} busy={busy} run={resolveProposal} />
       )}
 
       {cancellation ? (
@@ -807,10 +810,14 @@ function LinkedChanges({ info, plan, zone, busy, run }: {
 
 // An earlier import proposal for a booking whose booking event already created
 // the linked call, then a second step to mark only that proposal resolved.
-function ImportRetirement({ info, plan, busy, run }: {
-  info: Check; plan: Retirement; busy: boolean; run: (key: string) => void;
+function ImportRetirement({ info, plan, zone, busy, run }: {
+  info: Check; plan: Retirement; zone: string; busy: boolean; run: (key: string, qualifiedConsent?: QualifiedConsent) => void;
 }) {
   const [review, setReview] = useState(false);
+  // A qualified deal whose names differ needs the admin to acknowledge that before confirming.
+  const [namesSeen, setNamesSeen] = useState(false);
+  const qualified = plan.qualified;
+  const labels = plan.labels;
   const reviewButton = useRef<HTMLButtonElement>(null);
   const prompt = useRef<HTMLDivElement>(null);
 
@@ -824,29 +831,53 @@ function ImportRetirement({ info, plan, busy, run }: {
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 [&>dt]:text-muted-foreground">
         <dt>Schedule copy</dt><dd>Matches {revision(plan.revision)}</dd>
         <dt>Booking events</dt><dd>Through {revision(plan.through)}</dd>
+        {qualified && <>
+          <dt>Calvana name</dt><dd className="wrap-anywhere">{labels?.calvana}</dd>
+          <dt>Magnus name</dt><dd className="wrap-anywhere">{labels?.magnus}</dd>
+          <dt>Qualified in Slack</dt><dd>{when(qualified.qualifiedAt, zone)}</dd>
+          <dt>Booked</dt><dd>{when(qualified.bookedAt, zone)}</dd>
+        </>}
       </dl>
       <p>
-        Calvana’s booking event already created this call in Magnus. The earlier schedule copy still offers to import it.
+        Calvana’s booking event created this call in Magnus. An earlier schedule copy still offers to import it.
       </p>
+      {qualified && (
+        <p>
+          Magnus verified the original Slack qualification, the booking on that deal and the setter’s credit.
+          {qualified.labelsDiffer ? " The names differ. Both will stay as shown." : ""}
+        </p>
+      )}
       <p id="booking-check-retire-effect" className="font-medium">
         Resolving this proposal keeps its history. The call, booking credit, deal owner and Calvana stay unchanged.
       </p>
       <p className="text-[13px] text-muted-foreground">
-        Magnus checked the live booking’s contact details, answers and credit. The schedule copy lacks the full answers, tracking, guest list, video and confirmation, so earlier values can’t be verified.
+        Magnus checked the current contact details, answers and credit. The schedule copy lacks {qualified ? "the name, " : ""}the full answers, tracking, guest list, video and confirmation. Earlier values can’t be verified.
       </p>
       {review ? (
         <div ref={prompt} tabIndex={-1} role="group" aria-labelledby="booking-check-retire-confirm booking-check-retire-effect"
           className="grid gap-2 rounded-lg border p-3 outline-none focus-visible:ring-2 focus-visible:ring-ring">
           <p id="booking-check-retire-confirm" className="font-medium">
             Resolve the earlier import proposal for booking <span className="font-mono">{info.id}</span>? The saved fields match {revision(plan.revision)}.
+            {qualified && ` Confirm by ${when(qualified.expiresAt, zone)}.`}
           </p>
+          {qualified?.labelsDiffer && (
+            <div className="flex items-start gap-2.5">
+              <Checkbox id="booking-check-retire-names" checked={namesSeen} disabled={busy}
+                onCheckedChange={(value) => setNamesSeen(value === true)} />
+              <label htmlFor="booking-check-retire-names">
+                I’ve reviewed the different names. I’m confirming only that the booking event already created this call.
+              </label>
+            </div>
+          )}
           <div className="flex flex-wrap gap-2">
-            <Button size="sm" disabled={busy} onClick={() => run(plan.key)}>
+            <Button size="sm" disabled={busy || (!!qualified && (!labels || (qualified.labelsDiffer && !namesSeen)))}
+              onClick={() => run(plan.key, qualified ? { version: qualified.version, expiresAt: qualified.expiresAt } : undefined)}>
               {busy && <Spinner />}
               <TranslatableText>{busy ? "Saving review…" : "Confirm and resolve proposal"}</TranslatableText>
             </Button>
             <Button size="sm" variant="outline" disabled={busy} onClick={() => {
               setReview(false);
+              setNamesSeen(false);
               requestAnimationFrame(() => reviewButton.current?.focus());
             }}>
               Back
@@ -872,7 +903,16 @@ function RetiredImportReadback({ retired, zone }: { retired: RetiredImport; zone
         <dt>Schedule copy</dt><dd>Matched {revision(retired.revision)}</dd>
         <dt>Booking events</dt><dd>Through {revision(retired.through)}</dd>
         <dt>Reviewed</dt><dd>{when(retired.reviewedAt, zone)}</dd>
+        {retired.qualified && <>
+          <dt>Qualified in Slack</dt><dd>{when(retired.qualified.qualifiedAt, zone)}</dd>
+          <dt>Booked</dt><dd>{when(retired.qualified.bookedAt, zone)}</dd>
+        </>}
       </dl>
+      {retired.qualified && (
+        <p className="text-[13px] text-muted-foreground">
+          {retired.qualified.labelsDiffer ? "The names differed at review. Both stayed unchanged. " : ""}This decision resolved only the earlier proposal.
+        </p>
+      )}
       <p className="text-[13px] text-muted-foreground">Its record is kept. The review didn’t change the call, its credit, the deal owner or Calvana.</p>
     </section>
   );
