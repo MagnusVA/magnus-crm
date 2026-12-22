@@ -1,11 +1,13 @@
 import { ConvexError } from "convex/values";
+import { normalizeInstagramHandle } from "../../lib/lead-gen/instagram-handle";
 import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
-import { inOutcomeQueue } from "../closer/dashboard";
-import { inspectBookingIdentity } from "../leads/identityResolution";
+import { fitsOutcomeQueue, inOutcomeQueue } from "../closer/dashboard";
+import { inspectBookingIdentity, isPlaceholderPollutedLead } from "../leads/identityResolution";
 import { isInternalUtm } from "../lib/attribution/resolveAttribution";
 import { currentSlot, hasOtherScheduledCall, hasPayment, hasPendingWork } from "../lib/bookingSlots";
 import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
+import { isPlaceholderEmail, normalizeEmail, normalizePhone } from "../lib/normalization";
 import { sha256Hex } from "../lib/secretBox";
 import { systemLossReasonOf } from "../opportunities/stages";
 import { open } from "./api";
@@ -15,12 +17,12 @@ import { bookingInputs, evidence, safeTags } from "./bookings";
 import { bookingFields, canonical, deliveryDigest, predatesImport } from "./cancellation";
 import { parseCalvanaEvent, type CalvanaBooking, type CalvanaEvent } from "./events";
 import { recordApplied } from "./inbox";
-import { contactEvidence, contactFormDigest, contactFormIssue, contactIdentifiers } from "./linkedContact";
-import { contactHistory, contactTransitionIssue, savedSlot, transitionIssue, type LinkedLog, type LinkedState } from "./linkedHistory";
+import { contactEvidence, contactFormDigest, contactFormIssue, contactIdentifiers, outstandingContactRequest } from "./linkedContact";
+import { contactHistory, contactTransitionIssue, inspectedStep, savedSlot, transitionIssue, type LinkedLog, type LinkedState } from "./linkedHistory";
 import { keptSibling, meetingCredit, verifiedSibling, type SiblingProof } from "./linkedSibling";
-import { reviewedMoves, verifyReplacement, sameMovedDeal, type Replacement } from "./linkedMoves";
+import { inspectJoinedMoves, reviewedMoves, verifyReplacement, sameMovedDeal, type Replacement } from "./linkedMoves";
 import { retireMatchingCopy, sameSlot, snapshotHash } from "./sync";
-import { transferImportMessage } from "./transferImports";
+import { importProposalMatches, inspectMoveImport, transferImportMessage } from "./transferImports";
 import type { scope } from "./upcoming";
 
 type Scope = Awaited<ReturnType<typeof scope>>;
@@ -94,7 +96,7 @@ type Step = { row: Receipt; event: RealEvent; delivery: string };
 const realEvent = (r: Receipt) => !r.baseline && r.protectedDelivery?.kind !== "alias";
 type Chain = {
   copy: Receipt; retired?: Receipt; steps: Step[]; anchor: number; through: number;
-  effect: Effect; terminal: string; decisions: string[]; at: number; contact: boolean; importedMove: boolean;
+  effect: Effect; terminal: string; decisions: string[]; at: number; contact: boolean; importedMove: boolean; joined: boolean;
 };
 
 // The approved copy already contains the prospect's move. Only the three
@@ -126,7 +128,11 @@ async function reviewedChain(
   ctx: QueryCtx, s: Scope, state: LinkedState, b: CalvanaBooking, raw: unknown, log: LinkedLog, keepOther: boolean,
 ): Promise<Chain | string> {
   const { obj, meeting: m, rows, baselineAt } = state;
-  const { events, terminal } = log;
+  const { events, terminal, inspection } = log;
+  const joined = inspection === "joinedMove";
+  if (inspection && (keepOther || log.contactForm || !terminal || obj.driftReceiptId ||
+      obj.transferReceiptId || obj.transferThrough !== undefined || obj.transferAttempt ||
+      obj.spam || obj.recoveryAt || m.status !== "scheduled")) return checkCopy;
   if (state.stamp !== log.stamp) return changedReview;
   if (state.capped) return checkLimit;
   if (!events || (terminal ?? log.elapsedTransfer) !== await digest(bookingFields(raw))) return checkChain;
@@ -168,6 +174,15 @@ async function reviewedChain(
   if (match.length !== 1 || match[0].slot !== await savedSlot(m) || match[0].at > copy.receivedAt)
     return checkCopy;
   const anchor = match[0].revision;
+  if (inspection) {
+    if (events.length !== (joined ? 8 : contactHistory.length) ||
+        events[joined ? 1 : 3].revision !== anchor) return checkCopy;
+    if (joined) {
+      const issue = await inspectMoveImport(ctx, s.conn, state, events);
+      if (issue) return issue;
+    } else if (copies.some(c => c._id !== copy._id && (c.state !== "ignored" || c.coveredBy !== copy._id ||
+        c.reviewedBy || c.reviewedAt !== undefined || c.meetingId || c.body))) return checkCopy;
+  }
   const contact = log.contactForm !== undefined;
   if (contact && (keepOther || copies.length !== 1 || events.length !== contactHistory.length ||
       events.some((e, i) => e.type !== contactHistory[i]) || events[3].revision !== anchor ||
@@ -183,7 +198,9 @@ async function reviewedChain(
         f.at > Date.now() || (i && f.at < events[i - 1].at) || (f.revision <= anchor) !== (f.at <= baselineAt) ||
         row.proposal || row.coveredBy || row.reviewedBy || row.reviewedAt !== undefined ||
         row.receivedAt < baselineAt || row.fromLog === undefined) return checkChain;
-    if (f.review.issue) {
+    if (inspection && (row.transferCheck || row.transferAudit || row.importReview ||
+        (row.replayedDigest && row.replayedDigest !== f.review.delivery))) return checkChain;
+    if (!inspection && f.review.issue) {
       // A host transfer has its own verifier. Only describe the original
       // import after matching every preceding receipt and retained body.
       if (f.type === "booking.host_changed") {
@@ -198,6 +215,8 @@ async function reviewedChain(
       continue;
     }
     const processingFailed = row.state === "held" && row.reason === failed && (row.attempts ?? 0) >= 4;
+    if (inspection && i > 1 && row.state !== "pending" &&
+        (joined || i !== events.length - 1 || !processingFailed)) return checkChain;
     if (!row.body || row.meetingId || (i === 1
       ? row.state !== "held" || row.reason !== predatesImport || row.type !== "booking.updated"
       : !processingFailed && row.state !== "pending")) return checkChain;
@@ -214,7 +233,9 @@ async function reviewedChain(
       const question = s.setup.forms.find((form) => form.formId === event.booking.form?.id)?.handleQuestion;
       // The first transition was verified against the provider creation in
       // the action. Here its exact second envelope must match our own seal.
-      if ((contact ? contactTransitionIssue(s.conn, i, event, item.actor, fields, prior) :
+      if (inspection) {
+        if (!inspectedStep(s.conn, inspection, i, event, item.actor, fields, previous, prior)) return checkChain;
+      } else if ((contact ? contactTransitionIssue(s.conn, i, event, item.actor, fields, prior) :
           bookingFieldIssue(fields, event.booking, question)) ||
           (prior && transitionIssue(event, item.actor, fields, previous, prior))) return checkChain;
       prior = { fields, event, complete: true };
@@ -235,9 +256,33 @@ async function reviewedChain(
   const prefix = steps.filter((step) => step.row.revision <= anchor);
   const original = prefix.at(-1)?.event.booking;
   const importedMove = !contact && prefix.length === 3;
+  if (inspection) {
+    if (!original || !prior || canonical(prior.fields) !== canonical(bookingFields(raw)) ||
+        copy.occurredAt !== events[0].occurredAt || !copy.bindingHash || !copy.snapshotHash ||
+        copy.eventId !== `snapshot:${obj.subjectId}:${copy.snapshotHash}:${copy.bindingHash}`) return checkCopy;
+    if (!joined) {
+      const recorded = b.outcome?.recordedAt;
+      const { catalog } = s.conn;
+      const hostName = catalog.members.find(h => h.id === m.calvanaHostId)?.name;
+      const calendar = catalog.calendars.find(c => c.id === m.calvanaCalendarId)?.name;
+      const form = catalog.forms.find(f => f.id === m.calvanaFormId)?.name;
+      if (!hostName || !calendar || !form || !importProposalMatches(copy, m.scheduledAt, hostName, calendar, form) ||
+          !sameSlot(m, original) || !m.calvanaConfirmed || !original.confirmation?.confirmed ||
+          !recorded || recorded <= baselineAt || !b.updatedAt || recorded > b.updatedAt ||
+          prior.event.timestamp >= m.scheduledAt) return checkCopy;
+      return "Calvana canceled this call before it started. The Instagram answer differs from the contact email only in capitalization. " +
+        "The booking also has campaign tags. Verify the contact and campaign separately. The call stays scheduled in Magnus.";
+    }
+    const tags = safeTags(b);
+    if (prior.fields.setter !== null || prior.fields.channel !== null || prior.fields.booked_by !== null ||
+        canonical(prior.fields.url_params) !== canonical(tags ?? {}) ||
+        (tags && (!tags.utm_source || !tags.utm_medium || !tags.utm_campaign ||
+          Object.keys(tags).length !== 3 || isInternalUtm(tags))))
+      return "Verify the original booking source and campaign before reviewing the moves.";
+  }
   const ordinary = prefix.length === 1 || (prefix.length === 2 && prefix[1].row.type === "booking.confirmed");
   if (!original || (contact ? prefix.length !== 3 : !ordinary && !importedMove) ||
-      !matchesProposal(s, copy, original) || !sameSlot(m, original) || original.timezone !== m.calvanaTimeZone ||
+      (!joined && !matchesProposal(s, copy, original)) || !sameSlot(m, original) || original.timezone !== m.calvanaTimeZone ||
       m.calvanaConfirmed !== original.confirmation?.confirmed || m.calvanaFree !== original.free ||
       m.calvanaEvidence?.attendance !== original.attendance || m.calvanaEvidence?.outcome ||
       m.calvanaEvidence?.outcomeRecordedAt || m.calvanaEvidence?.outcomeRecordedBy) return checkCopy;
@@ -245,7 +290,7 @@ async function reviewedChain(
   const sequence = suffix.map((step) => step.row.type).join(",");
   const absent = ordinary && sequence === "booking.host_joined,booking.outcome_recorded" &&
     b.attendance === "no_show_prospect" && b.outcome?.status === b.attendance;
-  const effect = sequence === "booking.cancelled" ? "cancel" :
+  const effect = joined ? "move" : sequence === "booking.cancelled" ? "cancel" :
     sequence === "booking.rescheduled" ||
       sequence === "booking.rescheduled,booking.host_joined,booking.rescheduled" ? "move" :
     absent || sequence === "booking.host_joined,booking.prospect_joined,booking.outcome_recorded" ? "attendance" : undefined;
@@ -269,7 +314,7 @@ async function reviewedChain(
     const unconfirmed = prefix.length === 1 && !original.bookedById && original.confirmation?.confirmed === false;
     const memberMove = unconfirmed && suffix.length === 1 && retired && actor?.type === "member" &&
       actor.memberId !== m.calvanaHostId;
-    const hostMoves = unconfirmed && suffix.length === 3 && !retired && actor?.memberId === m.calvanaHostId;
+    const hostMoves = unconfirmed && suffix.length === (joined ? 6 : 3) && !retired && actor?.memberId === m.calvanaHostId;
     const prospectMove = prefix.length === 2 && original.bookedById && original.bookedById !== m.calvanaHostId &&
       suffix.length === 1 && !retired && actor?.type === "prospect" && b.host?.id !== m.calvanaHostId;
     if (!memberMove && !hostMoves && !prospectMove)
@@ -284,7 +329,7 @@ async function reviewedChain(
   }
   const at = effect === "attendance" ? b.outcome?.recordedAt : prior.event.timestamp;
   if (!at) return checkChain;
-  return { copy, retired, steps, anchor, through: obj.observed, effect, terminal, decisions, at, contact, importedMove };
+  return { copy, retired, steps, anchor, through: obj.observed, effect, terminal, decisions, at, contact, importedMove, joined };
 }
 
 async function records(
@@ -355,6 +400,33 @@ export async function verifiedMapping(ctx: QueryCtx, s: Scope, m: Doc<"meetings"
   return { host, calendar, program, closer };
 }
 
+async function directContacts(
+  ctx: QueryCtx, state: LinkedState, identity: Awaited<ReturnType<typeof bookingInputs>>["identity"],
+) {
+  const { lead, meeting } = state;
+  const email = identity.email;
+  const phone = identity.phone;
+  if (!email || isPlaceholderEmail(email) || !phone || !lead.email || !lead.phone ||
+      normalizeEmail(lead.email) !== email || normalizePhone(lead.phone) !== phone ||
+      await isPlaceholderPollutedLead(ctx, lead._id)) return;
+  const handle = identity.socialHandle && normalizeInstagramHandle(identity.socialHandle.rawValue);
+  if (identity.socialHandle && !handle) return;
+  const identifiers = [];
+  // Email and phone must each identify this person. A handle saved by
+  // this same import can only corroborate the stored answers.
+  for (const [type, value] of [["email", email], ["phone", phone], ["instagram", handle]] as const) {
+    if (!value) continue;
+    const [owner, duplicate] = await ctx.db.query("leadIdentifiers")
+      .withIndex("by_tenantId_and_type_and_value", q =>
+        q.eq("tenantId", lead.tenantId).eq("type", type).eq("value", value)).take(2);
+    if (!owner || duplicate || owner.leadId !== lead._id ||
+        (type !== "instagram" && owner.confidence !== "verified") ||
+        (owner.sourceMeetingId && owner.sourceMeetingId !== meeting._id)) return;
+    identifiers.push(owner);
+  }
+  return identifiers;
+}
+
 async function verifyLocal(
   ctx: QueryCtx, s: Scope, state: LinkedState, b: CalvanaBooking, chain: Chain, proof?: SiblingProof,
 ) {
@@ -405,10 +477,14 @@ async function verifyLocal(
   const prospect = b.prospect && await ctx.db.query("calvanaObjects")
     .withIndex("by_tenantId_and_subjectId", (q) => q.eq("tenantId", tenantId).eq("subjectId", b.prospect!.id)).unique();
   if (prospect && (prospect.workspaceId !== workspaceId || prospect.deleted || prospect.spam ||
-      ((other || chain.contact || chain.importedMove) && prospect.observed !== prospect.applied) ||
+      ((other || chain.contact || chain.importedMove || chain.joined) && prospect.observed !== prospect.applied) ||
+      (chain.joined && (prospect.recoveryAt || prospect.linkedConflict)) ||
       (prospect.leadId && prospect.leadId !== lead._id))) return checkRecords;
   const saved = await records(ctx, state, [], other);
   if (!saved) return checkRecords;
+  if (chain.joined && (saved.credit.length !== 1 || deal.utmParams || deal.qualifiedBy ||
+      !await meetingCredit(ctx, m, saved.credit)))
+    return "Verify the original call’s booking credit before reviewing the moves.";
   const contact = chain.contact ? await contactEvidence(ctx, s.conn, state, b) : undefined;
   if (typeof contact === "string") return contact;
   if (contact && (saved.credit.length !== 1 || !await meetingCredit(ctx, m, saved.credit))) return checkRecords;
@@ -416,11 +492,17 @@ async function verifyLocal(
   if (typeof sibling === "string") return sibling;
   const otherMapping = sibling && await verifiedMapping(ctx, s, sibling.meeting);
   if (sibling && !otherMapping) return "Check the other calendar, approved program and active mapped closer.";
-  const moves = effect === "move" ? await reviewedMoves(ctx, s, state,
-    chain.steps.filter(({ row }) => row.revision > chain.anchor).map(({ event }) => event)) : [];
+  const changes = chain.steps.filter(({ row }) => row.revision > chain.anchor).map(({ event }) => event);
+  const moves = chain.joined ? await inspectJoinedMoves(ctx, s, state, changes) :
+    effect === "move" ? await reviewedMoves(ctx, s, state, changes) : [];
   if (typeof moves === "string") return moves;
+  if (chain.joined && (moves.length !== 2 || !await fitsOutcomeQueue(ctx, tenantId, closer._id, moves[1].to)))
+    return "Verify the last appointment can appear in the assigned closer’s queue for a result.";
   try {
     const { identity, answers, submission } = await bookingInputs(ctx, s.conn, b, route);
+    if (chain.joined && (b.submissionId !== (m.calvanaSubmissionId ?? null) ||
+        (submission && (submission.deleted || submission.spam || submission.recoveryAt || submission.linkedConflict))))
+      return "Verify the submission linked to the original appointment.";
     if (submission && (submission.workspaceId !== workspaceId ||
         (submission.leadId && submission.leadId !== lead._id) ||
         ((effect === "move" || other || contact || chain.importedMove) && submission.observed !== submission.applied) ||
@@ -435,11 +517,17 @@ async function verifyLocal(
     if (contact) identity.socialHandle = undefined;
     const { match, conflicts, potentialDuplicateLeadId, withholdPhone } = await inspectBookingIdentity(ctx, identity);
     if (match?.lead._id !== lead._id || conflicts?.length || potentialDuplicateLeadId || withholdPhone) return checkRecords;
+    const owners = chain.joined ? await directContacts(ctx, state, identity) : undefined;
+    if (chain.joined && !owners) return "Verify the saved email, phone and Instagram on the original appointment.";
+    if (chain.joined && (!b.prospect?.email || !identity.phone ||
+        await outstandingContactRequest(ctx, s.conn, state, b.prospect.email, identity.phone)))
+      return "Check for competing bookings and outstanding requests for this person.";
     const stored = saved.answers.map((a) => canonical([a.questionLabelSnapshot, a.answerText])).sort();
     const expected = answers.map((a) => canonical([a.label.trim(), a.value.trim()])).sort();
-    if (canonical(stored) !== canonical(expected)) return checkRecords;
+    if (canonical(stored) !== canonical(expected)) return chain.joined ?
+      "Verify the saved form answers against the invitation before reviewing the moves." : checkRecords;
     return { saved, moves, sibling, contact, stamp: await digest([lead, submission, prospect, commands, saved, host, calendar, program,
-      closer._id, closer.role, route, identity, match.via, ...(contact ? [contact] : []), ...(sibling ? [sibling.consent, otherMapping] : [])]) };
+      closer._id, closer.role, route, identity, match.via, ...(owners ? [owners] : []), ...(contact ? [contact] : []), ...(sibling ? [sibling.consent, otherMapping] : [])]) };
   } catch (error) {
     if (error instanceof ConvexError) return checkRecords;
     throw error;
@@ -455,9 +543,13 @@ export async function linkedPlan(
   if (typeof chain === "string") return chain;
   if (!await hasRoom(ctx)) return checkLimit;
   const local = await verifyLocal(ctx, s, state, b, chain, sibling);
-  if (typeof local === "string") return local;
+  if (typeof local === "string") return chain.joined ?
+    "Calvana recorded a move after the host joined. " + local : local;
   const reviewer = await ctx.db.get("users", s.actor.userId);
   if (!reviewer || !await hasRoom(ctx)) return checkLimit;
+  if (chain.joined)
+    return "Both moves match the saved events. The host joined the middle slot before moving it. " +
+      "Calvana recorded both joins on the final call and marked it conducted. The original call stays scheduled in Magnus. No change is available.";
   const { anchor, through, at, decisions } = chain;
   const effect = local.sibling ? "cancelOnly" : chain.effect;
   if (chain.contact && (!contactExpiresAt || Date.now() >= contactExpiresAt)) return expiredContactReview;
@@ -479,6 +571,7 @@ export async function applyLinked(
   ctx: MutationCtx, s: Scope, b: CalvanaBooking, log: LinkedLog,
   approved: Exclude<Awaited<ReturnType<typeof linkedPlan>>, string>,
 ) {
+  if (log.inspection) abort();
   const { plan, chain, state, saved } = approved;
   const { obj, meeting, deal, lead } = state;
   const reviewedAt = Date.now();

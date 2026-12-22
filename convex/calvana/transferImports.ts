@@ -32,6 +32,22 @@ const checkSetup = "Verify the Calvana setup used when this call was imported.";
 export async function importedPrefix(
   ctx: QueryCtx, conn: Connection, obj: Tracker, m: Meeting, rows: Receipt[],
 ) {
+  return checkedPrefix(ctx, conn, obj, m, rows, "transfer");
+}
+
+// The earlier import must be just as well established before inspecting
+// two later moves. A reschedule can never enter the transfer queue here.
+export async function inspectMoveImport(
+  ctx: QueryCtx, conn: Connection, state: LinkedState, events: NonNullable<LinkedLog["events"]>,
+) {
+  const prefix = await checkedPrefix(ctx, conn, state.obj, state.meeting, state.rows, "move");
+  if (typeof prefix === "string") return prefix;
+  if (!matchesImport(events, prefix.bounds, 1)) return checkCopy;
+}
+
+async function checkedPrefix(
+  ctx: QueryCtx, conn: Connection, obj: Tracker, m: Meeting, rows: Receipt[], nextChange: "transfer" | "move",
+) {
   const { baselineAt } = obj;
   const { calvanaCalendarId: calendar, calvanaHostId: host, calvanaFormId: form } = m;
   if (baselineAt === undefined ||
@@ -63,17 +79,19 @@ export async function importedPrefix(
       created.meetingId !== m._id || created.body || created.revision !== obj.applied ||
       created.occurredAt !== obj.lastEventAt || created.occurredAt !== copy.occurredAt ||
       video.type !== "booking.updated" || video.state !== "held" || video.reason !== predatesImport ||
-      video.occurredAt > copy.receivedAt) return checkUpdates;
+      video.occurredAt > copy.receivedAt) return nextChange === "move" ? checkCopy : checkUpdates;
   const prefix = next.type === "booking.confirmed" ? [created, video, next] : [created, video];
   // A first transfer may already have reached its exact host hold. The
   // transfer queue verifies that reason separately. Only confirmations
   // belong to this prefix and must still be pending.
-  if (next.type === "booking.confirmed" ? next.state !== "pending" :
+  if (nextChange === "move") {
+    if (next.type !== "booking.rescheduled" || next.state !== "pending") return checkCopy;
+  } else if (next.type === "booking.confirmed" ? next.state !== "pending" :
       next.type !== "booking.host_changed" || (next.state !== "held" && next.state !== "pending")) return checkUpdates;
   if (prefix.some((r, i) =>
       r.revision !== created.revision + i || r.receivedAt < baselineAt || r.fromLog === undefined ||
       r.protectedDelivery || r.proposal || r.coveredBy || r.waitingFor || r.reviewedBy || r.reviewedAt !== undefined ||
-      (i && (!r.body || r.meetingId)))) return checkUpdates;
+      (i && (!r.body || r.meetingId)))) return nextChange === "move" ? checkCopy : checkUpdates;
   const original = await ctx.db.get("users", copy.reviewedBy);
   if (original?.tenantId !== conn.tenantId ||
       !["current", "roster", "earlier"].includes(await bindingAtCopy(ctx, conn, copy))) return checkSetup;

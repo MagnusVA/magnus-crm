@@ -328,14 +328,13 @@ async function priorLoss(ctx: QueryCtx, deal: Deal, handle: string, before: numb
 }
 
 export async function slotIssue(ctx: QueryCtx, s: Pick<Scope, "conn" | "setup">, closerId: Id<"users">, start: number, end: number,
-  elapsed?: true, replacing?: Id<"meetings">) {
+  elapsed?: true, replacing?: Id<"meetings">, budget = createLiveReadState()) {
   const { tenantId } = s.conn;
   const busy = "Another call or a pending calendar change may overlap this slot. Check the closer’s schedule.";
   const incomplete = "Magnus couldn’t check the closer’s full schedule for overlap. Review it before importing.";
   // Past calls without a recorded result can still be scheduled. Keep a
   // byte limit and scan the full range since a long call can span days.
   const statuses = elapsed ? ["scheduled", "held", "no_show"] as const : ["scheduled"] as const;
-  const budget = createLiveReadState();
   const perStatus = 2 * 1024 * 1024;
   for (const status of statuses) {
     const calls = await readLiveQueryRows(ctx.db.query("meetings")

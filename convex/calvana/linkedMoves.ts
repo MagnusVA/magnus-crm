@@ -27,6 +27,29 @@ export async function reviewedMoves(
   ctx: QueryCtx, s: Pick<Scope, "conn" | "setup">, state: Pick<LinkedState, "meeting" | "lead">,
   changes: Change[], retainAssignment = false,
 ) {
+  const moves = await verifyMoves(ctx, s, state, changes, retainAssignment);
+  if (typeof moves === "string") return moves;
+  if ((moves.at(-1)?.to ?? state.meeting.scheduledAt) <= Date.now())
+    return "The replacement call has started. Check its attendance and result.";
+  return moves;
+}
+
+// Only called after the two recorded moves, intervening join and full
+// final attendance have been verified. Both slots are already in the past.
+export async function inspectJoinedMoves(
+  ctx: QueryCtx, s: Pick<Scope, "conn" | "setup">, state: LinkedState, changes: Change[],
+) {
+  if (changes.length !== 6 || changes[0].type !== "booking.rescheduled" ||
+      changes[1].type !== "booking.host_joined" || changes[2].type !== "booking.rescheduled" ||
+      changes[5].type !== "booking.outcome_recorded" || changes[5].booking.attendance !== "conducted")
+    return checkMove;
+  return verifyMoves(ctx, s, state, changes.slice(0, 3), false, createLiveReadState());
+}
+
+async function verifyMoves(
+  ctx: QueryCtx, s: Pick<Scope, "conn" | "setup">, state: Pick<LinkedState, "meeting" | "lead">,
+  changes: Change[], retainAssignment: boolean, budget?: ReturnType<typeof createLiveReadState>,
+) {
   const { meeting, lead } = state;
   if (lead.disposition === "not_a_fit" ||
       (lead.disposition === "unresponsive" && lead.dispositionSource === "system"))
@@ -64,13 +87,12 @@ export async function reviewedMoves(
         !closer.teamMemberId || (await ctx.db.get("teamMembers", closer.teamMemberId))?.tenantId !== tenantId)
       return checkHost;
     const issue = await slotIssue(ctx, s, closer._id, b.startAt, b.endAt,
-      b.startAt <= Date.now() ? true : undefined, meeting._id);
+      b.startAt <= Date.now() ? true : undefined, meeting._id, budget);
     if (issue) return issue;
     moves.push({ revision, from, to: b.startAt, at: timestamp, hostChanged,
       closerId: closer._id, teamMemberId: closer.teamMemberId });
     from = b.startAt;
   }
-  if (from <= Date.now()) return "The replacement call has started. Check its attendance and result.";
   return moves;
 }
 
