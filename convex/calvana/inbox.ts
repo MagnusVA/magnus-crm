@@ -16,7 +16,7 @@ import { sha256Hex } from "../lib/secretBox";
 import { open, request, seal } from "./api";
 import { contactHold, contactReview } from "./contactAnswers";
 import { WEBHOOK_PREFIX } from "./connections";
-import { objectState } from "./objects";
+import { objectState, prospectHistory } from "./objects";
 import { parseCalvanaBooking, parseCalvanaEvent, receiptOccurredAt, type CalvanaEvent } from "./events";
 import { verifyCalvanaSignature } from "./signature";
 import { z } from "zod";
@@ -211,7 +211,7 @@ export const receive = internalMutation({
     if (!conn || conn.generation !== generation || conn.workspaceId !== workspaceId) {
       throw new Error("Calvana connection changed");
     }
-    if (sourceSubmission && !await currentSubmission(ctx, conn, sourceSubmission)) return;
+    if (sourceSubmission && !await currentSubmission(ctx, conn, sourceSubmission, subjectId)) return;
     const duplicate = await ctx.db
       .query("calvanaReceipts")
       .withIndex("by_tenantId_and_eventId", (q) => q.eq("tenantId", tenantId).eq("eventId", eventId))
@@ -284,6 +284,8 @@ export const pending = internalQuery({
     const object = row.type.startsWith("booking.") || row.subjectId.startsWith("sub_")
       ? await objectState(ctx, row.tenantId, row.subjectId) : null;
     if (row.subjectId.startsWith("sub_") && (object?.deleted || object?.workspaceId !== row.workspaceId)) return null;
+    if (afterDiscovery && row.type === "submission.booked" &&
+        !await canDiscoverBooking(ctx, row, object)) return null;
     const baselineAt = object?.baselineAt;
     const linked = linkedImport(row, object);
     if (object?.linkedConflict && !linked) return null;
@@ -328,14 +330,32 @@ async function predecessors(
   throw new Error("Incomplete event history");
 }
 
-// A provider read can finish after the submission that requested it was
-// deleted. Recheck its authority inside each mutation that saves discovery.
-export async function currentSubmission(ctx: QueryCtx, scope: Scope, id: Id<"calvanaReceipts">) {
+// A booked form can be the first delivery for this subject. Its saved
+// links alone cannot identify the prospect we are about to look up.
+async function canDiscoverBooking(
+  ctx: QueryCtx, source: Receipt, object: Doc<"calvanaObjects"> | null, bookingId?: string,
+) {
+  if (!source.body || !object || object.workspaceId !== source.workspaceId || object.deleted) return false;
+  const event = parseCalvanaEvent(JSON.parse(await open(source, "event:" + source.eventId, source.body)));
+  if (event.kind !== "submission" || event.test || event.type !== source.type || event.id !== source.eventId ||
+      event.subjectId !== source.subjectId || event.revision !== source.revision ||
+      event.workspaceId !== source.workspaceId || event.timestamp !== source.occurredAt ||
+      !event.submission.bookingId || (bookingId && bookingId !== event.submission.bookingId)) return false;
+  const history = await prospectHistory(ctx, source.tenantId, event.submission.prospectId,
+    object, object.prospectId, object.bookingId, event.submission.bookingId);
+  return !history.restricted;
+}
+
+// A provider read can finish after deletion or a contact review. Recheck
+// inside each mutation that saves a discovered booking.
+export async function currentSubmission(
+  ctx: QueryCtx, scope: Scope, id: Id<"calvanaReceipts">, bookingId: string,
+) {
   const source = await ctx.db.get("calvanaReceipts", id);
   if (!source || source.tenantId !== scope.tenantId || source.workspaceId !== scope.workspaceId ||
       source.state !== "pending" || source.type !== "submission.booked") return false;
   const object = await objectState(ctx, scope.tenantId, source.subjectId);
-  return object?.workspaceId === scope.workspaceId && !object.deleted;
+  return canDiscoverBooking(ctx, source, object, bookingId);
 }
 
 export const missingBooking = internalQuery({

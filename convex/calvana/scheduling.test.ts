@@ -1,6 +1,8 @@
+import { createHmac } from "node:crypto";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { bookingHarness, qualifiedLifecycle } from "../../tests/bookingHarness";
 import { api, internal } from "../_generated/api";
+import { sha256Hex } from "../lib/secretBox";
 import { seal } from "./api";
 import type { Catalog, Mappings } from "./schema";
 
@@ -711,6 +713,140 @@ it.each([
   expect(outgoing(0).method).toBe("GET");
   expect(outgoing(0).url.pathname).toBe(`/v1/bookings/${BOOKING}`);
   expect((await commands()).filter((row) => row.state !== "failed")).toEqual([]);
+});
+
+it("checks the original submission before canceling a contact-reviewed call", async () => {
+  const { t, scope, admin, existingMeeting, commands } = await fixture();
+  const meetingId = await existingMeeting();
+  await t.run(async ({ db }) => {
+    const booking = await db.query("calvanaObjects").withIndex("by_tenantId_and_subjectId",
+      q => q.eq("tenantId", scope.tenantId).eq("subjectId", BOOKING)).unique();
+    const receipt = await db.insert("calvanaReceipts", {
+      ...scope, subjectId: BOOKING, eventId: "evt_contact_review", type: "booking.created",
+      revision: REVISION, occurredAt: NOW, receivedAt: NOW, meetingId, state: "applied",
+    });
+    await db.patch("calvanaObjects", booking!._id, { contactReviewReceiptId: receipt });
+  });
+  fetchStub.mockResolvedValueOnce(Response.json({ ...existingBooking, submission_id: "sub_another" }));
+  await expect(admin.action(scheduling.submit, command({ operation: "cancel", meetingId, revision: REVISION })))
+    .rejects.toThrow("different appointment");
+  expect(fetchStub).toHaveBeenCalledTimes(1);
+  expect(outgoing(0).method).toBe("GET");
+  expect(await commands()).toEqual([]);
+});
+
+async function seedContactReviewSubject({ t, scope }: Awaited<ReturnType<typeof fixture>>, subjectId: string) {
+  return t.run(async ({ db }) => {
+    const receiptId = await db.insert("calvanaReceipts", {
+      ...scope, subjectId: "bkg_reviewed_sibling", eventId: "evt_sibling_contact_review", type: "booking.created",
+      revision: REVISION, occurredAt: NOW, receivedAt: NOW, state: "applied", fromLog: false,
+    });
+    const subject = await db.insert("calvanaObjects", {
+      ...scope, subjectId, applied: REVISION, observed: REVISION, lastEventAt: NOW,
+      lastType: subjectId === PROSPECT ? "prospect.updated" : "submission.completed",
+    });
+    return { subject, receiptId };
+  });
+}
+
+const substitutedSubmission = "sub_another";
+
+it.each([
+  { label: "the original prospect is marked during the read", subjectId: PROSPECT },
+  { label: "the incoming submission is already marked", subjectId: substitutedSubmission },
+])("rejects a substituted submission on a sibling when $label", async ({ subjectId }) => {
+  const h = await fixture();
+  const { t, admin, existingMeeting, commands } = h;
+  const meetingId = await existingMeeting();
+  const { subject, receiptId } = await seedContactReviewSubject(h, subjectId);
+  const mark = () => t.run(({ db }) => db.patch("calvanaObjects", subject, { contactReviewReceiptId: receiptId }));
+  const read = () => t.run(async ({ db }) => ({
+    meeting: await db.get("meetings", meetingId),
+    objects: await db.query("calvanaObjects").take(10),
+    receipts: await db.query("calvanaReceipts").take(10),
+  }));
+  if (subjectId !== PROSPECT) await mark();
+
+  const respond = holdResponse();
+  fetchStub.mockResolvedValueOnce(Response.json(cancelledBooking));
+  const pending = admin.action(scheduling.submit, command({ operation: "cancel", meetingId, revision: REVISION }));
+  const rejected = expect(pending).rejects.toThrow("different appointment");
+  let before: Awaited<ReturnType<typeof read>>;
+  try {
+    await vi.waitFor(() => expect(fetchStub).toHaveBeenCalledTimes(1));
+    expect(outgoing(0).method).toBe("GET");
+    if (subjectId === PROSPECT) await mark();
+    before = await read();
+  } finally {
+    respond(Response.json({ ...existingBooking, submission_id: substitutedSubmission }));
+    await rejected;
+  }
+  expect(fetchStub).toHaveBeenCalledTimes(1);
+  expect(await commands()).toEqual([]);
+  const after = await read();
+  const drift = after.receipts.find((row) => row.type === "booking.snapshot");
+  expect(drift).toMatchObject({ subjectId: BOOKING, state: "held", baseline: true });
+  expect(drift?.body).toBeUndefined();
+  expect(after.meeting).toEqual(before.meeting);
+  expect(after.receipts.filter((row) => row._id !== drift?._id)).toEqual(before.receipts);
+  expect(after.objects).toEqual(before.objects.map((row) => row.subjectId === BOOKING
+    ? { ...row, checkedAt: expect.any(Number), driftReceiptId: drift?._id }
+    : row));
+});
+
+it("cancels a protected sibling after a signed deletion erases the original form fields", async () => {
+  vi.stubEnv("WORKOS_CLIENT_ID", "client_test");
+  vi.stubEnv("WORKOS_API_KEY", "sk_test");
+  vi.stubEnv("WORKOS_WEBHOOK_SECRET", "whsec_test");
+  const h = await fixture();
+  const { t, scope, connId, admin, existingMeeting, commands } = h;
+  const meetingId = await existingMeeting();
+  const { subject, receiptId } = await seedContactReviewSubject(h, SUBMISSION);
+  const webhookRoute = "calvana_scheduling_fixture_route_0123456789";
+  const signingKey = Buffer.alloc(32, 7);
+  const secret = await seal(scope, "secret", `whsec_${signingKey.toString("base64")}`);
+  const routeHash = await sha256Hex(webhookRoute);
+  await t.run(async ({ db }) => {
+    await db.patch("calvanaConnections", connId, { secret, routeHash });
+    await db.patch("calvanaObjects", subject, { contactReviewReceiptId: receiptId });
+  });
+  const eventId = "evt_scheduling_submission_deleted";
+  const revision = REVISION + 1;
+  const body = JSON.stringify({
+    id: eventId, object: "event", type: "submission.deleted", api_version: "v1", revision, test: false,
+    timestamp: new Date(NOW).toISOString(), workspace_id: WORKSPACE,
+    actor: { type: "member", member_id: HOST, api_key_id: null, app: null, reason: null },
+    data: { object: { object: "submission", id: SUBMISSION, deleted: true }, previous: null },
+  });
+  const timestamp = String(Math.floor(NOW / 1_000));
+  const signature = createHmac("sha256", signingKey).update(`${eventId}.${timestamp}.${body}`).digest("base64");
+  const delivered = await t.fetch(`/webhooks/calvana/c/${webhookRoute}`, {
+    method: "POST", body,
+    headers: { "webhook-id": eventId, "webhook-timestamp": timestamp, "webhook-signature": `v1,${signature}` },
+  });
+  expect(delivered.status).toBe(204);
+  const readReceipt = () => t.run(({ db }) => db.query("calvanaReceipts").withIndex("by_tenantId_and_eventId",
+    (q) => q.eq("tenantId", scope.tenantId).eq("eventId", eventId)).unique());
+  const deletion = (await readReceipt())!;
+  await t.action(internal.calvana.inbox.process, { id: deletion._id });
+  expect(await readReceipt()).toMatchObject({
+    ...scope, fromLog: false, subjectId: SUBMISSION, revision, type: "submission.deleted", state: "applied",
+  });
+  expect(await t.run(({ db }) => db.get("calvanaObjects", subject))).toMatchObject({
+    ...scope, subjectId: SUBMISSION, contactReviewReceiptId: receiptId, deleted: true,
+    lastType: "submission.deleted", applied: revision, observed: revision, lastEventAt: NOW,
+  });
+
+  const erased = { form: null, submission_id: null, answers: [] };
+  fetchStub.mockResolvedValueOnce(Response.json({ ...existingBooking, ...erased }))
+    .mockResolvedValueOnce(Response.json({ ...cancelledBooking, ...erased }));
+  await expect(admin.action(scheduling.submit, command({ operation: "cancel", meetingId, revision: REVISION })))
+    .resolves.toEqual({ status: "sent", bookingId: BOOKING });
+  expect(fetchStub).toHaveBeenCalledTimes(2);
+  expect(outgoing(0).method).toBe("GET");
+  expect(outgoing(1)).toMatchObject({ method: "POST", body: {} });
+  expect(outgoing(1).url.pathname).toBe(`/v1/bookings/${BOOKING}/cancel`);
+  expect(await commands()).toMatchObject([{ operation: "cancel", state: "sent", providerBookingId: BOOKING }]);
 });
 
 it("does not cancel an existing slot Calvana cannot verify", async () => {

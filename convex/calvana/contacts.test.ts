@@ -349,6 +349,74 @@ it.each(["booking", "prospect", "submission"] as const)(
   },
 );
 
+it.each(["booking", "submission"] as const)(
+  "blocks contact access and hides answers for a newer sibling when only the older %s is marked",
+  async (kind) => {
+    const h = await fixture();
+    const { t, tenantId, leadId, opportunityId, closer, admin } = h;
+    const siblingBookingId = "bkg_sibling";
+    const siblingSubmissionId = "sub_sibling";
+    const answer = {
+      fieldKey: "goal",
+      question: "What would you like to discuss?",
+      answer: "A demo for our team",
+      capturedAt: Date.parse(NEWER),
+    };
+    vi.setSystemTime(answer.capturedAt);
+    const meetingId = await t.run(async ({ db }) => {
+      const { _id, _creationTime, ...original } = (await db.get("meetings", h.meetingId))!;
+      const meetingId = await db.insert("meetings", {
+        ...original,
+        calvanaBookingId: siblingBookingId,
+        calvanaFormId: "frm_fixture",
+        calvanaSubmissionId: siblingSubmissionId,
+        createdAt: answer.capturedAt,
+        scheduledAt: original.scheduledAt + 86_400_000,
+      });
+      const state = { tenantId, workspaceId: WORKSPACE, leadId, prospectId: PROSPECT, observed: 2, applied: 2 };
+      await db.insert("calvanaObjects", { ...state, subjectId: siblingBookingId, meetingId });
+      await db.insert("calvanaObjects", {
+        ...state, subjectId: siblingSubmissionId, bookingId: siblingBookingId, formId: "frm_fixture",
+      });
+      await db.insert("meetingFormResponses", {
+        tenantId, leadId, opportunityId, meetingId,
+        fieldKey: answer.fieldKey, questionLabelSnapshot: answer.question, answerText: answer.answer,
+        capturedAt: answer.capturedAt,
+      });
+      return meetingId;
+    });
+    const detail = () => closer.query(api.closer.meetingDetail.getMeetingDetail, { meetingId });
+    expect(await detail()).toMatchObject({
+      meeting: { calvanaProspectId: PROSPECT, calvanaSubmissionId: siblingSubmissionId },
+      bookingAnswers: [answer],
+    });
+    fetchStub
+      .mockResolvedValueOnce(Response.json({ ...prospect, email: CRM_CONTACT.email, phone: CRM_CONTACT.phone }))
+      .mockResolvedValueOnce(page([note]));
+    await expect(closer.action(contacts.read, { meetingId })).resolves.toMatchObject({
+      email: CRM_CONTACT.email, phone: CRM_CONTACT.phone, notes: [{ id: note.id }],
+    });
+    fetchStub.mockClear();
+
+    await holdContact(h, kind);
+
+    const unavailable = "Refresh the meeting and check the linked Calvana contact.";
+    await expect(closer.action(contacts.read, { meetingId })).rejects.toThrow(unavailable);
+    await expect(admin.action(contacts.read, { meetingId })).rejects.toThrow(unavailable);
+    await expect(admin.action(contacts.write, { ...h.command, meetingId, change: noteChange }))
+      .rejects.toThrow(unavailable);
+    await expect(admin.action(contacts.write, { ...h.command, meetingId, change: contactChange }))
+      .rejects.toThrow(unavailable);
+    expect(fetchStub).not.toHaveBeenCalled();
+    expect(await t.run(({ db }) => db.query("bookingCommands").take(1))).toEqual([]);
+
+    const held = await detail();
+    expect(held.meeting.calvanaProspectId).toBeUndefined();
+    expect(held.meeting.calvanaSubmissionId).toBeUndefined();
+    expect(held.bookingAnswers).toEqual([]);
+  },
+);
+
 it("withholds a sibling meeting's in-flight contact and notes when its prospect is held", async () => {
   const h = await fixture();
   const siblingId = await h.t.run(async ({ db }) => {

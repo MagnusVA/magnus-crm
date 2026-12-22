@@ -16,11 +16,14 @@ import { LIVE_QUERY_BYTE_BUDGET } from "../lib/liveQueryBounds";
 import { requireIdentity } from "../requireIdentity";
 import { providerError, request } from "./api";
 import { CalvanaError } from "./client";
-import { contactRestricted, objectState } from "./objects";
+import { objectState, prospectHistory } from "./objects";
 import { formLinks } from "./links";
 
 const item = { id: v.id("calvanaObjects") };
-const PAGE_SIZE = 50;
+const LIST_LIMIT = 50;
+// Eight histories of 128 slots and two lookups per slot fit with room
+// for tenant, catalog and candidate reads, even with no shared prospects.
+const PAGE_SIZE = 8;
 const unavailable = () => new ConvexError("This unfinished form is no longer available.");
 type Attempt = Doc<"calvanaObjects">;
 
@@ -40,13 +43,19 @@ function attemptsByRecoveryTime(ctx: QueryCtx, tenantId: Id<"tenants">) {
     .order("desc");
 }
 
-async function eligible(ctx: QueryCtx, row: Attempt, scope: NonNullable<Awaited<ReturnType<typeof access>>>) {
+type History = Awaited<ReturnType<typeof prospectHistory>>;
+
+async function eligible(
+  ctx: QueryCtx, row: Attempt, scope: NonNullable<Awaited<ReturnType<typeof access>>>,
+  cache?: Map<string, History>,
+) {
   const { conn, forms } = scope;
   if (
     !row.recoveryAt ||
     row.tenantId !== conn.tenantId ||
     row.workspaceId !== conn.workspaceId ||
     row.deleted ||
+    row.contactReviewReceiptId ||
     row.progress !== "partial" ||
     row.bookingId ||
     row.observed !== row.applied ||
@@ -56,17 +65,16 @@ async function eligible(ctx: QueryCtx, row: Attempt, scope: NonNullable<Awaited<
     return null;
   const form = forms.find((f) => f.formId === row.formId);
   if (!form) return null;
-  const prospect = await objectState(ctx, row.tenantId, row.prospectId);
-  if (prospect?.spam || (prospect && prospect.workspaceId !== conn.workspaceId) ||
-      await contactRestricted(ctx, row.tenantId, row, prospect)) return null;
-  const started = row.submittedAt ?? row.recoveryAt;
-  const later = await ctx.db
-    .query("meetings")
-    .withIndex("by_tenantId_and_calvanaProspectId_and_createdAt", (q) =>
-      q.eq("tenantId", row.tenantId).eq("calvanaProspectId", row.prospectId).gte("createdAt", started),
-    )
-    .first();
-  if (later) return null;
+  let history = cache?.get(row.prospectId);
+  if (!history) {
+    const prospect = await objectState(ctx, row.tenantId, row.prospectId);
+    history = prospect?.spam || (prospect && prospect.workspaceId !== conn.workspaceId)
+      ? { restricted: true }
+      : await prospectHistory(ctx, row.tenantId, row.prospectId);
+    cache?.set(row.prospectId, history);
+  }
+  if (history.restricted || (history.latest && history.latest.createdAt >= (row.submittedAt ?? row.recoveryAt)))
+    return null;
   return {
     id: row._id,
     form: form.name,
@@ -76,15 +84,34 @@ async function eligible(ctx: QueryCtx, row: Attempt, scope: NonNullable<Awaited<
 }
 
 // This subscription never returns personal details or the prospect's private resume link.
+// Several attempts may share the same prospect. Read its history once per
+// page, serially, so an unusually busy page cannot multiply each scan's cap.
+async function visibleAttempts(
+  ctx: QueryCtx, candidates: Attempt[], scope: NonNullable<Awaited<ReturnType<typeof access>>>,
+) {
+  const cache = new Map<string, History>();
+  const rows = [];
+  for (const candidate of candidates) {
+    if (candidates.length > PAGE_SIZE + 1 && cache.size >= PAGE_SIZE) {
+      // Only the older, non-paginated list can ask for more histories.
+      const { databaseQueries, documentsRead, bytesRead } = await ctx.meta.getTransactionMetrics();
+      if (databaseQueries.remaining < 300 || documentsRead.remaining < 450 || bytesRead.remaining < 4 * 1024 * 1024)
+        break;
+    }
+    const visible = await eligible(ctx, candidate, scope, cache);
+    if (visible) rows.push(visible);
+  }
+  return rows;
+}
+
 export const list = query({
   args: {},
   handler: async (ctx) => {
     const { tenant } = await requireBookingAdmin(ctx);
     const scope = await access(ctx, tenant);
     if (!scope) return [];
-    const candidates = await attemptsByRecoveryTime(ctx, scope.conn.tenantId).take(PAGE_SIZE);
-    const rows = await Promise.all(candidates.map((row) => eligible(ctx, row, scope)));
-    return rows.filter((row) => row !== null);
+    const candidates = await attemptsByRecoveryTime(ctx, scope.conn.tenantId).take(LIST_LIMIT);
+    return visibleAttempts(ctx, candidates, scope);
   },
 });
 
@@ -97,12 +124,13 @@ export const page = query({
     const result = await attemptsByRecoveryTime(ctx, scope.conn.tenantId).paginate({
       ...paginationOpts,
       numItems: Math.min(paginationOpts.numItems, PAGE_SIZE),
-      maximumRowsRead: PAGE_SIZE * 2,
+      maximumRowsRead: PAGE_SIZE + 1,
       maximumBytesRead: LIVE_QUERY_BYTE_BUDGET,
     });
-    // Keep the candidate cursor even when every row on this page is ineligible.
-    const rows = await Promise.all(result.page.map((row) => eligible(ctx, row, scope)));
-    return { ...result, page: rows.filter((row) => row !== null) };
+    // An endCursor can request an older, wider range. Let the client
+    // split it before expanding candidates into their meeting histories.
+    if (result.pageStatus === "SplitRequired" && result.splitCursor) return { ...result, page: [] };
+    return { ...result, page: await visibleAttempts(ctx, result.page, scope) };
   },
 });
 
@@ -123,7 +151,7 @@ export const dismiss = mutation({
     const { tenant } = await requireBookingAdmin(ctx);
     const row = await ctx.db.get("calvanaObjects", id);
     if (tenant.status !== "active" || !row?.recoveryAt || row.tenantId !== tenant._id ||
-        await contactRestricted(ctx, tenant._id, row, row.prospectId)) throw unavailable();
+        (await prospectHistory(ctx, tenant._id, row.prospectId, row)).restricted) throw unavailable();
     await ctx.db.patch("calvanaObjects", id, { recoveryAt: undefined });
   },
 });
@@ -142,7 +170,7 @@ export const close = internalMutation({
       row.applied === revision &&
       row.observed === revision &&
       row.recoveryAt &&
-      !await contactRestricted(ctx, tenant._id, row, row.prospectId)
+      !(await prospectHistory(ctx, tenant._id, row.prospectId, row)).restricted
     ) {
       await ctx.db.patch("calvanaObjects", id, { recoveryAt: undefined });
     }

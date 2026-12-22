@@ -207,8 +207,8 @@ async function harness({ direct = false, singleHost = false } = {}) {
         .unique(),
     );
   }
-  async function apply(raw: string) {
-    const receipt = (await receive(raw))!;
+  async function apply(raw: string, options?: { signed?: boolean }) {
+    const receipt = (await receive(raw, options))!;
     await t.mutation(internal.calvana.inbox.commit, { id: receipt._id, raw, generation: 1 });
     return t.run((ctx) => ctx.db.get("calvanaReceipts", receipt._id));
   }
@@ -3019,7 +3019,7 @@ it("holds a signed staff create whose reservation predates a calendar remap", as
     protectedRequest: await seal({ tenantId: h.tenantId, workspaceId }, `command:${requestId}`, input),
     fingerprint: await sha256Hex(input),
   });
-  if (reserved.recorded) throw new Error("Expected a new booking reservation");
+  if ("drift" in reserved || reserved.recorded) throw new Error("Expected a new booking reservation");
 
   vi.setSystemTime(Date.now() + 1000);
   const version = await h.saveMappings(h.programId);
@@ -3415,6 +3415,194 @@ it.each(["booking.rescheduled", "booking.brought_forward"])(
     expect((await h.state()).meetings).toHaveLength(2);
   },
 );
+
+async function contactReviewedSlot() {
+  const h = await harness();
+  const providerBooking = { ...booking, url_params: undefined };
+  const original = (await h.apply(delivery("booking.created", 1, {
+    ...providerBooking,
+    prospect: { ...booking.prospect, email: "booked@example.com", first_name: "Booked person" },
+    answers: [{ ...booking.answers[0], value: "Original answer" }],
+  })))!;
+  expect(original).toMatchObject({ state: "applied", meetingId: expect.any(String) });
+  const { deals: [deal] } = await h.state();
+
+  // Model an applied review whose provider contact belongs to another person.
+  const contactLeadId = await h.t.run(async (ctx) => {
+    const { leadId } = await resolveLeadIdentity(ctx, {
+      tenantId: h.tenantId, email: booking.prospect.email, fullName: booking.prospect.first_name,
+      identifierSource: "manual_entry", createIdentifiers: true, createdAt: now - 1000,
+      initialLifecycle: { stage: "qualified", at: now - 1000 },
+    });
+    const cursor = (await objectState(ctx, h.tenantId, booking.id))!;
+    const contactReviewReceiptId = original._id;
+    await ctx.db.patch("calvanaObjects", cursor._id, { contactReviewReceiptId });
+    const shared = {
+      tenantId: h.tenantId, workspaceId, applied: 1, observed: 1, leadId,
+      prospectId: booking.prospect.id, contactReviewReceiptId,
+    };
+    await ctx.db.insert("calvanaObjects", { ...shared, subjectId: booking.prospect.id });
+    await ctx.db.insert("calvanaObjects", {
+      ...shared, subjectId: booking.submission_id, bookingId: booking.id, formId: booking.form.id,
+      routedCalendarId: booking.calendar.id, progress: "booked",
+    });
+    return leadId;
+  });
+  expect(contactLeadId).not.toBe(deal.leadId);
+
+  const read = () => h.t.run(async (ctx) => ({
+    booking: await objectState(ctx, h.tenantId, booking.id),
+    prospect: await objectState(ctx, h.tenantId, booking.prospect.id),
+    submission: await objectState(ctx, h.tenantId, booking.submission_id),
+    profiles: (await ctx.db.query("leads").take(5)).map(({
+      _id, email, fullName, phone, customFields, customFieldLabels, socialHandles,
+    }) => ({ _id, email, fullName, phone, customFields, customFieldLabels, socialHandles })),
+    identifiers: await ctx.db.query("leadIdentifiers").take(10),
+    answers: await ctx.db.query("meetingFormResponses").take(10),
+  }));
+  return { ...h, providerBooking, original, deal, contactLeadId, read };
+}
+
+it.each([
+  { submission: "an intact submission", deleted: false },
+  { submission: "a verified deleted submission", deleted: true },
+])("moves and restores a contact-reviewed invitation with $submission", async ({ deleted }) => {
+  const h = await contactReviewedSlot();
+  const signed = { signed: true };
+  const original = await h.read();
+  const { credits: originalCredits } = await h.state();
+  expect(original.answers).toMatchObject([{ meetingId: h.original.meetingId, answerText: "Original answer" }]);
+  expect(original.prospect).toMatchObject({ leadId: h.contactLeadId, contactReviewReceiptId: h.original._id });
+  expect(original.submission).toMatchObject({ leadId: h.contactLeadId, contactReviewReceiptId: h.original._id });
+  const references = deleted ? { form: null, submission_id: null, answers: [] } : {};
+  let revision = 1;
+  if (deleted) {
+    const deletion = delivery("submission.deleted", ++revision, {
+      object: "submission", id: booking.submission_id, deleted: true,
+    });
+    expect(await h.apply(deletion, signed)).toMatchObject({ state: "applied", fromLog: false });
+    expect(await h.read()).toEqual({
+      ...original,
+      submission: expect.objectContaining({ workspaceId, deleted: true, contactReviewReceiptId: h.original._id }),
+      answers: [],
+    });
+  }
+  const before = await h.read();
+  const assertReplacement = async (receipt: Doc<"calvanaReceipts"> | null, count: number,
+    priorMeetingId: Id<"meetings"> | undefined, hour: number,
+  ) => {
+    expect(receipt).toMatchObject({ state: "applied", fromLog: false, meetingId: expect.any(String) });
+    const { meetings, deals, credits } = await h.state();
+    expect(meetings).toHaveLength(count);
+    expect(meetings.find((m) => m._id === priorMeetingId)?.status).toBe("canceled");
+    expect(meetings.find((m) => m._id === receipt?.meetingId)).toMatchObject({
+      status: "scheduled", scheduledAt: Date.parse(slot(hour).start_at),
+      rescheduledFromMeetingId: priorMeetingId, opportunityId: h.deal._id, assignedCloserId: h.firstId,
+      calvanaBookingId: booking.id, calvanaProspectId: booking.prospect.id,
+      calvanaSubmissionId: booking.submission_id, calvanaFormId: booking.form.id,
+      calvanaCalendarId: booking.calendar.id, calvanaHostId: host.id, leadName: "Booked person",
+    });
+    expect(deals).toMatchObject([{ _id: h.deal._id, leadId: h.deal.leadId, outcome: "open" }]);
+    expect(credits.slice(0, originalCredits.length)).toEqual(originalCredits);
+    expect(credits.slice(originalCredits.length)).toMatchObject(meetings.slice(1).map(meeting => ({
+      meetingId: meeting._id, opportunityId: h.deal._id, source: { kind: "booking_closer", userId: h.firstId },
+    })));
+    expect(await h.read()).toEqual({
+      ...before,
+      booking: expect.objectContaining({
+        applied: revision, meetingId: receipt?.meetingId, leadId: h.deal.leadId,
+        contactReviewReceiptId: h.original._id, prospectId: booking.prospect.id,
+      }),
+    });
+  };
+  const moved = { ...h.providerBooking, ...slot(8), ...references };
+  const move = await h.apply(delivery("booking.rescheduled", ++revision, moved, slot(24)), signed);
+  await assertReplacement(move, 2, h.original.meetingId, 8);
+
+  expect(await h.apply(delivery("booking.cancelled", ++revision, { ...moved, status: "cancelled" }, { status: "scheduled" }), signed))
+    .toMatchObject({ state: "applied", meetingId: move?.meetingId });
+  const restored = await h.apply(delivery("booking.restored", ++revision, {
+    ...moved, ...slot(18), answers: [],
+  }, { ...slot(8), status: "cancelled" }), signed);
+  await assertReplacement(restored, 3, move?.meetingId, 18);
+});
+
+it.each([
+  { change: "no verified deletion", deleted: false, fields: {} },
+  { change: "a deletion in another workspace", deleted: true, foreign: true, fields: {} },
+  { change: "an omitted answer list", deleted: true, fields: { answers: undefined } },
+  { change: "an unsupported answer", deleted: true, fields: { answers: [{ type: "unsupported" }] } },
+  { change: "only a null submission", deleted: true, fields: { form: booking.form } },
+  { change: "only a null form", deleted: true, fields: { submission_id: booking.submission_id } },
+  { change: "another submission", deleted: true, fields: { submission_id: "sub_other" } },
+  { change: "another form", deleted: true, fields: { form: { id: "frm_other" } } },
+  { change: "another prospect", deleted: true, fields: { prospect: { ...booking.prospect, id: "pro_other" } } },
+])("holds a redacted move of a contact-reviewed invitation with $change", async ({ deleted, foreign, fields }) => {
+  const h = await contactReviewedSlot();
+  const signed = { signed: true };
+  const deletion = delivery("submission.deleted", 2, {
+    object: "submission", id: booking.submission_id, deleted: true,
+  });
+  const deletionReceipt = deleted ? await h.apply(deletion, signed) : undefined;
+  if (deleted) expect(deletionReceipt).toMatchObject({ state: "applied", fromLog: false });
+  if (foreign) {
+    const { submission } = await h.read();
+    await h.t.run(({ db }) => db.patch("calvanaObjects", submission!._id, { workspaceId: "wsp_other" }));
+  }
+  const raw = delivery("booking.rescheduled", 3, {
+    ...h.providerBooking, ...slot(8), form: null, submission_id: null, answers: [], ...fields,
+  }, slot(24));
+  await h.receive(raw, signed);
+  const before = await h.read();
+  const state = await h.state();
+  const held = await h.apply(raw, signed);
+  expect(held).toMatchObject({ state: "held", fromLog: false, body: expect.any(String) });
+  expect(held?.meetingId).toBeUndefined();
+  await expectProtectedContact(h, held!._id);
+  if (deleted) expect(await h.apply(deletion, signed)).toEqual(deletionReceipt);
+  expect(await h.apply(raw, signed)).toEqual(held);
+  expect(await h.read()).toEqual(before);
+  expect(await h.state()).toEqual({
+    ...state, receipts: state.receipts.map(receipt => receipt._id === held!._id ? held : receipt),
+  });
+});
+
+it.each(["submission", "prospect"] as const)(
+  "holds a move that changes the contact-reviewed invitation's %s",
+  async (changed) => {
+    const h = await contactReviewedSlot();
+    const next = {
+      ...h.providerBooking,
+      ...slot(8),
+      ...(changed === "submission"
+        ? { submission_id: "sub_other" }
+        : { prospect: { ...booking.prospect, id: "pro_other" } }),
+    };
+    const raw = delivery("booking.rescheduled", 2, next, slot(24));
+    await h.receive(raw);
+    const before = await h.read();
+    const state = await h.state();
+    const held = await h.apply(raw);
+    expect(held).toMatchObject({ state: "held", body: expect.any(String) });
+    expect(held?.meetingId).toBeUndefined();
+    await expectProtectedContact(h, held!._id);
+    expect(await h.state()).toEqual({ ...state, receipts: [h.original, held] });
+    expect(await h.read()).toEqual(before);
+  },
+);
+
+it("keeps the original submission on later updates to a contact-reviewed slot", async () => {
+  const h = await contactReviewedSlot();
+  const raw = delivery("booking.updated", 2, {
+    ...h.providerBooking, submission_id: "sub_unverified", updated_at: iso(now + 2000),
+  });
+  await h.receive(raw);
+  const before = await h.read();
+  const held = await h.apply(raw);
+  expect(held).toMatchObject({ state: "held", body: expect.any(String) });
+  await expectProtectedContact(h, held!._id);
+  expect(await h.read()).toEqual(before);
+});
 
 it("keeps existing invitations on their original program after the form is retired", async () => {
   const h = await harness();
@@ -3967,6 +4155,228 @@ async function unbookedFormFixture(twoOwners = false) {
     h.admin.mutation(api.pipeline.identityDecisions.decideIdentityCheck, { reviewId: review._id, decision });
   return { h, leadId, prospect, sub, review, decide, newContact, setEmail, owner };
 }
+
+const unmarkedContactBooking = {
+  ...booking,
+  id: "bkg_unmarked_contact",
+  submission_id: "sub_unmarked_contact",
+  ...slot(48),
+  booked_at: iso(now + 4000),
+  updated_at: iso(now + 4000),
+};
+
+async function protectedContactActivityFixture(
+  sharedPerson = false, marker: "all" | "booking" | "submission" = "all", withNewerBooking = false,
+) {
+  const h = await harness();
+  const receipt = (await h.apply(delivery("booking.created", 1)))!;
+  expect(receipt).toMatchObject({ state: "applied", subjectId: booking.id });
+  const { meetings: [meeting], deals: [deal] } = await h.state();
+  const prospect = { ...booking.prospect, object: "prospect", spam: false, updated_at: iso(now + 2000) };
+  const submission = {
+    object: "submission", id: booking.submission_id, status: "booked", booking_id: booking.id,
+    prospect, form: booking.form, routed_calendar: booking.calendar, created_at: iso(now - 100),
+  };
+  expect(await h.apply(delivery("prospect.created", 2, prospect))).toMatchObject({ state: "applied" });
+  expect(await h.apply(delivery("submission.booked", 3, submission))).toMatchObject({ state: "applied" });
+  const applySigned = (raw: string) => h.apply(raw, { signed: true });
+  if (withNewerBooking) {
+    expect(await applySigned(delivery("booking.created", 4, unmarkedContactBooking)))
+      .toMatchObject({ state: "applied" });
+    expect(await applySigned(delivery("submission.booked", 5, {
+      ...submission, id: unmarkedContactBooking.submission_id, booking_id: unmarkedContactBooking.id,
+    }))).toMatchObject({ state: "applied" });
+  }
+
+  const contactReviewReceiptId = receipt._id;
+  const linkedLeadId = await h.t.run(async (ctx) => {
+    const { leadId } = sharedPerson ? deal : await resolveLeadIdentity(ctx, {
+      tenantId: h.tenantId, email: "separate-contact@example.com", fullName: "Separate Contact",
+      identifierSource: "manual_entry", createIdentifiers: true, createdAt: now - 2000,
+      initialLifecycle: { stage: "qualified", at: now - 2000 },
+    });
+    const savedBooking = (await objectState(ctx, h.tenantId, booking.id))!;
+    const savedProspect = (await objectState(ctx, h.tenantId, prospect.id))!;
+    const savedSubmission = (await objectState(ctx, h.tenantId, submission.id))!;
+    if (marker !== "submission") await ctx.db.patch("calvanaObjects", savedBooking._id, { contactReviewReceiptId });
+    if (marker === "all") await ctx.db.patch("calvanaObjects", savedProspect._id, { contactReviewReceiptId, leadId });
+    else await ctx.db.delete("calvanaObjects", savedProspect._id);
+    if (marker !== "booking") await ctx.db.patch("calvanaObjects", savedSubmission._id, { contactReviewReceiptId, leadId });
+    return leadId;
+  });
+  const tracked = (subjectId: string) => h.t.run(ctx => objectState(ctx, h.tenantId, subjectId));
+  const answers = () => h.t.run(({ db }) => db.query("meetingFormResponses")
+    .withIndex("by_meetingId", q => q.eq("meetingId", meeting._id)).take(10));
+  const contactState = () => h.t.run(async ({ db }) => ({
+    leads: await db.query("leads").take(10),
+    identifiers: await db.query("leadIdentifiers").take(20),
+    formTouches: await db.query("domainEvents").withIndex("by_tenantId_and_eventType_and_occurredAt", q =>
+      q.eq("tenantId", h.tenantId).eq("eventType", "lead.calvana_form")).take(10),
+  }));
+  return { h, deal, prospect, submission, contactReviewReceiptId, linkedLeadId, tracked, applySigned, answers, contactState };
+}
+
+it.each([
+  { evidence: "links to the same person", sharedPerson: true, marker: "all" },
+  { evidence: "links to different people", sharedPerson: false, marker: "all" },
+  { evidence: "only a booking marker", sharedPerson: false, marker: "booking" },
+  { evidence: "only a submission marker", sharedPerson: false, marker: "submission" },
+] as const)("ignores a protected prospect's note with $evidence", async ({ sharedPerson, marker }) => {
+  const { prospect, linkedLeadId, deal, tracked, applySigned, contactState } =
+    await protectedContactActivityFixture(sharedPerson, marker);
+  expect(linkedLeadId === deal.leadId).toBe(sharedPerson);
+  if (marker !== "all") {
+    expect(await tracked(prospect.id)).toBeNull();
+    expect((await tracked(booking.id))?.contactReviewReceiptId !== undefined).toBe(marker === "booking");
+    expect((await tracked(booking.submission_id))?.contactReviewReceiptId !== undefined).toBe(marker === "submission");
+  }
+  const before = await contactState();
+  const note = {
+    object: "note", id: "not_disputed", prospect_id: prospect.id, author: host,
+    source: "app", content: "Private note about this prospect", created_at: iso(now + 4000),
+  };
+  const receipt = await applySigned(delivery("note.created", 4, note));
+  expect(receipt).toMatchObject({ state: "ignored", fromLog: false });
+  expect(receipt?.body).toBeUndefined();
+  expect((await tracked(note.id))?.leadId).toBeUndefined();
+  expect(await contactState()).toEqual(before);
+});
+
+it.each(["booking", "submission"] as const)(
+  "keeps an older %s contact marker effective after an unmarked sibling booking", async (marker) => {
+    const { h, deal, prospect, tracked, applySigned, contactState } =
+      await protectedContactActivityFixture(false, marker, true);
+    const business = await h.state();
+    const { meetings } = business;
+    expect(meetings).toMatchObject([
+      { calvanaBookingId: booking.id, calvanaProspectId: prospect.id, opportunityId: deal._id, createdAt: now },
+      {
+        calvanaBookingId: unmarkedContactBooking.id, calvanaProspectId: prospect.id,
+        calvanaSubmissionId: unmarkedContactBooking.submission_id, createdAt: now + 4000,
+      },
+    ]);
+    expect(await tracked(prospect.id)).toBeNull();
+    const sibling = await tracked(unmarkedContactBooking.id);
+    const siblingSubmission = await tracked(unmarkedContactBooking.submission_id);
+    expect(sibling?.meetingId).toBe(meetings[1]._id);
+    expect(siblingSubmission?.bookingId).toBe(unmarkedContactBooking.id);
+    expect(sibling?.contactReviewReceiptId).toBeUndefined();
+    expect(siblingSubmission?.contactReviewReceiptId).toBeUndefined();
+    const before = await contactState();
+
+    const note = {
+      object: "note", id: "not_after_sibling", prospect_id: prospect.id, author: host,
+      source: "app", content: "Private note about this prospect", created_at: iso(now + 6000),
+    };
+    const nextBooking = {
+      ...booking, id: "bkg_after_sibling", submission_id: "sub_after_sibling", ...slot(72),
+      booked_at: iso(now + 7000), updated_at: iso(now + 7000),
+      prospect: { ...booking.prospect, first_name: "Updated name", phone: "+12025550123" },
+    };
+    const noteReceipt = await applySigned(delivery("note.created", 6, note));
+    const bookingReceipt = await applySigned(delivery("booking.created", 7, nextBooking));
+    expect({ noteReceipt, bookingReceipt }).toMatchObject({
+      noteReceipt: { state: "ignored", fromLog: false },
+      bookingReceipt: {
+        state: "held", fromLog: false, body: expect.any(String),
+        reason: "Review the contact on the original Calvana booking.",
+      },
+    });
+    expect(noteReceipt?.body).toBeUndefined();
+    expect((await tracked(note.id))?.leadId).toBeUndefined();
+    expect(await contactState()).toEqual(before);
+    expect(await h.state()).toEqual({ ...business, receipts: expect.any(Array) });
+  },
+);
+
+it("holds a new Calvana booking when the prospect's meeting history exceeds the contact check limit", async () => {
+  const h = await harness();
+  expect(await h.apply(delivery("booking.created", 1), { signed: true })).toMatchObject({ state: "applied" });
+  const { deals: [deal] } = await h.state();
+  await h.t.run(async ({ db }) => {
+    for (let i = 0; i < 128; i++) {
+      await db.insert("meetings", {
+        tenantId: h.tenantId, opportunityId: deal._id, assignedCloserId: h.firstId,
+        bookingProvider: "calvana", calvanaBookingId: `bkg_older_contact_${i}`,
+        calvanaProspectId: booking.prospect.id, createdAt: now + i + 1,
+        scheduledAt: Date.parse(booking.start_at), durationMinutes: 60, status: "canceled",
+      });
+    }
+  });
+  const businessState = () => h.t.run(async ({ db }) => ({
+    meetings: await db.query("meetings").take(130),
+    leads: await db.query("leads").take(10),
+    deals: await db.query("opportunities").take(10),
+    credits: await db.query("dealAttributions").take(10),
+  }));
+  const before = await businessState();
+  expect(before.meetings).toHaveLength(129);
+  const receipt = await h.apply(delivery("booking.created", 2, unmarkedContactBooking), { signed: true });
+  expect(receipt).toMatchObject({ state: "held", fromLog: false, body: expect.any(String) });
+  expect(await businessState()).toEqual(before);
+});
+
+it("keeps a protected prospect update from taking the latest meeting's person", async () => {
+  const { prospect, linkedLeadId, deal, contactReviewReceiptId, tracked, applySigned, contactState } =
+    await protectedContactActivityFixture();
+  expect(linkedLeadId).not.toBe(deal.leadId);
+  const before = await contactState();
+  await applySigned(delivery("prospect.updated", 4, {
+    ...prospect, first_name: "Updated name", phone: "+12025550123", updated_at: iso(now + 4000),
+  }, { first_name: prospect.first_name, phone: null }));
+  expect(await tracked(prospect.id)).toMatchObject({ applied: 4, leadId: linkedLeadId, contactReviewReceiptId });
+  await applySigned(delivery("prospect.updated", 5, { ...prospect, spam: true }, { spam: false }));
+  expect(await tracked(prospect.id)).toMatchObject({ applied: 5, spam: true, leadId: linkedLeadId, contactReviewReceiptId });
+  expect(await contactState()).toEqual(before);
+});
+
+it("blocks contact attribution and recovery for a new unbooked form sharing a protected prospect", async () => {
+  const { h, deal, submission, linkedLeadId, tracked, applySigned, answers, contactState } =
+    await protectedContactActivityFixture();
+  expect(linkedLeadId).not.toBe(deal.leadId);
+  const before = await contactState();
+  const beforeAnswers = await answers();
+  const form = {
+    ...submission, id: "sub_disputed_followup", status: "partial", booking_id: null, qualified: true,
+    created_at: iso(now + 3500), updated_at: iso(now + 4000),
+  };
+  const held = await applySigned(delivery("submission.abandoned", 4, form));
+  expect(held).toMatchObject({ state: "held", body: expect.any(String) });
+  await expectProtectedContact(h, held!._id);
+  const saved = await tracked(form.id);
+  expect(saved?.leadId).toBeUndefined();
+  expect(saved?.recoveryAt).toBeUndefined();
+  expect(await h.admin.query(api.calvana.recovery.list, {})).toEqual([]);
+  expect(await contactState()).toEqual(before);
+  expect(await answers()).toEqual(beforeAnswers);
+});
+
+it("clears a verified deleted submission's content and keeps its contact review reference", async () => {
+  const { h, prospect, submission, contactReviewReceiptId, linkedLeadId, tracked, applySigned, answers } =
+    await protectedContactActivityFixture();
+  const beforeBooking = await tracked(booking.id);
+  const beforeProspect = await tracked(prospect.id);
+  const { meetings: beforeMeetings } = await h.state();
+  expect(await tracked(submission.id)).toMatchObject({
+    contactReviewReceiptId, leadId: linkedLeadId, prospectId: prospect.id, bookingId: booking.id,
+  });
+  expect(await answers()).toMatchObject([{ questionLabelSnapshot: "Color", answerText: "Blue" }]);
+
+  const receipt = await applySigned(delivery("submission.deleted", 4, {
+    object: "submission", id: submission.id, deleted: true,
+  }));
+  expect(receipt).toMatchObject({ state: "applied", fromLog: false });
+  expect(receipt?.body).toBeUndefined();
+  const deleted = await tracked(submission.id);
+  expect(deleted).toMatchObject({ deleted: true, contactReviewReceiptId });
+  expect(deleted?.leadId).toBeUndefined();
+  expect(deleted?.bookingId).toBeUndefined();
+  expect(deleted?.prospectId).toBeUndefined();
+  expect(await answers()).toEqual([]);
+  expect(await tracked(booking.id)).toEqual(beforeBooking);
+  expect(await tracked(prospect.id)).toEqual(beforeProspect);
+  expect((await h.state()).meetings).toEqual(beforeMeetings);
+});
 
 it.each(["same_person", "different_person"] as const)(
   "checks an unbooked Calvana form independently of a Calendly identity answer (%s)", async (decision) => {

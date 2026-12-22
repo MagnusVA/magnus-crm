@@ -4,6 +4,7 @@ import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import { seal } from "./api";
 import { parseCalvanaEvent, type CalvanaEventType } from "./events";
+import { objectState } from "./objects";
 
 const now = Date.parse("2026-12-20T15:00:00Z");
 const abandonedAt = now - 60_000;
@@ -72,7 +73,12 @@ const recovery = api.calvana.recovery;
 const firstPage = { paginationOpts: { cursor: null, numItems: 50 } };
 const fetchStub = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
 
-function delivery(type: CalvanaEventType, revision: number, object: object = submission) {
+function delivery(
+  type: CalvanaEventType,
+  revision: number,
+  object: object = submission,
+  occurredAt = abandonedAt + (revision - 2) * 1000,
+) {
   return JSON.stringify({
     id: `evt_recovery_${revision}`,
     object: "event",
@@ -81,7 +87,7 @@ function delivery(type: CalvanaEventType, revision: number, object: object = sub
     revision,
     test: false,
     workspace_id: workspaceId,
-    timestamp: new Date(abandonedAt + (revision - 2) * 1000).toISOString(),
+    timestamp: new Date(occurredAt).toISOString(),
     data: { object, previous: null },
   });
 }
@@ -319,6 +325,112 @@ it.each([
   expect(fetchStub).not.toHaveBeenCalled();
 });
 
+it.each([
+  { scope: "booking", subjectId: "bkg_older" },
+  { scope: "submission", subjectId: "sub_older" },
+])("blocks recovery when only an older sibling's $scope needs contact review", async ({ subjectId }) => {
+  const { t, tenantId, admin, connectionId, apply, abandon } = await fixture();
+  const minute = 60_000;
+  const startedAt = Date.parse(answeredAt);
+  const activatedAt = startedAt - 180 * minute;
+  await t.run(({ db }) => db.patch("calvanaConnections", connectionId, {
+    connectedAt: activatedAt,
+    verifiedAt: activatedAt,
+    approvedAt: activatedAt,
+  }));
+
+  const olderBookedAt = startedAt - 120 * minute;
+  const newerBookedAt = startedAt - 60 * minute;
+  const priorBooking = (id: string, submissionId: string, bookedAt: number) => ({
+    ...laterBooking,
+    id,
+    submission_id: submissionId,
+    booked_at: new Date(bookedAt).toISOString(),
+    updated_at: new Date(bookedAt).toISOString(),
+    start_at: new Date(bookedAt + 10 * minute).toISOString(),
+    end_at: new Date(bookedAt + 40 * minute).toISOString(),
+  });
+  const older = priorBooking("bkg_older", "sub_older", olderBookedAt);
+  const newer = priorBooking("bkg_prior_newer", "sub_prior_newer", newerBookedAt);
+  vi.setSystemTime(olderBookedAt);
+  const contactReviewReceiptId = await apply(delivery("booking.created", 10, older, olderBookedAt));
+  await apply(delivery("submission.booked", 11, {
+    ...submission,
+    id: older.submission_id,
+    status: "booked",
+    booking_id: older.id,
+    resume_url: null,
+    created_at: new Date(olderBookedAt - minute).toISOString(),
+    completed_at: older.booked_at,
+    updated_at: older.booked_at,
+  }, olderBookedAt));
+  vi.setSystemTime(newerBookedAt);
+  await apply(delivery("booking.created", 12, newer, newerBookedAt));
+  vi.setSystemTime(now);
+
+  const id = await abandon();
+  const items = await admin.query(recovery.list, {});
+  expect(items).toMatchObject([{ id, at: abandonedAt }]);
+  expect((await admin.query(recovery.page, firstPage)).page).toEqual(items);
+
+  await t.run(async (ctx) => {
+    const meetings = await ctx.db.query("meetings")
+      .withIndex("by_tenantId_and_calvanaProspectId_and_createdAt", (q) =>
+        q.eq("tenantId", tenantId).eq("calvanaProspectId", prospect.id))
+      .order("desc")
+      .take(3);
+    expect(meetings).toMatchObject([
+      { calvanaBookingId: newer.id, calvanaSubmissionId: newer.submission_id, createdAt: newerBookedAt },
+      { calvanaBookingId: older.id, calvanaSubmissionId: older.submission_id, createdAt: olderBookedAt },
+    ]);
+    expect(await objectState(ctx, tenantId, prospect.id)).toBeNull();
+    const subject = await objectState(ctx, tenantId, subjectId);
+    if (!subject) throw new Error("Missing older sibling's Calvana object");
+    await ctx.db.patch("calvanaObjects", subject._id, { contactReviewReceiptId });
+  });
+
+  expect(await admin.query(recovery.list, {})).toEqual([]);
+  expect((await admin.query(recovery.page, firstPage)).page).toEqual([]);
+  await expect(admin.action(recovery.review, { id })).rejects.toThrow(
+    "This unfinished form is no longer available",
+  );
+  await expect(admin.mutation(recovery.dismiss, { id })).rejects.toThrow(
+    "This unfinished form is no longer available",
+  );
+  expect(fetchStub).not.toHaveBeenCalled();
+  expect(await t.run(({ db }) => db.get("calvanaObjects", id))).toMatchObject({
+    recoveryAt: abandonedAt,
+  });
+});
+
+it("bounds the unfinished form page before checking each prospect and keeps every candidate reachable", async () => {
+  const { t, tenantId, admin } = await fixture();
+  const ids = await t.run(async ({ db }) => {
+    const ids = [];
+    for (let i = 0; i < 20; i++) {
+      ids.push(await db.insert("calvanaObjects", {
+        tenantId, workspaceId, subjectId: `sub_page_${i}`, prospectId: `pro_page_${i}`, formId: submission.form.id,
+        progress: "partial", observed: 1, applied: 1, recoveryAt: abandonedAt + i,
+      }));
+    }
+    return ids.reverse();
+  });
+  const next = (cursor: string | null, endCursor?: string) =>
+    admin.query(recovery.page, { paginationOpts: { cursor, numItems: 20, endCursor } });
+  const first = await next(null);
+  expect(first.page).toHaveLength(8);
+  expect(first.isDone).toBe(false);
+  const second = await next(first.continueCursor);
+  const last = await next(second.continueCursor);
+  expect(last.isDone).toBe(true);
+  expect([...first.page, ...second.page, ...last.page].map(row => row.id)).toEqual(ids);
+
+  // On a reactive re-read an older client can supply a wider fixed range.
+  const wide = await next(null, second.continueCursor);
+  expect(wide).toMatchObject({ pageStatus: "SplitRequired", splitCursor: expect.any(String) });
+  expect(fetchStub).not.toHaveBeenCalled();
+});
+
 it("paginates past more than 50 newer ineligible attempts", async () => {
   const { t, tenantId, admin, abandon } = await fixture();
   const id = await abandon();
@@ -340,10 +452,14 @@ it("paginates past more than 50 newer ineligible attempts", async () => {
 
   const first = await admin.query(recovery.page, { paginationOpts: { cursor: null, numItems: 500 } });
   expect(first).toMatchObject({ page: [], isDone: false });
-  const second = await admin.query(recovery.page, {
-    paginationOpts: { cursor: first.continueCursor, numItems: 50 },
-  });
-  expect(second).toMatchObject({
+  let last = first;
+  for (let i = 0; i < 55 && !last.isDone; i++) {
+    expect(last.page).toEqual([]);
+    last = await admin.query(recovery.page, {
+      paginationOpts: { cursor: last.continueCursor, numItems: 50 },
+    });
+  }
+  expect(last).toMatchObject({
     page: [{ id, form: submission.form.name, at: abandonedAt, calendar: null }],
     isDone: true,
   });

@@ -1,4 +1,4 @@
-import { contactRestricted } from "../calvana/objects";
+import { prospectHistory } from "../calvana/objects";
 import { calvanaReassignment } from "../calvana/transferCredit";
 import { meetingDetailValidator } from "./meetingDetailValidator";
 import { ConvexError, v } from "convex/values";
@@ -277,9 +277,9 @@ export async function buildMeetingDetail(
       .sort((a, b) => b.scheduledAt - a.scheduledAt);
 
     const calvana = meeting.bookingProvider === "calvana";
-    const restricted = calvana && await contactRestricted(
-      ctx, tenantId, meeting.calvanaBookingId, meeting.calvanaProspectId, meeting.calvanaSubmissionId,
-    );
+    const restricted = calvana && (await prospectHistory(
+      ctx, tenantId, meeting.calvanaProspectId, meeting.calvanaBookingId, meeting.calvanaSubmissionId,
+    )).restricted;
     const eventTypeName = calvana ? null : eventTypeConfig?.displayName ?? null;
     const paymentLinks = calvana ? null : eventTypeConfig?.paymentLinks ?? null;
 

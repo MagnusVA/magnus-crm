@@ -67,7 +67,7 @@ export type LinkedState = NonNullable<Awaited<ReturnType<typeof linkedState>>>;
 
 // Compare the stored slot separately from the copy projection. Neither
 // includes all the event fields, and a join can leave both unchanged.
-function slot(b: CalvanaBooking) {
+export function bookingSlot(b: CalvanaBooking) {
   return digest([b.startAt, b.endAt, b.host?.id, b.calendar?.id, b.prospect?.id, b.form?.id, b.submissionId ?? null]);
 }
 export function savedSlot(m: Doc<"meetings">) {
@@ -491,7 +491,7 @@ export async function readLinkedHistory(
         events.push({
           id: event.id, type: event.type, revision: event.revision, hash, at: event.timestamp,
           occurredAt: event.type === "booking.created" ? b.bookedAt ?? event.timestamp : event.timestamp,
-          snapshot: await snapshotHash(b), slot: await slot(b),
+          snapshot: await snapshotHash(b), slot: await bookingSlot(b),
           description: review && issue?.answer ? description + " · " + issue.message : description,
           ...(review ? { review: {
             delivery: await deliveryDigest(item),

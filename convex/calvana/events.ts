@@ -95,6 +95,7 @@ export type CalvanaBooking = CalvanaBookingPrevious & {
   urlParams?: UrlParams;
   answers?: BookingAnswer[];
   truncated?: boolean;
+  emptyForm?: true;
 };
 
 type Submission = {
@@ -393,6 +394,9 @@ export function parseCalvanaBooking(value: unknown): CalvanaBooking {
     timezone: nonemptyText(value.timezone, 100),
     urlParams: parseUrlParams(value.url_params),
     ...parseAnswers(value.answers),
+    // A filtered list of unsupported answers cannot prove form deletion.
+    ...(value.form === null && value.submission_id === null && Array.isArray(value.answers) &&
+       value.answers.length === 0 && { emptyForm: true as const }),
   };
 }
 

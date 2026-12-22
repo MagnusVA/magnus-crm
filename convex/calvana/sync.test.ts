@@ -1584,6 +1584,214 @@ async function trackedBooking(created = event(4, "booking.created")) {
   return h;
 }
 
+async function protectedSnapshotFixture() {
+  const h = await fixture();
+  const intake = await withInstagramForm(h);
+  const original = {
+    ...intake, booked_at: booking.booked_at, updated_at: booking.updated_at,
+    start_at: iso(now - day), end_at: iso(now - day + hour),
+    submission_id: "sub_snapshot_original", attendance: "unknown",
+  };
+  await h.receive(event(4, "booking.created", original));
+  const [created] = (await h.state()).receipts;
+  await h.process(created._id);
+  const { meetings: [meeting], receipts: [applied], objects: [object] } = await h.state();
+  expect(applied).toMatchObject({ state: "applied", meetingId: meeting._id });
+  expect(meeting).toMatchObject({
+    calvanaSubmissionId: original.submission_id, calvanaFormId: original.form.id,
+    calvanaEvidence: { attendance: "unknown" },
+  });
+  const attended = {
+    ...original, attendance: "conducted",
+    outcome: { status: "conducted", recorded_at: original.end_at, recorded_by: "system" },
+  };
+  return { h, original, applied, object, attended };
+}
+
+it.each(["original prospect", "incoming submission"] as const)(
+  "holds snapshot attendance when only the %s is protected and the submission changes", async (protectedSubject) => {
+    const { h, original, applied, object, attended } = await protectedSnapshotFixture();
+    const changed = { ...attended, submission_id: "sub_snapshot_replacement" };
+    await h.t.run(({ db }) => db.insert("calvanaObjects", {
+      tenantId: h.tenantId, workspaceId, observed: 1, applied: 1,
+      subjectId: protectedSubject === "original prospect" ? original.prospect.id : changed.submission_id,
+      contactReviewReceiptId: applied._id,
+    }));
+    const before = await recoveryState(h);
+    expect(object.contactReviewReceiptId).toBeUndefined();
+
+    await observeBooking(h, changed);
+
+    const after = await recoveryState(h);
+    const drift = after.receipts.find(row => row.type === "booking.snapshot");
+    expect(drift).toMatchObject({
+      state: "held", baseline: true, subjectId: original.id,
+      proposal: { fromId: before.meetings[0]._id, attendance: "conducted" },
+    });
+    expect(after.objects.find(row => row._id === object._id)).toMatchObject({
+      observed: object.observed, applied: object.applied, driftReceiptId: drift!._id,
+    });
+    expect(after.meetings).toEqual(before.meetings);
+    expect(after.identifiers).toEqual(before.identifiers);
+  },
+);
+
+it("saves snapshot attendance after a verified submission deletion on a protected booking", async () => {
+  const { h, original, applied, object, attended } = await protectedSnapshotFixture();
+  await h.t.run(({ db }) => db.patch("calvanaObjects", object._id, { contactReviewReceiptId: applied._id }));
+  const deletion = event(5, "submission.deleted", { object: "submission", id: original.submission_id, deleted: true });
+  await h.receive(deletion);
+  await h.process((await h.state()).receipts.find(row => row.eventId === deletion.id)!._id);
+  const before = await recoveryState(h);
+  expect(before.objects.find(row => row.subjectId === original.submission_id)).toMatchObject({
+    workspaceId, deleted: true, observed: 5, applied: 5, lastType: "submission.deleted",
+  });
+  expect(before.responses).toEqual([]);
+
+  const erased = { ...attended, form: null, submission_id: null, answers: [] };
+  await observeBooking(h, erased);
+
+  const after = await recoveryState(h);
+  expect(after.meetings).toEqual([{
+    ...before.meetings[0],
+    calvanaEvidence: {
+      attendance: "conducted", outcome: "conducted", updatedAt: now,
+      outcomeRecordedAt: Date.parse(original.end_at), outcomeRecordedBy: "system",
+    },
+  }]);
+  expect(after.receipts).toEqual(before.receipts);
+  expect(after.identifiers).toEqual(before.identifiers);
+  expect(after.responses).toEqual(before.responses);
+});
+
+async function siblingContactFixture(withProspect = true) {
+  const h = await trackedBooking();
+  const intake = await withInstagramForm(h);
+  const { deals: [deal], meetings: [meeting], receipts: [applied] } = await h.state();
+  expect(applied).toMatchObject({ type: "booking.created", state: "applied", meetingId: meeting._id });
+  expect(applied.body).toBeUndefined();
+  expect(deal).toMatchObject({ stage: "booked", outcome: "open" });
+
+  if (withProspect) {
+    await h.receive(event(5, "prospect.created", { ...booking.prospect, object: "prospect" }));
+    const prospectReceipt = (await h.state()).receipts.find(row => row.subjectId === booking.prospect.id)!;
+    await h.process(prospectReceipt._id);
+  }
+  const { objects } = await h.state();
+  const original = objects.find(row => row.subjectId === booking.id)!;
+  const prospect = objects.find(row => row.subjectId === booking.prospect.id)!;
+  if (withProspect) expect(prospect).toMatchObject({ applied: 5, leadId: deal.leadId });
+  const protect = () => h.t.run(async ({ db }) => {
+    await db.patch("calvanaObjects", original._id, { contactReviewReceiptId: applied._id });
+    if (prospect) await db.patch("calvanaObjects", prospect._id, { contactReviewReceiptId: applied._id });
+  });
+
+  const bookedAt = iso(now - hour);
+  const sibling = {
+    ...intake,
+    id: "bkg_contact_sibling",
+    start_at: movedBooking.start_at,
+    end_at: movedBooking.end_at,
+    booked_at: bookedAt,
+    updated_at: bookedAt,
+    submission_id: "sub_contact_sibling",
+    prospect: { ...booking.prospect, first_name: "New name", phone: "+12025550123" },
+  };
+  return { h, deal, applied, sibling, protect };
+}
+
+it.each(["unrestricted", "booking and prospect", "booking alone"] as const)(
+  "checks contact protection (%s) before a signed sibling can join the earlier open deal", async (status) => {
+    const { h, deal, applied, sibling, protect } = await siblingContactFixture(status !== "booking alone");
+    if (status !== "unrestricted") await protect();
+    await h.receive(event(6, "booking.created", sibling));
+    const before = await recoveryState(h);
+    const receipt = before.receipts.find(row => row.subjectId === sibling.id)!;
+    expect(receipt).toMatchObject({ state: "pending", body: expect.any(String) });
+
+    await h.process(receipt._id);
+
+    const after = await recoveryState(h);
+    const result = after.receipts.find(row => row._id === receipt._id)!;
+    if (status === "unrestricted") {
+      expect(result).toMatchObject({ state: "applied", meetingId: expect.any(String) });
+      expect(after.meetings.find(row => row._id === result.meetingId)).toMatchObject({
+        calvanaBookingId: sibling.id, opportunityId: deal._id,
+      });
+      expect(after.leads).toMatchObject([{ _id: deal.leadId, phone: sibling.prospect.phone }]);
+      return;
+    }
+
+    expect(result).toMatchObject({ state: "held", body: receipt.body });
+    expect(result.meetingId).toBeUndefined();
+    expect(after.objects.find(row => row.subjectId === sibling.id)).toMatchObject({ observed: 6, applied: -1 });
+    expect(after.objects.find(row => row.subjectId === sibling.id)?.leadId).toBeUndefined();
+    expect(after.objects.find(row => row.subjectId === sibling.id)?.meetingId).toBeUndefined();
+    const prospect = after.objects.find(row => row.subjectId === sibling.prospect.id);
+    if (status === "booking alone") expect(prospect).toBeUndefined();
+    else expect(prospect).toMatchObject({ leadId: deal.leadId, contactReviewReceiptId: applied._id });
+    expect(after.receipts.find(row => row._id === applied._id)).toEqual(applied);
+    for (const key of ["leads", "identifiers", "deals", "meetings", "events", "credits", "responses"] as const) {
+      expect(after[key]).toEqual(before[key]);
+    }
+  },
+);
+
+it.each([
+  { source: "history", protectedDuringRead: false },
+  { source: "history", protectedDuringRead: true },
+  { source: "snapshot", protectedDuringRead: false },
+  { source: "snapshot", protectedDuringRead: true },
+] as const)(
+  "rechecks booked-form discovery from $source when prospect protection changes during the read ($protectedDuringRead)",
+  async ({ source, protectedDuringRead }) => {
+    const { h, applied, sibling, protect } = await siblingContactFixture();
+    const created = event(6, "booking.created", sibling);
+    const booked = event(7, "submission.booked", {
+      object: "submission", id: sibling.submission_id, status: "booked",
+      booking_id: sibling.id, form: sibling.form, prospect: sibling.prospect,
+      routed_calendar: sibling.calendar, created_at: sibling.booked_at,
+    });
+    await h.receive(booked);
+    const before = await recoveryState(h);
+    const receipt = before.receipts.find(row => row.subjectId === sibling.submission_id)!;
+    expect(receipt).toMatchObject({ state: "pending", type: "submission.booked" });
+
+    const fetch = stubCalvana(async (url) => {
+      if (url.pathname === "/v1/events") {
+        expect(url.searchParams.get("object_id")).toBe(sibling.id);
+        if (source === "snapshot") return page();
+      } else {
+        expect(source).toBe("snapshot");
+        expect(url.pathname).toBe(`/v1/bookings/${sibling.id}`);
+      }
+      if (protectedDuringRead) await protect();
+      return source === "history" ? page([created]) : Response.json(sibling);
+    });
+    await h.process(receipt._id);
+    expect(fetch.mock.calls.map(([input]) => new URL(input).pathname)).toEqual(
+      source === "history" ? ["/v1/events"] : ["/v1/events", `/v1/bookings/${sibling.id}`],
+    );
+
+    const after = await recoveryState(h);
+    const discovered = after.receipts.find(row => row.subjectId === sibling.id);
+    if (!protectedDuringRead) {
+      expect(discovered).toMatchObject(source === "history"
+        ? { type: "booking.created", state: "pending", fromLog: true }
+        : { type: "booking.snapshot", state: "held", baseline: true });
+      return;
+    }
+
+    expect(discovered).toBeUndefined();
+    expect(after.objects.find(row => row.subjectId === sibling.id)).toBeUndefined();
+    expect(after.objects.find(row => row.subjectId === sibling.submission_id)?.leadId).toBeUndefined();
+    expect(after.receipts.find(row => row._id === applied._id)).toEqual(applied);
+    for (const key of ["leads", "identifiers", "deals", "meetings", "events", "credits", "responses"] as const) {
+      expect(after[key]).toEqual(before[key]);
+    }
+  },
+);
+
 async function makeOwner(h: Awaited<ReturnType<typeof fixture>>) {
   await h.t.run(({ db }) => db.patch("users", h.adminId, { role: "tenant_master" }));
   return h.admin;
@@ -13721,6 +13929,147 @@ function transferArgs({ h, receipt }: Pick<LocalTransferFixture, "h" | "receipt"
 }
 
 const recovery = internal.calvana.transferRecovery;
+
+it.each([
+  { scenario: "the transfer first shows the redaction" },
+  { scenario: "an applied confirmation first shows the redaction", confirmation: true },
+  { scenario: "the transfer also changes the time zone", changedTimeZone: true },
+  { scenario: "no deletion was received", missingDeletion: true },
+])("checks redacted form transfer recovery when $scenario", async ({
+  confirmation, changedTimeZone, missingDeletion,
+}) => {
+  const h = await fixture();
+  const intake = await withInstagramForm(h);
+  const original = {
+    ...linkedHistoryBooking(), url_params: {},
+    form: { ...intake.form, name: "Intake" }, submission_id: "sub_transfer_deleted",
+    answers: intake.answers.map((answer) => ({ ...answer, text: answer.value, truncated: false })),
+  };
+  const created = bookingHistoryEvent(4, "booking.created", original, null);
+  const receiveAndProcess = async (delivery: ReturnType<typeof event>) => {
+    await h.receive(delivery);
+    const receipt = (await h.state()).receipts.find(({ eventId }) => eventId === delivery.id)!;
+    await h.process(receipt._id);
+    return receipt._id;
+  };
+  const createdId = await receiveAndProcess(created);
+  const live = await recoveryState(h);
+  const [meeting] = live.meetings;
+  const [tracker] = live.objects;
+  expect(live.receipts).toMatchObject([{ _id: createdId, state: "applied", meetingId: meeting._id }]);
+  expect(live.receipts[0].body).toBeUndefined();
+  expect(meeting).toMatchObject({
+    calvanaProspectId: original.prospect.id, calvanaFormId: original.form.id,
+    calvanaSubmissionId: original.submission_id, assignedCloserId: h.closerId,
+  });
+  expect(live.responses).toMatchObject([{
+    meetingId: meeting._id, questionLabelSnapshot: "Instagram", answerText: original.answers[0].text,
+  }]);
+  expect(live.credits).toContainEqual(expect.objectContaining({
+    meetingId: meeting._id, source: { kind: "booking_closer", userId: h.closerId },
+  }));
+  await h.t.run(({ db }) => db.patch("calvanaObjects", tracker._id, { contactReviewReceiptId: createdId }));
+  await approveConsentHosts(h, 0);
+  const conn = (await h.connection())!;
+  expect(conn.catalog.calendars.find(({ id }) => id === original.calendar.id)?.hosts).toEqual([original.host.id]);
+  const destination = conn.mappings!.hosts.find(({ memberId }) => memberId === additionalConsentHost.id)!;
+
+  if (!missingDeletion) {
+    vi.setSystemTime(now + 1_000);
+    const deletedAt = Date.now();
+    const deletion = {
+      ...event(2, "submission.deleted", { object: "submission", id: original.submission_id, deleted: true }),
+      timestamp: iso(deletedAt),
+      actor: { type: "member", member_id: original.host.id, api_key_id: null, app: null, reason: null },
+    };
+    const deletionId = await receiveAndProcess(deletion);
+    const afterDeletion = await recoveryState(h);
+    expect(afterDeletion.objects.find(({ subjectId }) => subjectId === original.submission_id)).toMatchObject({
+      deleted: true, applied: deletion.revision, lastType: deletion.type, lastEventAt: deletedAt,
+    });
+    expect(afterDeletion.receipts.find(({ _id }) => _id === deletionId)).toMatchObject({
+      subjectId: original.submission_id, workspaceId, type: deletion.type, state: "applied",
+      fromLog: false, occurredAt: deletedAt,
+    });
+    expect(afterDeletion.responses).toEqual([]);
+  }
+
+  const events: HistoryDelivery[] = [created];
+  const redacted = { ...original, form: null, submission_id: null, answers: [] };
+  const confirmationAt = now + 2_000;
+  const prior = confirmation ? {
+    ...redacted, updated_at: iso(confirmationAt),
+    confirmation: { confirmed: true, confirmed_at: iso(confirmationAt), source: "email" },
+  } : redacted;
+  if (confirmation) {
+    vi.setSystemTime(confirmationAt);
+    const confirmed = bookingHistoryEvent(5, "booking.confirmed", prior, { confirmation: original.confirmation });
+    stubTransferProof({ events: [created, confirmed], terminal: prior, tail: [] });
+    const receiptId = await receiveAndProcess(confirmed);
+    const confirmedState = await h.state();
+    expect(confirmedState.receipts.find(({ _id }) => _id === receiptId)).toMatchObject({
+      state: "applied", meetingId: meeting._id,
+    });
+    expect(confirmedState.meetings[0].calvanaConfirmed).toBe(true);
+    events.push(confirmed);
+  }
+  vi.setSystemTime(now + 3_000);
+  const { id, name, email } = additionalConsentHost;
+  const current = {
+    ...prior, host: { id, name, email }, updated_at: iso(Date.now()),
+    ...(changedTimeZone && { timezone: "America/Tegucigalpa" }),
+  };
+  const change = bookingHistoryEvent(events.at(-1)!.revision + 1, "booking.host_changed", current, { host: prior.host });
+  const transfer = { ...change, actor: { ...change.actor, type: "member", member_id: id } };
+  events.push(transfer);
+  const receiptId = await receiveAndProcess(transfer);
+  const before = await recoveryState(h);
+  const receipt = before.receipts.find(({ _id }) => _id === receiptId)!;
+  expect(receipt).toMatchObject({ state: "held", fromLog: false, transferCheck: true, body: expect.any(String) });
+  expect(before.objects.find(({ _id }) => _id === tracker._id)).toMatchObject({
+    applied: transfer.revision - 1, observed: transfer.revision, contactReviewReceiptId: createdId,
+  });
+
+  const fetch = stubTransferProof({ events, terminal: current, tail: [] });
+  const recover = () => h.t.action(recovery.recover, transferArgs({ h, receipt }));
+  await recover();
+  const after = await recoveryState(h);
+  if (changedTimeZone || missingDeletion) {
+    expectUnchangedTransferEvidence(after, before);
+    return;
+  }
+
+  expect(fetch.mock.calls.map(([input]) => {
+    const url = new URL(input);
+    return [url.pathname, url.searchParams.get("cursor")];
+  })).toEqual([["/v1/events", null], [`/v1/bookings/${original.id}`, null], ["/v1/events", "transfer-end"]]);
+  expect(after.meetings).toEqual([{
+    ...before.meetings[0], assignedCloserId: destination.userId, calvanaHostId: id,
+    reassignedFromCloserId: h.closerId, calvanaEvidence: { attendance: "upcoming", updatedAt: receipt.receivedAt },
+  }]);
+  for (const key of ["leads", "identifiers", "deals", "credits"] as const) expect(after[key]).toEqual(live[key]);
+  expect(after.responses).toEqual([]);
+  expect(after.events).toEqual([...before.events, expect.objectContaining({
+    eventType: "meeting.reassigned", entityId: meeting._id, occurredAt: Date.parse(transfer.timestamp),
+  })]);
+  expect(after.objects.find(({ _id }) => _id === tracker._id)).toMatchObject({
+    applied: transfer.revision, observed: transfer.revision, lastType: transfer.type,
+    lastEventAt: Date.parse(transfer.timestamp), meetingId: meeting._id, contactReviewReceiptId: createdId,
+  });
+  const applied = after.receipts.find(({ _id }) => _id === receiptId)!;
+  expect(applied).toMatchObject({
+    state: "applied", meetingId: meeting._id, revision: transfer.revision,
+    protectedDelivery: { kind: "transfer", providerId: transfer.id, revision: transfer.revision },
+  });
+  expect(applied.body).toBeUndefined();
+  expect(after.receipts.filter(({ _id }) => _id !== receiptId))
+    .toEqual(before.receipts.filter(({ _id }) => _id !== receiptId));
+  fetch.mockClear();
+  await h.receive(transfer);
+  await recover();
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await recoveryState(h)).toEqual(after);
+});
 
 it("limits transfer recovery attempts until the retained evidence changes", async () => {
   const f = await transferProofFixture();

@@ -15,8 +15,9 @@ import { approved } from "./catalog";
 import { matchesCommand } from "./commands";
 import { parseCalvanaEvent, type CalvanaBooking } from "./events";
 import { changedAfterImport, objectState } from "./inbox";
-import { readLinkedHistory, savedSlot, transitionIssue, type HistoryEntry } from "./linkedHistory";
+import { bookingSlot, readLinkedHistory, savedSlot, transitionIssue, type HistoryEntry } from "./linkedHistory";
 import { snapshotHash } from "./sync";
+import { appliedFormDeletion, prospectHistory } from "./objects";
 import { prepareMove } from "./transferMoves";
 import { importedPrefix, importProposalMatches, matchesImport, type ImportedPrefix } from "./transferImports";
 import { outsideHostPool, transferEvidence } from "./transferProtection";
@@ -74,7 +75,7 @@ function transferStep(conn: Connection, prior: HistoryEntry, next: HistoryEntry,
 
 export async function readTransferHistory(
   ctx: ActionCtx, conn: Connection, id: string, applied: number, deadline: number, reviewedThrough = applied,
-  bounds?: ImportedPrefix["bounds"], move = false,
+  bounds?: ImportedPrefix["bounds"], move = false, deletion?: Awaited<ReturnType<typeof appliedFormDeletion>>,
 ): Promise<Proof | undefined> {
   const entries: HistoryEntry[] = [];
   const current = () => request(ctx, conn, "/bookings/" + encodeURIComponent(id), {
@@ -95,16 +96,28 @@ export async function readTransferHistory(
     const { event } = entry;
     if (ids.has(event.id) || (i && event.revision <= entries[i - 1].event.revision)) return;
     ids.add(event.id);
-    if (i <= initial) continue;
+    if (i < initial) continue;
+    let prior = entries[i - 1];
+    if (deletion && !move) {
+      // Keep the original event fingerprints for receipt comparison. At
+      // the deletion boundary only the three erased fields may disappear.
+      if (event.booking.emptyForm) {
+        if (event.timestamp < deletion.occurredAt) return;
+        if (i > initial && !prior.event.booking.emptyForm) {
+          prior = { ...prior, fields: { ...prior.fields, form: null, submission_id: null, answers: [] } };
+        }
+      } else if (event.booking.form?.id !== deletion.formId ||
+          event.booking.submissionId !== deletion.submissionId || (i > initial && prior.event.booking.emptyForm)) return;
+    }
+    if (i === initial) continue;
     if (move && i > anchor) {
-      const prior = entries[i - 1];
       if (i !== anchor + 1 || i !== entries.length - 1 || !scheduled(entry) ||
           event.type !== "booking.rescheduled" || event.actor?.type !== "member" ||
           event.actor.memberId !== prior.event.booking.host?.id || event.timestamp <= prior.event.timestamp ||
           transitionIssue(event, entry.actor, entry.fields, entry.previous, prior) ||
           difference(prior.fields, entry.fields).some(k => !["updated_at", "start_at", "end_at"].includes(k))) return;
     } else if (i > anchor || event.type === "booking.host_changed") {
-      if (!transferStep(conn, entries[i - 1], entry, i <= anchor)) return;
+      if (!transferStep(conn, prior, entry, i <= anchor)) return;
       // A completed staff command may be part of the prior assignment
       // history. It cannot authorize a transfer waiting in the queue.
       if (i <= anchor && conn.keyId && event.actor?.apiKeyId === conn.keyId) {
@@ -118,7 +131,7 @@ export async function readTransferHistory(
       // applied same-slot update between that decision and today's cursor.
       if (!scheduled(entry) || !["booking.updated", "booking.confirmed", "booking.host_joined",
         "booking.prospect_joined"].includes(event.type) ||
-        transitionIssue(event, entry.actor, entry.fields, entry.previous, entries[i - 1])) return;
+        transitionIssue(event, entry.actor, entry.fields, entry.previous, prior)) return;
     }
   }
 
@@ -132,9 +145,15 @@ export async function readTransferHistory(
   if (delta.length && (move || !elapsed)) return;
   const facts = log.events.map(({ id, revision, type, occurredAt, hash, review }) =>
     ({ id, revision, type, occurredAt, hash, delivery: review!.delivery, request: requests.get(id) }));
+  // The stored slot retains the original IDs even when the last applied
+  // update was already redacted. Match all remaining slot fields as usual.
+  const savedBooking = entries[anchor].event.booking;
+  const slot = deletion && !move && savedBooking.emptyForm
+    ? await bookingSlot({ ...savedBooking, form: { id: deletion.formId }, submissionId: deletion.submissionId })
+    : log.events[anchor].slot;
   return {
     predecessor: facts[anchor], intervening: facts.slice(initial, anchor), changes: facts.slice(anchor + 1),
-    elapsed, slot: log.events[anchor].slot, invitation: await digest(entries[initial].fields),
+    elapsed, slot, invitation: await digest(entries[initial].fields),
     evidence: await digest(evidence(entries[saved].event.booking, 0)),
   };
 }
@@ -268,7 +287,15 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
   // payment links used to establish that this invitation is separate.
   const paymentLinks = payments.rows.map(p => [p._id, p.tenantId, p.meetingId] as const)
     .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  // Bind the exception to this invitation's applied deletion and re-read
+  // the same evidence inside verifiedTransfers before the first write.
+  let deletion = !move ? await appliedFormDeletion(ctx, conn, meeting) : undefined;
+  if (deletion) {
+    const contact = await prospectHistory(ctx, tenantId, meeting.calvanaProspectId, obj, meeting.calvanaSubmissionId);
+    if (!contact.restricted || contact.capped) deletion = undefined;
+  }
   const stamp = await digest([conn._id, workspaceId, conn.generation, conn.approvedAt, conn.rosterAt, conn.keyId,
+    ...(deletion ? [deletion] : []),
     conn.mappings, conn.catalog, tenant.bookingProviderVersion,
     { ...obj, checkedAt: undefined, transferAttempt: undefined }, meeting, deal,
     lead._id, credits, paymentLinks, retained, commands.rows,
@@ -276,7 +303,7 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
     // full-label comparison. Recheck only that newly supported format.
     ...(imported && imported.copy.proposal?.attendance === undefined ? ["original-schedule-fields"] : []),
   ]);
-  return { stamp, obj, meeting, deal, lead, credits, rows, queue, anchor, copy, imported, priorTransfer,
+  return { stamp, obj, meeting, deal, lead, credits, rows, queue, anchor, copy, imported, priorTransfer, deletion,
     commands: commands.rows, move, moved, through: moved?.revision ?? audit?.through ?? priorTransfer ?? obj.applied };
 }
 

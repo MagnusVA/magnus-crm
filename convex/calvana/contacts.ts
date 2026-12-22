@@ -10,7 +10,7 @@ import { normalizeEmail, normalizePhone } from "../lib/normalization";
 import { randomToken, sha256Hex } from "../lib/secretBox";
 import { open, providerError, request, seal } from "./api";
 import { CalvanaError } from "./client";
-import { contactRestricted, objectState } from "./objects";
+import { objectState, prospectHistory } from "./objects";
 
 // The caller supplies a meeting, never a provider account or prospect. Check
 // both sides of the booking association on each read and immediately before a
@@ -95,7 +95,7 @@ async function authorize(ctx: QueryCtx, id: Id<"meetings">, editing: boolean) {
   const linked = await objectState(ctx, tenantId, m.calvanaProspectId);
   if (linked?.deleted || (linked && linked.workspaceId !== conn.workspaceId) ||
       (linked?.leadId && linked.leadId !== deal.leadId) ||
-      await contactRestricted(ctx, tenantId, booking, linked, m.calvanaSubmissionId)) throw unavailable();
+      (await prospectHistory(ctx, tenantId, m.calvanaProspectId, booking, m.calvanaSubmissionId)).restricted) throw unavailable();
   return { conn, userId, prospect: m.calvanaProspectId, leadId: deal.leadId, canEdit: role !== "closer" };
 }
 
