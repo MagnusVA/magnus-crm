@@ -13,7 +13,9 @@ import { providerError, request } from "./api";
 import type { OriginalProof } from "./bookingHistory";
 import { inspectBookingIdentity } from "../leads/identityResolution";
 import { blockedReason } from "../pipeline/blocked";
-import { bookingInputs, OUTSIDE_BOOKING_WINDOW, safeTags, type ReviewedTarget } from "./bookings";
+import {
+  bookingInputs, OUTSIDE_BOOKING_WINDOW, PROSPECT_MISMATCH, safeTags, SUBMISSION_ROUTE_MISMATCH, type ReviewedTarget,
+} from "./bookings";
 import { approved, roster, routeIssue } from "./catalog";
 import { CalvanaError } from "./client";
 import { parseCalvanaBooking, type CalvanaBooking } from "./events";
@@ -140,6 +142,8 @@ export function workerIssue(reason?: string) {
     case "This person already exists in Magnus.": return issues.existing;
     case "Review the similar person before importing.": return issues.similar;
     case "A prior review reserved this phone for someone else.": return issues.withheld;
+    case PROSPECT_MISMATCH:
+    case SUBMISSION_ROUTE_MISMATCH:
     case "Submission and call do not match.":
     case "The form and booking identify different people.": return issues.submission;
     case "Check the complete form answers before matching this booking.":

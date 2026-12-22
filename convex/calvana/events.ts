@@ -159,6 +159,12 @@ export type CalvanaEvent = EventEnvelope &
     | { kind: "unknown"; type: string; subjectId?: string }
   );
 
+// Booking order uses the provider's booking time. Other receipts use the event time.
+export function receiptOccurredAt(event: CalvanaEvent) {
+  return event.kind === "booking" && event.type === "booking.created"
+    ? event.booking.bookedAt ?? event.timestamp : event.timestamp;
+}
+
 type RecordValue = Record<string, unknown>;
 
 const isoDatetime = z.iso.datetime({ offset: true });

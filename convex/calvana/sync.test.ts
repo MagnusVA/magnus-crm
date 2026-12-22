@@ -2075,6 +2075,20 @@ it.each([
   expect(before.meetings).toEqual([]);
   expect(before.deals).toEqual([]);
 
+  if (submittedEmail) {
+    const { page } = await h.admin.query(api.calvana.inboxQueue.list, {
+      group: "events", cutoff: now - day, paginationOpts: { cursor: null, numItems: 10 },
+    });
+    expect(page).toMatchObject([{
+      id, contactReview: "conflict", checkOnly: false, mayReview: false, canSkipRoster: false, canDismiss: false,
+    }]);
+    for (const decision of ["retry", "dismiss"] as const) {
+      await expect(h.admin.mutation(api.calvana.inbox.review, { id, decision, rosterAt: conn.rosterAt }))
+        .rejects.toThrow(/contact/i);
+    }
+    expect(await recoveryState(h)).toEqual(before);
+  }
+
   const details = api.calvana.appointmentReview.details;
   await expect(h.t.action(details, { id })).rejects.toThrow("Not authenticated");
   await expect(h.closer.action(details, { id })).rejects.toThrow("Insufficient permissions");
@@ -2177,7 +2191,7 @@ it("explains the held earlier form and waiting booked form without suggesting id
   };
   const started = { ...completed, completed_at: null, updated_at: createdAt };
   const startedDelivery = bookingHistoryEvent(1, "submission.created", started, null);
-  await receive(startedDelivery);
+  const formReceiptId = await receive(startedDelivery);
   await receive(bookingHistoryEvent(2, "submission.completed", completed, null));
   const id = await receive(bookingHistoryEvent(3, "booking.created", remote, null));
   const booked = { ...completed, status: "booked", booking_id: remote.id, updated_at: remote.booked_at };
@@ -2194,6 +2208,21 @@ it("explains the held earlier form and waiting booked form without suggesting id
   expect(before.objects.find(row => row.subjectId === submissionId)).toMatchObject({ observed: 4, applied: -1 });
   expect(before.meetings).toEqual([]);
   expect(before.deals).toEqual([]);
+
+  const { page } = await h.admin.query(api.calvana.inboxQueue.list, {
+    group: "events", cutoff: now - day, paginationOpts: { cursor: null, numItems: 10 },
+  });
+  expect(page).toHaveLength(2);
+  for (const receiptId of [formReceiptId, id]) {
+    expect(page.find(row => row.id === receiptId)).toMatchObject({
+      contactReview: "phone", checkOnly: false, mayReview: false, canSkipRoster: false, canDismiss: false,
+    });
+    for (const decision of ["retry", "dismiss"] as const) {
+      await expect(h.admin.mutation(api.calvana.inbox.review, { id: receiptId, decision, rosterAt: conn.rosterAt }))
+        .rejects.toThrow(/contact/i);
+    }
+  }
+  expect(await recoveryState(h)).toEqual(before);
 
   const info = await h.admin.action(api.calvana.appointmentReview.details, { id });
   expect(info.contactEvidence).toEqual({

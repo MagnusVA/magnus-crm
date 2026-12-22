@@ -14,9 +14,9 @@ import {
 import { getCalvana, requireBookingAdmin } from "../lib/bookingProvider";
 import { sha256Hex } from "../lib/secretBox";
 import { open, request, seal } from "./api";
-import { contactHold } from "./contactAnswers";
+import { contactHold, contactReview } from "./contactAnswers";
 import { WEBHOOK_PREFIX } from "./connections";
-import { parseCalvanaBooking, parseCalvanaEvent, type CalvanaEvent } from "./events";
+import { parseCalvanaBooking, parseCalvanaEvent, receiptOccurredAt, type CalvanaEvent } from "./events";
 import { verifyCalvanaSignature } from "./signature";
 import { z } from "zod";
 import { normalizeEmail, normalizePhone, isPlaceholderEmail } from "../lib/normalization";
@@ -69,7 +69,7 @@ export async function ingest(ctx: ActionCtx, scope: Scope, raw: string, fromLog:
     type: event.type,
     subjectId: event.subjectId ?? event.id,
     revision: event.revision,
-    occurredAt: created?.bookedAt ?? event.timestamp,
+    occurredAt: receiptOccurredAt(event),
     body: await seal(scope, "event:" + event.id, raw),
   });
 }
@@ -914,6 +914,7 @@ export const review = mutation({
     }
     if (row.waitingFor) throw new ConvexError("Resolve the pending request first.");
     if (row.protectedDelivery || transferEvidence(row)) throw new ConvexError(checkChange);
+    if (await contactReview(ctx, row)) throw new ConvexError("Resolve the contact details before processing this update.");
     const retry = decision === "retry";
     // Retry cannot establish eligibility at booking time. An explicit Skip
     // still goes through the conflict and existing-person checks below.

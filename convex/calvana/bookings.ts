@@ -264,6 +264,10 @@ async function bookedProgram(
   return { bookingProgramId: program._id, bookingProgramName: program.name, bookingProgramMappingStatus: "mapped" };
 }
 
+export const SUBMISSION_ROUTE_MISMATCH = "Check the form, calendar and booking references.";
+export const PROSPECT_MISMATCH = "The form and call identify different Calvana prospects.";
+export const CONTACT_ANSWER_CONFLICT = "Check the independent email and phone match before using this form answer.";
+
 export function submissionMismatch(
   submission: Doc<"calvanaObjects">,
   booking: { bookingId: string; formId?: string; calendarId?: string; prospectId?: string },
@@ -303,7 +307,8 @@ export async function bookingInputs(
     !submission.deleted &&
     submissionMismatch(submission, { bookingId: b.id, formId: b.form?.id, calendarId: calendar.id, prospectId: prospect.id })
   )
-    hold("Submission and call do not match.");
+    hold(submission.prospectId && submission.prospectId !== prospect.id
+      ? PROSPECT_MISMATCH : SUBMISSION_ROUTE_MISMATCH);
   const answers = submission && submission.deleted ? [] : (b.answers ?? []);
   const answer = route?.handleQuestion && answers.find((q) => q.id === route.handleQuestion);
   if (route?.handleQuestion && b.truncated && !answer && !(submission && submission.deleted)) {
@@ -335,7 +340,7 @@ async function contactOnlyIdentity(
   const person = contacts.match?.lead;
   if (submitted.match?.lead._id !== person?._id || submitted.match?.via !== contacts.match?.via ||
       [submitted, contacts].some((r) => r.conflicts?.length || r.withholdPhone || r.potentialDuplicateLeadId))
-    hold("Check the independent email and phone match before using this form answer.");
+    hold(CONTACT_ANSWER_CONFLICT);
   // Preserve the normal qualified booking and setter credit path.
   if (person && await findOpenSlackQualifiedOpportunity(ctx, {
     tenantId: identity.tenantId, leadId: person._id, referenceTime: identity.createdAt,

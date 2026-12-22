@@ -4,13 +4,81 @@ import type { QueryCtx } from "../_generated/server";
 import { isPlaceholderEmail, normalizeEmail, normalizePhone } from "../lib/normalization";
 import { isRecord } from "../lib/payloadExtraction";
 import { answerIssue } from "./bookingHistory";
-import type { CalvanaBooking } from "./events";
+import { open } from "./api";
+import { CONTACT_ANSWER_CONFLICT, PROSPECT_MISMATCH } from "./bookings";
+import { parseCalvanaEvent, receiptOccurredAt, type CalvanaBooking } from "./events";
 import { cutoffAt, setupAt } from "./routeHistory";
 
+function disputedIdentity(reason?: string) {
+  return reason === "phone_match_new_email" || reason === "identity_conflict" ||
+    reason === "The submitted identifiers match different people.";
+}
+
 export const contactHold = (row: Doc<"calvanaReceipts">) =>
-  row.state === "held" && row.type === "booking.created" && !row.baseline && !row.proposal && (
-    row.reason === "phone_match_new_email" || row.reason === "identity_conflict" ||
-    row.reason === "The submitted identifiers match different people.");
+  row.state === "held" && row.type === "booking.created" && !row.baseline && !row.proposal &&
+  disputedIdentity(row.reason);
+
+// Older receipts used one reason for both routing and prospect mismatches.
+// Recheck the sealed side against the same subject used by intake. Missing
+// evidence cannot establish that this was only a routing problem.
+async function legacyProspectConflict(ctx: QueryCtx, row: Doc<"calvanaReceipts">) {
+  if (!row.body) return true;
+  let event;
+  try {
+    event = parseCalvanaEvent(JSON.parse(await open(row, "event:" + row.eventId, row.body)));
+  } catch {
+    return true;
+  }
+  if (event.test || event.workspaceId !== row.workspaceId || event.id !== row.eventId ||
+      event.subjectId !== row.subjectId || event.revision !== row.revision ||
+      receiptOccurredAt(event) !== row.occurredAt || event.type !== row.type) return true;
+  const booking = event.kind === "booking" && event.booking;
+  const submission = event.kind === "submission" && event.submission;
+  const id = booking ? booking.submissionId : submission && submission.bookingId;
+  if (!id) return true;
+  const tracked = await ctx.db.query("calvanaObjects").withIndex("by_tenantId_and_subjectId", q =>
+    q.eq("tenantId", row.tenantId).eq("subjectId", id)).unique();
+  if (!tracked || tracked.workspaceId !== row.workspaceId || tracked.deleted) return true;
+  // Only the original applied counterpart can explain an old hold. A later
+  // form update can replace its prospect, and the old body is gone.
+  const first = await ctx.db.query("calvanaReceipts")
+    .withIndex("by_tenantId_and_subjectId_and_state_and_revision", q =>
+      q.eq("tenantId", row.tenantId).eq("subjectId", id).eq("state", "applied")).first();
+  if (!first || first.workspaceId !== row.workspaceId || first.baseline) return true;
+  if (booking) return first.revision !== tracked.applied || first._creationTime >= row._creationTime ||
+    !booking.prospect || (!!tracked.prospectId && tracked.prospectId !== booking.prospect.id);
+
+  // A confirmation advances the booking revision without changing the
+  // person. Compare the original call and the active slot, even after a move.
+  if (!submission || !submission.prospectId || first.type !== "booking.created" ||
+      !first.meetingId || !tracked.meetingId) return true;
+  const original = await ctx.db.get("meetings", first.meetingId);
+  const slot = first.meetingId === tracked.meetingId ? original : await ctx.db.get("meetings", tracked.meetingId);
+  return !original || original.tenantId !== row.tenantId || original.calvanaBookingId !== id ||
+    !slot || slot.tenantId !== row.tenantId || slot.calvanaBookingId !== id ||
+    original.calvanaProspectId !== slot.calvanaProspectId ||
+    (!!slot.calvanaProspectId && slot.calvanaProspectId !== submission.prospectId);
+}
+
+// Retry also records a scheduling review. Neither that approval nor Skip
+// can settle conflicting contact details on a live booking or a form.
+export async function contactReview(
+  ctx: QueryCtx, row: Doc<"calvanaReceipts">,
+): Promise<"phone" | "conflict" | undefined> {
+  if (row.state !== "held" || row.baseline || row.proposal || row.waitingFor || row.type === "submission.deleted") return;
+  if (row.type.startsWith("booking.") || row.type.startsWith("submission.")) {
+    if (row.reason === PROSPECT_MISMATCH) return "conflict";
+    if (row.reason === "Submission and call do not match." && await legacyProspectConflict(ctx, row)) return "conflict";
+  }
+  if (row.type !== "booking.created" && !row.type.startsWith("submission.")) return;
+  if (disputedIdentity(row.reason)) return row.reason === "phone_match_new_email" ? "phone" : "conflict";
+  if (row.reason === CONTACT_ANSWER_CONFLICT ||
+      row.reason === "invalid_identity_relationship" ||
+      row.reason === "Review conflicting form identifiers." ||
+      row.reason === "The form and booking identify different people." ||
+      row.reason === "This Calvana prospect is already linked to someone else. Review the contact details.")
+    return "conflict";
+}
 
 // A later mapping can select an entirely different text answer. A roster
 // change or an approval that retained the same question is harmless.
