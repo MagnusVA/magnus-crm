@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import { ATTENDANCE_COUNTS_PARTIAL_HELP, ResultsRecorded } from "@/app/workspace/_components/results-recorded";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
-const fixture = vi.hoisted(() => ({ partial: false, rebuilding: false, loaded: true, requiresSnapshot: true, queries: vi.fn() }));
+const fixture = vi.hoisted(() => ({ partial: false, rebuilding: false, loaded: true, requiresSnapshot: true, queries: vi.fn(), meetingRows: [] as unknown[] }));
 
 vi.mock("@/hooks/use-business-day", () => ({
   useBusinessDay: () => ({ setting: { timeZone: "America/Tegucigalpa", dayStartHour: 1 }, rebuilding: fixture.rebuilding, loaded: fixture.loaded, version: 0 }),
@@ -38,7 +38,7 @@ vi.mock("convex/react", () => ({
   },
   useMutation: () => async () => ({ started: false }),
   usePaginatedQuery: () => ({
-    results: [],
+    results: fixture.meetingRows,
     status: "Exhausted",
     loadMore: () => undefined,
   }),
@@ -110,6 +110,8 @@ import { SalesCallsPageClient } from "@/app/workspace/operations/sales-calls/_co
 import { PhoneClosersCard } from "@/app/workspace/operations/sales-calls/_components/phone-closers-card";
 import { ProgramsCard } from "@/app/workspace/operations/sales-calls/_components/programs-card";
 import { SalesFigures } from "@/app/workspace/operations/sales-calls/_components/sales-figures";
+import { MeetingsCard } from "@/app/workspace/operations/sales-calls/_components/meetings-card";
+import { isQuietCloser } from "@/app/workspace/operations/sales-calls/_components/sales-calls-data";
 
 describe("Sales Calls historical UI", () => {
   it.each([
@@ -227,5 +229,36 @@ describe("Sales Calls historical UI", () => {
     expect(html).not.toMatch(/(^|[^\d.])0(\.0)?%/);
     expect(html).not.toContain("deals won");
     expect(html).not.toContain("NaN");
+  });
+
+  it.each([
+    { moved: true, label: "Moved" },
+    { moved: false, label: "Canceled" },
+  ])("labels a canceled meeting row $label when moved is $moved", ({ moved, label }) => {
+    fixture.meetingRows = [{
+      meetingId: "meeting", leadName: "Lead", assignedCloser: { id: "closer", name: "Closer", source: "crm_user" }, scheduledAt: 0, durationMinutes: 30,
+      meetingStatus: "canceled", moved, leadId: null, opportunityId: "opportunity",
+    }];
+    try {
+      const html = renderToStaticMarkup(createElement(MeetingsCard, {
+        window: { start: 0, end: 1 }, closerOptions: [], rangePhrase: "today",
+      }));
+      expect(html).toContain(`>${label}</span>`);
+      expect(html).not.toContain(moved ? ">Canceled</span>" : ">Moved</span>");
+    } finally {
+      fixture.meetingRows = [];
+    }
+  });
+
+  it("keeps a closer with only moved slots active, and old rows without moved quiet", () => {
+    const quiet = {
+      closerId: "closer", label: "Closer",
+      avatar: { id: "closer", name: "Closer", source: "crm_user" as const },
+      booked: 0, canceled: 0, noShows: 0, showed: 0, resultsRecorded: 0, pastCalls: 0, showUpRate: null,
+      moneyByCurrency: [],
+    };
+    expect(isQuietCloser({ ...quiet, moved: 1 })).toBe(false);
+    expect(isQuietCloser({ ...quiet, moved: 0 })).toBe(true);
+    expect(isQuietCloser(quiet)).toBe(true);
   });
 });

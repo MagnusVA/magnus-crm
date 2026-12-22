@@ -377,10 +377,11 @@ export function mainSalesCurrency(
   return ranked[0]?.currency.toUpperCase() ?? defaultSalesCurrency(currencies);
 }
 
-/** A closer with no calls, no deals to count and no payments in the range. */
+/** A closer with no calls, moved slots, deals to count or payments in the range. */
 export function isQuietCloser(row: SalesCloserRow) {
   return (
     row.booked === 0 &&
+    (row.moved ?? 0) === 0 &&
     row.pastCalls === 0 &&
     (row.cohortDeals ?? 0) === 0 &&
     row.moneyByCurrency.every((money) => money.paymentSales === 0)

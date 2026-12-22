@@ -18,6 +18,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { useBusinessDay } from "@/hooks/use-business-day";
 import { useNow } from "@/hooks/use-now";
+import { REPORT_TERMS } from "@/lib/reporting/definitions";
 import { meetingAttendanceDisplay, meetingStatusConfig, type MeetingAttendanceStatus } from "@/lib/status-config";
 import { cn } from "@/lib/utils";
 import { formatCount } from "./sales-format";
@@ -121,7 +122,7 @@ function MeetingRow({
             STATUS_INK[status],
           )}
         >
-          {meetingStatusConfig[status].label}
+          {row.moved ? REPORT_TERMS.moved.label : meetingStatusConfig[status].label}
         </span>
         <ChevronDownIcon
           aria-hidden="true"
