@@ -129,7 +129,8 @@ async function reviewedChain(
 ): Promise<Chain | string> {
   const { obj, meeting: m, rows, baselineAt } = state;
   const { events, terminal, inspection } = log;
-  const joined = inspection === "joinedMove";
+  const joined = inspection === "joinedMove" || inspection === "blockedMove";
+  let moveIssue: string | undefined;
   if (inspection && (keepOther || log.contactForm || !terminal || obj.driftReceiptId ||
       obj.transferReceiptId || obj.transferThrough !== undefined || obj.transferAttempt ||
       obj.spam || obj.recoveryAt || m.status !== "scheduled")) return checkCopy;
@@ -234,7 +235,10 @@ async function reviewedChain(
       // The first transition was verified against the provider creation in
       // the action. Here its exact second envelope must match our own seal.
       if (inspection) {
-        if (!inspectedStep(s.conn, inspection, i, event, item.actor, fields, previous, prior)) return checkChain;
+        const step = inspectedStep(s.conn, joined ? "joinedMove" : "taggedCancellation",
+          i, event, item.actor, fields, previous, prior, events[i - 1].at);
+        if (!step) return checkChain;
+        if (step.issue) moveIssue ??= "Revision " + row.revision + " · " + step.issue;
       } else if ((contact ? contactTransitionIssue(s.conn, i, event, item.actor, fields, prior) :
           bookingFieldIssue(fields, event.booking, question)) ||
           (prior && transitionIssue(event, item.actor, fields, previous, prior))) return checkChain;
@@ -260,6 +264,8 @@ async function reviewedChain(
     if (!original || !prior || canonical(prior.fields) !== canonical(bookingFields(raw)) ||
         copy.occurredAt !== events[0].occurredAt || !copy.bindingHash || !copy.snapshotHash ||
         copy.eventId !== `snapshot:${obj.subjectId}:${copy.snapshotHash}:${copy.bindingHash}`) return checkCopy;
+    if (inspection === "blockedMove") return moveIssue ?? checkChain;
+    if (moveIssue) return checkChain;
     if (!joined) {
       const recorded = b.outcome?.recordedAt;
       const { catalog } = s.conn;
