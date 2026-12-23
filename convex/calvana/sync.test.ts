@@ -18268,7 +18268,7 @@ it("acknowledges a signed member cancellation before import while preserving bot
   expect({ ...withRestore, objects: approved.objects, receipts: approved.receipts }).toEqual(approved);
 });
 
-async function setterHandoffFixture(direct = false, tags = reviewedCampaignParams) {
+async function setterHandoffFixture(direct = false, tags = reviewedCampaignParams, returning = false) {
   const minute = 60_000;
   vi.setSystemTime(now - 20 * minute);
   const h = await fixture(true);
@@ -18281,20 +18281,28 @@ async function setterHandoffFixture(direct = false, tags = reviewedCampaignParam
     { id: "qst_handoff_phone", text: "Phone", type: "phone", contact: "none", required: true, options: [] },
   ];
   const conn = (await h.connection())!;
+  const earlierCalendar = { ...conn.catalog.calendars[0], id: "cal_earlier", name: "Masterclass" };
+  const earlierForm = { ...conn.catalog.forms[0], id: "frm_earlier", name: "Masterclass",
+    url: "https://calvana.com/book/sales/earlier", calendars: [earlierCalendar.id] };
   const registry = await h.t.run(async (ctx) => {
     await ctx.db.patch("calvanaConnections", h.connectionId, {
       catalog: {
         ...conn.catalog,
         members: [...conn.catalog.members, { ...setter, active: true, takesCalls: false, pickable: false }],
-        calendars: conn.catalog.calendars.map((calendar) => ({ ...calendar, health: "operational" })),
-        forms: conn.catalog.forms.map((form) => ({ ...form, questions: [...form.questions, ...contactQuestions] })),
+        calendars: [...conn.catalog.calendars, ...(returning ? [earlierCalendar] : [])]
+          .map((calendar) => ({ ...calendar, health: "operational" })),
+        forms: [...conn.catalog.forms, ...(returning ? [earlierForm] : [])]
+          .map((form) => ({ ...form, questions: [...form.questions, ...contactQuestions] })),
       },
     });
     return seedCampaignRegistry(ctx, h, true);
   });
   const mappings = conn.mappings!;
   await saveHistorySetup(h, direct ? {
-    ...mappings, calendars: [{ calendarId: booking.calendar.id, programId: null }],
+    ...mappings,
+    calendars: [{ calendarId: booking.calendar.id, programId: null },
+      ...(returning ? [{ calendarId: earlierCalendar.id, programId: h.programId }] : [])],
+    forms: [...mappings.forms, ...(returning ? [{ ...mappings.forms[0], formId: earlierForm.id }] : [])],
   } : mappings, 0);
 
   const prior = { id: "pro_handoff_setter", first_name: "Original", last_name: "Setter", email: setter.email, phone: "+12025550136" };
@@ -18343,9 +18351,14 @@ async function setterHandoffFixture(direct = false, tags = reviewedCampaignParam
   };
   const created = { ...bookingHistoryEvent(10, "booking.created", original, null), id: "evt_handoff_created" };
   const formBooked = { ...bookingHistoryEvent(10, "submission.booked", booked, { status: "partial" }), id: "evt_handoff_booked" };
-  const finished = { ...bookingHistoryEvent(1, "submission.completed", partial, null), id: "evt_handoff_completed" };
+  const initial = {
+    ...partial, updated_at: iso(startedAt), completed_at: null, prospect: { ...prior, phone: "" },
+    answers: partial.answers.filter(a => a.type !== "phone"),
+  };
+  const started = { ...bookingHistoryEvent(1, "submission.created", initial, null), id: "evt_handoff_started" };
+  const finished = { ...bookingHistoryEvent(returning ? 3 : 1, "submission.completed", partial, null), id: "evt_handoff_completed" };
   const abandoned = {
-    ...bookingHistoryEvent(2, "submission.abandoned", partial, null), id: "evt_handoff_abandoned",
+    ...bookingHistoryEvent(returning ? 4 : 2, "submission.abandoned", partial, null), id: "evt_handoff_abandoned",
     timestamp: iso(abandonedAt), actor: { type: "system", reason: "abandoned", member_id: null, api_key_id: null, app: null },
   };
   const video = {
@@ -18362,7 +18375,37 @@ async function setterHandoffFixture(direct = false, tags = reviewedCampaignParam
   };
 
   const setupFetch = stubCalvana(() => { throw new Error("Unexpected Calvana read during fixture setup"); });
-  for (const delivery of [finished, abandoned]) {
+  if (returning) {
+    // The earlier deal must exist when the booked form chooses a lead.
+    const at = now - 16 * minute;
+    const previous = {
+      ...original, id: "bkg_returning", submission_id: "sub_returning", setter: null, url_params: {},
+      form: { id: earlierForm.id, name: earlierForm.name },
+      calendar: { ...original.calendar, id: earlierCalendar.id, name: earlierCalendar.name },
+      created_at: iso(at), booked_at: iso(at), updated_at: iso(at), start_at: iso(now), end_at: iso(now + hour),
+    };
+    vi.setSystemTime(at + 1_000);
+    const creation = bookingHistoryEvent(2, "booking.created", previous, null);
+    const connection = (await h.connection())!;
+    await h.t.action(ctx => ingest(ctx, connection, JSON.stringify(creation), true));
+    const row = (await h.state()).receipts.find(r => r.eventId === creation.id)!;
+    await h.process(row._id);
+    expect((await h.state()).receipts.find(r => r._id === row._id)).toMatchObject({ state: "applied", fromLog: true });
+    const ready = { ...previous, updated_at: iso(at + 2_000), conferencing: terminal.conferencing,
+      links: { join_url: "https://calvana.example/earlier-fixture/join" } };
+    const updated = bookingHistoryEvent(3, "booking.updated", ready, { conferencing: previous.conferencing }, "conferencing");
+    stubCalvana(url => {
+      expect(url.pathname).toBe("/v1/events");
+      expect(url.searchParams.get("object_id")).toBe(previous.id);
+      return page([creation, updated]);
+    });
+    expect(await receive(updated, at + 3_000)).toMatchObject({ state: "applied", fromLog: false });
+    vi.stubGlobal("fetch", setupFetch);
+    expect((await h.state()).meetings).toMatchObject([{ opportunityId: qualified.opportunityId,
+      bookingProgramId: h.programId, calvanaBookingId: previous.id }]);
+  }
+  const partials = returning ? [started, finished, abandoned] : [finished, abandoned];
+  for (const delivery of partials) {
     const partialReceipt = await receive(delivery, Date.parse(delivery.timestamp) + 1_000);
     expect(partialReceipt).toMatchObject({ state: "applied", fromLog: false });
     expect(partialReceipt.body).toBeUndefined();
@@ -18374,9 +18417,12 @@ async function setterHandoffFixture(direct = false, tags = reviewedCampaignParam
   });
   expect(held.meetingId).toBeUndefined();
   expect(held.proposal).toBeUndefined();
-  await h.t.run(({ db }) => db.patch("calvanaReceipts", held._id, { reason: "Submission and call do not match." }));
+  const formLead = async () => (await h.state()).objects.find(o => o.subjectId === booked.id)?.leadId;
+  if (returning) expect(await formLead()).toBe(priorLeadId);
+  else await h.t.run(({ db }) => db.patch("calvanaReceipts", held._id, { reason: "Submission and call do not match." }));
   const bookedReceipt = await receive(formBooked, bookedAt + 2_000);
   expect(bookedReceipt).toMatchObject({ state: "applied", fromLog: false });
+  if (returning) expect(await formLead()).toBe(qualified.leadId);
   expect(bookedReceipt.body).toBeUndefined();
   const follower = await receive(video, Date.parse(video.timestamp) + 1_000, false);
   expect(follower).toMatchObject({ state: "pending", fromLog: false, body: expect.any(String) });
@@ -18386,7 +18432,7 @@ async function setterHandoffFixture(direct = false, tags = reviewedCampaignParam
   const bookingEvents = [created, video];
   const histories = [
     { subject: original.id, events: bookingEvents, cursor: "handoff-call-tail" },
-    { subject: booked.id, events: [finished, abandoned, formBooked], cursor: "handoff-form-tail" },
+    { subject: booked.id, events: [...partials, formBooked], cursor: "handoff-form-tail" },
   ];
   const paths = {
     ["/v1/bookings/" + original.id]: terminal,
@@ -18415,7 +18461,7 @@ async function setterHandoffFixture(direct = false, tags = reviewedCampaignParam
   const check = () => h.admin.action(api.calvana.heldReview.check, args);
   const confirm = (key: string, expiresAt: number) =>
     h.admin.action(api.calvana.heldReview.confirm, { ...args, key, expiresAt });
-  return { h, priorLeadId, qualified, registry, original, terminal, follower, bookingEvents, formBooked,
+  return { h, priorLeadId, qualified, registry, original, terminal, follower, bookingEvents, formBooked, partial,
     histories, paths, receive, respond, check, confirm };
 }
 
@@ -18575,13 +18621,28 @@ it("keeps the Direct setter booking held after reapproval assigns a program", as
   expect(await recoveryState(h)).toEqual(before);
 });
 
-it("imports a conducted Direct setter handoff separately from the guest's earlier call", async () => {
-  const f = await setterHandoffFixture(true);
+it.each([false, true])("imports a conducted Direct setter handoff separately from the guest's earlier call (returning guest %s)", async returning => {
+  const f = await setterHandoffFixture(true, reviewedCampaignParams, returning);
   const { h, original, terminal, qualified, registry } = f;
   const startAt = Date.parse(original.start_at);
   const earlierCreatedAt = Date.parse(original.booked_at) - 60_000;
   const earlierStartAt = startAt - hour;
-  await h.t.run(async (ctx) => {
+  if (returning) await h.t.run(async ({ db }) => {
+    const earlier = (await db.query("meetings").unique())!;
+    await db.insert("followUps", {
+      tenantId: h.tenantId, opportunityId: earlier.opportunityId, leadId: qualified.leadId, closerId: h.closerId,
+      sourceMeetingId: earlier._id, type: "manual_reminder", reason: "closer_initiated", contactMethod: "call",
+      reminderScheduledAt: startAt + 2 * hour, status: "pending", createdAt: now,
+    });
+    const { _id, _creationTime, ...deal } = (await db.get("opportunities", earlier.opportunityId))!;
+    const other = await db.insert("opportunities", { ...deal, leadId: f.priorLeadId, firstMeetingId: undefined });
+    await db.insert("meetings", {
+      tenantId: h.tenantId, opportunityId: other, assignedCloserId: h.closerId, status: "scheduled",
+      bookingProvider: "calvana", calvanaBookingId: "bkg_other_guest", calvanaProspectId: "pro_other_guest",
+      scheduledAt: startAt, createdAt: now, durationMinutes: 60, callClassification: "new",
+    });
+  });
+  else await h.t.run(async (ctx) => {
     const { tenantId } = h;
     const { email, phone } = original.prospect;
     const lead = await syncLeadFromBooking(ctx, (await ctx.db.get("leads", qualified.leadId))!, {
@@ -18638,9 +18699,13 @@ it("imports a conducted Direct setter handoff separately from the guest's earlie
     return f.respond(url);
   });
 
+  const followUps = () => h.t.run(({ db }) => db.query("followUps").take(5));
+  const reminders = await followUps();
   const before = await recoveryState(h);
   const checked = await f.check();
   if (!("plan" in checked)) throw new Error(checked.issue);
+  expect(checked.plan.priorAt).toBeUndefined();
+  expect(JSON.stringify(checked)).not.toMatch(/sealedSetterPhone|12025550136|handoff-setter/);
   expect(checked.plan).toMatchObject({
     kind: "setter", program: "Direct · unassigned", newDeal: true, handoff: true,
     attendance: true, outsidePool: true, closer: name, through: 15,
@@ -18648,9 +18713,17 @@ it("imports a conducted Direct setter handoff separately from the guest's earlie
   expect(await recoveryState(h)).toEqual(before);
 
   const confirm = () => f.confirm(checked.plan.key, checked.plan.expiresAt);
-  const applied = await confirm();
+  const [applied, concurrent] = await Promise.all([confirm(), confirm()]);
   if (!applied.applied || !applied.meetingId) throw new Error(JSON.stringify(applied));
+  expect(concurrent).toEqual(applied);
   const after = await recoveryState(h);
+  expect(await followUps()).toEqual(reminders);
+  const form = after.objects.find(o => o.subjectId === original.submission_id);
+  expect(form?.leadId).toBe(qualified.leadId);
+  expect(form?.setterReview?.receiptId).toBeDefined();
+  expect(form?.setterReview?.priorLeadId).toBe(returning ? undefined : f.priorLeadId);
+  expect(after.events.filter(e => e.leadId === f.priorLeadId)).toEqual(before.events.filter(e => e.leadId === f.priorLeadId));
+  expect(after.leads.find(l => l._id === f.priorLeadId)).toEqual(before.leads.find(l => l._id === f.priorLeadId));
   const imported = after.meetings.find(({ _id }) => _id === applied.meetingId)!;
   expect(after.meetings.filter(({ _id }) => _id !== imported._id)).toEqual(before.meetings);
   expect(after.deals.filter(({ _id }) => _id !== imported.opportunityId)).toEqual(before.deals);
@@ -18682,6 +18755,163 @@ it("imports a conducted Direct setter handoff separately from the guest's earlie
   expect(await confirm()).toEqual(applied);
   expect(await recoveryState(h)).toEqual(after);
 }, 15_000);
+
+it.each([
+  "a missing creation receipt",
+  "a later canceled call for the same prospect",
+  "a duplicate creation receipt",
+  "a stale prior cursor",
+  "an ignored booked form",
+  "a foreign workspace",
+  "the same guest at the same time",
+  "a second possible setter link",
+  "a setter link merged into the guest",
+  "a different guest profile phone",
+  "a backdated first appointment",
+  "an earlier deal owned by the setter",
+  "a valid creation receipt that changes after preview",
+] as const)("keeps a returning guest's Direct booking held with %s", async (scenario) => {
+  const f = await setterHandoffFixture(true, reviewedCampaignParams, true);
+  const { h, original } = f;
+  stubCalvana((url) => f.respond(url));
+
+  const checked = await f.check();
+  if (!("plan" in checked)) throw new Error(checked.issue);
+  expect(checked.plan).toMatchObject({ kind: "setter", program: "Direct · unassigned" });
+
+  const { meetings, receipts, objects } = await h.state();
+  expect(meetings).toHaveLength(1);
+  const [earlier] = meetings;
+  expect(earlier).toMatchObject({
+    status: "scheduled", bookingProgramId: h.programId, calvanaProspectId: original.prospect.id,
+  });
+  expect(earlier.calvanaBookingId).not.toBe(original.id);
+  const receipt = receipts.find((row) => row.type === "booking.created" && row.subjectId === earlier.calvanaBookingId);
+  if (!receipt) throw new Error("Expected the earlier call's creation receipt");
+  expect(receipt).toMatchObject({ state: "applied", meetingId: earlier._id });
+
+  await h.t.run(async ({ db }) => {
+    switch (scenario) {
+      case "a missing creation receipt":
+        await db.delete("calvanaReceipts", receipt._id);
+        break;
+      case "a later canceled call for the same prospect": {
+        const { _id, _creationTime, ...meeting } = earlier;
+        const createdAt = earlier.createdAt + 1_000;
+        await db.insert("meetings", {
+          ...meeting, status: "canceled", createdAt, canceledAt: createdAt + 1_000,
+          calvanaBookingId: "bkg_returning_canceled", calvanaSubmissionId: "sub_returning_canceled",
+          scheduledAt: Date.parse(original.start_at) + hour,
+        });
+        break;
+      }
+      case "a duplicate creation receipt": {
+        const { _id, _creationTime, ...row } = receipt;
+        await db.insert("calvanaReceipts", { ...row, eventId: "evt_returning_duplicate" });
+        break;
+      }
+      case "a stale prior cursor": {
+        const previous = objects.find(o => o.subjectId === earlier.calvanaBookingId)!;
+        await db.patch("calvanaObjects", previous._id, { observed: previous.observed + 1 });
+        break;
+      }
+      case "an ignored booked form":
+        await db.patch("calvanaReceipts", receipts.find(r => r.type === "submission.booked")!._id, { state: "ignored" });
+        break;
+      case "a foreign workspace":
+        await db.patch("calvanaReceipts", receipt._id, { workspaceId: "wsp_other" });
+        break;
+      case "the same guest at the same time":
+        await db.patch("meetings", earlier._id, { scheduledAt: Date.parse(original.start_at) });
+        break;
+      case "a second possible setter link":
+        await db.insert("calvanaObjects", { tenantId: h.tenantId, workspaceId, subjectId: "pro_handoff_setter",
+          observed: 1, applied: 1, leadId: f.qualified.leadId });
+        break;
+      case "a setter link merged into the guest": {
+        const { _id, _creationTime, ...lead } = (await db.get("leads", f.priorLeadId))!;
+        const oldId = await db.insert("leads", { ...lead, email: "prior-merge@example.com",
+          status: "merged", mergedIntoLeadId: f.qualified.leadId });
+        await db.insert("calvanaObjects", { tenantId: h.tenantId, workspaceId, subjectId: "pro_handoff_setter",
+          observed: 1, applied: 1, leadId: oldId });
+        break;
+      }
+      case "a different guest profile phone":
+        await db.patch("leads", f.qualified.leadId, { phone: "+12025550192" });
+        break;
+      case "a backdated first appointment": {
+        const { _id, _creationTime, ...meeting } = earlier;
+        await db.delete("meetings", _id);
+        const meetingId = await db.insert("meetings", meeting);
+        const previous = objects.find(o => o.subjectId === earlier.calvanaBookingId)!;
+        await db.patch("calvanaObjects", previous._id, { meetingId });
+        await db.patch("calvanaReceipts", receipt._id, { meetingId });
+        await db.patch("opportunities", meeting.opportunityId, { firstMeetingId: meetingId });
+        break;
+      }
+      case "an earlier deal owned by the setter":
+        await db.patch("opportunities", earlier.opportunityId, { leadId: f.priorLeadId });
+        break;
+      case "a valid creation receipt that changes after preview":
+        await db.patch("calvanaReceipts", receipt._id, { eventId: "evt_returning_replaced" });
+        break;
+    }
+  });
+
+  const before = await recoveryState(h);
+  if (scenario === "a valid creation receipt that changes after preview") {
+    const refreshed = await f.check();
+    if (!("plan" in refreshed)) throw new Error(refreshed.issue);
+    expect(refreshed.plan.key).not.toBe(checked.plan.key);
+    const { key, expiresAt } = checked.plan;
+    await expect(f.confirm(key, expiresAt)).resolves.toMatchObject({
+      applied: false, issue: expect.stringMatching(/booking or review changed/i),
+    });
+  } else {
+    await expect(f.check()).resolves.toEqual({ issue: expect.any(String) });
+  }
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it.each(["guest phone", "answer only", "duplicate", "truncated", "invalid", "no answer", "later removal"] as const)(
+  "blocks a returning guest when the setter's earlier phone is ambiguous (%s)", async change => {
+    const f = await setterHandoffFixture(true, reviewedCampaignParams, true);
+    const { h, original, partial, priorLeadId } = f;
+    stubCalvana(f.respond);
+    const checked = await f.check();
+    if (!("plan" in checked)) throw new Error(checked.issue);
+
+    const number = original.prospect.phone;
+    const phone = partial.answers.find(a => a.type === "phone")!;
+    if (change === "guest phone") {
+      // No saved setter projection or independently owned setter email.
+      const { identifiers } = await h.state();
+      await h.t.run(async ({ db }) => {
+        await db.patch("leads", priorLeadId, { email: undefined });
+        for (const entry of identifiers.filter(i => i.leadId === priorLeadId && i.type === "email"))
+          await db.delete("leadIdentifiers", entry._id);
+      });
+      partial.prospect.phone = number;
+      const saved = f.paths["/v1/prospects/" + partial.prospect.id];
+      if (!("phone" in saved)) throw new Error("Expected the setter prospect");
+      saved.phone = number;
+      phone.value = phone.text = number;
+    } else if (change === "answer only") phone.text = number;
+    else if (change === "duplicate") partial.answers.push({ ...phone });
+    else if (change === "truncated") phone.truncated = true;
+    else if (change === "invalid") partial.prospect.phone = "invalid";
+    else if (change === "later removal") {
+      const abandoned = f.histories[1].events.find(e => e.type === "submission.abandoned")!;
+      abandoned.data.object = {
+        ...partial, prospect: { ...partial.prospect, phone: null }, answers: partial.answers.filter(a => a !== phone),
+      };
+    } else partial.answers.splice(partial.answers.indexOf(phone), 1);
+    const before = await recoveryState(h);
+    expect(await f.check()).toEqual({ issue: expect.any(String) });
+    expect(await f.confirm(checked.plan.key, checked.plan.expiresAt)).toMatchObject({ applied: false });
+    expect(await recoveryState(h)).toEqual(before);
+  },
+);
 
 it("books the setter handoff on the guest's qualified deal and preserves the earlier person", async () => {
   const f = await setterHandoffFixture();
