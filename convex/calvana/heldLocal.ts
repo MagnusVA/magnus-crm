@@ -1,5 +1,6 @@
 import { v, type Infer } from "convex/values";
 import { normalizeInstagramHandle } from "../../lib/lead-gen/instagram-handle";
+import { bookedProgramLabel } from "../../lib/meeting-program";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
 import { inspectBookingIdentity, isPlaceholderPollutedLead } from "../leads/identityResolution";
@@ -28,6 +29,7 @@ import { savedSlot } from "./linkedHistory";
 import { objectState } from "./objects";
 import { originalInvitations } from "./originalInvitations";
 import { setterQualification } from "./reviewed";
+import { effectiveHosts, rosterWindow } from "./rosterHistory";
 import { cutoffAt, setupAt } from "./routeHistory";
 import { agreesWithCopy, untouchedCopy } from "./transferHistory";
 import { transferEvidence } from "./transferProtection";
@@ -181,14 +183,26 @@ async function destination(
     await originalHandleQuestion(ctx, conn, b.form.id, b.bookedAt), routeIssue);
   const program = await bookedProgram(ctx, conn, calendar);
   const programId = program.bookingProgramId;
-  requireReview(programId && !isInternalUtm(safeTags(b)), routeIssue);
+  const direct = program.bookingProgramMappingStatus === "direct";
+  const expectedProgram = direct ? null : programId;
+  requireReview(expectedProgram !== undefined && !isInternalUtm(safeTags(b)), routeIssue);
   // The calendar pool can change. Require an unchanged approved program,
   // form edge and individual host mapping, plus the provider event log.
   const prior = await setupAt(ctx, conn, b.bookedAt);
   const cutoff = await cutoffAt(ctx, conn, b.bookedAt);
+  // A Direct route assigns no program. Only an explicit choice and the
+  // same sole original host at booking and review can establish it.
+  if (direct) {
+    requireReview(kind === "setter" && route.purpose === "routing" && prior?.routes &&
+      calendar.hosts[0] === b.host.id && conn.catalog.forms.some(f =>
+        f.id === route.formId && f.calendars.includes(calendar.id)), routeIssue);
+    const window = await rosterWindow(ctx, conn, calendar.id, b.bookedAt);
+    const hosts = window && effectiveHosts(prior, calendar.id, window.before);
+    requireReview(hosts?.length === 1 && hosts[0] === b.host.id, routeIssue);
+  }
   if (prior) {
     requireReview(prior.changedAt < b.bookedAt && (!cutoff || cutoff.version < prior.version) &&
-      prior.mappings?.calendars.find(c => c.calendarId === calendar.id)?.programId === programId &&
+      prior.mappings?.calendars.find(c => c.calendarId === calendar.id)?.programId === expectedProgram &&
       prior.mappings.hosts.find(h => h.memberId === b.host?.id)?.userId === assignment &&
       canonical(prior.mappings.forms.find(f => f.formId === route.formId)) === canonical(route) &&
       (prior.routes ? prior.routes.workspaceId === conn.workspaceId &&
@@ -345,7 +359,7 @@ export async function evaluate(
   const plan: Plan = {
     ...details, key: await keyFor([from, to, existing, target]), closer: to.label,
     person: person?.fullName || person?.email || original.prospect?.name,
-    program: target?.program.bookingProgramName ?? meeting?.bookingProgramName,
+    program: target ? bookedProgramLabel(target.program) : meeting?.bookingProgramName,
     priorAt: target?.priorCall?.scheduledAt,
     ...(change && { originalCloser: from.label, handoff: true }),
     ...(!existing && { newDeal: !target?.deal }),
