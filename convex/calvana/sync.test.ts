@@ -18268,7 +18268,7 @@ it("acknowledges a signed member cancellation before import while preserving bot
   expect({ ...withRestore, objects: approved.objects, receipts: approved.receipts }).toEqual(approved);
 });
 
-async function setterHandoffFixture() {
+async function setterHandoffFixture(direct = false, tags = reviewedCampaignParams) {
   const minute = 60_000;
   vi.setSystemTime(now - 20 * minute);
   const h = await fixture(true);
@@ -18292,7 +18292,10 @@ async function setterHandoffFixture() {
     });
     return seedCampaignRegistry(ctx, h, true);
   });
-  await saveHistorySetup(h, conn.mappings!, 0);
+  const mappings = conn.mappings!;
+  await saveHistorySetup(h, direct ? {
+    ...mappings, calendars: [{ calendarId: booking.calendar.id, programId: null }],
+  } : mappings, 0);
 
   const prior = { id: "pro_handoff_setter", first_name: "Original", last_name: "Setter", email: setter.email, phone: "+12025550136" };
   const prospect = { id: "pro_handoff_guest", first_name: "Booked", last_name: "Guest", email: "handoff-guest@example.com", phone: "+12025550137" };
@@ -18322,14 +18325,14 @@ async function setterHandoffFixture() {
     ...linkedHistoryBooking(), id: "bkg_" + suffix, submission_id: "sub_" + suffix,
     created_at: iso(startedAt), booked_at: iso(bookedAt), updated_at: iso(bookedAt),
     form: { ...intake.form, name: "Intake" }, prospect, setter, answers: answers(prospect, intake.answers[0].value),
-    url_params: reviewedCampaignParams,
+    url_params: tags,
   };
   const partial = {
     object: "submission", id: original.submission_id, status: "partial", booking_id: null,
     form: original.form, routed_calendar: original.calendar, prospect: prior, setter,
     answers: answers(prior, setter.email), qualified: true, score_percent: null, channel: null,
     created_at: original.created_at, completed_at: iso(completedAt), updated_at: iso(completedAt),
-    page_url: null, resume_url: null, user_agent: null, url_params: reviewedCampaignParams,
+    page_url: null, resume_url: null, user_agent: null, url_params: tags,
   };
   const booked = {
     ...partial, status: "booked", booking_id: original.id, prospect, answers: original.answers, updated_at: original.booked_at,
@@ -18415,6 +18418,270 @@ async function setterHandoffFixture() {
   return { h, priorLeadId, qualified, registry, original, terminal, follower, bookingEvents, formBooked,
     histories, paths, receive, respond, check, confirm };
 }
+
+it("books a Direct setter handoff on the guest's qualified deal without adding a program", async () => {
+  const f = await setterHandoffFixture(true);
+  const { h, original, qualified } = f;
+  const before = await recoveryState(h);
+  stubCalvana(f.respond);
+  const result = await f.check();
+  if (!("plan" in result)) throw new Error(result.issue);
+  expect(result.plan).toMatchObject({ kind: "setter", program: "Direct · unassigned", newDeal: false });
+  const { key, expiresAt } = result.plan;
+  const saved = await f.confirm(key, expiresAt);
+  expect(saved).toMatchObject({ applied: true, meetingId: expect.any(String) });
+  expect(await f.confirm(key, expiresAt)).toEqual(saved);
+  const state = await recoveryState(h);
+  expect(state.meetings).toMatchObject([{
+    opportunityId: qualified.opportunityId, assignedCloserId: h.closerId, calvanaBookingId: original.id,
+    bookingProgramMappingStatus: "direct", utmParams: reviewedCampaignParams,
+  }]);
+  expect(state.meetings[0].bookingProgramId).toBeUndefined();
+  expect(state.meetings[0].bookingProgramName).toBeUndefined();
+  expect(state.deals).toMatchObject([{
+    _id: qualified.opportunityId, firstBookingProgramMappingStatus: "direct", leadId: qualified.leadId,
+  }]);
+  expect(state.deals[0].firstBookingProgramId).toBeUndefined();
+  expect(state.credits).toEqual(expect.arrayContaining([
+    ...before.credits,
+    expect.objectContaining({ meetingId: state.meetings[0]._id, role: "dm_team", teamId: f.registry.sourceTeamId }),
+    expect.objectContaining({ meetingId: state.meetings[0]._id, role: "closer", teamMemberId: f.registry.teamMemberId }),
+  ]));
+  const readback = await h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id });
+  expect(readback.linked).toMatchObject({ sameSlot: true, program: "Direct · unassigned" });
+  expect(readback.current.instagram).toBeUndefined();
+  expect(readback.warnings).toContainEqual(expect.stringMatching(/match these contact details automatically/));
+  // The contact restriction can also reflect a truncated prospect history.
+  // Neither case makes the contact usable for an automatic identity decision.
+  await h.t.run(async ({ db }) => {
+    const { _id, _creationTime, ...meeting } = state.meetings[0];
+    for (let i = 0; i < 128; i++) await db.insert("meetings", {
+      ...meeting, calvanaBookingId: "bkg_prior_" + i, scheduledAt: meeting.scheduledAt - (i + 1) * hour,
+    });
+  });
+  const limited = await h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id });
+  expect(limited.current.instagram).toBeUndefined();
+  expect(limited.warnings).toContainEqual(expect.stringMatching(/incomplete history/));
+  const later = bookingHistoryEvent(12, "booking.confirmed", { ...f.terminal, updated_at: iso(now + 1_000) }, {});
+  await h.receive(later);
+  const pending = await h.admin.action(api.calvana.bookingCheck.lookup, { id: original.id });
+  expect(pending.history.pending).toBe(1);
+  expect(pending.warnings).toContainEqual(expect.stringMatching(/look for pending changes/));
+});
+
+it("keeps internal returns out of Direct setter review", async () => {
+  const f = await setterHandoffFixture(true, { ...reviewedCampaignParams, utm_source: "ptdom" });
+  stubCalvana(f.respond);
+  const before = await recoveryState(f.h);
+  await expect(f.check()).resolves.toMatchObject({ issue: expect.any(String) });
+  expect(await recoveryState(f.h)).toEqual(before);
+});
+
+it.each([
+  "missing saved setup", "missing saved assignment", "changed saved assignment", "missing saved routes",
+  "different saved host", "multiple saved hosts", "uncertain roster at booking",
+  "different current host", "non-routing form", "missing current form edge",
+] as const)("keeps the Direct setter booking held with %s", async (scenario) => {
+  const f = await setterHandoffFixture(true);
+  const { h, original } = f;
+  const bookedAt = Date.parse(original.booked_at);
+  const calendarId = original.calendar.id;
+  const hostId = original.host.id;
+  const otherHostId = additionalConsentHost.id;
+  await h.t.run(async ({ db }) => {
+    const conn = (await db.get("calvanaConnections", h.connectionId))!;
+    const prior = (await db.query("bookingProviderChanges")
+      .withIndex("by_tenantId_and_reason_and_changedAt", q =>
+        q.eq("tenantId", h.tenantId).eq("reason", "setup").lte("changedAt", bookedAt)).order("desc").first())!;
+    const saved = prior.mappings!;
+    const routes = prior.routes!;
+    const { catalog } = conn;
+    switch (scenario) {
+      case "missing saved setup":
+        return db.delete("bookingProviderChanges", prior._id);
+      case "missing saved assignment":
+      case "changed saved assignment":
+        return db.patch("bookingProviderChanges", prior._id, {
+          mappings: { ...saved, calendars: saved.calendars.flatMap((rule) =>
+            rule.calendarId !== calendarId ? [rule] :
+              scenario === "missing saved assignment" ? [] : [{ ...rule, programId: h.programId }]) },
+        });
+      case "missing saved routes":
+        return db.patch("bookingProviderChanges", prior._id, { routes: undefined });
+      case "different saved host":
+      case "multiple saved hosts":
+        return db.patch("bookingProviderChanges", prior._id, {
+          routes: { ...routes, calendars: routes.calendars.map((calendar) => calendar.id === calendarId
+            ? { ...calendar, hosts: scenario === "different saved host" ? [otherHostId] : [hostId, otherHostId] }
+            : calendar) },
+        });
+      case "uncertain roster at booking": {
+        // The first observation straddles the booking and the second restores the original host.
+        const observation = {
+          tenantId: h.tenantId, workspaceId: conn.workspaceId, calendarId, generation: conn.generation,
+          setupId: prior._id, setupVersion: prior.version,
+        };
+        await db.insert("calvanaRosterChanges", {
+          ...observation, previousCheckedAt: bookedAt - 1, checkedAt: bookedAt + 1, acceptedAt: bookedAt + 2,
+          previousHosts: [hostId], hosts: [otherHostId],
+        });
+        await db.insert("calvanaRosterChanges", {
+          ...observation, previousCheckedAt: bookedAt + 1, checkedAt: bookedAt + 3, acceptedAt: bookedAt + 4,
+          previousHosts: [otherHostId], hosts: [hostId],
+        });
+        return db.patch("calvanaConnections", h.connectionId, { rosterAt: bookedAt + 4 });
+      }
+      case "different current host":
+        return db.patch("calvanaConnections", h.connectionId, {
+          catalog: { ...catalog, calendars: catalog.calendars.map((calendar) =>
+            calendar.id === calendarId ? { ...calendar, hosts: [otherHostId] } : calendar) },
+        });
+      case "non-routing form": {
+        // Keep the saved and current mappings in agreement so the Direct purpose guard has to refuse.
+        const forms = saved.forms.map((form) =>
+          form.formId === original.form.id ? { ...form, purpose: "program" as const } : form);
+        await db.patch("bookingProviderChanges", prior._id, { mappings: { ...saved, forms } });
+        return db.patch("calvanaConnections", h.connectionId, { mappings: { ...conn.mappings!, forms } });
+      }
+      case "missing current form edge":
+        return db.patch("calvanaConnections", h.connectionId, {
+          catalog: { ...catalog, forms: catalog.forms.map((form) => form.id === original.form.id
+            ? { ...form, calendars: form.calendars.filter((id) => id !== calendarId) } : form) },
+        });
+    }
+  });
+  stubCalvana(f.respond);
+  const before = await recoveryState(h);
+  expect(await f.check()).toEqual({ issue: expect.stringMatching(/approved calendar, form, program and host/i) });
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it("keeps the Direct setter booking held after reapproval assigns a program", async () => {
+  const f = await setterHandoffFixture(true);
+  const { h } = f;
+  stubCalvana(f.respond);
+  const checked = await f.check();
+  expect(checked).toMatchObject({ plan: { kind: "setter", program: "Direct · unassigned" } });
+  if (!("plan" in checked)) throw new Error("Expected a Direct setter preview");
+
+  const setup = (await h.connection())!.mappings!;
+  await saveHistorySetup(h, {
+    ...setup, calendars: setup.calendars.map((rule) =>
+      rule.calendarId === f.original.calendar.id ? { ...rule, programId: h.programId } : rule),
+  }, 1);
+  const before = await recoveryState(h);
+  const { key, expiresAt } = checked.plan;
+  expect(await f.confirm(key, expiresAt)).toMatchObject({ applied: false, issue: expect.any(String) });
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it("imports a conducted Direct setter handoff separately from the guest's earlier call", async () => {
+  const f = await setterHandoffFixture(true);
+  const { h, original, terminal, qualified, registry } = f;
+  const startAt = Date.parse(original.start_at);
+  const earlierCreatedAt = Date.parse(original.booked_at) - 60_000;
+  const earlierStartAt = startAt - hour;
+  await h.t.run(async (ctx) => {
+    const { tenantId } = h;
+    const { email, phone } = original.prospect;
+    const lead = await syncLeadFromBooking(ctx, (await ctx.db.get("leads", qualified.leadId))!, {
+      inviteeEmail: email, inviteePhone: phone, inviteeName: undefined,
+      latestCustomFields: undefined, now: earlierCreatedAt,
+    });
+    const opportunity = await transitionOpportunity(ctx, qualified.opportunityId, {
+      to: { stage: "booked" }, source: "pipeline", occurredAt: earlierCreatedAt,
+      fields: { assignedCloserId: h.closerId, updatedAt: earlierCreatedAt },
+    });
+    const meetingBookingProgram = { ...bookedProgramPatch(undefined), bookingProgramMappingStatus: "direct" as const };
+    const meetingId = await ctx.db.insert("meetings", {
+      tenantId, opportunityId: opportunity._id, assignedCloserId: h.closerId,
+      bookingProvider: "calvana", calvanaBookingId: "bkg_earlier_direct", calvanaProspectId: original.prospect.id,
+      calvanaCalendarId: original.calendar.id, calvanaHostId: original.host.id, ...meetingBookingProgram,
+      status: "scheduled", callClassification: "new", durationMinutes: 60,
+      scheduledAt: earlierStartAt, createdAt: earlierCreatedAt,
+    });
+    await recordInsertedBooking(ctx, {
+      provider: "calvana", tenantId, meetingId, scheduledAt: earlierStartAt, lead, leadIdentifiers: { email, phone },
+      opportunityForFirstBooking: opportunity, meetingBookingProgram, utmParams: undefined,
+      resolvedAttribution: await resolveAttributionForTenant(ctx, { tenantId, utmParams: undefined }),
+      bookingQuestionsAndAnswers: [], receivedAt: earlierCreatedAt, now: earlierCreatedAt,
+    });
+  });
+
+  await approveConsentHosts(h, 1);
+  const { id, name, email } = additionalConsentHost;
+  const destination = (await h.connection())!.mappings!.hosts.find(({ memberId }) => memberId === id)!;
+  const changedAt = startAt + 15 * 60_000;
+  const changedHost = { ...terminal, host: { id, name, email }, updated_at: iso(changedAt) };
+  const transfer = bookingHistoryEvent(12, "booking.host_changed", changedHost, { host: terminal.host });
+  const hostJoin = bookingHistoryEvent(13, "booking.host_joined", changedHost, null);
+  const recordedAt = Date.parse(original.end_at) + 60_000;
+  const conducted = {
+    ...changedHost, updated_at: iso(recordedAt), attendance: "conducted",
+    outcome: { status: "conducted", recorded_at: iso(recordedAt), recorded_by: "system", cancel_reasons: [] },
+  };
+  const later = [
+    { ...transfer, actor: { ...transfer.actor, type: "member", member_id: id } },
+    { ...hostJoin, timestamp: iso(changedAt + 11_000), actor: { ...hostJoin.actor, type: "member", member_id: id } },
+    { ...bookingHistoryEvent(14, "booking.prospect_joined", changedHost, null), timestamp: iso(changedAt + 12_000) },
+    bookingHistoryEvent(15, "booking.outcome_recorded", conducted, { attendance: "unknown", outcome: null }, "attendance"),
+  ];
+  for (const delivery of later) {
+    const row = await f.receive(delivery, Date.parse(delivery.timestamp) + 1_000, false);
+    expect(row.state).toBe("pending");
+  }
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { checkedAt: Date.now() }));
+  stubCalvana((url) => {
+    if (url.pathname === "/v1/bookings/" + original.id) return Response.json(conducted);
+    if (url.pathname === "/v1/events" && url.searchParams.get("object_id") === original.id && !url.searchParams.has("cursor"))
+      return page([...f.bookingEvents, ...later], f.histories[0].cursor);
+    return f.respond(url);
+  });
+
+  const before = await recoveryState(h);
+  const checked = await f.check();
+  if (!("plan" in checked)) throw new Error(checked.issue);
+  expect(checked.plan).toMatchObject({
+    kind: "setter", program: "Direct · unassigned", newDeal: true, handoff: true,
+    attendance: true, outsidePool: true, closer: name, through: 15,
+  });
+  expect(await recoveryState(h)).toEqual(before);
+
+  const confirm = () => f.confirm(checked.plan.key, checked.plan.expiresAt);
+  const applied = await confirm();
+  if (!applied.applied || !applied.meetingId) throw new Error(JSON.stringify(applied));
+  const after = await recoveryState(h);
+  const imported = after.meetings.find(({ _id }) => _id === applied.meetingId)!;
+  expect(after.meetings.filter(({ _id }) => _id !== imported._id)).toEqual(before.meetings);
+  expect(after.deals.filter(({ _id }) => _id !== imported.opportunityId)).toEqual(before.deals);
+  expect(imported).toMatchObject({
+    calvanaBookingId: original.id, calvanaHostId: id, assignedCloserId: destination.userId,
+    reassignedFromCloserId: h.closerId, bookingProgramMappingStatus: "direct",
+    status: "scheduled", scheduledAt: startAt, utmParams: reviewedCampaignParams, attributionResolution: "mapped",
+    calvanaEvidence: {
+      attendance: "conducted", outcome: "conducted", outcomeRecordedAt: recordedAt, outcomeRecordedBy: "system",
+    },
+  });
+  expect(imported.bookingProgramId).toBeUndefined();
+  expect(imported.heldMarkedAt).toBeUndefined();
+  expect(imported.noShowMarkedAt).toBeUndefined();
+  const deal = after.deals.find(({ _id }) => _id === imported.opportunityId)!;
+  expect(deal).toMatchObject({
+    leadId: qualified.leadId, firstMeetingId: imported._id, firstBookingProgramMappingStatus: "direct",
+    source: "calvana", stage: "booked", outcome: "open", assignedCloserId: h.closerId,
+  });
+  expect(deal.firstBookingProgramId).toBeUndefined();
+
+  const credits = after.credits.filter(({ meetingId }) => meetingId === imported._id);
+  expect(credits).toMatchObject([
+    { role: "dm_team", teamId: registry.sourceTeamId },
+    { role: "dm_closer", source: { dmCloserId: registry.mediumId } },
+    { role: "closer", source: { kind: "booking_closer", userId: h.closerId } },
+  ]);
+  expect(after.credits.filter(({ meetingId }) => meetingId !== imported._id)).toEqual(before.credits);
+  expect(await confirm()).toEqual(applied);
+  expect(await recoveryState(h)).toEqual(after);
+}, 15_000);
 
 it("books the setter handoff on the guest's qualified deal and preserves the earlier person", async () => {
   const f = await setterHandoffFixture();
@@ -18700,6 +18967,23 @@ async function heldPersonReviewFixture(joins = false, campaign = true) {
     destination, fetch, check, confirm, deleteInTail };
 }
 
+it("keeps a person review off a Direct calendar even with a saved assignment", async () => {
+  const f = await heldPersonReviewFixture();
+  const { h, original } = f;
+  await h.t.run(async ({ db }) => {
+    const prior = (await db.query("bookingProviderChanges")
+      .withIndex("by_tenantId_and_reason_and_changedAt", q =>
+        q.eq("tenantId", h.tenantId).eq("reason", "setup").lte("changedAt", Date.parse(original.booked_at)))
+      .order("desc").first())!;
+    const mappings = { ...prior.mappings!, calendars: [{ calendarId: original.calendar.id, programId: null }] };
+    await db.patch("bookingProviderChanges", prior._id, { mappings });
+    await db.patch("calvanaConnections", h.connectionId, { mappings });
+  });
+  const before = await recoveryState(h);
+  await expect(f.check()).rejects.toThrow(/approved calendar/);
+  expect(await recoveryState(h)).toEqual(before);
+});
+
 it.each(["unchanged", "campaign", "changed confirmation"])("rechecks the approved creation before a reschedule (%s)", async scenario => {
   const f = await heldPersonReviewFixture(false, scenario === "campaign");
   const { h, terminal, bookingEvents } = f;
@@ -18742,6 +19026,11 @@ it.each(["setter", "person"])("protects the reviewed %s form against altered rep
   } else expect(await f.confirm(await f.check())).toMatchObject({ applied: true });
   const { h, formBooked } = f;
   const after = await recoveryState(h);
+  const read = () => h.admin.action(api.calvana.bookingCheck.lookup, { id: f.original.id });
+  const reviewed = await read();
+  expect(reviewed.linked?.sameSlot).toBe(true);
+  expect(reviewed.current.instagram).toBeUndefined();
+  expect(reviewed.warnings).toContainEqual(expect.stringMatching(/match these contact details automatically/));
   await h.receive(formBooked);
   expect(await recoveryState(h)).toEqual(after);
   const altered = { ...formBooked, data: { ...formBooked.data, previous: { status: "disqualified" } } };
@@ -18753,6 +19042,7 @@ it.each(["setter", "person"])("protects the reviewed %s form against altered rep
     protectedDelivery: { kind: "conflict", providerId: formBooked.id },
   }]);
   expect(flagged.receipts.at(-1)?.body).toBeUndefined();
+  expect((await read()).warnings).toContainEqual(expect.stringMatching(/look for pending changes/));
   expect(flagged.meetings).toEqual(after.meetings);
   expect(flagged.identifiers).toEqual(after.identifiers);
   // A later delivery isn't part of the review. A retry of that delivery

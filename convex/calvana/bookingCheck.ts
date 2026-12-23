@@ -21,7 +21,7 @@ import { bookingFields, canonical, checkChange, matchesCancellation, predatesImp
 import { sha256Hex } from "../lib/secretBox";
 import { CalvanaError, CalvanaResponseTooLarge } from "./client";
 import { contactAnswers, contactHold, originalHandleQuestion } from "./contactAnswers";
-import { slotContact } from "./objects";
+import { contactReviewRequired, slotContact } from "./objects";
 import { CALVANA_EVENT_TYPES, parseCalvanaBooking, repeatedContactEmail, type CalvanaBooking } from "./events";
 import { heldImportState } from "./heldImport";
 import { checkImport, importReadback, savedImport, type ImportPlan } from "./importReview";
@@ -186,9 +186,29 @@ async function corroboration(ctx: QueryCtx, lead: Lead, b: CalvanaBooking, handl
   return { evidence, priorCapture };
 }
 
+// A reviewed form still blocks automatic matching. Distinguish that
+// restriction from real outstanding work, including conflicting replays
+// that do not advance the form's observed revision.
+async function settledReview(
+  ctx: QueryCtx, { tenantId, workspaceId }: Scope["conn"], b: CalvanaBooking,
+  review: NonNullable<Doc<"calvanaObjects">["heldReview"]>,
+) {
+  if (!b.submissionId) return false;
+  const form = await objectState(ctx, tenantId, b.submissionId);
+  if (!form || form.workspaceId !== workspaceId || form.bookingId !== b.id || form.deleted || form.spam ||
+      form.observed !== form.applied || (review.kind === "setter" ? form.setterReview?.receiptId :
+        form.contactReviewReceiptId) !== review.receiptId) return false;
+  for (const state of ["held", "pending"] as const) {
+    if (await ctx.db.query("calvanaReceipts").withIndex("by_tenantId_and_subjectId_and_state_and_revision",
+      q => q.eq("tenantId", tenantId).eq("subjectId", form.subjectId).eq("state", state)).first()) return false;
+  }
+  return true;
+}
+
 async function identify(
   ctx: QueryCtx, s: Scope, b: CalvanaBooking, warnings: Set<string>, contactCheck?: unknown,
   held?: { row: Doc<"calvanaReceipts">; data: unknown; prospect?: Doc<"calvanaObjects"> | null },
+  review?: Doc<"calvanaObjects">["heldReview"],
 ) {
   const route = s.setup.forms.find((f) => f.formId === b.form?.id);
   let submitted: string | undefined;
@@ -235,7 +255,11 @@ async function identify(
   } catch (error) {
     const reason = rejectedBooking(error);
     if (!reason) throw error;
-    warnings.add(reason);
+    const restricted = review && error instanceof ConvexError && error.data === "Hold: " + contactReviewRequired &&
+      await settledReview(ctx, s.conn, b, review);
+    warnings.add(restricted
+      ? "Magnus couldn’t match these contact details automatically. An earlier review or incomplete history limits this check."
+      : reason);
     // A phone-only hold can still have a submitted, unrecognized handle.
     // Keep this separate from the evidence used for person and deal review.
     return { displayInstagram: blockedReason(error) === "phone_match_new_email" ? submitted : undefined };
@@ -316,6 +340,7 @@ async function verifiedLink(ctx: QueryCtx, s: Scope, b: CalvanaBooking, warnings
   }
   return {
     lead,
+    unique: !duplicate && !local.capped,
     linked: {
       ...current, acquisition: current.acquisition ?? uncredited, sameSlot: matches,
       ...(queued ? { needsOutcome: true as const } : {}),
@@ -462,10 +487,17 @@ async function compare(
   const previous = !link ? await previousCall(ctx, s, b, warnings) : undefined;
   const prior = b.prospect && await objectState(ctx, tenantId, b.prospect.id);
   if (prior && prior.workspaceId !== workspaceId) throw changed();
+  const review = tracking?.heldReview;
+  const settled = review && (review.kind === "setter" || review.kind === "person") &&
+    link?.unique && link.linked.sameSlot && !tracking.driftReceiptId &&
+    !truncated && !history.held && !history.pending && tracking.applied === tracking.observed &&
+    tracking.applied >= review.through && creation?._id === review.receiptId &&
+    creation.state === "applied" && creation.meetingId === link.linked.id;
   const { match, instagram, displayInstagram } = await identify(ctx, s, b, warnings,
     reviewLinkedContactAnswers && link && b.status === "cancelled" ? data : undefined,
     !link && creation && creation.occurredAt >= s.cutover && contactHold(creation)
-      ? { row: creation, data, prospect: prior } : undefined);
+      ? { row: creation, data, prospect: prior } : undefined,
+    settled ? review : undefined);
   if (link && match && match.lead._id !== link.lead._id)
     warnings.add("Today's contact details point to someone other than the linked person.");
   const lead = link?.lead ?? match?.lead;
