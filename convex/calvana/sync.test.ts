@@ -18757,6 +18757,36 @@ it.each([false, true])("imports a conducted Direct setter handoff separately fro
 }, 15_000);
 
 it.each([
+  ["ends at the start", -hour, 60, true],
+  ["starts at the end", hour, 60, true],
+  ["overlaps the start", -hour / 2, 60, false],
+  ["overlaps the end", hour - 1, 60, false],
+  ["contains the entire slot", -hour, 180, false],
+  ["has no duration", -hour, 0, false],
+] as const)("checks the returning guest's interval when the previous call %s", async (_, offset, durationMinutes, allowed) => {
+  const f = await setterHandoffFixture(true, reviewedCampaignParams, true);
+  const { h, original } = f;
+  stubCalvana(f.respond);
+  const preview = await f.check();
+  if (!("plan" in preview)) throw new Error(preview.issue);
+  const [earlier] = (await h.state()).meetings;
+  await h.t.run(({ db }) => db.patch("meetings", earlier._id, {
+    scheduledAt: Date.parse(original.start_at) + offset, durationMinutes,
+  }));
+  const before = await recoveryState(h);
+  const checked = await f.check();
+  if (allowed) {
+    if (!("plan" in checked)) throw new Error(checked.issue);
+    expect(await f.confirm(checked.plan.key, checked.plan.expiresAt)).toMatchObject({ applied: true });
+    return;
+  }
+  const issue = expect.stringMatching(/another call needs review/i);
+  expect(checked).toEqual({ issue });
+  expect(await f.confirm(preview.plan.key, preview.plan.expiresAt)).toEqual({ applied: false, issue });
+  expect(await recoveryState(h)).toEqual(before);
+});
+
+it.each([
   "a missing creation receipt",
   "a later canceled call for the same prospect",
   "a duplicate creation receipt",

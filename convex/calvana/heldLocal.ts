@@ -198,6 +198,12 @@ async function earlierBooking(
 ) {
   const { tenantId, workspaceId } = source.conn;
   const id = call.calvanaBookingId;
+  // The first booking can be scheduled after the second. Allow either
+  // order, including adjacent calls, only when their intervals are disjoint.
+  const priorEnd = call.scheduledAt + call.durationMinutes * 60_000;
+  requireReview(Number.isFinite(call.scheduledAt) && Number.isFinite(priorEnd) && priorEnd > call.scheduledAt &&
+    b.startAt && b.endAt && b.endAt > b.startAt &&
+    (priorEnd <= b.startAt || b.endAt <= call.scheduledAt), conflict);
   requireReview(id && id !== b.id && call.bookingProvider === "calvana" &&
     call.calvanaFormId && call.calvanaFormId !== b.form?.id &&
     call.calvanaSubmissionId && call.calvanaSubmissionId !== b.submissionId &&
