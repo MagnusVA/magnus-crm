@@ -17857,6 +17857,136 @@ it.each([0, 1_000])("ignores an older schedule read published after a verified f
   expect((await h.state()).receipts).toEqual(before.receipts);
 });
 
+async function moveAfterHeldTransfer(confirmation: "none" | "reviewed" | "live") {
+  const h = await fixture();
+  await approveConsentHosts(h, 0);
+  const at = now + 60_000;
+  const original = { ...linkedHistoryBooking(), booked_at: iso(at), created_at: iso(at), updated_at: iso(at),
+    host: { ...booking.host, name: "Closer", email: "closer@example.com" }, url_params: {} };
+  const { id, name, email } = additionalConsentHost;
+  const changed = { ...original, host: { id, name, email }, updated_at: iso(at + 1_000) };
+  const created = bookingHistoryEvent(4, "booking.created", original, null);
+  const transfer = bookingHistoryEvent(5, "booking.host_changed", changed, { host: original.host });
+  Object.assign(transfer.actor, { type: "member", member_id: id });
+  const history = [created, transfer];
+  const receive = async (event: HistoryDelivery, apply: boolean) => {
+    vi.setSystemTime(Date.parse(event.timestamp));
+    await h.receive(event);
+    const row = (await h.state()).receipts.find(r => r.eventId === event.id)!;
+    if (apply) await h.process(row._id);
+    return row._id;
+  };
+  stubCalvana(historyResponses(original, [created]));
+  await receive(created, true);
+  await receive(transfer, true);
+  const confirmed = { ...changed, updated_at: iso(at + 3_000),
+    confirmation: { confirmed: true, confirmed_at: iso(at + 3_000), source: "email" } };
+  const accepted = bookingHistoryEvent(6, "booking.confirmed", confirmed, { confirmation: changed.confirmation });
+  if (confirmation === "reviewed") {
+    history.push(accepted);
+    await receive(accepted, false);
+  }
+  vi.setSystemTime(Date.now() + 500);
+  await h.t.run(({ db }) => db.patch("calvanaConnections", h.connectionId, { checkedAt: Date.now() }));
+  stubCalvana(historyResponses(confirmation === "reviewed" ? confirmed : changed, history));
+  const args = { bookingId: original.id };
+  const check = await h.admin.action(api.calvana.heldReview.check, args);
+  if (!("plan" in check) || !check.plan) throw new Error("issue" in check ? check.issue : "Expected a transfer");
+  const { key, expiresAt } = check.plan;
+  expect(await h.admin.action(api.calvana.heldReview.confirm, { ...args, key, expiresAt })).toMatchObject({ applied: true });
+  if (confirmation === "live") {
+    history.push(accepted);
+    stubCalvana(historyResponses(confirmed, history));
+    await receive(accepted, true);
+  }
+  const current = confirmation === "none" ? changed : confirmed;
+  const terminal = { ...current, updated_at: iso(at + 5_000), start_at: iso(Date.parse(current.start_at) + hour),
+    end_at: iso(Date.parse(current.end_at) + hour) };
+  const move = bookingHistoryEvent(history.at(-1)!.revision + 1, "booking.rescheduled", terminal,
+    { start_at: current.start_at, end_at: current.end_at });
+  Object.assign(move.actor, { type: "member", member_id: id });
+  history.push(move);
+  stubCalvana(historyResponses(terminal, history));
+  const receipt = await receive(move, true);
+  const before = await recoveryState(h);
+  expect(before.receipts.find(r => r._id === receipt)).toMatchObject({
+    state: "held", reason: "Check the actual calendar, form and host against the approved route.",
+  });
+  return { h, before, receipt, terminal, move, history };
+}
+
+it.each(["none", "reviewed", "live"] as const)(
+  "recovers a signed reschedule after an admin-reviewed transfer (confirmation %s)", async confirmation => {
+    const { h, before, receipt, terminal, move } = await moveAfterHeldTransfer(confirmation);
+    await runFollowupMove(h, receipt);
+    const after = await recoveryState(h);
+    const [original] = before.meetings;
+    expect(after.objects[0]).toMatchObject({ applied: move.revision, heldReview: before.objects[0].heldReview });
+    expect(after.meetings).toMatchObject([{ _id: original._id, status: "canceled" }, {
+      rescheduledFromMeetingId: original._id, assignedCloserId: original.assignedCloserId,
+      scheduledAt: Date.parse(terminal.start_at), status: "scheduled", calvanaConfirmed: confirmation !== "none",
+    }]);
+    expect(after.receipts.filter(r => r._id !== receipt)).toEqual(before.receipts.filter(r => r._id !== receipt));
+    expect(after.credits.filter(c => c.meetingId === original._id)).toEqual(before.credits);
+    expect(after.credits.filter(c => c.meetingId === after.meetings[1]._id)).toMatchObject([{
+      source: { kind: "booking_closer", userId: original.assignedCloserId },
+    }]);
+    expect(after.deals[0].assignedCloserId).toBe(before.deals[0].assignedCloserId);
+    await runFollowupMove(h, receipt);
+    expect(await recoveryState(h)).toEqual(after);
+  },
+);
+
+it.each(["reviewer", "key", "receipt", "anchor", "anchor delivery", "review time", "through", "confirmation", "delivery",
+  "provider history", "unsigned move", "mid-read change"] as const)(
+  "keeps a reschedule held after an admin-reviewed transfer with inconsistent %s", async problem => {
+    const { h, before, receipt, terminal, history } = await moveAfterHeldTransfer("reviewed");
+    const [obj] = before.objects;
+    const review = obj.heldReview!;
+    const transfer = before.receipts.find(r => r._id === review.receiptId)!;
+    const confirmation = before.receipts.find(r => r.revision === review.through)!;
+    const mismatch = { ...review, reviewedBy: h.closerId };
+    await h.t.run(async ({ db }) => {
+      switch (problem) {
+        case "reviewer": return db.patch("calvanaObjects", obj._id, { heldReview: mismatch });
+        case "key": return db.patch("calvanaObjects", obj._id, { heldReview: { ...review, key: "0".repeat(64) } });
+        case "receipt": return db.patch("calvanaObjects", obj._id, { heldReview: { ...review, receiptId: confirmation._id } });
+        case "anchor": return db.patch("calvanaReceipts", transfer._id, {
+          transferAudit: { ...transfer.transferAudit!, anchor: confirmation._id },
+        });
+        case "anchor delivery": {
+          const source = before.receipts.find(r => r._id === transfer.transferAudit!.anchor)!;
+          return db.patch("calvanaReceipts", source._id, {
+            protectedDelivery: { ...source.protectedDelivery!, digest: "0".repeat(64) },
+          });
+        }
+        case "review time": return db.patch("calvanaReceipts", transfer._id, { reviewedAt: review.reviewedAt + 1 });
+        case "through": return db.patch("calvanaObjects", obj._id, { heldReview: { ...review, through: transfer.revision } });
+        case "confirmation": return db.patch("calvanaReceipts", confirmation._id, { reviewedBy: h.closerId });
+        case "delivery": return db.patch("calvanaReceipts", confirmation._id, {
+          protectedDelivery: { ...confirmation.protectedDelivery!, digest: "0".repeat(64) },
+        });
+        case "unsigned move": return db.patch("calvanaReceipts", receipt, { fromLog: true });
+      }
+    });
+    if (problem === "provider history") history[1].actor.member_id = booking.host.id;
+    const respond = historyResponses(terminal, history);
+    let expected = await recoveryState(h);
+    const fetch = stubCalvana(async url => {
+      if (problem === "mid-read change" && url.searchParams.get("cursor") === "history-end") {
+        await h.t.run(({ db }) => db.patch("calvanaObjects", obj._id, { heldReview: mismatch }));
+        expected = await recoveryState(h);
+      }
+      return respond(url);
+    });
+    await runFollowupMove(h, receipt);
+    if (["provider history", "delivery", "anchor delivery", "mid-read change"].includes(problem)) expect(fetch).toHaveBeenCalled();
+    else expect(fetch).not.toHaveBeenCalled();
+    if (problem === "mid-read change") expect(expected.objects[0].heldReview).toEqual(mismatch);
+    expectImportedTransferUnchanged(await recoveryState(h), expected);
+  },
+);
+
 it("proves a prospect confirmation between a standalone transfer and a verified follow-up move", async () => {
   const f = await transferProofFixture();
   const { h, current, events } = f;
@@ -18445,7 +18575,7 @@ it("keeps the setter handoff held when a new event appears at confirmation", asy
   expect(await recoveryState(f.h)).toEqual(before);
 });
 
-async function heldPersonReviewFixture(joins = false) {
+async function heldPersonReviewFixture(joins = false, campaign = true) {
   const { h, intake, contactQuestions, bookedAt, prospect, leadId } = await seedOriginalInvitation(true);
   vi.setSystemTime(bookedAt - 15 * 60_000);
   try {
@@ -18470,7 +18600,7 @@ async function heldPersonReviewFixture(joins = false) {
   ];
   const original = {
     ...linkedHistoryBooking(), id: "bkg_person_review", submission_id: "sub_person_review",
-    form: { ...intake.form, name: "Intake" }, prospect, answers, url_params: reviewedCampaignParams,
+    form: { ...intake.form, name: "Intake" }, prospect, answers, url_params: campaign ? reviewedCampaignParams : {},
     created_at: iso(bookedAt), booked_at: iso(bookedAt), updated_at: iso(bookedAt),
     start_at: iso(scheduledAt), end_at: iso(scheduledAt + hour),
   };
@@ -18569,6 +18699,38 @@ async function heldPersonReviewFixture(joins = false) {
   return { h, leadId, before, original, terminal, bookingEvents, formBooked: formEvents.at(-1)!,
     destination, fetch, check, confirm, deleteInTail };
 }
+
+it.each(["unchanged", "campaign", "changed confirmation"])("rechecks the approved creation before a reschedule (%s)", async scenario => {
+  const f = await heldPersonReviewFixture(false, scenario === "campaign");
+  const { h, terminal, bookingEvents } = f;
+  expect(await f.confirm(await f.check())).toMatchObject({ applied: true });
+  vi.setSystemTime(now + 1_000);
+  const next = { ...terminal, updated_at: iso(Date.now()), start_at: iso(now + 2 * hour), end_at: iso(now + 3 * hour) };
+  const move = bookingHistoryEvent(12, "booking.rescheduled", next,
+    { start_at: terminal.start_at, end_at: terminal.end_at });
+  Object.assign(move.actor, { type: "member", member_id: terminal.host.id });
+  await h.receive(move);
+  const row = (await h.state()).receipts.find(r => r.eventId === move.id)!;
+  stubCalvana(historyResponses(next, [...bookingEvents, move]));
+  await h.process(row._id);
+  const before = await recoveryState(h);
+  const booking = before.objects.find(r => r.subjectId === terminal.id)!;
+  expect(booking.heldReview?.kind).toBe("person");
+  expect(before.receipts.find(r => r._id === row._id)?.state).toBe("held");
+  if (scenario === "changed confirmation") {
+    const confirmation = bookingEvents.find(r => r.type === "booking.confirmed")!;
+    Object.assign(confirmation.actor, { app: "changed" });
+  }
+  await runFollowupMove(h, row._id);
+  const after = await recoveryState(h);
+  if (scenario !== "unchanged") return expectImportedTransferUnchanged(after, before);
+  expect(after.objects.find(r => r._id === booking._id)).toMatchObject({
+    applied: move.revision, heldReview: booking.heldReview, contactReviewReceiptId: booking.contactReviewReceiptId,
+  });
+  expect(after.meetings.at(-1)).toMatchObject({ rescheduledFromMeetingId: booking.meetingId, scheduledAt: now + 2 * hour });
+  expect(after.identifiers).toEqual(before.identifiers);
+  expect(after.responses).toEqual(before.responses);
+});
 
 it.each(["setter", "person"])("protects the reviewed %s form against altered replays without preventing deletion", async kind => {
   const f = kind === "setter" ? await setterHandoffFixture() : await heldPersonReviewFixture();
