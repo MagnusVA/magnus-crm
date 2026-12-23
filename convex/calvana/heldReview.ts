@@ -187,7 +187,7 @@ async function applyReview(
   if (form) {
     await ctx.db.patch("calvanaObjects", form._id, kind === "person"
       ? { contactReviewReceiptId: held._id }
-      : { setterReview: { receiptId: held._id, priorLeadId: form.leadId } });
+      : { setterReview: { receiptId: held._id, priorLeadId: target?.returning ? undefined : form.leadId } });
   }
   if (held.type === "booking.created") await resumeQueue(ctx, held);
   return { applied: true, meetingId: meeting._id };

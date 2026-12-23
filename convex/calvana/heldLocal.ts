@@ -3,12 +3,13 @@ import { normalizeInstagramHandle } from "../../lib/lead-gen/instagram-handle";
 import { bookedProgramLabel } from "../../lib/meeting-program";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { QueryCtx } from "../_generated/server";
-import { inspectBookingIdentity, isPlaceholderPollutedLead } from "../leads/identityResolution";
+import { findCalvanaFormLead, followMergeChain, inspectBookingIdentity, isPlaceholderPollutedLead } from "../leads/identityResolution";
 import { attributionsForDeal, attributionsForMeeting } from "../lib/attribution/dealAttributions";
 import { isInternalUtm } from "../lib/attribution/resolveAttribution";
 import { issuedWhileSelected } from "../lib/bookingProvider";
-import { hasHeldProgress, hasPayment, hasPendingWork } from "../lib/bookingSlots";
+import { currentSlot, hasHeldProgress, hasPayment, hasPendingWork } from "../lib/bookingSlots";
 import { createLiveReadState, readLiveQueryRows } from "../lib/liveQueryBounds";
+import { isPlaceholderEmail, normalizeEmail, normalizePhone } from "../lib/normalization";
 import { sha256Hex } from "../lib/secretBox";
 import { blockedIdentity, blockedReason } from "../pipeline/blocked";
 import { earlierBookingWaiting, holdKeyFor } from "../pipeline/holdOrder";
@@ -166,6 +167,65 @@ async function approvedHost(ctx: QueryCtx, s: State, id: string) {
   return { id: user._id, label: user.fullName || user.email, member: user.teamMemberId };
 }
 
+// A booked submission can already point to the guest through their latest
+// Calvana meeting. Never use that pointer to choose the person or the deal.
+async function returningGuest(
+  ctx: QueryCtx, state: Local, b: CalvanaBooking, proof: HistoryProof, person: Doc<"leads">,
+  setter: Doc<"calvanaObjects"> | null,
+) {
+  const { conn, submission } = state.source;
+  const { tenantId } = conn;
+  const member = conn.catalog.members.find(m => m.active && m.id === b.setterId);
+  const email = member && normalizeEmail(member.email);
+  requireReview(email && !isPlaceholderEmail(email) && proof.sealedSetterPhone &&
+    submission.at(-1)?.state === "applied" && (!setter || setter.applied === setter.observed), conflict);
+  const phone = await open(conn, "setter:" + proof.stamp, proof.sealedSetterPhone);
+  requireReview(phone !== normalizePhone(person.phone ?? ""), conflict);
+  const owner = await findCalvanaFormLead(ctx, { tenantId, email, phone });
+  requireReview(owner !== person._id, conflict);
+  let linked;
+  if (setter?.leadId) {
+    const lead = await ctx.db.get("leads", setter.leadId);
+    requireReview(lead?.tenantId === tenantId, conflict);
+    linked = await followMergeChain(ctx, lead);
+    requireReview(linked && linked._id !== person._id && (!owner || owner === linked._id), conflict);
+  }
+  return { setter, owner, linked: linked?._id, phoneDigest: await digest([proof.stamp, phone]) };
+}
+
+async function earlierBooking(
+  ctx: QueryCtx, source: HistorySource, b: CalvanaBooking, call: Doc<"meetings">, deal: Doc<"opportunities">,
+) {
+  const { tenantId, workspaceId } = source.conn;
+  const id = call.calvanaBookingId;
+  // The first booking can be scheduled after the second. Allow either
+  // order, including adjacent calls, only when their intervals are disjoint.
+  const priorEnd = call.scheduledAt + call.durationMinutes * 60_000;
+  requireReview(Number.isFinite(call.scheduledAt) && Number.isFinite(priorEnd) && priorEnd > call.scheduledAt &&
+    b.startAt && b.endAt && b.endAt > b.startAt &&
+    (priorEnd <= b.startAt || b.endAt <= call.scheduledAt), conflict);
+  requireReview(id && id !== b.id && call.bookingProvider === "calvana" &&
+    call.calvanaFormId && call.calvanaFormId !== b.form?.id &&
+    call.calvanaSubmissionId && call.calvanaSubmissionId !== b.submissionId &&
+    call.status === "scheduled" && !call.canceledAt && !call.rescheduledFromMeetingId &&
+    call._creationTime < source.submission.at(-1)!._creationTime &&
+    deal.stage === "booked" && deal.outcome === "open" && deal.firstBookingProgramId &&
+    call.bookingProgramMappingStatus === "mapped" && call.bookingProgramId === deal.firstBookingProgramId, conflict);
+  const cursor = await objectState(ctx, tenantId, id);
+  requireReview(cursor?.workspaceId === workspaceId && cursor.meetingId === call._id &&
+    cursor.leadId === deal.leadId && !cursor.deleted && !cursor.spam && !cursor.contactReviewReceiptId &&
+    (!cursor.prospectId || cursor.prospectId === call.calvanaProspectId) &&
+    currentSlot(cursor) && cursor.applied === cursor.observed, conflict);
+  const rows = await ctx.db.query("calvanaReceipts")
+    .withIndex("by_tenantId_and_subjectId_and_state_and_type_and_revision", q =>
+      q.eq("tenantId", tenantId).eq("subjectId", id).eq("state", "applied").eq("type", "booking.created")).take(2);
+  const [receipt] = rows;
+  requireReview(rows.length === 1 && receipt.workspaceId === workspaceId && receipt.meetingId === call._id &&
+    !receipt.baseline && !receipt.reviewedBy && !receipt.importReview && !receipt.proposal &&
+    receipt.fromLog !== undefined && receipt.occurredAt === call.createdAt && receipt.revision <= cursor.applied, conflict);
+  return { cursor, receipt };
+}
+
 async function destination(
   ctx: QueryCtx, s: State, state: Local, b: CalvanaBooking, proof: HistoryProof, assignment: Id<"users">,
 ) {
@@ -221,6 +281,7 @@ async function destination(
   let person: Doc<"leads"> | undefined;
   let priorCall: Doc<"meetings"> | undefined;
   let priorDeal: Doc<"opportunities"> | undefined;
+  let returning;
   if (kind === "person") {
     let id: Id<"leads"> | undefined;
     try {
@@ -253,13 +314,19 @@ async function destination(
     const inspected = await inspectBookingIdentity(ctx, identity);
     person = inspected.match?.lead;
     requireReview(!inspected.conflicts?.length && !inspected.withholdPhone && !inspected.potentialDuplicateLeadId &&
-      (!person || (person._id !== setter?.leadId && person._id !== form.leadId &&
+      (!person || (person._id !== setter?.leadId &&
         !await isPlaceholderPollutedLead(ctx, person._id))) &&
       (!prospect?.leadId || prospect.leadId === person?._id), conflict);
+    if (person && person._id === form.leadId) {
+      requireReview(direct && normalizeEmail(person.email ?? "") === identity.email &&
+        normalizePhone(person.phone ?? "") === identity.phone, conflict);
+      returning = await returningGuest(ctx, state, b, proof, person, setter);
+    }
   }
   const order = await liveOrderIssue(ctx, conn, held, b, identity, person);
   requireReview(!order, order ?? pending);
   const deal = person && await targetDeal(ctx, tenantId, person._id, programId, b.bookedAt);
+  requireReview(!returning || !deal, conflict);
   const heldCredits = deal && await attributionsForDeal(ctx, tenantId, deal._id);
   let qualification;
   if (deal) {
@@ -275,10 +342,17 @@ async function destination(
   const history = await ctx.db.query("meetings").withIndex("by_tenantId_and_calvanaProspectId_and_createdAt",
     q => q.eq("tenantId", tenantId).eq("calvanaProspectId", b.prospect!.id)).order("desc").take(9);
   requireReview(history.length <= 8 && (!history.length || (kind === "setter" && !!person)), conflict);
+  // Intake considers every status when choosing the latest prospect meeting.
+  requireReview(!returning || history.length === 1, conflict);
+  let earlier;
   for (const call of history) {
     const owner = await ctx.db.get("opportunities", call.opportunityId);
     requireReview(call.createdAt < b.bookedAt && owner?.tenantId === tenantId &&
       owner.leadId === person?._id && call.scheduledAt !== b.startAt, conflict);
+    if (returning) {
+      earlier = await earlierBooking(ctx, source, b, call, owner);
+      priorDeal = owner;
+    }
   }
   if (person) {
     const slots = await ctx.db.query("meetings").withIndex("by_tenantId_and_scheduledAt",
@@ -296,7 +370,8 @@ async function destination(
   const target: HeldTarget = kind === "person"
     ? { ...base, kind, personId: person!._id }
     : { ...base, kind, personId: person?._id, dealId: deal?._id };
-  return { target, deal, person, program, priorCall, priorDeal, qualification, heldCredits, history, attribution };
+  return { target, deal, person, program, priorCall, priorDeal, qualification, heldCredits, history, attribution,
+    ...(returning && { returning, earlier }) };
 }
 
 export type Plan = {
@@ -321,7 +396,10 @@ export async function evaluate(
   const final = events.at(-1)!.event.booking;
   requireReview(original.startAt && original.endAt && original.host && final.host && final.calendar, stale);
   const details = { kind, expiresAt, at: original.startAt, through: object.observed };
-  const keyFor = (evidence: unknown) => digest(["held-call-v1", proof, details, evidence]);
+  // The envelope changes on every read. The verified value is part of
+  // destination evidence only when it was required to resolve this form.
+  const { sealedSetterPhone: _sealed, ...stable } = proof;
+  const keyFor = (evidence: unknown) => digest(["held-call-v1", stable, details, evidence]);
   if (kind === "cancel") {
     const canceledAt = final.outcome?.recordedAt;
     requireReview(canceledAt && canceledAt < original.startAt && final.status === "cancelled", stale);

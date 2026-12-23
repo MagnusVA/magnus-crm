@@ -1,13 +1,14 @@
 import { v, type Infer } from "convex/values";
 import type { Doc } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
-import { normalizeEmail } from "../lib/normalization";
+import { normalizeEmail, normalizePhone } from "../lib/normalization";
 import { isRecord } from "../lib/payloadExtraction";
 import { sha256Hex } from "../lib/secretBox";
-import { request } from "./api";
+import { request, seal } from "./api";
 import { bookingFieldIssue, fingerprint, retention } from "./bookingHistory";
 import { bookingFields, canonical, deliveryDigest } from "./cancellation";
 import { contactAnswers } from "./contactAnswers";
+import { contact as parseContact, type CalvanaBooking } from "./events";
 import { latest, subjectLog } from "./formHistory";
 import { bookingSlot, heldTransitionIssue, type HistoryEntry } from "./linkedHistory";
 import { transferStep } from "./transferHistory";
@@ -22,6 +23,7 @@ export type HistorySource = {
 export const historyProof = v.object({
   stamp: v.string(), digest: v.string(), original: v.string(), booking: v.array(v.string()),
   submission: v.array(v.string()), earlierProspect: v.optional(v.string()),
+  sealedSetterPhone: v.optional(v.string()),
 });
 export type HistoryProof = Infer<typeof historyProof>;
 
@@ -94,6 +96,29 @@ function formObject(entry: Entry) {
   const { raw } = entry;
   requireReview(isRecord(raw) && isRecord(raw.data) && isRecord(raw.data.object), contact);
   return raw.data.object;
+}
+
+// A partial can predate the phone question. Once supplied, the profile,
+// stored answer and display text must agree with the original setter.
+// Only a returning guest needs this additional evidence.
+function setterPhone(conn: Connection, b: CalvanaBooking, partials: Entry[], prior: Record<string, unknown>) {
+  const current = parseContact(prior);
+  const phone = current?.phone && normalizePhone(current.phone);
+  const questions = conn.catalog.forms.find(f => f.id === b.form?.id)?.questions.filter(q => q.type === "phone");
+  if (!phone || !current || prior.phone !== phone || questions?.length !== 1) return;
+  let corroborated = false;
+  for (const entry of partials) {
+    const fields = formObject(entry);
+    if (!isRecord(fields.prospect) || !Array.isArray(fields.answers)) return;
+    const answers = fields.answers.filter(a => isRecord(a) &&
+      (a.question_id === questions[0].id || a.type === "phone"));
+    if (!corroborated && !answers.length && (fields.prospect.phone == null || fields.prospect.phone === "")) continue;
+    if (fields.prospect.phone !== phone || answers.length !== 1 || answers[0].truncated !== false ||
+        ![answers[0].text, answers[0].value].every(v => typeof v === "string" && /^\+?[\d .()-]+$/.test(v)) ||
+        !contactAnswers(conn, { ...b, prospect: current }, fields).phone) return;
+    corroborated = true;
+  }
+  return corroborated ? phone : undefined;
 }
 
 // Calvana derives the booking and submission IDs from the same object. A
@@ -169,8 +194,11 @@ async function verifyForm(
     requireReview(isRecord(prior) && prior.object === "prospect" && prior.id === earlierProspect &&
       (!("workspace_id" in prior) || prior.workspace_id === s.conn.workspaceId) && prior.spam === false &&
       typeof prior.email === "string" && normalizeEmail(prior.email) === email, earlier);
+    const direct = s.conn.mappings?.calendars.some(c => c.calendarId === b.calendar!.id && c.programId === null);
+    const phone = direct && setterPhone(s.conn, b, entries.slice(0, -1), prior);
+    return { earlierProspect, ...(phone && { sealedSetterPhone: await seal(s.conn, "setter:" + s.stamp, phone) }) };
   }
-  return earlierProspect;
+  return {};
 }
 
 export async function readHeldHistory(ctx: ActionCtx, s: HistorySource): Promise<HistoryProof> {
@@ -179,7 +207,7 @@ export async function readHeldHistory(ctx: ActionCtx, s: HistorySource): Promise
   const deadline = Date.now() + 45_000;
   const calls = await subjectLog(ctx, conn, id, booking, 12, s.kind === "transfer");
   const { first, last } = await verifyChanges(s, calls.entries);
-  let earlierProspect: string | undefined;
+  let setter: Pick<HistoryProof, "earlierProspect" | "sealedSetterPhone"> = {};
   let current: string;
   let forms: Awaited<ReturnType<typeof subjectLog>> | undefined;
   if (submission.length) {
@@ -187,7 +215,7 @@ export async function readHeldHistory(ctx: ActionCtx, s: HistorySource): Promise
     const expected = { bookingId: id, prospectId: first.event.booking.prospect!.id };
     const fresh = await latest(ctx, { conn, expected, submissionId: submission[0].subjectId });
     requireReview(canonical(fresh.fields) === canonical(last.fields), changed);
-    earlierProspect = await verifyForm(ctx, s, first, forms.entries, fresh);
+    setter = await verifyForm(ctx, s, first, forms.entries, fresh);
     current = fresh.digest;
   } else {
     const raw = await request(ctx, conn, "/bookings/" + encodeURIComponent(id), {
@@ -201,6 +229,6 @@ export async function readHeldHistory(ctx: ActionCtx, s: HistorySource): Promise
   return {
     stamp, digest: current, original: await bookingSlot(first.event.booking),
     booking: await fingerprints(calls.entries), submission: await fingerprints(forms?.entries ?? []),
-    ...(earlierProspect ? { earlierProspect } : {}),
+    ...setter,
   };
 }
