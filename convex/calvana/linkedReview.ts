@@ -144,7 +144,8 @@ async function reviewedChain(
   const { events, terminal, inspection } = log;
   const joined = inspection === "joinedMove" || inspection === "blockedMove";
   let moveIssue: string | undefined;
-  if (inspection && (keepOther || log.contactForm || !terminal || obj.driftReceiptId ||
+  const tagged = inspection === "taggedCancellation";
+  if (inspection && (keepOther || tagged !== !!log.contactForm || !terminal || obj.driftReceiptId ||
       obj.transferReceiptId || obj.transferThrough !== undefined || obj.transferAttempt ||
       obj.spam || obj.recoveryAt || m.status !== "scheduled")) return checkCopy;
   if (state.stamp !== log.stamp) return changedReview;
@@ -198,12 +199,13 @@ async function reviewedChain(
         c.reviewedBy || c.reviewedAt !== undefined || c.meetingId || c.body))) return checkCopy;
   }
   const contact = log.contactForm !== undefined;
-  if (contact && (keepOther || copies.length !== 1 || events.length !== contactHistory.length ||
+  if (contact && (keepOther || (!tagged && copies.length !== 1) || events.length !== contactHistory.length ||
       events.some((e, i) => e.type !== contactHistory[i]) || events[3].revision !== anchor ||
       log.contactForm !== await contactFormDigest(s.conn, b))) return changedReview;
   const steps: Step[] = [];
   const decisions = ["Revision " + obj.applied + " · Keep the original call. Only the creation details remain in Magnus."];
-  if (contact) decisions.push("The form repeats the contact email. No Instagram match was used. Contact details will stay the same.");
+  if (tagged) decisions.push("The Instagram answer repeats the email with different capitalization. The campaign tags will not change booking credit.");
+  else if (contact) decisions.push("The form repeats the contact email. No Instagram match was used. Contact details will stay the same.");
   let prior: Parameters<typeof transitionIssue>[4];
   for (const [i, row] of real.entries()) {
     const f = events[i];
@@ -289,8 +291,6 @@ async function reviewedChain(
           !sameSlot(m, original) || !m.calvanaConfirmed || !original.confirmation?.confirmed ||
           !recorded || recorded <= baselineAt || !b.updatedAt || recorded > b.updatedAt ||
           prior.event.timestamp >= m.scheduledAt) return checkCopy;
-      return "Calvana canceled this call before it started. The Instagram answer differs from the contact email only in capitalization. " +
-        "The booking also has campaign tags. Verify the contact and campaign separately. The call stays scheduled in Magnus.";
     }
     const tags = safeTags(b);
     if (prior.fields.setter !== null || prior.fields.channel !== null || prior.fields.booked_by !== null ||
@@ -321,7 +321,7 @@ async function reviewedChain(
     if (effect !== "cancel" || !recorded || recorded <= baselineAt || !b.updatedAt ||
         recorded > b.updatedAt || b.updatedAt > prior.event.timestamp || prior.event.timestamp >= m.scheduledAt)
       return "Verify that Calvana recorded the cancellation after import and before the scheduled start.";
-    if (contactFormIssue(s.conn, prior.fields, b)) return checkRecords;
+    if (contactFormIssue(s.conn, prior.fields, b, tagged)) return checkRecords;
   }
   const extra = copies.filter((r) => r.state === "held");
   const retired = extra[0];
@@ -621,8 +621,11 @@ export async function applyLinked(
 ) {
   const { plan, chain, state, saved } = approved;
   const joined = plan.effect === "moveAttendance";
-  if (joined ? log.inspection !== "joinedMove" || !chain.joined || !plan.joined ||
-      !plan.joinedConsent || !joinedReviewAvailable(plan.joinedConsent) : log.inspection) abort();
+  if (joined) {
+    if (log.inspection !== "joinedMove" || !chain.joined || !plan.joined ||
+        !plan.joinedConsent || !joinedReviewAvailable(plan.joinedConsent)) abort();
+  } else if (log.inspection && (log.inspection !== "taggedCancellation" ||
+      !chain.contact || !approved.contact || plan.effect !== "cancel")) abort();
   const { obj, meeting, deal, lead } = state;
   const reviewedAt = Date.now();
   const reviewedBy = s.actor.userId;

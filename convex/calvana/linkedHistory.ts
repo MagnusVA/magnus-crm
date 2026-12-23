@@ -1,6 +1,4 @@
 import { ConvexError, v, type Infer } from "convex/values";
-import { normalizeInstagramHandle } from "../../lib/lead-gen/instagram-handle";
-import { isPlaceholderEmail, normalizeEmail } from "../lib/normalization";
 import type { Doc } from "../_generated/dataModel";
 import type { ActionCtx, QueryCtx } from "../_generated/server";
 import { readLiveQueryRows } from "../lib/liveQueryBounds";
@@ -15,7 +13,7 @@ import { bookingFields, canonical, deliveryDigest } from "./cancellation";
 import { CalvanaError, CalvanaResponseTooLarge } from "./client";
 import { parseCalvanaBooking, parseCalvanaEvent, repeatedContactEmail, type CalvanaBooking, type CalvanaEvent } from "./events";
 import { objectState } from "./inbox";
-import { contactFormDigest, contactFormIssue } from "./linkedContact";
+import { contactFormDigest, contactFormIssue, taggedContact } from "./linkedContact";
 import { page, snapshotHash } from "./sync";
 
 type Connection = Doc<"calvanaConnections">;
@@ -178,8 +176,14 @@ export function transitionIssue(
   return validateTransition(event, actor, fields, previous, prior, false);
 }
 
+// Only a complete held history can exclude both joins for an explicit
+// system report of two absences. It never settles the closer's CRM result.
+export function heldTransitionIssue(entry: HistoryEntry, prior: HistoryEntry | undefined, joined: boolean) {
+  return validateTransition(entry.event, entry.actor, entry.fields, entry.previous, prior, false, !joined);
+}
+
 function validateTransition(
-  event: BookingEvent, actor: unknown, fields: Fields, previous: unknown, prior: Entry | undefined, afterJoin: boolean,
+  event: BookingEvent, actor: unknown, fields: Fields, previous: unknown, prior: Entry | undefined, afterJoin: boolean, bothAbsent = false,
 ) {
   const { booking: b, type, timestamp } = event;
   const before = prior?.fields;
@@ -225,6 +229,10 @@ function validateTransition(
     if (!at || at < prior!.event.booking.updatedAt! || at > b.updatedAt)
       return "Check the invitation confirmation time.";
     return checkedChange(event, before, fields, previous);
+  }
+  if (bothAbsent && type === "booking.outcome_recorded" && who === "attendance service" &&
+      fields.attendance === "no_show_both") {
+    return attendanceIssue(event, fields, previous, before, "no_show_both");
   }
   if (type === "booking.outcome_recorded" && who === "attendance service" &&
       fields.attendance === "no_show_prospect") {
@@ -301,26 +309,6 @@ const joinedHistory = [
   "booking.rescheduled", "booking.host_joined", "booking.prospect_joined", "booking.outcome_recorded",
 ];
 type Inspection = "joinedMove" | "taggedCancellation";
-
-function taggedContact(fields: Fields, question?: string) {
-  if (!question || !Array.isArray(fields.answers) || !isRecord(fields.prospect) ||
-      !isRecord(fields.url_params) || fields.setter !== null || fields.booked_by !== null || fields.channel !== null)
-    return false;
-  const params = fields.url_params;
-  const email = fields.prospect.email;
-  const normalized = typeof email === "string" && normalizeEmail(email);
-  const answers = fields.answers.filter(a => isRecord(a) && a.question_id === question);
-  const [answer] = answers;
-  // Classify a mismatch for display only. No normalized value is used to
-  // match a person, validate the configured handle or waive campaign checks.
-  return typeof email === "string" && !!normalized && !isPlaceholderEmail(normalized) &&
-    email === email.trim() && !normalizeInstagramHandle(email) &&
-    answers.length === 1 && answer.type === "text" && answer.truncated === false &&
-    typeof answer.value === "string" && answer.value === answer.text && answer.value !== email &&
-    answer.value.toLowerCase() === email.toLowerCase() && !normalizeInstagramHandle(answer.value) &&
-    Object.keys(params).length === 3 && ["utm_source", "utm_medium", "utm_campaign"].every(k =>
-      typeof params[k] === "string" && params[k].trim().length > 0);
-}
 
 export function inspectedStep(
   conn: Connection, kind: Inspection, i: number, event: BookingEvent, actor: unknown, fields: Fields,
@@ -540,7 +528,7 @@ export async function readLinkedHistory(
       const log = { stamp, events, endpoint,
         ...(inspection ? { inspection } : {}),
         ...(elapsedTransfer ? { elapsedTransfer: await digest(bookingFields(latest)) } : {}),
-        ...(checkContact ? { contactForm: await contactFormDigest(conn, b) } : {}),
+        ...(checkContact || inspection === "taggedCancellation" ? { contactForm: await contactFormDigest(conn, b) } : {}),
         ...(review && delta?.length === 0 ? { terminal: await digest(prior!.fields) } : {}) };
       if (bytes(JSON.stringify(log)) > 64 * 1024) return large();
       // Only the action needs the cursor to recheck overlapping reads.

@@ -55,7 +55,7 @@ async function eligible(
     row.tenantId !== conn.tenantId ||
     row.workspaceId !== conn.workspaceId ||
     row.deleted ||
-    row.contactReviewReceiptId ||
+    row.contactReviewReceiptId || row.setterReview ||
     row.progress !== "partial" ||
     row.bookingId ||
     row.observed !== row.applied ||

@@ -63,7 +63,7 @@ function scheduled({ complete, fields, event: { timestamp, booking: b } }: Histo
 // A matching final host could hide a missing round trip. Prove every leg
 // in publication order starting at the applied slot, including intermediate
 // hosts. The only differences allowed in the full invitation are listed here.
-function transferStep(conn: Connection, prior: HistoryEntry, next: HistoryEntry, applied: boolean) {
+export function transferStep(conn: Connection, prior: HistoryEntry, next: HistoryEntry, applied: boolean) {
   const { event, fields, previous, actor } = next;
   return scheduled(next) && event.type === "booking.host_changed" && transferActor(conn, actor, applied) &&
     event.revision === prior.event.revision + 1 && event.timestamp > prior.event.timestamp &&
@@ -166,6 +166,23 @@ export function moveCandidate(row: Receipt) {
     (row.reason === checkCalendarHost || row.reason === changedAfterImport);
 }
 
+// A held review either started on the host change itself or applied the
+// creation and the pending host change together. Bind both ends of that
+// decision before using its receipts as the history of a later move.
+function reviewedTransferStart(rows: Receipt[], transfer: Receipt, review: NonNullable<Doc<"calvanaObjects">["heldReview"]>) {
+  const audit = transfer.transferAudit;
+  if (!audit || audit.stamp !== review.key || audit.verifiedAt !== review.reviewedAt ||
+      audit.invitation !== undefined) return;
+  const source = rows.find(r => r._id === audit.anchor);
+  if (!source || source.baseline || source.state !== "applied" || source.meetingId !== transfer.meetingId ||
+      source.protectedDelivery?.kind !== "reviewed" || source.revision >= transfer.revision) return;
+  if (review.kind === "transfer") {
+    if (review.receiptId !== transfer._id || audit.priorState !== "held" || source.revision !== transfer.revision - 1 ||
+        source.reviewedBy || source.reviewedAt !== undefined) return;
+  } else if (review.receiptId !== source._id || audit.priorState !== "pending" || source.type !== "booking.created") return;
+  return source.revision;
+}
+
 // Read the actual tenant, invitation, credit and all outstanding work for
 // this booking. A host match alone cannot establish a move.
 export async function transferState(ctx: QueryCtx, conn: Connection, id: string) {
@@ -236,6 +253,7 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
   if (copies.length > 1 || obj.driftReceiptId !== copy?._id ||
       (copy && !untouchedCopy(copy, meeting, move))) return;
   const priorTransfer = (originalImport || (move && !audit)) && !moved ? obj.transferThrough : undefined;
+  let reviewStart: number | undefined;
   const needsPrefix = originalImport && !moved && priorTransfer === undefined;
   const imported = needsPrefix ? await importedPrefix(ctx, conn, obj, meeting, rows) : undefined;
   if (typeof imported === "string") return;
@@ -262,16 +280,35 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
         anchor.type !== obj.lastType || anchor.occurredAt !== obj.lastEventAt) return;
     if (priorTransfer !== undefined) {
       // Live processing may have applied another in-pool transfer. Verify
-      // the entire interval back to the last automatic decision.
-      const intervening = rows.filter(r => r.revision >= priorTransfer && r.revision <= anchor.revision &&
+      // the entire interval back to the last verified assignment.
+      const transfer = rows.find(r => r.revision === priorTransfer && r.protectedDelivery?.kind === "transfer");
+      if (!transfer?.transferAudit || transfer.type !== "booking.host_changed") return;
+      const review = move && obj.heldReview && obj.heldReview.through >= priorTransfer ? obj.heldReview : undefined;
+      if (review) {
+        reviewStart = reviewedTransferStart(rows, transfer, review);
+        if (reviewStart === undefined || review.through > anchor.revision) return;
+      }
+      const first = reviewStart ?? priorTransfer;
+      const intervening = rows.filter(r => r.revision >= first && r.revision <= anchor.revision &&
         r.protectedDelivery?.kind !== "alias");
-      if (!intervening.length || intervening.length !== anchor.revision - priorTransfer + 1 ||
-          !intervening[0].transferAudit || intervening[0].protectedDelivery?.kind !== "transfer" ||
-          intervening.some((r, i) => r.revision !== priorTransfer + i ||
+      if (!intervening.length || intervening.length !== anchor.revision - first + 1) return;
+      for (const [i, r] of intervening.entries()) {
+        if (r.revision !== first + i || r.state !== "applied" || r.meetingId !== meeting._id ||
+            r.baseline || r.coveredBy || (r !== transfer && r.transferAudit)) return;
+        if (review && r.revision <= review.through) {
+          // Only a standalone transfer starts with an already-applied,
+          // sealed predecessor. Other reviewed rows carry the admin audit.
+          if (r !== transfer) {
+            const creation = i === 0 && r.type === "booking.created";
+            if (r.protectedDelivery?.kind !== "reviewed" ||
+                !(creation || r.type === "booking.updated" || r.type === "booking.confirmed")) return;
+          }
+          if ((i > 0 || review.kind !== "transfer") &&
+              (r.reviewedBy !== review.reviewedBy || r.reviewedAt !== review.reviewedAt)) return;
+        } else if (r.reviewedBy || r.reviewedAt !== undefined || (i > 0 && r.protectedDelivery) ||
             (r.type !== "booking.host_changed" && !(move && i > 0 && ["booking.updated", "booking.confirmed",
-              "booking.host_joined", "booking.prospect_joined"].includes(r.type))) ||
-            r.state !== "applied" || r.meetingId !== meeting._id || r.baseline || r.reviewedBy || r.reviewedAt ||
-            r.coveredBy || (i > 0 && (r.protectedDelivery || r.transferAudit)))) return;
+              "booking.host_joined", "booking.prospect_joined"].includes(r.type)))) return;
+      }
     }
   }
 
@@ -292,7 +329,8 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
   let deletion = !move ? await appliedFormDeletion(ctx, conn, meeting) : undefined;
   if (deletion) {
     const contact = await prospectHistory(ctx, tenantId, meeting.calvanaProspectId, obj, meeting.calvanaSubmissionId);
-    if (!contact.restricted || contact.capped) deletion = undefined;
+    const sameHandoff = obj.heldReview?.kind === "setter" && deletion.setterReceiptId === obj.heldReview.receiptId;
+    if ((!contact.restricted && !sameHandoff) || contact.capped) deletion = undefined;
   }
   const stamp = await digest([conn._id, workspaceId, conn.generation, conn.approvedAt, conn.rosterAt, conn.keyId,
     ...(deletion ? [deletion] : []),
@@ -304,10 +342,11 @@ export async function transferState(ctx: QueryCtx, conn: Connection, id: string)
     ...(imported && imported.copy.proposal?.attendance === undefined ? ["original-schedule-fields"] : []),
   ]);
   return { stamp, obj, meeting, deal, lead, credits, rows, queue, anchor, copy, imported, priorTransfer, deletion,
-    commands: commands.rows, move, moved, through: moved?.revision ?? audit?.through ?? priorTransfer ?? obj.applied };
+    commands: commands.rows, move, moved, reviewStart,
+    through: moved?.revision ?? audit?.through ?? reviewStart ?? priorTransfer ?? obj.applied };
 }
 
-function untouchedCopy(row: Receipt, m: Doc<"meetings">, move: boolean) {
+export function untouchedCopy(row: Receipt, m: Doc<"meetings">, move: boolean) {
   const p = row.proposal;
   return row.state === "held" && row.type === "booking.snapshot" && row.revision === -1 &&
     !row.reviewedBy && row.reviewedAt === undefined && !row.attempts && !row.waitingFor &&
@@ -320,7 +359,7 @@ function untouchedCopy(row: Receipt, m: Doc<"meetings">, move: boolean) {
 }
 
 export type TransferState = NonNullable<Awaited<ReturnType<typeof transferState>>>;
-async function agreesWithCopy(conn: Connection, state: TransferState, b: CalvanaBooking) {
+export async function agreesWithCopy(conn: Connection, state: Pick<TransferState, "copy" | "meeting">, b: CalvanaBooking) {
   const { copy, meeting } = state;
   if (!copy || copy.snapshotHash !== await snapshotHash(b)) return false;
   const name = (id?: string) => conn.catalog.members.find((member) => member.id === id)?.name;
@@ -421,6 +460,13 @@ export async function verifiedTransfers(
       if (audit.terminal !== proof.invitation || row.protectedDelivery?.kind !== "reviewed" ||
           row.protectedDelivery.digest !== fact.delivery ||
           !audit.events.some((e) => e.receipt === row._id && e.action === "applied")) return;
+    } else if (obj.heldReview && row.protectedDelivery?.kind === "reviewed") {
+      // For a move, transferState already checked the complete review
+      // interval. A later host change still needs the exact terminal row.
+      if (state.reviewStart === undefined && (i || row._id !== anchor._id || row.revision !== obj.heldReview.through ||
+          row.reviewedBy !== obj.heldReview.reviewedBy || row.reviewedAt !== obj.heldReview.reviewedAt)) return;
+      const prior = row.protectedDelivery;
+      if (prior.providerId !== fact.id || prior.revision !== fact.revision || prior.digest !== fact.delivery) return;
     } else if (row.protectedDelivery) {
       const prior = row.protectedDelivery;
       if (prior.kind !== "transfer" || !row.transferAudit || row.type !== "booking.host_changed" ||

@@ -41,7 +41,9 @@ async function adoptionChecked(ctx: QueryCtx) {
  * Check every outstanding body in reverse too. Processed legacy bodies need
  * either the completed rollout check or the same bounded audit here.
  */
-export async function openCalendlyInvitations(ctx: QueryCtx, tenantId: Id<"tenants">) {
+export async function openCalendlyInvitations(
+  ctx: QueryCtx, tenantId: Id<"tenants">, scope: "history" | "live" = "history",
+) {
   const budget = createLiveReadState();
   const deliveries: Delivery[] = [];
   const rows: { delivery: Delivery; payload: Record<string, unknown> }[] = [];
@@ -54,7 +56,10 @@ export async function openCalendlyInvitations(ctx: QueryCtx, tenantId: Id<"tenan
   }
 
   const rawById = new Map<Raw["_id"], Raw>();
-  const checked = await adoptionChecked(ctx);
+  // For a live queue check, include all active receipts (including those
+  // with processed bodies) and all unprocessed bodies in reverse. Never
+  // use it for an assertion about previously settled invitations.
+  const checked = scope === "live" || await adoptionChecked(ctx);
   for (const processed of checked ? [false] : [false, true]) {
     const page = await readLiveQueryRows(ctx.db.query("rawWebhookEvents")
       .withIndex("by_tenantId_and_processed_and_eventType", q => q.eq("tenantId", tenantId)
@@ -266,6 +271,55 @@ async function pendingDispute(ctx: QueryCtx, conn: Doc<"calvanaConnections">, b:
 }
 
 const unknownOrder = "Magnus couldn’t verify whether an earlier booking needs review. Keep this call on hold.";
+
+// Review of one confirmed invitation has a specific destination. Unlike
+// ordinary intake we must also check that person's keys, refuse incomplete
+// open queues, and never use a partial form to supply a missing identity.
+export async function liveOrderIssue(
+  ctx: QueryCtx, conn: Doc<"calvanaConnections">, current: Creation, booking: CalvanaBooking,
+  input: Contacts, person?: Doc<"leads">,
+) {
+  const own = await openCreations(ctx, conn.tenantId);
+  if (own.capped || !await roomForIdentity(ctx)) return unknownOrder;
+  const keys = await contactKeys(ctx, current, input);
+  if (person) {
+    keys.add("person:" + person._id);
+    for (const key of directKeys({ email: person.email, phone: person.phone }).keys) keys.add(key);
+    // A verified secondary phone can put a different invitation ahead of
+    // this one. It can delay a review but cannot choose the guest.
+    const aliases = await ctx.db.query("leadIdentifiers")
+      .withIndex("by_leadId", q => q.eq("leadId", person._id)).take(33);
+    if (aliases.length > 32 || aliases.some(a => a.tenantId !== conn.tenantId)) return unknownOrder;
+    for (const a of aliases) {
+      if (a.confidence === "verified" && a.type === "phone") keys.add("phone:" + a.value);
+    }
+  }
+  async function overlaps(row: Creation | Delivery, other: Contacts) {
+    const candidates = await contactKeys(ctx, row, other);
+    return !candidates.size || [...candidates].some(k => keys.has(k));
+  }
+  for (const row of own.rows) {
+    if (row._id === current._id || isBefore(current, row)) continue;
+    if (!isBefore(row, current) || row.workspaceId !== conn.workspaceId || !await roomForIdentity(ctx)) return unknownOrder;
+    const other = await submitted(ctx, conn, row, true);
+    if (!other?.complete) return unknownOrder;
+    if (row.subjectId === current.subjectId || booking.prospect?.id === other.booking.prospect?.id ||
+        booking.submissionId === other.booking.submissionId || await overlaps(row, other.contacts))
+      return "Review the earlier Calvana invitation for this contact first.";
+  }
+  if (!await roomForIdentity(ctx)) return unknownOrder;
+  const other = await openCalendlyInvitations(ctx, conn.tenantId, "live");
+  if (!other.complete) return unknownOrder;
+  for (const { delivery, payload } of other.rows) {
+    if (isBefore(current, delivery)) continue;
+    if (!isBefore(delivery, current) || !await roomForIdentity(ctx)) return unknownOrder;
+    const { effectivePhone, extractedIdentifiers } = await inviteeFields(ctx, conn.tenantId, payload);
+    if (await overlaps(delivery, {
+      email: getString(payload, "email"), phone: effectivePhone, socialHandle: extractedIdentifiers.socialHandle,
+    })) return "Check the earlier Calendly invitation before applying this booking.";
+  }
+  if (!await roomForIdentity(ctx)) return unknownOrder;
+}
 
 // This is evidence for an admin reviewing a held creation. An empty result
 // says nothing about completed bookings or permission to apply this one.

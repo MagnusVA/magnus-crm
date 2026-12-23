@@ -2,7 +2,7 @@ import { ConvexError } from "convex/values";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import { preserveQualificationAuditMatchForScheduledMeeting } from "../leadGen/auditMatching";
-import { inspectBookingIdentity, resolveLeadIdentity } from "../leads/identityResolution";
+import { inspectBookingIdentity, resolveLeadIdentity, type ResolveLeadIdentityResult } from "../leads/identityResolution";
 import { normalizeEmail, normalizePhone, isPlaceholderEmail } from "../lib/normalization";
 import { earlierContactDispute } from "./contactOrder";
 import { newDealStageFields } from "../opportunities/dealState";
@@ -76,8 +76,8 @@ export function safeTags(booking: CalvanaBooking) {
   return Object.keys(tags).length ? tags : undefined;
 }
 
-async function credit(
-  ctx: MutationCtx,
+export async function credit(
+  ctx: QueryCtx,
   conn: Connection,
   b: CalvanaBooking,
   tags: UtmParams | undefined,
@@ -236,8 +236,8 @@ export function evidence(b: CalvanaBooking, at: number) {
   };
 }
 
-async function bookedProgram(
-  ctx: MutationCtx,
+export async function bookedProgram(
+  ctx: QueryCtx,
   conn: Connection,
   calendar: Connection["catalog"]["calendars"][number],
   move?: Meeting,
@@ -300,7 +300,8 @@ export async function bookingInputs(
       )
       .unique());
   const { restricted, capped } = await prospectHistory(ctx, tenantId, prospect.id, b.id, submission || undefined);
-  if (capped || (restricted && !move)) hold(contactReviewRequired);
+  if (capped || (restricted && !move) || (submission && submission.setterReview && !move))
+    hold(contactReviewRequired);
   if (
     submission &&
     !submission.deleted &&
@@ -369,6 +370,15 @@ async function possibleHostAddition(
 
 // Only a single, reviewed invitation can carry this server-selected target.
 // An absent deal ID commits the reviewer to a new deal on that same person.
+// The admin has checked one creation against Calvana’s authenticated
+// history and current invitation. Either intake channel can supply it.
+// Only a phone-only decision names a person without resolving identifiers.
+export type HeldTarget = {
+  receiptId: Id<"calvanaReceipts">; assignment: Id<"users">; submissionId: string;
+} & (
+  | { kind: "setter"; personId?: Id<"leads">; dealId?: Id<"opportunities"> }
+  | { kind: "person"; personId: Id<"leads">; dealId?: never }
+);
 export type OriginalTarget = { original: true; leadId: Id<"leads">; dealId: Id<"opportunities"> };
 export type ReviewedTarget = OriginalTarget | {
   original?: false; leadId: Id<"leads">; dealId?: Id<"opportunities">;
@@ -390,12 +400,19 @@ export async function book(
   move?: Meeting,
   staffCreate?: Doc<"bookingCommands">,
   importUpcoming = false,
-  review?: ReviewedTarget | ReviewedMove,
+  review?: ReviewedTarget | ReviewedMove | HeldTarget,
   creation?: Pick<CalvanaEvent, "actor"> & { contactAnswer?: ContactAnswer },
 ) {
   const contactAnswer = creation?.contactAnswer;
   const stored = review && "storedAnswers" in review ? review.storedAnswers : undefined;
   const target = review && "leadId" in review ? review : undefined;
+  const held = review && "kind" in review ? review : undefined;
+  const oneCall = held?.kind === "person";
+  if (held && (move || staffCreate || importUpcoming || receipt.state !== "held" || receipt.baseline ||
+      receipt.proposal || !receipt.body || receipt.reviewedBy || receipt.type !== "booking.created" ||
+      held.receiptId !== receipt._id || b.id !== receipt.subjectId || b.submissionId !== held.submissionId ||
+      (oneCall && receipt.reason !== "phone_match_new_email")))
+    hold("Review this held booking again.");
   if (stored && (!move || move.utmParams || receipt.baseline || receipt.type !== "booking.rescheduled"))
     hold("Check the original slot and its credit before moving the call.");
   const { tenantId } = conn;
@@ -420,7 +437,7 @@ export async function book(
   const tenant = await ctx.db.get("tenants", tenantId);
   if (!tenant || tenant.status !== "active") hold("Workspace unavailable.");
   const tags = move?.utmParams ?? (staffCreate || receipt.baseline || target || stored ? undefined : safeTags(b));
-  if ((receipt.baseline || target) && isInternalUtm(safeTags(b)))
+  if ((receipt.baseline || target || held) && isInternalUtm(safeTags(b)))
     hold("Verify this return against its original booking task.");
   const reviewed = !!receipt.reviewedBy && !!receipt.proposal;
   if (!move && (receipt.baseline || reviewed || staffCreate) &&
@@ -445,13 +462,13 @@ export async function book(
       (route?.purpose === "program" || route?.purpose === "routing") &&
       conn.mappings?.calendars.some((c) => c.calendarId === calendar.id && c.programId !== null) &&
       conn.catalog.forms.some((f) => f.id === route.formId && f.calendars.includes(calendar.id));
-    if (organic && now >= conn.checkedAt && await possibleHostAddition(ctx, conn, calendar.id, host.id, route))
+    if (!held && organic && now >= conn.checkedAt && await possibleHostAddition(ctx, conn, calendar.id, host.id, route))
       hold(uncertainRoster);
     // Superseded routes belong in historical review, even when the host
     // or form has been removed. They must not block later live bookings.
     // The staff choice and the provider's booking may straddle an inspection.
     // Reviewing the receipt cannot restore an expired reservation.
-    if ((!reviewed || (staffCreate && conn.rosterAt !== undefined)) && conn.mappings && !(await routeStillMatches(ctx, conn, {
+    if (!held && (!reviewed || (staffCreate && conn.rosterAt !== undefined)) && conn.mappings && !(await routeStillMatches(ctx, conn, {
       calendarId: calendar.id, formId: b.form?.id, hostId: host.id,
     }, staffCreate?.createdAt ?? now, staffCreate?.version))) {
       if (organic && !await rosterWindow(ctx, conn, calendar.id, now)) hold(uncertainRoster);
@@ -464,14 +481,14 @@ export async function book(
   const cal = conn.catalog.calendars.find((c) => c.id === calendar.id);
   const form = conn.catalog.forms.find((f) => f.id === b.form?.id);
   const verified = review && "storedAnswers" in review ? review.verifiedAssignment : undefined;
-  // Only the history verifier can carry the same assignment outside the
-  // current pool. New bookings, restores and host changes still need it.
+  // The move verifier retains a prior assignment. The held-creation
+  // verifier independently checks the actual host and original route.
   const retained = verified && move?.assignedCloserId === verified && move.calvanaHostId === host.id &&
     cal?.active && receipt.type === "booking.rescheduled" && !receipt.baseline && !!receipt.body;
   // A retired intake form cannot invalidate an invitation already accepted.
   // checkSlot verified the original form, calendar, host and person on moves.
   if (
-    !cal || (!retained && !cal.hosts.includes(host.id)) ||
+    !cal || (!retained && !held && !cal.hosts.includes(host.id)) ||
     (!move && b.form && (!route || !form?.calendars.includes(calendar.id)))
   ) {
     hold(checkCalendarHost);
@@ -481,6 +498,7 @@ export async function book(
     if (issue) hold(issue);
   }
   const closer = await mappedHost(ctx, conn, host.id, move);
+  if (held && held.assignment !== closer._id) hold(CHANGED_ROUTE);
   const meetingBookingProgram = await bookedProgram(ctx, conn, cal, move);
   const programId = meetingBookingProgram.bookingProgramId;
   const { restricted, submission, answers, leadIdentifiers, identity } = await bookingInputs(ctx, conn, b, route, !!move);
@@ -520,7 +538,12 @@ export async function book(
   } else {
     if (await earlierContactDispute(ctx, receipt))
       hold("An earlier Calvana booking needs a contact review. Retry this booking after the review.");
-    const resolution = await resolveLeadIdentity(ctx, {
+    const person = oneCall && await ctx.db.get("leads", held.personId);
+    if (oneCall && (!person || person.tenantId !== tenantId || person.status === "merged" || person.mergedIntoLeadId))
+      hold("The reviewed person changed.");
+    const resolution: ResolveLeadIdentityResult = person ? {
+      lead: person, leadId: person._id, created: false, isNewLead: false, resolvedVia: "phone",
+    } : await resolveLeadIdentity(ctx, {
       ...identity,
       createIfMissing: !target,
       createIdentifiers: false,
@@ -537,10 +560,13 @@ export async function book(
         resolution.withheld?.length || resolution.potentialDuplicateLeadId)) {
       hold("The reviewed person changed.");
     }
+    if (held && ((resolution.isNewLead ? undefined : resolution.leadId) !== held.personId ||
+        resolution.withheld?.length || resolution.potentialDuplicateLeadId))
+      hold("The reviewed person changed.");
     if (resolution.withheld?.includes("phone")) leadIdentifiers.phone = undefined;
     lead = resolution.lead;
     if (prior) {
-      if (target) hold("Review the prior booking for this person.");
+      if (target || oneCall || (held && historical)) hold("Review the prior booking for this person.");
       if (historical && !(receipt.reviewedBy && receipt.proposal)) {
         hold(LATE_BOOKING);
       }
@@ -559,7 +585,7 @@ export async function book(
         toStatus: "active",
         occurredAt: now,
       });
-    } else if (!target) {
+    } else if (!target && !oneCall) {
       lead = await syncLeadFromBooking(ctx, lead, {
         inviteeEmail: leadIdentifiers.email,
         inviteePhone: leadIdentifiers.phone,
@@ -585,6 +611,7 @@ export async function book(
       hold("The link and the booked program do not agree.");
     }
     deal = linked?.deal ?? (await targetDeal(ctx, tenantId, lead._id, programId, now));
+    if (held && (linked || deal?._id !== held.dealId)) hold("The reviewed deal changed.");
     if (target) {
       if (linked || deal?._id !== target.dealId || (deal && (deal.source !== "slack_qualified" ||
           deal.stage !== "qualified" || deal.outcome !== "open" ||
@@ -722,10 +749,10 @@ export async function book(
     utmParams: tags,
     resolvedAttribution: attribution,
     lead,
-    leadIdentifiers: move || target ? {} : leadIdentifiers,
-    socialHandle: move || target ? undefined : socialHandle,
-    bookingQuestionsAndAnswers: stored ? [] : answers.map((q) => ({ question: q.label, answer: q.value })),
-    preserveLeadFields: restricted || !!target || !!stored,
+    leadIdentifiers: move || target || oneCall ? {} : leadIdentifiers,
+    socialHandle: move || target || oneCall ? undefined : socialHandle,
+    bookingQuestionsAndAnswers: stored || oneCall ? [] : answers.map((q) => ({ question: q.label, answer: q.value })),
+    preserveLeadFields: restricted || !!target || !!stored || oneCall,
     createdOpportunityId,
     slackJoinEventOpportunityId,
     receivedAt: receipt.receivedAt,

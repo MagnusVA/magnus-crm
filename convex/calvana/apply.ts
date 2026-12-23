@@ -18,7 +18,7 @@ import { requestMeetingProjection } from "../operations/meetingStats";
 import { positionOf } from "../pipeline/bookingTargets";
 import {
   book, evidence, hold, mappedHost, PROSPECT_MISMATCH, safeTags, SUBMISSION_ROUTE_MISMATCH,
-  type ContactAnswer, type OriginalTarget, type ReviewedMove,
+  type ContactAnswer, type HeldTarget, type OriginalTarget, type ReviewedMove,
 } from "./bookings";
 import { carriedReview } from "./trackedCredit";
 import { waitingForRoster } from "./rosterHistory";
@@ -131,7 +131,7 @@ export async function applySlot(
   event: BookingEvent,
   staffCreate?: Doc<"bookingCommands">,
   importUpcoming = false,
-  target?: OriginalTarget | ReviewedMove,
+  target?: OriginalTarget | ReviewedMove | HeldTarget,
   transfer?: { from: Id<"users">; to: Id<"users">; booked: Id<"users">; elapsed: boolean },
 ): Promise<Applied> {
   const { tenantId } = conn;
@@ -381,6 +381,7 @@ async function applyActivity(
     });
     return { deleted: true };
   }
+  if (e.kind === "submission" && object.setterReview) hold(contactReviewRequired);
   const prospectId =
     e.kind === "prospect" ? e.subjectId : e.kind === "note" ? e.note.prospectId : e.submission.prospectId;
   // A meeting can belong to someone other than the Calvana contact. Keep
@@ -491,7 +492,7 @@ async function applyActivity(
         )
         .first();
       if (!linked && e.prospect.spam !== true) return { ignored: true };
-      leadId = linked?.leadId;
+      leadId = linked?.setterReview ? undefined : linked?.leadId;
     }
     if (leadId && details && !e.prospect.spam) {
       try {

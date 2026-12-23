@@ -317,7 +317,8 @@ export const observe = internalMutation({
     const b = parseCalvanaBooking(raw);
     if (args.sourceSubmission && !await currentSubmission(ctx, conn, args.sourceSubmission, b.id)) return;
     const obj = await objectState(ctx, args.tenantId, b.id);
-    if (obj?.linkedConflict || (obj?.linkedReview && args.at <= obj.linkedReview.reviewedAt)) return;
+    if (obj?.linkedConflict || (obj?.linkedReview && args.at <= obj.linkedReview.reviewedAt) ||
+        (obj?.heldReview && args.at <= obj.heldReview.reviewedAt)) return;
     if (obj?.canceledBeforeImport) {
       if (args.at >= obj.canceledBeforeImport.reviewedAt || (b.updatedAt ?? 0) > obj.canceledBeforeImport.canceledAt)
         await observeAfterCancellation(ctx, conn, obj, args.raw);

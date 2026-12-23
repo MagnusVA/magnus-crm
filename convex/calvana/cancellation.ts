@@ -175,6 +175,10 @@ export async function protectDelivery(
   if (!obj || obj.workspaceId !== conn.workspaceId) return false;
   const { eventId: providerId, revision, tenantId, workspaceId, occurredAt, fromLog } = entry;
   const { subjectId } = obj;
+  // A form's protected prefix can be replayed after the booking review.
+  // Never let it block a later deletion or reintroduce erased answers.
+  const form = subjectId.startsWith("sub_") && !!(obj.setterReview || obj.contactReviewReceiptId);
+  if (form && (obj.deleted || (duplicate ? !duplicate.protectedDelivery : revision > obj.applied))) return false;
   // After recovery the outstanding pointer is gone. A changed delivery ID,
   // or a different event at a verified revision, still needs the exact digest.
   // A confirmation may already have applied by the time a conflicting
@@ -192,15 +196,15 @@ export async function protectDelivery(
     ((prior.body && (prior.state === "pending" || prior.state === "held")) ||
       (prior.state === "applied" && prior.type !== entry.type));
   const transfer = newTransfer || recovered || moveCollision || await transferOutstanding(ctx, obj);
-  const linked = transfer || !!obj.linkedReview || !!obj.linkedConflict || await linkedHold(ctx, obj);
+  const linked = form || transfer || !!obj.heldReview || !!obj.linkedReview || !!obj.linkedConflict || await linkedHold(ctx, obj);
   if (!linked && !obj.canceledBeforeImport && !await earlierCreation(ctx, conn, obj)) return false;
   // A reviewed prefix never covers a new revision. Leave the live path
   // alone unless this ID was reused or the booking is already quarantined.
-  const laterRepeat = !transfer && obj.linkedReview && duplicate && !duplicate.protectedDelivery && !duplicate.body &&
+  const laterRepeat = !transfer && (obj.linkedReview || obj.heldReview) && duplicate && !duplicate.protectedDelivery && !duplicate.body &&
     (duplicate.state === "applied" || duplicate.state === "ignored") &&
     duplicate.subjectId === subjectId && duplicate.revision === revision && duplicate.type === entry.type;
   if (linked && !obj.linkedConflict && (!duplicate || laterRepeat) &&
-      revision > (transfer ? obj.observed : obj.linkedReview?.through ?? obj.observed) &&
+      revision > (transfer ? obj.observed : obj.heldReview?.through ?? obj.linkedReview?.through ?? obj.observed) &&
       entry.subjectId === subjectId && entry.type !== "booking.created") return false;
   const raw = JSON.parse(await open(conn, "event:" + providerId, entry.body));
   let digest: string;
@@ -239,9 +243,10 @@ export async function protectDelivery(
   }
   // A conflicting payload lives outside the worker's revision range. A new
   // delivery ID can repeat that payload as well as the canonical event.
+  const conflictType = form ? "submission.conflict" : "booking.conflict";
   const quarantined = !exact
     ? await ctx.db.query("calvanaReceipts").withIndex("by_tenantId_and_subjectId_and_type_and_digest", (q) =>
-      q.eq("tenantId", tenantId).eq("subjectId", subjectId).eq("type", "booking.conflict")
+      q.eq("tenantId", tenantId).eq("subjectId", subjectId).eq("type", conflictType)
         .eq("protectedDelivery.digest", digest)).first() : null;
   const equivalent = exact ? same : quarantined?.workspaceId === workspaceId &&
       quarantined.protectedDelivery?.revision === revision ? quarantined : null;
@@ -272,8 +277,8 @@ export async function protectDelivery(
     }
     if (duplicate) return !exact;
     await ctx.db.insert("calvanaReceipts", {
-      ...base, eventId: providerId, revision, type: "booking.replay", state: "ignored",
-      coveredBy: equivalent.coveredBy ?? equivalent._id,
+      ...base, eventId: providerId, revision, type: form ? "submission.replay" : "booking.replay", state: "ignored",
+      coveredBy: form ? equivalent._id : equivalent.coveredBy ?? equivalent._id,
       protectedDelivery: { kind: "alias", providerId, revision, digest },
     });
     return true;
@@ -289,13 +294,13 @@ export async function protectDelivery(
   const eventId = duplicate ? "conflict:" + await sha256Hex(canonical(conflictKey)) : providerId;
   if (duplicate && await receiptById(ctx, entry, eventId)) return true;
   const held = await ctx.db.insert("calvanaReceipts", {
-    ...base, eventId, body: entry.body, state: "held", reason: checkChange,
-    type: conflict ? "booking.conflict" : entry.type, revision: conflict ? -2 : revision,
+    ...base, eventId, body: form ? undefined : entry.body, state: "held", reason: checkChange,
+    type: conflict ? conflictType : entry.type, revision: conflict ? -2 : revision,
     protectedDelivery: { kind: conflict ? "conflict" : "change", providerId, revision, digest },
   });
   if (newTransfer && !conflict && !obj.transferReceiptId)
     await ctx.db.patch("calvanaObjects", obj._id, { transferReceiptId: held });
-  if (linked && conflict && !obj.linkedConflict) {
+  if (!form && linked && conflict && !obj.linkedConflict) {
     await holdQueuedCopy(ctx, obj);
     await ctx.db.patch("calvanaObjects", obj._id, { linkedConflict: held });
   }
